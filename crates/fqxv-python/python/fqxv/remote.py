@@ -257,7 +257,11 @@ def stream(
     :func:`fqxv.open` directly (``fqxv.open(s3.get_object(...)["Body"])``) or use the
     CLI (``aws s3 cp s3://… - | fqxv decompress -``)."""
     return _fqxv.open(
-        _urlopen(url, headers), threads=threads, streams=streams, password=password, any_order=any_order
+        _urlopen(url, headers),
+        threads=threads,
+        streams=streams,
+        password=password,
+        any_order=any_order,
     )
 
 
@@ -269,12 +273,19 @@ def download(
     threads: int = 0,
     fasta: bool = False,
     password: Optional[Union[str, bytes]] = None,
+    any_order: bool = False,
 ) -> int:
     """Stream a remote archive and decode it to interleaved FASTQ at ``dest``
     without buffering the archive in memory. Returns the read count.
     ``fasta=True`` writes single-line FASTA instead, skipping the quality
     stream's decode (see :func:`fqxv.decompress_to_path`). ``password`` decrypts
-    an encrypted archive (``str`` is UTF-8-encoded, ``bytes`` used as-is)."""
+    an encrypted archive (``str`` is UTF-8-encoded, ``bytes`` used as-is);
+    ``any_order`` is as in :func:`stream`."""
     return _fqxv.decompress_to_path(
-        _urlopen(url, headers), str(dest), threads=threads, fasta=fasta, password=password
+        _urlopen(url, headers),
+        str(dest),
+        threads=threads,
+        fasta=fasta,
+        password=password,
+        any_order=any_order,
     )

@@ -134,7 +134,9 @@ reorder, or the long-read overlap codec — a leading method byte per block pick
 one), **quality** (fqzcomp). The exact byte layout is documented in the module doc
 comment at the top of `container/mod.rs` — read it before touching the format; the
 evolution policy (what warrants a minor bump vs a feature bit vs a major bump) is in
-`docs/design/container.md`.
+`docs/design/container.md`. Under `--max`, long reads that overlap share a block
+(`container/cluster.rs`, `container/grouped.rs`, `feature::GROUPED`), so code that
+walks blocks must not assume they are in file order.
 
 ## Invariants to preserve
 

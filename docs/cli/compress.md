@@ -31,7 +31,7 @@ preserved for the split.
 | `-o, --output <PATH>` | Output `.fqxv` path. Defaults to the first input's name with the FASTQ/gzip extension replaced by `.fqxv` (`reads.fastq.gz` → `reads.fqxv`), alongside the input. Required when reading from stdin (`-`). |
 | `-f, --force` | Overwrite the output archive if it already exists. By default `compress` refuses to clobber an existing file and errors before doing any work. |
 | `--verify` | After writing the archive, re-read and fully decode it to confirm it round-trips before reporting success — recommended before deleting the source FASTQ. See [Verifying on write](#verifying-on-write). |
-| `--max` | Maximum-compression preset: deepest sequence context plus read reordering *where it helps* (applied to short reads, auto-skipped for long reads). Overrides `--level`/`--order`. Single-end short reads may come back reordered; add `--keep-order` to keep the input order. |
+| `--max` | Maximum-compression preset: deepest sequence context plus read reordering *where it helps* (applied to short reads, auto-skipped for long reads). Long reads instead have overlapping reads stored together when that is smaller; see [Long reads under `--max`](#long-reads-under-max). Overrides `--level`/`--order`. Single-end short reads may come back reordered; add `--keep-order` to keep the input order. |
 | `--estimate [<FORMAT>]` | Predict the archive size and compression ratio from a sample of the input, then exit **without writing anything**. Bare `--estimate` prints the human report; `--estimate tsv` prints a two-line table (`file`, `input_bytes`, `est_fqxv_bytes`, `ratio`). Conflicts with `--verify`. See [Estimating compression](#estimating-compression). |
 | `--threads <N>` | Worker threads (0 = all cores). |
 
@@ -47,6 +47,7 @@ preserved for the split.
 | `--no-rescue` | With `--order any`, disable the adaptive assembly codecs (block-local literal-rescue and the whole-file global reference) and use the faster single-contig sequence codec only. |
 | `--quality-bin <MODE>` | `lossless` (default), or a lossy table: `bin8`, `bin4`, `bin2` (Illumina), `ont`, `hifi` (long read). See [Lossy quality binning](#lossy-quality-binning). |
 | `--platform <NAME>` | Sequencing platform to record: `illumina`, `nanopore`, `pacbio`, `mgi`. Auto-detected from read names by default; pass to override. |
+| `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system's). Used only by `--max` on more than 2 GiB of long reads. |
 
 ### Encryption options
 
@@ -205,6 +206,21 @@ this projection possible without reading whole blocks — see
 [Container format → Column projection](../design/container.md#footer-index-info-and-random-access).
 The reorder path (`--order any`/`--max`) clusters globally and does not use this
 sizing, so `--block-reads` is ignored there.
+
+## Long reads under `--max`
+
+Long reads that overlap are usually far apart in the file. `--max` finds them and
+stores them in the same row group, which on ordinary-coverage PacBio HiFi makes the
+archive much smaller. The original order is recorded and restored by `decompress`.
+It is compared with the archive `--max` would otherwise write, and the smaller is
+kept.
+
+This needs the whole input before anything can be written, whether it comes from a
+file or a pipe. Up to 2 GiB of FASTQ is held in memory, and more goes to a temporary
+file about as large as the uncompressed FASTQ. If the system's temporary directory is
+small or held in memory, point `--temp-dir` at a disk with room.
+
+Paired and single-cell input is not grouped.
 
 ## Lossy quality binning
 

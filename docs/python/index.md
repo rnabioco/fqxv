@@ -30,6 +30,12 @@ thread behind a bounded channel, so a plain archive streams in constant memory;
 a globally-reordered archive has mutually dependent streams and is decoded
 whole-file, so it stays resident while you iterate.
 
+A long-read archive written with `--max` may store overlapping reads together
+(`fqxv.inspect(path).grouped`). Its records still come in their original order, which
+means decoding everything before the first one; more than 2 GiB of reads wait in a
+file under `$TMPDIR`. Pass `any_order=True` to `open()`, `decompress_to_path()` or
+`decompress_to_bytes()` to get them as stored instead, streaming as usual.
+
 ```python
 import fqxv
 
@@ -149,7 +155,8 @@ print(info.reads, info.blocks, info.format_version, info.platform)
 `reordered`, `keep_order`, `regenerated_names`, `plus_normalized`,
 `format_version`, `seq_order`, `quality_binning`, `names_bytes`,
 `sequence_bytes`, `quality_bytes`, `platform`, `whole_file_crc`,
-`required_features`, `member_labels`, `encrypted`, and `encrypted_bytes`.
+`required_features`, `member_labels`, `grouped`, `encrypted`, and
+`encrypted_bytes`.
 `inspect()` never needs a passphrase; `decompress_to_path`/
 `decompress_to_bytes` take a `password=` keyword for an
 [encrypted](#reading-encrypted-archives) archive, same as `fqxv.open()`.
@@ -203,6 +210,11 @@ block0 = fqxv.read_block("reads.fqxv", 0)     # list[Record]
 `stream_range(group, stream)` → `(start, end)` (half-open),
 `stream_crc(group, stream)`, and `verify_stream(group, stream, coded)`, where
 `stream` is `"names"`, `"sequence"`, or `"quality"`.
+
+When an archive stores overlapping long reads together (`Info.grouped`), a column read
+without `groups=` is still in the original order, but the rows of chosen groups, and
+`read_block`, are as stored. `Index.read_order_range()` locates the record of the
+original order, `None` for every other archive.
 
 !!! note "Reordered archives"
 
@@ -372,9 +384,9 @@ except OSError as e:
 
 | Function | Returns | Notes |
 | --- | --- | --- |
-| `open(source, *, threads=0, streams=None, password=None)` | `Reader` | Iterator of `Record`; every layout. `streams=` decodes a subset — deselected fields are `b""`, their streams skipped |
-| `decompress_to_path(source, dest, *, threads=0, fasta=False, password=None)` | `int` | Read count; interleaved FASTQ, or single-line FASTA with `fasta=True` (quality skipped) |
-| `decompress_to_bytes(source, *, threads=0, fasta=False, password=None)` | `bytes` | Interleaved FASTQ, or single-line FASTA with `fasta=True` |
+| `open(source, *, threads=0, streams=None, password=None, any_order=False)` | `Reader` | Iterator of `Record`; every layout. `streams=` decodes a subset — deselected fields are `b""`, their streams skipped |
+| `decompress_to_path(source, dest, *, threads=0, fasta=False, password=None, any_order=False)` | `int` | Read count; interleaved FASTQ, or single-line FASTA with `fasta=True` (quality skipped) |
+| `decompress_to_bytes(source, *, threads=0, fasta=False, password=None, any_order=False)` | `bytes` | Interleaved FASTQ, or single-line FASTA with `fasta=True` |
 | `inspect(source)` | `Info` | Header + footer metadata; no password needed, even for an encrypted archive |
 | `open_index(source)` | `Index` | Footer row-group index (plain layout); raises on an encrypted archive |
 | `read_names(source, groups=None)` | `list[bytes]` | Names for the groups (or all) |
@@ -393,6 +405,7 @@ remote client; `fqxv.remote` is built on them:
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `parse_index_suffix(suffix, file_len)` | `(Index \| None, int \| None)` | Footer index from a fetched tail, else the bytes needed |
+| `decode_read_order_bytes(coded)` | `list[int]` | The row group of each read in original order, from `Index.read_order_range()`; read `i` is the next unread one of its group |
 | `decode_names_bytes(coded)` | `list[bytes]` | Decode one fetched names column |
 | `decode_sequences_bytes(coded)` | `list[bytes]` | Decode one fetched sequence column |
 | `decode_qualities_bytes(coded, seq=None)` | `list[bytes]` | Decode one fetched quality column |
@@ -402,5 +415,6 @@ remote client; `fqxv.remote` is built on them:
 `decompress_to_path`, and `decompress_to_bytes` also accept a file-like object
 with `.read()`. `Record` has `.name` / `.sequence` / `.quality` (bytes) and
 `len()`; `Index` has `.total_reads` / `.num_groups` / `.whole_file_crc`,
-`.groups()`, and `.stream_range()` / `.stream_crc()` / `.verify_stream()`;
+`.groups()`, and `.stream_range()` / `.stream_crc()` / `.verify_stream()` / `.read_order_range()` /
+`.verify_read_order()`;
 `GroupLoc` has `.block_offset` / `.read_count`.

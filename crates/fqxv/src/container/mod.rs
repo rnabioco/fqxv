@@ -50,6 +50,14 @@
 //!       offsets start past this frame. A reader without the GLOBAL_REFERENCE
 //!       feature refuses the archive (upgrade signal); a block referencing a
 //!       missing frame fails closed.
+//! read-order frame (present iff the GROUPED feature bit is set, never together
+//!   with the reference frame, reordering, encryption or G > 1):
+//!   [4] len (LE)  [4] CRC-32C  [len] order bytes:
+//!     [4] n_blocks  [8] n_reads  [8] xxh3-64 of the block numbers (LE u16 each)
+//!     [4] low_len  [low_len] low byte of each read's block number (rANS)
+//!     [ ] high byte of the same (rANS), only when n_blocks > 256
+//!       Read i of the original file is the next unread one of its block, because
+//!       reads keep their file order within a block.
 //! repeated until the terminator:
 //!   [4] BLOCK_MAGIC "FQXB" -- per-block sync marker; recovery scans for it to
 //!       resynchronize to a block boundary when the footer is lost or a length
@@ -73,6 +81,8 @@
 //!     request and verify it against `stream_crc32c` (the block content digests
 //!     cover the DECODED streams, so they can't check a projected fetch of coded
 //!     bytes in isolation).
+//!   only with the GROUPED feature bit:
+//!     [4] magic "FQXO"  [8] offset  [4] len  [4] CRC-32C of the order bytes
 //!   [8] total_reads (LE)
 //!   [4] whole_file_crc (LE)  -- CRC-32C of the archive from byte 0 through the
 //!       total_reads field; a one-pass end-to-end integrity check (`verify`)

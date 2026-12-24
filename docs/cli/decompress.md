@@ -30,6 +30,8 @@ fqxv decompress <INPUT> (-o <OUTPUT> | --split <PREFIX> | -Z)
 | `--no-gzip` | Write plain `.fastq` for `--split` instead of the default `.fastq.gz`. |
 | `--fasta` | Write FASTA instead of FASTQ. The quality stream is **skipped, not decoded** — ~12× faster on long-read archives, ~1.3–1.6× single-threaded on short-read Illumina — for k-mer counters, classifiers, and aligners that ignore base qualities. See [below](#sequence-only-decode-fasta). |
 | `--recover` | Best-effort decode of a corrupted archive: skip blocks that fail their CRC and emit the rest. See [below](#recovering-a-corrupted-archive). |
+| `--any-order` | Let reads come out as they are stored. Only matters for long-read archives written with `--max`; see [below](#long-read-archives-written-with-max). |
+| `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system's), for the same archives. |
 | `-f, --force` | Overwrite output FASTQ file(s) if they already exist. By default an existing `-o` file or `--split` mate file is left untouched and the command errors before decoding. Ignored when writing to stdout (`-Z` / `-o -`). |
 | `--threads <N>` | Worker threads (0 = all cores). |
 | `--password-file <PATH>` | Passphrase for an [encrypted](#encryption) archive (a single trailing newline stripped). Ignored, with no error, against a plain archive. |
@@ -96,6 +98,21 @@ For programmatic access, the Python bindings read a remote archive without the C
 whole-file streaming (`fqxv.open(response)` / `fqxv.remote.stream(url)`) or fetching
 just one column over HTTP range requests (`fqxv.remote.RemoteArchive`). See the
 [Python bindings](../python/index.md).
+
+## Long-read archives written with `--max`
+
+These may store overlapping reads together instead of in file order (`fqxv info`
+shows `read order: preserved (overlapping reads grouped)`). Reads still come out in
+their original order, but the first can only be written once the last block is
+decoded. Up to 2 GiB of FASTQ waits in memory, and more goes to a temporary file
+about as large as the output, in `--temp-dir`. That holds for stdin input too.
+
+If order does not matter, `--any-order` starts writing at once and uses no temporary
+space:
+
+```bash
+fqxv decompress hifi.fqxv --any-order -Z | minimap2 -ax map-hifi ref.fa -
+```
 
 ## Notes
 

@@ -80,7 +80,7 @@ archive this build cannot read is refused with an error, never misread.
 
 Projection and `open_index` are unavailable for globally-reordered archives
 (`--order any`, `--max`, `--order shuffle`), whose streams are mutually
-dependent; use `fqxv.open()` to iterate those — `streams=` selection works on
+dependent (long-read archives are never stored that way, `--max` or not); use `fqxv.open()` to iterate those — `streams=` selection works on
 every layout. Two selection caveats: long-read archives code quality against the
 bases, so selecting quality still decodes the sequence internally; and a skipped
 stream's integrity digest cannot be checked (run `fqxv.verify()` for a full
