@@ -11,7 +11,7 @@
 //! Fixed-point/integer throughout (12-bit probabilities, integer stretch/squash
 //! tables), so encode and decode are bit-identical across platforms.
 
-use fqxv_range::{Decoder, Encoder};
+use fqxv_range::{Decoder, Encoder, prefetch};
 
 use crate::{Error, Result};
 
@@ -204,7 +204,21 @@ impl BinMixer {
         }
     }
 
-    /// Code one symbol (`dv`, the dense index) as `d` bits, MSB first.
+    /// Prefetch the whole bit-tree of each tier under `bases` (one to four cache
+    /// lines). Fetching only the lines a symbol needs measures no better.
+    #[inline(always)]
+    fn prefetch_trees(&self, bases: &[usize; NMODELS]) {
+        const NODES_PER_LINE: usize = 64 / size_of::<u16>();
+        for (tier, &base) in self.tiers.iter().zip(bases) {
+            let tree = tier.probs.as_ptr().wrapping_add(base);
+            for node in (0..tier.nnodes).step_by(NODES_PER_LINE) {
+                prefetch(tree.wrapping_add(node));
+            }
+        }
+    }
+
+    /// Code one symbol (`dv`, the dense index) as `d` bits, MSB first, under the
+    /// tier offsets `bases` (see [`BinMixer::bases`]).
     ///
     /// `ADAPT = true` is the shipped path, byte-identical to the pre-refactor
     /// coder (the flag is const, so the branch monomorphizes away). With
@@ -216,14 +230,13 @@ impl BinMixer {
     fn encode_sym<const ADAPT: bool>(
         &mut self,
         enc: &mut Encoder,
-        keys: &[u32; NMODELS],
+        bases: &[usize; NMODELS],
         dv: usize,
     ) {
-        let bases = self.bases(keys);
         let mut node = 1usize;
         for bpos in 0..self.d {
             let bit = (dv as u32 >> (self.d - 1 - bpos)) & 1;
-            let (p, st, gate) = self.predict(&bases, node, bpos);
+            let (p, st, gate) = self.predict(bases, node, bpos);
             // bit==1 occupies [0, p); bit==0 occupies [p, PONE).
             if bit == 1 {
                 enc.encode(0, u32::from(p), PONE);
@@ -231,7 +244,7 @@ impl BinMixer {
                 enc.encode(u32::from(p), PONE - u32::from(p), PONE);
             }
             if ADAPT {
-                self.update(&bases, node, bit, p, &st, gate);
+                self.update(bases, node, bit, p, &st, gate);
             }
             node = 2 * node + bit as usize;
         }
@@ -243,15 +256,10 @@ impl BinMixer {
         let bases = self.bases(keys);
         let mut node = 1usize;
         let mut dv = 0u32;
+        self.prefetch_trees(&bases);
         for bpos in 0..self.d {
             let (p, st, gate) = self.predict(&bases, node, bpos);
-            let target = dec.freq(PONE);
-            let bit = if target < u32::from(p) { 1u32 } else { 0 };
-            if bit == 1 {
-                dec.decode(0, u32::from(p));
-            } else {
-                dec.decode(u32::from(p), PONE - u32::from(p));
-            }
+            let bit = dec.decode_bit(u32::from(p), PBITS);
             self.update(&bases, node, bit, p, &st, gate);
             node = 2 * node + bit as usize;
             dv = (dv << 1) | bit;
@@ -271,13 +279,7 @@ impl BinMixer {
         let mut dv = 0u32;
         for bpos in 0..self.d {
             let (p, _st, _gate) = self.predict(&bases, node, bpos);
-            let target = dec.freq(PONE);
-            let bit = if target < u32::from(p) { 1u32 } else { 0 };
-            if bit == 1 {
-                dec.decode(0, u32::from(p));
-            } else {
-                dec.decode(u32::from(p), PONE - u32::from(p));
-            }
+            let bit = dec.decode_bit(u32::from(p), PBITS);
             node = 2 * node + bit as usize;
             dv = (dv << 1) | bit;
         }
@@ -425,31 +427,38 @@ fn encode_reads<const ADAPT: bool>(
         rest = tail;
         let (sread, stail) = srest.split_at(l as usize);
         srest = stail;
-        let (mut q1, mut q2, mut q3) = (0u8, 0u8, 0u8);
-        let mut prev_base = u8::MAX;
-        let mut run = 0usize;
-        for (pos, &b) in read.iter().enumerate() {
-            let dv = dense[b as usize] as usize;
-            let base = sread[pos];
-            let next = sread.get(pos + 1).copied().unwrap_or(u8::MAX);
-            let next2 = sread.get(pos + 2).copied().unwrap_or(u8::MAX);
-            run = if base == prev_base { run + 1 } else { 1 };
-            let kk = keys(
-                qc.g1[q1 as usize] as u32,
-                qc.g2[q2 as usize] as u32,
-                qc.g3[q3 as usize] as u32,
-                bcode(base),
-                bcode(next),
-                bcode(next2),
-                bcode(prev_base),
+        // A symbol's context needs only the qualities before it, so the encoder
+        // knows the next one early: compute it one symbol ahead and prefetch the
+        // trees it will walk while the current symbol is coded.
+        let base_at = |pos: usize| sread.get(pos).copied().unwrap_or(u8::MAX);
+        let context = |pos: usize, q: [u8; 3], run: usize| {
+            keys(
+                qc.g1[q[0] as usize] as u32,
+                qc.g2[q[1] as usize] as u32,
+                qc.g3[q[2] as usize] as u32,
+                bcode(base_at(pos)),
+                bcode(base_at(pos + 1)),
+                bcode(base_at(pos + 2)),
+                bcode(if pos == 0 { u8::MAX } else { base_at(pos - 1) }),
                 run,
-            );
-            prev_base = base;
-            mx.encode_sym::<ADAPT>(enc, &kk, dv);
-            let cv = b - qmin;
-            q3 = q2;
-            q2 = q1;
-            q1 = cv;
+            )
+        };
+        let mut q = [0u8; 3];
+        let mut run = 1usize;
+        let mut bases = mx.bases(&context(0, q, run));
+        for (pos, &b) in read.iter().enumerate() {
+            let cur = bases;
+            q = [b - qmin, q[0], q[1]];
+            if pos + 1 < read.len() {
+                run = if sread[pos + 1] == sread[pos] {
+                    run + 1
+                } else {
+                    1
+                };
+                bases = mx.bases(&context(pos + 1, q, run));
+                mx.prefetch_trees(&bases);
+            }
+            mx.encode_sym::<ADAPT>(enc, &cur, dense[b as usize] as usize);
         }
     }
 }

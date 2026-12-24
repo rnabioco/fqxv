@@ -32,7 +32,7 @@
 
 use fqxv_bytes::{ReaderError, read_lens, write_lens, write_varint};
 use fqxv_dna::{BASE_LUT, SYM2BASE};
-use fqxv_range::{Decoder, Encoder};
+use fqxv_range::{Decoder, Encoder, prefetch};
 use thiserror::Error;
 
 /// Errors returned by the sequence codec.
@@ -129,6 +129,10 @@ fn fit_bits(bits: u32, bases: usize) -> u32 {
     bits.min(log2_floor(bases))
 }
 
+/// How many bases ahead the encoder prefetches. The context there is known
+/// exactly; anything past ~8 covers a memory access, and 8..32 measure the same.
+const PREFETCH_AHEAD: usize = 16;
+
 /// The fifth model symbol: `N` (or any non-ACGT byte, restored via exceptions).
 /// [`BASE_LUT`] returns `fqxv_dna::NON_ACGT` (255) for these bytes; the model
 /// remaps that sentinel to `NSYM`.
@@ -166,45 +170,66 @@ impl NucModel {
         u32::from(f[0]) + u32::from(f[1]) + u32::from(f[2]) + u32::from(f[3]) + u32::from(f[4])
     }
 
+    /// The interval start of each symbol, and the total. Computed whole rather
+    /// than scanned for: bases are near-random, so a scan's exit mispredicts.
+    #[inline]
+    fn cums(&self) -> ([u32; 5], u32) {
+        let f = &self.freq;
+        let c1 = u32::from(f[0]);
+        let c2 = c1 + u32::from(f[1]);
+        let c3 = c2 + u32::from(f[2]);
+        let c4 = c3 + u32::from(f[3]);
+        ([0, c1, c2, c3, c4], c4 + u32::from(f[4]))
+    }
+
     #[inline]
     fn encode(&mut self, enc: &mut Encoder, sym: usize) {
-        let f = &self.freq;
-        let mut cum = 0u32;
-        for s in 0..sym {
-            cum += u32::from(f[s]);
-        }
-        enc.encode(cum, u32::from(f[sym]), self.tot());
-        self.update(sym);
+        let (cum, tot) = self.cums();
+        enc.encode(cum[sym], u32::from(self.freq[sym]), tot);
+        self.adapt(sym, tot);
     }
 
     #[inline]
     fn decode(&mut self, dec: &mut Decoder<'_>) -> usize {
-        let target = dec.freq(self.tot());
-        let f = &self.freq;
-        let mut cum = 0u32;
-        let mut sym = 0usize;
-        while sym < 4 {
-            let next = cum + u32::from(f[sym]);
-            if target < next {
-                break;
-            }
-            cum = next;
-            sym += 1;
-        }
-        dec.decode(cum, u32::from(f[sym]));
-        self.update(sym);
+        let (cum, tot) = self.cums();
+        // `offset >= c * unit` is `target >= c` without the second division (see
+        // `Decoder::scale`). A corrupt offset past `tot` lands on symbol 4.
+        let (unit, offset) = dec.scale(tot);
+        let sym = usize::from(offset >= cum[1] * unit)
+            + usize::from(offset >= cum[2] * unit)
+            + usize::from(offset >= cum[3] * unit)
+            + usize::from(offset >= cum[4] * unit);
+        dec.decode(cum[sym], u32::from(self.freq[sym]));
+        self.adapt(sym, tot);
         sym
     }
 
     #[inline]
     fn update(&mut self, sym: usize) {
+        self.adapt(sym, self.tot());
+    }
+
+    /// Adapt to `sym`, given the current total.
+    #[inline]
+    fn adapt(&mut self, sym: usize, tot: u32) {
         self.freq[sym] += Self::STEP;
-        if self.tot() > Self::MAX_TOT {
+        if tot + u32::from(Self::STEP) > Self::MAX_TOT {
             for x in &mut self.freq {
                 *x = (*x + 1) >> 1; // halve, keep >= 1
             }
         }
     }
+}
+
+/// Prefetch a run of adjacent models (10 bytes each, so they straddle lines).
+#[inline(always)]
+fn prefetch_models(first: *const NucModel, n: usize) {
+    let p = first.cast::<u8>();
+    let bytes = n * size_of::<NucModel>();
+    for off in (0..bytes).step_by(64) {
+        prefetch(p.wrapping_add(off));
+    }
+    prefetch(p.wrapping_add(bytes - 1));
 }
 
 /// One slot of the hashed high-order tier: a [`NucModel`] plus a `check` tag of
@@ -323,10 +348,28 @@ fn encode_impl(
     // kept only to tag exception positions. `total == seq.len()` (checked
     // above), so every `split_at` is in range.
     let mut rest: &[u8] = seq;
+    // The same rolling context, run `PREFETCH_AHEAD` bases in front of the coder
+    // so each model is in cache by the time it is needed. Hints only: `ahead`
+    // never influences the output.
+    let (lead, ahead) = seq.split_at(PREFETCH_AHEAD.min(total));
+    let mut ahead = ahead.iter();
+    let advance = |ctx: usize, byte: u8| match BASE_LUT[byte as usize] {
+        255 => ctx,
+        code => ((ctx << 2) | code as usize) & top_mask,
+    };
+    let mut ahead_ctx = lead.iter().fold(0usize, |c, &b| advance(c, b));
     for &l in lens {
         let (read, tail) = rest.split_at(l as usize);
         rest = tail;
         for &byte in read {
+            if let Some(&b) = ahead.next() {
+                ahead_ctx = advance(ahead_ctx, b);
+                prefetch_models(hi.as_ptr().wrapping_add(ahead_ctx & ctx_mask), 1);
+                if use_hash {
+                    let slot = hash_index((ahead_ctx as u64) & h_mask, hb);
+                    prefetch(hh.as_ptr().wrapping_add(slot));
+                }
+            }
             let raw = BASE_LUT[byte as usize];
             let sym = if raw == 255 { NSYM } else { raw as usize };
             let lc = ctx & lo_mask;
@@ -480,6 +523,17 @@ pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     let mut ctx = 0usize;
     for &l in &lens {
         for _ in 0..l {
+            // The bases ahead are unknown, but the contexts they can lead to are
+            // few: the 16 dense models two bases ahead are adjacent (three or
+            // four cache lines), and the hashed tier has 4 slots one base ahead.
+            // Going deeper costs more in wasted fetches than it hides.
+            prefetch_models(hi.as_ptr().wrapping_add((ctx << 4) & ctx_mask), 16);
+            if use_hash {
+                for s in 0..4 {
+                    let slot = hash_index((((ctx as u64) << 2) | s) & h_mask, hb);
+                    prefetch(hh.as_ptr().wrapping_add(slot));
+                }
+            }
             let lc = ctx & lo_mask;
             let hi_ctx = ctx & ctx_mask;
             debug_assert!(hi_ctx <= ctx_mask && lc <= lo_mask && ctx <= top_mask);
@@ -700,6 +754,35 @@ mod tests {
     }
 
     proptest::proptest! {
+        /// [`NucModel`] must stay interchangeable with the plain
+        /// `SimpleModel::<5>` it specializes: same bytes out, and same symbols
+        /// back from any input, corrupt or not.
+        #[test]
+        fn nuc_model_matches_reference(
+            data in proptest::collection::vec(0usize..5, 0..3000),
+            wire in proptest::collection::vec(
+                proptest::prop_oneof![proptest::num::u8::ANY, proptest::strategy::Just(0xff)],
+                0..256,
+            ),
+        ) {
+            use fqxv_range::SimpleModel;
+            let (mut ea, mut eb) = (Encoder::new(), Encoder::new());
+            let (mut a, mut b) = (NucModel::new(), SimpleModel::<5>::new());
+            for &s in &data {
+                a.encode(&mut ea, s);
+                b.encode(&mut eb, s);
+            }
+            let bytes = ea.finish();
+            proptest::prop_assert_eq!(&bytes, &eb.finish());
+            for (src, n) in [(&bytes, data.len()), (&wire, 2000)] {
+                let (mut da, mut db) = (Decoder::new(src), Decoder::new(src));
+                let (mut a, mut b) = (NucModel::new(), SimpleModel::<5>::new());
+                for _ in 0..n {
+                    proptest::prop_assert_eq!(a.decode(&mut da), b.decode(&mut db));
+                }
+            }
+        }
+
         #[test]
         fn roundtrip_arbitrary(
             reads in proptest::collection::vec(

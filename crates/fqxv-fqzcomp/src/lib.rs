@@ -461,9 +461,9 @@ fn context_lr(q1: u8, q2: u8, base: usize, next: usize, hp_run: usize) -> usize 
 ///
 /// `SimpleModel<N>` is `[u16; N] + u32`, so the `N_CTX`-entry table costs
 /// `N_CTX * (2N + 4)` bytes — 48 MiB at `N = QMAX = 94`. Only the first `k`
-/// symbols are ever active (`with_active`), and the coder never touches a slot
-/// past `k`: `encode` reads `freq[..=sym]` with `sym < k`, and `decode`'s scan
-/// stops at `k-1` because `cum + freq[k-1] == tot > target`. So any `N >= k`
+/// symbols are ever active (`with_active`), and no slot past `k` is ever coded:
+/// `encode` is handed `sym < k`, and `decode`'s search stops at `k-1` because
+/// `cum + freq[k-1] == tot > target` (the model clamps a corrupt target). So any `N >= k`
 /// produces a byte-identical stream; picking the smallest class that fits `k`
 /// shrinks the table (and the cache footprint) without touching the format.
 macro_rules! by_size_class {
@@ -479,7 +479,58 @@ macro_rules! by_size_class {
     };
 }
 
-/// Code the reads `lens`/`binned` into `enc` under the per-context `models`.
+/// Run `$avx2` if the CPU supports AVX2, else `$scalar`.
+///
+/// The choice is made once per payload, not per symbol: `$avx2` is a
+/// `#[target_feature]` twin that inlines the same generic loop, so the vector
+/// model code inlines into it instead of sitting behind a call for every symbol.
+/// Both arms code byte-identical streams.
+macro_rules! by_cpu {
+    ($scalar:expr, $avx2:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected.
+            return unsafe { $avx2 };
+        }
+        // SAFETY: the `AVX2 = false` instantiation has no CPU requirement.
+        unsafe { $scalar }
+    }};
+}
+
+/// Code the reads `lens`/`binned` into `enc` under the per-context `models`, on
+/// the widest code path the CPU has.
+fn encode_payload_into<const NM: usize, const ADAPT: bool>(
+    models: &mut [SimpleModel<NM>],
+    enc: &mut Encoder,
+    lens: &[u32],
+    binned: &[u8],
+    seq: Option<&[u8]>,
+    dense: &[u8; 256],
+    qmin: u8,
+) {
+    by_cpu!(
+        encode_reads::<NM, ADAPT, false>(models, enc, lens, binned, seq, dense, qmin),
+        encode_reads_avx2::<NM, ADAPT>(models, enc, lens, binned, seq, dense, qmin)
+    )
+}
+
+/// [`encode_reads`] compiled for AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn encode_reads_avx2<const NM: usize, const ADAPT: bool>(
+    models: &mut [SimpleModel<NM>],
+    enc: &mut Encoder,
+    lens: &[u32],
+    binned: &[u8],
+    seq: Option<&[u8]>,
+    dense: &[u8; 256],
+    qmin: u8,
+) {
+    // SAFETY: this function's own target feature guarantees AVX2.
+    unsafe { encode_reads::<NM, ADAPT, true>(models, enc, lens, binned, seq, dense, qmin) }
+}
+
+/// The encode loop behind [`encode_payload_into`].
 ///
 /// The chunking twin of `binmix`'s `encode_reads`: every per-read feature (the
 /// recent qualities, delta counter, position, and — in `MODE_SEQ` — the base
@@ -488,7 +539,11 @@ macro_rules! by_size_class {
 /// to the pre-refactor coder; the const flag monomorphizes away); `ADAPT = false`
 /// reads the models without updating them ([`SimpleModel::encode_frozen`]), the
 /// frozen-snapshot variant the chunked-decode diagnostics measure.
-fn encode_payload_into<const NM: usize, const ADAPT: bool>(
+///
+/// # Safety
+/// With `AVX2 = true` the CPU must support AVX2.
+#[inline(always)]
+unsafe fn encode_reads<const NM: usize, const ADAPT: bool, const AVX2: bool>(
     models: &mut [SimpleModel<NM>],
     enc: &mut Encoder,
     lens: &[u32],
@@ -532,6 +587,14 @@ fn encode_payload_into<const NM: usize, const ADAPT: bool>(
             // SAFETY: both contexts pack into ≤18 bits, so `c < N_CTX == models.len()`.
             let model = unsafe { models.get_unchecked_mut(c) };
             if ADAPT {
+                #[cfg(target_arch = "x86_64")]
+                if AVX2 {
+                    // SAFETY: the caller guarantees AVX2 when `AVX2` is set.
+                    unsafe { model.encode_avx2(enc, dv as usize) };
+                } else {
+                    model.encode(enc, dv as usize);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
                 model.encode(enc, dv as usize);
             } else {
                 model.encode_frozen(enc, dv as usize);
@@ -571,7 +634,44 @@ fn dispatch_encode(
     by_size_class!(k, encode_payload, lens, binned, seq, dense, qmin, k)
 }
 
+/// Decode the reads `lens` onto `quals`, on the widest code path the CPU has.
 fn decode_payload<const NM: usize>(
+    lens: &[u32],
+    syms: &[u8],
+    seq: Option<&[u8]>,
+    qmin: u8,
+    k: usize,
+    dec: &mut Decoder<'_>,
+    quals: &mut Vec<u8>,
+) -> Result<()> {
+    by_cpu!(
+        decode_reads::<NM, false>(lens, syms, seq, qmin, k, dec, quals),
+        decode_reads_avx2::<NM>(lens, syms, seq, qmin, k, dec, quals)
+    )
+}
+
+/// [`decode_reads`] compiled for AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn decode_reads_avx2<const NM: usize>(
+    lens: &[u32],
+    syms: &[u8],
+    seq: Option<&[u8]>,
+    qmin: u8,
+    k: usize,
+    dec: &mut Decoder<'_>,
+    quals: &mut Vec<u8>,
+) -> Result<()> {
+    // SAFETY: this function's own target feature guarantees AVX2.
+    unsafe { decode_reads::<NM, true>(lens, syms, seq, qmin, k, dec, quals) }
+}
+
+/// The decode loop behind [`decode_payload`].
+///
+/// # Safety
+/// With `AVX2 = true` the CPU must support AVX2.
+#[inline(always)]
+unsafe fn decode_reads<const NM: usize, const AVX2: bool>(
     lens: &[u32],
     syms: &[u8],
     seq: Option<&[u8]>,
@@ -612,7 +712,16 @@ fn decode_payload<const NM: usize>(
             };
             debug_assert!(c < N_CTX);
             // SAFETY: both contexts pack into ≤18 bits, so `c < N_CTX == models.len()`.
-            let dv = unsafe { models.get_unchecked_mut(c) }.decode(dec);
+            let model = unsafe { models.get_unchecked_mut(c) };
+            #[cfg(target_arch = "x86_64")]
+            let dv = if AVX2 {
+                // SAFETY: the caller guarantees AVX2 when `AVX2` is set.
+                unsafe { model.decode_avx2(dec) }
+            } else {
+                model.decode(dec)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let dv = model.decode(dec);
             let b = *syms
                 .get(dv)
                 .ok_or(Error::Malformed("decoded symbol outside alphabet"))?;
@@ -2910,6 +3019,89 @@ mod tests {
             let (out_lens, out_quals) = decode_seq(&stream, &seq).expect("decode");
             proptest::prop_assert_eq!(out_lens, lens);
             proptest::prop_assert_eq!(out_quals, quals);
+        }
+    }
+
+    /// The AVX2 payload loops against the scalar reference: same bytes encoded,
+    /// and the same result decoding `payload` (a valid stream) and `wire` (not
+    /// one).
+    #[cfg(target_arch = "x86_64")]
+    fn check_avx2_payload<const NM: usize>(
+        lens: &[u32],
+        quals: &[u8],
+        seq: Option<&[u8]>,
+        wire: &[u8],
+    ) {
+        let (syms, dense) = dense_alphabet(quals).expect("alphabet");
+        let (qmin, k) = (syms[0], syms.len());
+        let models = vec![SimpleModel::<NM>::with_active(k); N_CTX];
+        let (mut es, mut ev) = (Encoder::new(), Encoder::new());
+        // SAFETY: `AVX2 = false` has no requirement; the caller checked for AVX2.
+        unsafe {
+            encode_reads::<NM, true, false>(
+                &mut models.clone(),
+                &mut es,
+                lens,
+                quals,
+                seq,
+                &dense,
+                qmin,
+            );
+            encode_reads_avx2::<NM, true>(
+                &mut models.clone(),
+                &mut ev,
+                lens,
+                quals,
+                seq,
+                &dense,
+                qmin,
+            );
+        }
+        let payload = es.finish();
+        assert_eq!(payload, ev.finish(), "NM={NM}: encoded bytes");
+        for (src, valid) in [(payload.as_slice(), true), (wire, false)] {
+            let (mut qs, mut qv) = (Vec::new(), Vec::new());
+            let (mut ds, mut dv) = (Decoder::new(src), Decoder::new(src));
+            // SAFETY: as above.
+            let (rs, rv) = unsafe {
+                (
+                    decode_reads::<NM, false>(lens, &syms, seq, qmin, k, &mut ds, &mut qs),
+                    decode_reads_avx2::<NM>(lens, &syms, seq, qmin, k, &mut dv, &mut qv),
+                )
+            };
+            assert_eq!(rs.is_ok(), rv.is_ok(), "NM={NM}: outcome");
+            assert_eq!(qs, qv, "NM={NM}: decoded qualities");
+            if valid {
+                assert_eq!(qs, quals, "NM={NM}: round trip");
+            }
+        }
+    }
+
+    proptest::proptest! {
+        // Each case fills several 8-48 MiB model tables.
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn avx2_payload_matches_scalar(
+            reads in proptest::collection::vec(
+                proptest::collection::vec(33u8..=74, 1..120), 1..40),
+            wire in proptest::collection::vec(proptest::num::u8::ANY, 0..256),
+            seq_mode in proptest::bool::ANY,
+        ) {
+            if !std::is_x86_feature_detected!("avx2") {
+                eprintln!("skipping: no AVX2");
+                return Ok(());
+            }
+            let lens: Vec<u32> = reads.iter().map(|r| r.len() as u32).collect();
+            let quals: Vec<u8> = reads.concat();
+            let seq: Vec<u8> = quals.iter().map(|&q| b"ACGTN"[q as usize % 5]).collect();
+            let seq = seq_mode.then_some(seq.as_slice());
+            check_avx2_payload::<64>(&lens, &quals, seq, &wire);
+            check_avx2_payload::<QMAX>(&lens, &quals, seq, &wire);
+            // A narrow alphabet for the smaller classes.
+            let few: Vec<u8> = quals.iter().map(|&q| 33 + q % 13).collect();
+            check_avx2_payload::<16>(&lens, &few, seq, &wire);
+            check_avx2_payload::<32>(&lens, &few, seq, &wire);
         }
     }
 
