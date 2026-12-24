@@ -15,6 +15,7 @@ Where each lever stands:
 | Raw-LZMA sequence method | **shipped** — ordinary-coverage long reads (Revio WGS: seq 1.39 → 0.68 bits/base, archive 9.7× → 17×). |
 | Multi-reference tiling + anchor-restricted coding (Nanopore, PacBio) | **shipped** — best-of-N references at `-l9`/`--max`, align only inter-anchor gaps (#231); ONT seq 1.15 → 0.89 bits/base, total level with CoLoRd's default and behind its `-p ratio`. On ordinary-coverage HiFi (Revio WGS) seq 0.68 → 0.56 bits/base (#301). |
 | Match model (`fqxv_seq::matchcm`) | **shipped** — a base-by-base coder that follows the best earlier match on either strand. Ordinary-coverage HiFi (Revio WGS) seq 0.56 → 0.46 bits/base; offered on every platform. See [The match model](#the-match-model). |
+| Grouping overlapping reads into blocks (`--max`) | **shipped** — Revio WGS seq 0.46 → 0.17 bits/base, archive 22.2× → 36.3×. See [Grouping reads into blocks](#grouping-reads-into-blocks). |
 
 The rest of this note is the analysis that set those priorities; it is written
 against the pre-`lroverlap` baseline, so the "fqxv seq" rows below are the
@@ -371,6 +372,20 @@ and on older, noisy Nanopore data, where few 20-mers survive the error rate. Mem
 directions is at most two bytes per base of the block. The decoder runs the same model
 as the encoder, so it is slower than the LZMA and tiling decoders.
 
+### Grouping reads into blocks
+
+A block can only save what its own reads have in common. On the full Revio WGS run
+(1.35 Gbase, 6 blocks) the match model takes 77.2 MB for the sequence in file-order
+blocks. `--max` picks the reads of each block by overlap instead and takes 29.2 MB,
+close to the 28.5 MB of the whole file as one block. The archive goes from 123.5 to
+75.6 MB, against 86.4 MB for CoLoRd's `-p ratio`. The original order costs a few
+kilobytes. Names cost 0.1 MB more, because their counters no longer step by one.
+
+It pays less where one block already covers the genome many times: 0.2% on 300×
+amplicon HiFi and about 2% on Nanopore. The encoder measures and keeps the smaller
+archive. How reads are chosen, the layout and the memory bounds are in
+[Container format](container.md#grouped-long-reads).
+
 ### Cost / benefit
 
 The benchmark settled the priority, and the levers paid off without closing the
@@ -380,7 +395,7 @@ stream from 58.8M (the old within-read baseline) to 33.4M — against CoLoRd's
 whole-file reference reaches 0.064 bits/base against CoLoRd's 0.046–0.050. On
 ordinary-coverage HiFi raw-LZMA, tiling and then the match model took the stream
 from 1.39 to 0.46 bits/base, against CoLoRd's 0.19–0.26; that is where the most is
-left to gain. What remains there is overlaps between reads of different blocks.
+left to gain. Grouping reads by overlap under `--max` reaches 0.17 there.
 
 ### Suggested sequencing
 

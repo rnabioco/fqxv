@@ -459,7 +459,7 @@ mod tests {
             .map(|i| {
                 let at = next(10_000 - len);
                 let r = &g[i % genomes][at..at + len];
-                if i / genomes % 2 == 0 {
+                if (i / genomes).is_multiple_of(2) {
                     r.to_vec()
                 } else {
                     fqxv_dna::revcomp(r)
