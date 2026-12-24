@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The on-disk `.fqxv` format is **stable at 1.0**. That version is independent of the
 release versions below — the format is at 1.0 while the crates are still 0.x, and
-the two numbers move separately. Archives written by any format-1.x writer remain
+the two numbers move separately. Format 1.0 starts with v0.3.0; archives from the
+earlier v0.1.0 and v0.2.0 cannot be read by later releases. Archives written by any
+format-1.x writer remain
 readable by later releases: a reader accepts its own format major version and
 tolerates newer minors, skips additions it can safely ignore (a non-critical header
 extension record), and refuses the ones it cannot — a required-feature bit or a
@@ -86,7 +88,7 @@ selection, a parallel record visitor, FASTA output) plus one
 **writer-side compatibility note**: long-read archives written at the default
 level now use chunked quality coding (context modes 5/6), which v0.6.x readers
 refuse with an "upgrade fqxv" error. The on-disk format stays 1.0 — this
-release reads every archive any earlier release wrote, and short-read archives
+release reads every archive written by v0.3.0 or later, and short-read archives
 are byte-identical in both directions.
 
 ### Added
