@@ -122,6 +122,7 @@ self-describing and one file may mix codecs block to block:
 | `2` | long-read overlap against the archive's shared reference frame |
 | `3` | raw large-window LZMA over the block's bases (`fqxv-seq`'s clean-room LZMA) |
 | `4` | multi-reference tiling against earlier raw reads (Nanopore, PacBio) |
+| `5` | match model: bases predicted from an earlier copy on either strand (`fqxv-seq`'s `matchcm`) |
 
 The encoder codes several candidates and keeps the smallest, so the method byte
 records a measured outcome rather than a mode the user selected; order-k is always
@@ -481,7 +482,7 @@ mis-read as valid.
 **On major bumps.** A major bump is a last resort. The extension mechanisms are
 sized so it should not be needed: 63 unused `required_features` bits, a TLV
 extension region that can hold up to 64 KiB of skippable or critical header
-records, and 251 unused sequence method-byte values. Between them, foreseeable
+records, and 250 unused sequence method-byte values. Between them, foreseeable
 evolution — new codecs, new metadata, new whole-file structures — fits inside
 format 1. Today a differing major is refused unconditionally, with no legacy read
 path; if a major bump ever does happen, the reader will keep a read path for

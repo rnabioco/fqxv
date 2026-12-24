@@ -62,7 +62,8 @@ They are omitted from some edges above to keep the graph legible.
 - **`fqxv-seq`** — an order-k adaptive base model over a 2-bit A/C/G/T alphabet;
   non-ACGT bytes go to a delta-coded exception list. Also carries the clean-room
   LZMA the container uses for its raw-sequence method and the reorder path uses
-  for its packed reference.
+  for its packed reference, and the match-model coder for long reads
+  (`matchcm`), which predicts each base from an earlier copy on either strand.
 - **`fqxv-tokenizer`** — splits names into digit/non-digit runs and models each
   token against the previous record's token at the same position (match / delta
   / literal), rANS-coding the op and payload streams.

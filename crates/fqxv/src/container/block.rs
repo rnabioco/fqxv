@@ -322,6 +322,12 @@ pub(crate) const SEQ_METHOD_LZMA: u8 = 3;
 /// self-contained and kept only when it beats the other candidates via
 /// [`keep_smaller`], and coded only on Nanopore (see [`tile_wanted`]).
 pub(crate) const SEQ_METHOD_TILE: u8 = 4;
+/// Match-model coder (`fqxv_seq::matchcm`): each base is predicted from an earlier
+/// copy of its locus on either strand and only the outcome is coded, so an overlap
+/// interrupted by scattered errors costs neither the distances an LZ coder pays nor
+/// the literals a consensus leaves. Self-contained, offered on every long-read
+/// platform, and kept only when it beats the other candidates.
+pub(crate) const SEQ_METHOD_MATCH: u8 = 5;
 
 /// Which index a sketch is being built for.
 ///
@@ -510,6 +516,18 @@ fn tile_candidate(
     Ok(Some(out))
 }
 
+/// The match-model candidate (see [`SEQ_METHOD_MATCH`]), or `None` for a block with
+/// more bases than one of its streams can hold. `FQXV_SEQ_NO_MATCH` disables it, for
+/// A/B measurement and for tests that need a layout it would otherwise win.
+fn match_candidate(lens: &[u32], seq: &[u8]) -> Result<Option<Vec<u8>>> {
+    if seq.len() > fqxv_seq::matchcm::MAX_BASES || std::env::var_os("FQXV_SEQ_NO_MATCH").is_some() {
+        return Ok(None);
+    }
+    let mut out = vec![SEQ_METHOD_MATCH];
+    out.extend_from_slice(&fqxv_seq::matchcm::encode(lens, seq)?);
+    Ok(Some(out))
+}
+
 /// Whether to code the per-block overlap-**consensus** candidate
 /// ([`SEQ_METHOD_OVERLAP`]).
 ///
@@ -637,6 +655,7 @@ struct PlainCandidates {
     order_k: Vec<u8>,
     lzma: Option<Vec<u8>>,
     tile: Option<Vec<u8>>,
+    matched: Option<Vec<u8>>,
 }
 
 impl PlainCandidates {
@@ -658,6 +677,7 @@ impl PlainCandidates {
             order_k: order_k_stream(lens, seq, params)?,
             lzma: lzma_candidate(lens, seq, lzma_wanted(platform))?,
             tile: tile_candidate(lens, seq, platform, tile_wanted(platform), params)?,
+            matched: match_candidate(lens, seq)?,
         };
         if std::env::var_os("FQXV_DIAG_SEQ").is_some() {
             c.report(lens);
@@ -683,19 +703,20 @@ impl PlainCandidates {
             )
         };
         eprintln!(
-            "[diag seq] {} reads, {} bases | overlap {} | order-k {} | lzma {} | tile {}",
+            "[diag seq] {} reads, {} bases | overlap {} | order-k {} | lzma {} | tile {} | match {}",
             lens.len(),
             bases,
             show(self.overlap.as_ref()),
             show(Some(&self.order_k)),
             show(self.lzma.as_ref()),
             show(self.tile.as_ref()),
+            show(self.matched.as_ref()),
         );
     }
 
     /// The smallest candidate. Order-k is the floor; every other can only shrink it.
     fn into_smallest(self) -> Vec<u8> {
-        [self.overlap, self.lzma, self.tile]
+        [self.overlap, self.lzma, self.tile, self.matched]
             .into_iter()
             .flatten()
             .fold(self.order_k, |best, c| keep_smaller(c, best))
@@ -889,6 +910,7 @@ pub(crate) fn decode_sequence_stream(
         SEQ_METHOD_LZMA => Ok(fqxv_seq::lzma::decode(rest)?),
         SEQ_METHOD_OVERLAP => Ok(fqxv_lroverlap::decode(rest)?),
         SEQ_METHOD_TILE => Ok(fqxv_lroverlap::tile_decode(rest)?),
+        SEQ_METHOD_MATCH => Ok(fqxv_seq::matchcm::decode(rest)?),
         SEQ_METHOD_OVERLAP_REF => {
             let reference = shared_ref.ok_or(Error::Malformed(
                 "shared-reference sequence block but no reference frame in the archive",

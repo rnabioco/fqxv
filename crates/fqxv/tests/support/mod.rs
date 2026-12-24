@@ -34,6 +34,7 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
         &["seq:2", "global_reference", "longread_ref"],
     ),
     ("lzma", &["seq:3"]),
+    ("match_model", &["seq:5", "platform:3", "multiblock"]),
     ("ont_tiled", &["seq:4", "platform:2"]),
     // Chunked long-read quality.
     ("quality_chunked", &["qual:5", "chunk:1"]),

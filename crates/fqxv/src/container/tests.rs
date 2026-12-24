@@ -1362,6 +1362,37 @@ fn tile_candidate_is_never_worse_than_order_k_on_nanopore() {
 }
 
 #[test]
+fn match_model_block_wins_and_roundtrips_through_the_container() {
+    // Overlaps on both strands with scattered errors, over several blocks.
+    let input = both_strands(&deep_longread_fastq(300, 2000, 60, 40_000, 200));
+    for platform in [Platform::PacBio, Platform::Nanopore, Platform::Unknown] {
+        let mk = |threads| Params {
+            threads,
+            block_reads: 100,
+            platform: Some(platform),
+            ..Params::default()
+        };
+        let archive = compress_bytes(&input, mk(4));
+        assert_eq!(
+            first_block_seq_method(&archive),
+            SEQ_METHOD_MATCH,
+            "{platform:?}"
+        );
+        assert!(archive == compress_bytes(&input, mk(1)), "thread count");
+        let mut out = Vec::new();
+        decompress(&archive[..], &mut out, 4).expect("decompress");
+        assert!(out == input, "{platform:?}: archive must round-trip");
+
+        // The stream is self-contained, so it projects without the rest.
+        let index = Index::read(io::Cursor::new(&archive)).expect("index");
+        let r = index.groups()[1].stream_range(Stream::Sequence);
+        let (lens, _) =
+            decode_sequence(&archive[r.start as usize..r.end as usize]).expect("project");
+        assert_eq!(lens.len(), 100);
+    }
+}
+
+#[test]
 fn tile_wanted_includes_pacbio() {
     for p in [Platform::Nanopore, Platform::PacBio] {
         assert!(tile_wanted(p), "{p:?} must be offered the tiler");
@@ -1379,6 +1410,7 @@ fn hifi_tiled_block_roundtrip() {
     unsafe {
         std::env::set_var("FQXV_SEQ_NO_LZMA", "1");
         std::env::set_var("FQXV_SEQ_NO_OVERLAP", "1");
+        std::env::set_var("FQXV_SEQ_NO_MATCH", "1");
     }
     let (lens, seq) = deep_longread_seq(120, 2000, 20, 4000, 300);
     let params = Params {
@@ -1560,6 +1592,21 @@ fn deep_longread_fastq(
     input
 }
 
+/// `fastq` with every other read reverse-complemented (its quality left alone).
+fn both_strands(fastq: &[u8]) -> Vec<u8> {
+    let lines: Vec<&[u8]> = fastq.split(|&b| b == b'\n').collect();
+    let mut out = Vec::new();
+    for (i, r) in lines.as_chunks::<4>().0.iter().enumerate() {
+        let seq = if i % 2 == 0 {
+            r[1].to_vec()
+        } else {
+            fqxv_dna::revcomp(r[1])
+        };
+        write_record(&mut out, &r[0][1..], &seq, r[3]);
+    }
+    out
+}
+
 /// Random ACGT with no repeat structure: an order-0 stream. Deterministic
 /// (splitmix64), so the test is reproducible without an rng dependency.
 fn random_reads(n: usize, len: usize) -> (Vec<u32>, Vec<u8>) {
@@ -1635,6 +1682,9 @@ fn lzma_sequence_method_wins_and_round_trips_on_redundant_long_reads() {
     // The block must be stored as SEQ_METHOD_LZMA and round-trip byte-exact,
     // including the non-ACGT exception path.
     let input = deep_longread_fastq(200, 1200, 30, 3000, 300);
+    // The match model wins this one too; LZMA is what is under test.
+    // SAFETY: as below.
+    unsafe { std::env::set_var("FQXV_SEQ_NO_MATCH", "1") };
     let archive = compress_bytes(
         &input,
         Params {
@@ -1907,7 +1957,10 @@ fn shared_reference_longread_roundtrips_across_blocks() {
     // runs each test in its own process, so the env var does not leak. (The
     // reference-vs-LZMA contest on real data is a ratio question, not a wiring one.)
     // SAFETY: single-threaded test setup, before any compress spawns threads.
-    unsafe { std::env::set_var("FQXV_SEQ_NO_LZMA", "1") };
+    unsafe {
+        std::env::set_var("FQXV_SEQ_NO_LZMA", "1");
+        std::env::set_var("FQXV_SEQ_NO_MATCH", "1");
+    }
     let mut archive = Vec::new();
     let stats = compress_auto(&input[..], &mut archive, mk(4)).expect("compress");
     assert!(stats.blocks > 1, "fixture must span multiple blocks");
@@ -1964,7 +2017,10 @@ fn stream_selection_agrees_on_longread_archives() {
     // the LZMA candidate is disabled so the hifi-like input actually adopts the
     // shared reference (nextest gives each test its own process).
     // SAFETY: single-threaded test setup, before any compress spawns threads.
-    unsafe { std::env::set_var("FQXV_SEQ_NO_LZMA", "1") };
+    unsafe {
+        std::env::set_var("FQXV_SEQ_NO_LZMA", "1");
+        std::env::set_var("FQXV_SEQ_NO_MATCH", "1");
+    }
     for (label, err_period, expect_reference) in
         [("hifi-like", 300u64, true), ("ont-like", 12, false)]
     {
@@ -2031,7 +2087,10 @@ fn par_stream_selection_agrees_on_longread_archives() {
     //
     // Same fixture recipe as `stream_selection_agrees_on_longread_archives`.
     // SAFETY: single-threaded test setup, before any compress spawns threads.
-    unsafe { std::env::set_var("FQXV_SEQ_NO_LZMA", "1") };
+    unsafe {
+        std::env::set_var("FQXV_SEQ_NO_LZMA", "1");
+        std::env::set_var("FQXV_SEQ_NO_MATCH", "1");
+    }
     for (label, err_period, expect_reference) in
         [("hifi-like", 300u64, true), ("ont-like", 12, false)]
     {

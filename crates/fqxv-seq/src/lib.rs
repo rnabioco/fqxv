@@ -62,6 +62,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// method); the raw byte core [`lzma::encode_raw`] / [`lzma::decode_raw`] is used
 /// by `fqxv-reorder`'s reference packer.
 pub mod lzma;
+pub mod matchcm;
 
 const FORMAT_VERSION: u8 = 1;
 

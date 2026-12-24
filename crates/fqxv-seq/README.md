@@ -4,6 +4,10 @@ Nucleotide sequence coding via an order-k adaptive context model over a 2-bit
 A/C/G/T alphabet, range-coded. Non-ACGT bytes (`N`, IUPAC codes, lowercase) go
 to a delta-coded exception list, so it is byte-exact.
 
+The `matchcm` module has the same interface and adds a match model: it also predicts
+each base from an earlier occurrence of the last 20, on either strand. It is meant for
+long reads, where overlaps are long.
+
 Part of the [`fqxv`](https://github.com/rnabioco/fqxv) FASTQ-archiver workspace.
 
 ```rust

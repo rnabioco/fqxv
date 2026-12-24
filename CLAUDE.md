@@ -85,6 +85,8 @@ ones. Build understanding bottom-up:
 - **`fqxv-seq`** (→ dna, range) — order-k adaptive context model over 2-bit ACGT
   symbols (range-coded, variable read lengths); non-ACGT bytes go to an
   exception list. Not a raw 2-bit *packing* path — every base is context-coded.
+  `matchcm` adds a match model that follows the best earlier occurrence on either
+  strand, a per-block candidate for long reads.
 - **`fqxv-reorder`** (→ dna, rans, seq) — PgRC2/SPRING-class read reordering
   (minimizer clustering, reverse-complement aware) for cross-read redundancy.
   `lib.rs` holds only the crate-common core (`Error`, `IntMap`, decode limits);

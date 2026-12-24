@@ -39,6 +39,7 @@ back to another codec and pins nothing new.
 | `overlap` | method 1 (per-block overlap consensus); quality mode 4 |
 | `longread_ref` | method 2 and the whole-file reference frame |
 | `lzma` | method 3 (raw-sequence LZMA) |
+| `match_model` | method 5 (match model), several blocks, non-ACGT runs |
 | `quality_chunked`, `quality_chunked_q` | chunked quality, modes 5 and 6 |
 | `reorder` | reorder layout, regenerated names, global reference (2-bit LZ) |
 | `reorder_keep`, `reorder_paired` | reorder with a stored permutation, single-end and `G=2` |

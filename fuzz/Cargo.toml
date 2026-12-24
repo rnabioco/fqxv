@@ -57,6 +57,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "matchcm"
+path = "fuzz_targets/matchcm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fqzcomp"
 path = "fuzz_targets/fqzcomp.rs"
 test = false
