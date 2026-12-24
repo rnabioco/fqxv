@@ -40,6 +40,24 @@ pub type Result<T> = std::result::Result<T, Error>;
 const TOP: u32 = 1 << 24;
 const BOT: u32 = 1 << 16;
 
+/// Hint the cache line holding `p` into L1. A no-op off x86-64.
+///
+/// Context-model coders spend much of their time waiting on near-random table
+/// lookups whose address is known a few symbols early. Any address is
+/// acceptable, in bounds or not: a prefetch never faults.
+#[inline(always)]
+pub fn prefetch<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is baseline on x86-64, and a prefetch never faults, whatever
+    // the address.
+    unsafe {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(p.cast::<i8>());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
 /// Range encoder. Feed cumulative-frequency intervals via [`Encoder::encode`],
 /// then [`Encoder::finish`] to flush the tail.
 #[derive(Debug)]
@@ -149,6 +167,35 @@ impl<'a> Decoder<'a> {
         self.code.wrapping_sub(self.low) / self.range
     }
 
+    /// Scale the range by `tot` like [`freq`](Decoder::freq), but return
+    /// `(unit, offset)` instead of dividing one by the other. The target is
+    /// `offset / unit`, so for any `c <= tot`, `target >= c` is exactly
+    /// `offset >= c * unit` (which cannot overflow: `tot * unit <= range`). A
+    /// small alphabet finds its symbol from those comparisons without the second
+    /// division. Follow with [`decode`](Decoder::decode).
+    #[inline]
+    pub fn scale(&mut self, tot: u32) -> (u32, u32) {
+        self.range /= tot;
+        (self.range, self.code.wrapping_sub(self.low))
+    }
+
+    /// Decode one binary decision coded as `[0, p)` for 1 and `[p, 2^shift)` for
+    /// 0. Equivalent to [`freq`](Decoder::freq)`(1 << shift)` followed by
+    /// [`decode`](Decoder::decode), without a division or a data-dependent branch.
+    ///
+    /// Requires `0 < p < 2^shift` and `shift <= 16`.
+    #[inline]
+    pub fn decode_bit(&mut self, p: u32, shift: u32) -> u32 {
+        let (unit, offset) = (self.range >> shift, self.code.wrapping_sub(self.low));
+        let split = p * unit;
+        let bit = u32::from(offset < split);
+        let mask = bit.wrapping_neg();
+        self.low = self.low.wrapping_add(split & !mask);
+        self.range = (split & mask) | ((((1 << shift) - p) * unit) & !mask);
+        self.renorm();
+        bit
+    }
+
     /// Consume the interval `[cum, cum + freq)` identified from [`freq`].
     ///
     /// [`freq`]: Decoder::freq
@@ -254,7 +301,7 @@ impl<const N: usize> SimpleModel<N> {
 
     /// Decode and adapt, returning the symbol (`0..N`).
     pub fn decode(&mut self, dec: &mut Decoder<'_>) -> usize {
-        let target = dec.freq(self.tot);
+        let target = self.target(dec);
         let mut cum = 0u32;
         let mut sym = 0;
         while sym + 1 < N && cum + u32::from(self.freq[sym]) <= target {
@@ -264,6 +311,130 @@ impl<const N: usize> SimpleModel<N> {
         dec.decode(cum, u32::from(self.freq[sym]));
         self.update(sym);
         sym
+    }
+
+    /// The decoder's target, clamped into `[0, tot)`. Only a corrupt stream lands
+    /// at or past `tot` (in the slack `range / tot` leaves). Unclamped it would
+    /// select a phantom symbol of a [`with_active`](SimpleModel::with_active)
+    /// model, whose empty interval zeroes the range and hangs the coder.
+    #[inline]
+    fn target(&self, dec: &mut Decoder<'_>) -> u32 {
+        dec.freq(self.tot).min(self.tot - 1)
+    }
+
+    /// AVX2 twin of [`encode`](SimpleModel::encode): the same bytes and the same
+    /// model state. Alphabets that are not a multiple of 16 run the scalar code.
+    ///
+    /// # Safety
+    /// Outside a `#[target_feature(enable = "avx2")]` context the caller must
+    /// have checked that the CPU supports AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub fn encode_avx2(&mut self, enc: &mut Encoder, sym: usize) {
+        if !Self::VECTORIZABLE {
+            return self.encode(enc, sym);
+        }
+        let cum = self.cum_avx2(sym);
+        enc.encode(cum, u32::from(self.freq[sym]), self.tot);
+        self.update(sym);
+    }
+
+    /// AVX2 twin of [`decode`](SimpleModel::decode): the same symbol and the same
+    /// coder and model state for any input, corrupt streams included. Alphabets
+    /// that are not a multiple of 16 run the scalar code.
+    ///
+    /// # Safety
+    /// Outside a `#[target_feature(enable = "avx2")]` context the caller must
+    /// have checked that the CPU supports AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub fn decode_avx2(&mut self, dec: &mut Decoder<'_>) -> usize {
+        if !Self::VECTORIZABLE {
+            return self.decode(dec);
+        }
+        let target = self.target(dec);
+        let (sym, cum) = self.find_avx2(target);
+        dec.decode(cum, u32::from(self.freq[sym]));
+        self.update(sym);
+        sym
+    }
+
+    /// Whether the AVX2 paths apply: whole 16-lane vectors, and cumulative
+    /// frequencies that fit a signed 16-bit lane (`tot <= MAX_TOT`).
+    #[cfg(target_arch = "x86_64")]
+    const VECTORIZABLE: bool = N > 0 && N.is_multiple_of(16) && N <= Self::MAX_TOT as usize;
+
+    /// `sum(freq[..sym])` as a masked sum over the whole table, so the cost does
+    /// not depend on `sym` and there is no loop exit to mispredict.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn cum_avx2(&self, sym: usize) -> u32 {
+        use core::arch::x86_64::*;
+        let below = _mm256_set1_epi16(sym as i16);
+        let step = _mm256_set1_epi16(16);
+        let ones = _mm256_set1_epi16(1);
+        let mut idx = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        let mut acc = _mm256_setzero_si256();
+        for chunk in self.freq.as_chunks::<16>().0 {
+            // SAFETY: `chunk` is 16 `u16`s, exactly one unaligned 256-bit load.
+            let f = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
+            let keep = _mm256_cmpgt_epi16(below, idx);
+            // Frequencies stay below 2^15, so the signed widening is exact.
+            let pairs = _mm256_madd_epi16(_mm256_and_si256(f, keep), ones);
+            acc = _mm256_add_epi32(acc, pairs);
+            idx = _mm256_add_epi16(idx, step);
+        }
+        let s = _mm_add_epi32(
+            _mm256_castsi256_si128(acc),
+            _mm256_extracti128_si256::<1>(acc),
+        );
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b00_00_11_10>(s));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b00_00_00_01>(s));
+        _mm_cvtsi128_si32(s) as u32
+    }
+
+    /// The symbol whose interval holds `target`, and that interval's start, from
+    /// a vector prefix sum over the frequency table. Requires `target < tot`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn find_avx2(&self, target: u32) -> (usize, u32) {
+        use core::arch::x86_64::*;
+        debug_assert!(target < self.tot && self.tot <= Self::MAX_TOT);
+        let mut starts = [0u16; N];
+        let want = _mm256_set1_epi16(target as i16);
+        // Bytes 14..16 of a 128-bit lane, broadcast: that lane's last sum.
+        let last = _mm_set1_epi16(0x0F0E);
+        let mut base = _mm256_setzero_si256();
+        let mut sym = 0usize;
+        let chunks = self.freq.as_chunks::<16>().0;
+        for (chunk, out) in chunks.iter().zip(starts.as_chunks_mut::<16>().0) {
+            // SAFETY: `chunk` is 16 `u16`s, exactly one unaligned 256-bit load.
+            let f = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
+            // Prefix sum within each 128-bit lane, then carry the low lane's
+            // total into the high lane and the earlier chunks' total into both.
+            let mut end = _mm256_add_epi16(f, _mm256_slli_si256::<2>(f));
+            end = _mm256_add_epi16(end, _mm256_slli_si256::<4>(end));
+            end = _mm256_add_epi16(end, _mm256_slli_si256::<8>(end));
+            let carry = _mm_shuffle_epi8(_mm256_castsi256_si128(end), last);
+            end = _mm256_add_epi16(
+                end,
+                _mm256_inserti128_si256::<1>(_mm256_setzero_si256(), carry),
+            );
+            end = _mm256_add_epi16(end, base);
+            base =
+                _mm256_broadcastw_epi16(_mm_shuffle_epi8(_mm256_extracti128_si256::<1>(end), last));
+            // SAFETY: `out` is 16 `u16`s, exactly one unaligned 256-bit store.
+            unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), _mm256_sub_epi16(end, f)) };
+            // Interval ends are non-decreasing, so the symbol index is the number
+            // of ends at or below the target.
+            let past = _mm256_movemask_epi8(_mm256_cmpgt_epi16(end, want)) as u32;
+            sym += (past.count_zeros() / 2) as usize;
+        }
+        (sym, u32::from(starts[sym]))
     }
 
     #[inline]
@@ -361,6 +532,19 @@ mod tests {
         assert_eq!(out, data, "frozen round-trip mismatch");
     }
 
+    /// A corrupt stream can yield a target at or past `tot` (the slack left by
+    /// `range / tot`). With phantom symbols in the model that must still resolve
+    /// to a live symbol: a zero-width interval would leave the coder with
+    /// `range == 0` and spin its renormalization forever.
+    #[test]
+    fn hostile_target_never_picks_a_phantom_symbol() {
+        let mut dec = Decoder::new(&[0xff; 64]);
+        let mut m = SimpleModel::<64>::with_active(41);
+        for _ in 0..1000 {
+            assert!(m.decode(&mut dec) < 41);
+        }
+    }
+
     #[test]
     fn skewed_compresses() {
         let data = vec![0usize; 100_000];
@@ -378,7 +562,149 @@ mod tests {
         );
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn assert_same_state<const N: usize>(
+        a: (&SimpleModel<N>, &Decoder<'_>),
+        b: (&SimpleModel<N>, &Decoder<'_>),
+    ) {
+        assert_eq!((a.0.freq, a.0.tot), (b.0.freq, b.0.tot), "model state");
+        let coder = |d: &Decoder<'_>| (d.low, d.range, d.code, d.pos);
+        assert_eq!(coder(a.1), coder(b.1), "coder state");
+    }
+
+    /// Scalar and AVX2 must agree on the encoded bytes for `data`, and on every
+    /// decoded symbol and all state for `wire`, whether or not it is a valid
+    /// stream.
+    #[cfg(target_arch = "x86_64")]
+    fn check_avx2<const N: usize>(active: usize, data: &[usize], wire: &[u8]) {
+        if !std::is_x86_feature_detected!("avx2") {
+            eprintln!("skipping: no AVX2");
+            return;
+        }
+        let (mut es, mut ev) = (Encoder::new(), Encoder::new());
+        let mut ms = SimpleModel::<N>::with_active(active);
+        let mut mv = ms.clone();
+        for &s in data {
+            ms.encode(&mut es, s % active);
+            // SAFETY: AVX2 was detected above.
+            unsafe { mv.encode_avx2(&mut ev, s % active) };
+        }
+        let bytes = es.finish();
+        assert_eq!(bytes, ev.finish(), "N={N} active={active}: encoded bytes");
+
+        for (src, n) in [(bytes.as_slice(), data.len()), (wire, 2000)] {
+            let (mut ds, mut dv) = (Decoder::new(src), Decoder::new(src));
+            let mut ms = SimpleModel::<N>::with_active(active);
+            let mut mv = ms.clone();
+            for _ in 0..n {
+                let s = ms.decode(&mut ds);
+                // SAFETY: AVX2 was detected above.
+                let v = unsafe { mv.decode_avx2(&mut dv) };
+                assert!(s < active);
+                assert_eq!(s, v, "N={N} active={active}: decoded symbol");
+                assert_same_state((&ms, &ds), (&mv, &dv));
+            }
+        }
+    }
+
+    /// Every target of evolving models, including the last one before `tot`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_lookups_match_scalar_exhaustively() {
+        fn check<const N: usize>(active: usize) {
+            let mut m = SimpleModel::<N>::with_active(active);
+            let mut x = 0x9E37_79B9u32;
+            for _ in 0..1500 {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                m.update((x >> 8) as usize % if x & 7 < 5 { active.min(4) } else { active });
+                let (mut sym, mut cum) = (0usize, 0u32);
+                for target in 0..m.tot {
+                    while cum + u32::from(m.freq[sym]) <= target {
+                        cum += u32::from(m.freq[sym]);
+                        sym += 1;
+                    }
+                    // SAFETY: the caller checked for AVX2.
+                    assert_eq!(unsafe { m.find_avx2(target) }, (sym, cum));
+                }
+                for sym in 0..N {
+                    let want: u32 = m.freq[..sym].iter().map(|&f| u32::from(f)).sum();
+                    // SAFETY: the caller checked for AVX2.
+                    assert_eq!(unsafe { m.cum_avx2(sym) }, want);
+                }
+            }
+        }
+        if !std::is_x86_feature_detected!("avx2") {
+            eprintln!("skipping: no AVX2");
+            return;
+        }
+        check::<16>(16);
+        check::<16>(9);
+        check::<32>(20);
+        check::<64>(41);
+        check::<64>(64);
+    }
+
     proptest::proptest! {
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn avx2_matches_scalar(
+            data in proptest::collection::vec(0usize..256, 0..3000),
+            wire in proptest::collection::vec(proptest::num::u8::ANY, 0..256),
+            active in 1usize..=256,
+        ) {
+            check_avx2::<4>(active.min(4), &data, &wire);
+            check_avx2::<16>((active - 1) % 16 + 1, &data, &wire);
+            check_avx2::<32>((active - 1) % 32 + 1, &data, &wire);
+            check_avx2::<64>((active - 1) % 64 + 1, &data, &wire);
+            check_avx2::<94>((active - 1) % 94 + 1, &data, &wire);
+            check_avx2::<256>(active, &data, &wire);
+        }
+
+        /// Saturated 0xff / 0x00 runs drive the target into the slack past `tot`,
+        /// which uniform garbage rarely reaches.
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn avx2_matches_scalar_on_saturated_streams(
+            runs in proptest::collection::vec((proptest::bool::ANY, 1usize..32), 0..16),
+            active in 1usize..=64,
+        ) {
+            let wire: Vec<u8> = runs
+                .iter()
+                .flat_map(|&(hi, n)| std::iter::repeat_n(if hi { 0xff } else { 0 }, n))
+                .collect();
+            check_avx2::<64>(active, &[], &wire);
+        }
+
+        /// `decode_bit` and `scale` are `freq` + `decode` without the divisions,
+        /// for any bytes, valid stream or not.
+        #[test]
+        fn division_free_decodes_match_freq(
+            wire in proptest::collection::vec(
+                proptest::prop_oneof![proptest::num::u8::ANY, proptest::strategy::Just(0xff)],
+                0..256,
+            ),
+            splits in proptest::collection::vec(1u32..4096, 1..1000),
+        ) {
+            let (mut a, mut b, mut c) =
+                (Decoder::new(&wire), Decoder::new(&wire), Decoder::new(&wire));
+            for p in splits {
+                let one = a.freq(4096) < p;
+                if one { a.decode(0, p) } else { a.decode(p, 4096 - p) }
+                proptest::prop_assert_eq!(b.decode_bit(p, 12), u32::from(one));
+                let (unit, offset) = c.scale(4096);
+                proptest::prop_assert_eq!(offset < p * unit, one);
+                if one { c.decode(0, p) } else { c.decode(p, 4096 - p) }
+                for d in [&b, &c] {
+                    proptest::prop_assert_eq!(
+                        (a.low, a.range, a.code, a.pos),
+                        (d.low, d.range, d.code, d.pos)
+                    );
+                }
+            }
+        }
+
         #[test]
         fn roundtrip_arbitrary(data in proptest::collection::vec(0usize..64, 0..5000)) {
             roundtrip::<64>(&data);
