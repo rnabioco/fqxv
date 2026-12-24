@@ -134,12 +134,13 @@ other, not against the lossless rows.
   `fqxv --order shuffle` is smaller on both benchmark sets under the same
   reorder+renumber rules, though SPRING still wins the hardest MGI/BGISEQ case in
   the wider matrix (`bench/RESULTS.md`).
-- **Long reads** → `fqxv` (cross-read sequence codecs) or `CoLoRd`. `fqxv`'s
-  quality *leads* CoLoRd on both platforms (a sequence-conditioned, context-mixed
-  coder), and the sequence stream now closes the gap too: a whole-file overlap
-  reference on high-coverage HiFi, raw-LZMA on ordinary-coverage HiFi, and
-  best-of-N tiling with anchor-restricted coding on Nanopore bring fqxv **past
-  CoLoRd on both ONT and HiFi Sequel II**. See [Long-read support](design/longread.md).
+- **Long reads** → `CoLoRd` for the smallest archive on most data, `fqxv` for the
+  format properties above. CoLoRd's sequence coding is ahead on every long-read set
+  in the [benchmarks](benchmarks.md), far ahead on ordinary-coverage HiFi (Revio
+  WGS), and it is smaller overall there and on ONT. `fqxv`'s HiFi quality coder is
+  smaller than CoLoRd's, which puts `fqxv` narrowly ahead where quality is most of
+  the archive (the ~300× Sequel II set and a Revio amplicon set). See
+  [Long-read support](design/longread.md).
 - **Aligned reads with a reference on hand** → `CRAM` is purpose-built for that and
   reference-based; `fqxv` is for the raw, reference-free FASTQ.
 - **Maximum portability, no tooling** → `.fastq.gz`. Universally readable, but the

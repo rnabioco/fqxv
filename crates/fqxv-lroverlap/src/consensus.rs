@@ -1,11 +1,10 @@
 //! Plurality consensus over a laid-out contig.
 //!
-//! This is where the margin over the state of the art comes from, and the
-//! arithmetic says so. Coding a read against another *read* pays both reads'
-//! errors (~0.005 edits/base on HiFi); coding it against a voted consensus pays
-//! only its own (0.0025). At ~12 bits/edit that is ~0.068 vs ~0.040 bits/base —
-//! which are exactly CoLoRd's measured number and ours. CoLoRd is read-vs-read;
-//! the consensus is the whole difference.
+//! The arithmetic behind it: coding a read against another *read* pays both
+//! reads' errors (~0.005 edits/base on HiFi); coding it against a voted consensus
+//! pays only its own (0.0025). At ~12 bits/edit that is ~0.068 vs ~0.040
+//! bits/base. That is an estimate for a simple edit coder, not a limit: CoLoRd is
+//! read-vs-read and reaches 0.046-0.050 in its HiFi mode.
 //!
 //! A vote is effectively error-free at long-read coverage because a column needs
 //! a *majority* of independent errors to agree, and errors are independent
@@ -684,7 +683,7 @@ mod tests {
     fn the_vote_removes_errors_the_draft_contains() {
         // THE point of this module: the consensus must be closer to the truth
         // than any single read. If it is not, coding against it is no better
-        // than coding against a read, and the whole margin over CoLoRd is gone.
+        // than coding against a read.
         let truth = rand_seq(1500, 7);
         let reads: Vec<Vec<u8>> = (0..15).map(|i| mutate(&truth, 0.05, 100 + i)).collect();
         let lens: Vec<u32> = reads.iter().map(|r| r.len() as u32).collect();

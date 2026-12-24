@@ -36,14 +36,14 @@ gzip zstd19 xz9 fqz_comp fqzcomp5 spring spring-illbin spring-binary"
 # indistinguishable from an inapplicable one.
 FQXV_TOOLSET_ONT="fqxv fqxv9 fqxv-max \
 fqxv-bin8 fqxv-bin4 fqxv-bin2 fqxv-binont \
-gzip zstd19 xz9 fqz_comp colord colord-lossy"
+gzip zstd19 xz9 fqz_comp colord colord-ratio colord-lossy"
 
 # --- PacBio HiFi ----------------------------------------------------------
 # Same shape as ONT (fqz_comp included for the same reason). fqxv-binont is kept
 # on HiFi as the aggressive-binning point; fqxv-binhifi is the calibrated one.
 FQXV_TOOLSET_HIFI="fqxv fqxv9 fqxv-max \
 fqxv-bin8 fqxv-bin4 fqxv-bin2 fqxv-binhifi fqxv-binont \
-gzip zstd19 xz9 fqz_comp colord colord-lossy"
+gzip zstd19 xz9 fqz_comp colord colord-ratio colord-lossy"
 
 # Echo the tool set for a datasets.tsv platform column value.
 fqxv_toolset_for_platform() {

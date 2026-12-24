@@ -32,24 +32,28 @@ Best lossless ratio per platform, against the strongest alternative for that dat
 | Illumina NovaSeq (binned quality) | **29.2×** | SPRING 25.3× | 5.0× |
 | Illumina GAIIx (full-range quality) | **11.6×** | SPRING 10.0× | 3.7× |
 | Illumina MiSeq (*E. coli* WGS) | **7.4×** | SPRING 7.3× | 2.9× |
-| PacBio HiFi (*E. coli*, ~300×) | **4.8×** | CoLoRd 4.4× | 2.3× |
-| Oxford Nanopore (MinION) | **3.06×** | CoLoRd 3.05× | 1.9× |
+| PacBio HiFi (*E. coli*, Sequel II, ~300×) | **4.8×** | CoLoRd 4.7× | 2.3× |
+| PacBio HiFi (Revio WGS)[^main] | 19.6× | **CoLoRd 31.7×** | 9.3× |
+| Oxford Nanopore (MinION) | 3.06× | **CoLoRd 3.15×** | 1.9× |
+
+[^main]: Measured on `main` after v0.8.1; released versions give 17.0×.
 
 The Illumina rows use `--order shuffle`, which reorders reads and renumbers names —
 the same trade SPRING's own mode makes, so the comparison is like-for-like; the
-Nanopore row uses `--max`. Fully order-preserving and default-effort numbers are in
+long-read rows use `--max`, against CoLoRd's platform mode at its best-ratio
+preset (`-p ratio -q org`). Fully order-preserving and default-effort numbers are in
 the [benchmarks](docs/benchmarks.md); those tables measure 4M-read subsets, so they
 report lower ratios than the whole-file runs above. The full per-dataset matrix is
 in [`bench/RESULTS.md`](bench/RESULTS.md), including the hardest MGI/BGISEQ case,
 where SPRING is still smaller.
 
-fqxv now **edges ahead of CoLoRd on Nanopore** (3.06× vs 3.05×): its ONT *quality*
-stream is already the smaller of the two, and a best-of-N tiling sequence codec with
-anchor-restricted coding (engaged at `-l9`/`--max`) closes the cross-read sequence
-gap that used to trail. On HiFi at ~300× fqxv leads on every stream; on a modern
-Revio WGS run at ordinary coverage, a new raw-LZMA sequence path nearly doubled
-fqxv's ratio (9.7× → 17×), landing just behind CoLoRd — see the
-[benchmarks](docs/benchmarks.md).
+CoLoRd is the stronger long-read compressor on ratio. It is ahead on Nanopore and,
+by a wide margin, on a Revio WGS run at ordinary coverage, where its HiFi mode
+codes the sequence in a third of the space fqxv needs. fqxv is slightly ahead on
+two HiFi sets, the ~300× Sequel II *E. coli* run (4.77× vs 4.71×) and a Revio
+amplicon run (21.8× vs 21.5×), where quality is most of the archive: its HiFi
+quality coder is smaller than CoLoRd's, while CoLoRd still wins on sequence — see
+the [benchmarks](docs/benchmarks.md).
 
 Pure Rust, no external or C compressor.
 

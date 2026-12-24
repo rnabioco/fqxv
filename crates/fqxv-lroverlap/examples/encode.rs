@@ -6,7 +6,8 @@
 //! measurement on the crate's own assembly and its own placement, so the number
 //! it prints is one the codec can actually deliver.
 //!
-//! Targets: HiFi <= 0.068 beats CoLoRd; ~0.040 matches the oracle bound.
+//! Targets on HiFi: CoLoRd `compress-pbhifi` reaches 0.046-0.050; ~0.040 matches
+//! the oracle bound.
 //!
 //! ```text
 //! cargo run --release --example encode -- reads.fastq [ont|hifi]
@@ -543,7 +544,7 @@ fn main() {
     let grand = total + ref_bytes;
     println!("  ---");
     println!(
-        "  TOTAL: {grand} B = {:.4} bits/base   (fqxv-seq today 0.653 · CoLoRd 0.068 · \
+        "  TOTAL: {grand} B = {:.4} bits/base   (fqxv-seq today 0.653 · CoLoRd 0.046 · \
          M1b oracle 0.040)",
         (grand as f64 * 8.0) / total_bases as f64
     );

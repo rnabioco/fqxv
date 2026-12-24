@@ -4,9 +4,8 @@
 //! long-read coverage that leaves the dominant redundancy on the table: at ~300x
 //! the same locus is read hundreds of times, and each copy is coded from
 //! scratch. Measured on `ecoli_hifi` (1.55 Gbase, ~300x), that costs **0.653
-//! bits/base**, against **0.068** for a codec that models reads against each
-//! other — a 9.7x gap that *is* the entire lossless gap to the state of the art
-//! (quality is already at parity). See `docs/design/longread.md`.
+//! bits/base**, against **0.046-0.050** for CoLoRd, which models reads against
+//! each other. See `docs/design/longread.md`.
 //!
 //! This crate finds the overlaps that close it: which reads share a locus, at
 //! what offset, in which orientation. The shape is the field's
@@ -23,14 +22,13 @@
 //! | read-vs-read (code A against read B) | ~0.005 — *both* reads' errors | ~0.068 |
 //! | consensus (code A against a voted consensus) | 0.0025 — one read's error | ~0.040 |
 //!
-//! Those are exactly CoLoRd's measured 0.0676 and our measured 0.0401. **CoLoRd
-//! is read-vs-read, and the entire gap to it is the factor of two you pay for
-//! coding against another erroneous read rather than a voted consensus.** Its
-//! edit model is not weaker than ours; it is solving a harder problem than it
-//! needs to.
+//! Our measured figure with a consensus was 0.0401. CoLoRd, which is
+//! read-vs-read, was once quoted here at 0.0676, matching the first row, but that
+//! run used its Nanopore mode. In its HiFi mode it reaches 0.046-0.050, so the
+//! table above does not bound what read-vs-read coding can do.
 //!
-//! So: read-vs-read is the simpler build and lands at parity — the fallback, not
-//! the goal. The consensus is the whole margin, and it is affordable only
+//! So: read-vs-read is the simpler build — the fallback, not the goal. The
+//! consensus is the margin, and it is affordable only
 //! because the assembly collapses (miniasm on this data: 1.01x the genome in 7
 //! unitigs, so the reference costs ~0.006 bits/base — far less than the ~0.03
 //! that halving the edit term saves).
