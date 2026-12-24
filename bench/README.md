@@ -116,6 +116,12 @@ sequential driver (`run_bench.sh`) and the parallel Slurm driver
 `fqxv-max`/`fqxv-shuffle` and SPRING's two lossy modes; ONT and PacBio get the
 long-read set with CoLoRd and platform-calibrated quality bins.
 
+CoLoRd has one compression subcommand per platform, and `run_bench.sh` picks it
+from the dataset's platform: `compress-ont` for Nanopore, `compress-pbhifi` for
+PacBio HiFi. The choice matters a great deal: the ONT mode on HiFi data is far
+weaker. The matrix runs CoLoRd twice, at its default priority (`colord`) and at
+`-p ratio` (`colord-ratio`), its best-ratio preset.
+
 Platform filtering keeps the matrix meaningful rather than merely large: SPRING
 is Illumina-only, CoLoRd long-read-only, and `fqxv-reorder*` auto-disables above
 the long-read length threshold (so it would just duplicate the plain `fqxv` rows

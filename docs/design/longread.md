@@ -13,7 +13,7 @@ Where each lever stands:
 | Quality base-context (long-read) | **shipped** — sequence-conditioned context-mixing took HiFi quality *below* CoLoRd |
 | Overlap sequence codec (`fqxv-lroverlap`) | **shipped** — auto-selected for long-read blocks (not Nanopore, where tiling replaces it), kept only when it beats order-k; a shared whole-file reference codes the HiFi sequence stream ~10× smaller. See [Wiring](#wiring-and-the-per-block-coverage-cap). |
 | Raw-LZMA sequence method | **shipped** — ordinary-coverage long reads (Revio WGS: seq 1.39 → 0.68 bits/base, archive 9.7× → 17×). |
-| Multi-reference tiling + anchor-restricted coding (Nanopore, PacBio) | **shipped** — best-of-N references at `-l9`/`--max`, align only inter-anchor gaps (#231); ONT seq 1.15 → 0.89 bits/base, total ahead of CoLoRd. On ordinary-coverage HiFi (Revio WGS) seq 0.68 → 0.56 bits/base (#301). |
+| Multi-reference tiling + anchor-restricted coding (Nanopore, PacBio) | **shipped** — best-of-N references at `-l9`/`--max`, align only inter-anchor gaps (#231); ONT seq 1.15 → 0.89 bits/base, total level with CoLoRd's default and behind its `-p ratio`. On ordinary-coverage HiFi (Revio WGS) seq 0.68 → 0.56 bits/base (#301). |
 
 The rest of this note is the analysis that set those priorities; it is written
 against the pre-`lroverlap` baseline, so the "fqxv seq" rows below are the
@@ -63,93 +63,70 @@ streams, how do we close the gap to CoLoRd?
 
 ## Where the bytes are (measured)
 
-Measured per-stream, lossless, vs CoLoRd `-q org` (its lossless quality mode).
-Two datasets, deliberately spanning the regimes.
+Measured per-stream, lossless, vs CoLoRd `-q org` (its lossless quality mode),
+with the subcommand for the platform (`compress-ont` / `compress-pbhifi`) at its
+default priority and at `-p ratio`.
 
-**How the split is measured.** fqxv has real separate streams, so its columns come
-straight from `fqxv info`. CoLoRd does not, so its split is taken by difference:
-`-q org` is the whole lossless archive, `-q none` discards quality (Q1 for every
-base), and the quality column is `org - none`. That is **additive by
-construction** — non-quality + quality equals the total, to the byte — which is
-the point: an earlier version of this table took the total from a *different*
-CoLoRd run than the columns beside it, and the rows did not add up (its quality
-stream alone exceeded its whole archive).
+fqxv's columns come from `fqxv info`; CoLoRd's are the DNA and quality sizes it
+reports itself. Totals also include names and container overhead.
 
-Note the caveat this method carries: `-q none` still contains **names and
-container overhead**, so CoLoRd's non-quality column is an *upper bound* on its
-sequence stream, while fqxv's `seq` is the real thing.
-
-For a seq-vs-seq comparison use **M1b's direct measurement of CoLoRd's sequence
-stream: 0.0676 bits/base** (13.1M on `ecoli_hifi`), which excludes names and is
-consistent with the 0.069 upper bound here (the difference is names, ~0.0014
-bits/base). fqxv's shared-reference codec now codes the same stream to **0.065**,
-so on high-coverage HiFi the once-9.7× sequence gap has closed to a small credit —
-see Lever 2.
-
-The three sources are what went wrong before: the old table took `seq` from M1b,
-`qual` from `org - none`, and `total` from the benchmark harness — three separate
-runs, so the rows could not add up and the HiFi quality column exceeded its own
-archive. Each column above now comes from the same pair of runs.
+Earlier revisions of this note ran CoLoRd's Nanopore mode on HiFi data, and
+reported 0.068–0.069 bits/base for its sequence stream. In HiFi mode it is
+0.046–0.050, so conclusions that fqxv had passed CoLoRd on HiFi sequence were
+wrong.
 
 **`ecoli_ont`** (DRR205413, 301 Mbase, mean Q≈11.5 — noisy older-basecaller):
 
-| tool | total | non-quality (seq+names) | qual | non-quality bits/base |
+| tool | total | seq | qual | seq bits/base |
 | --- | --- | --- | --- | --- |
-| CoLoRd `-q org` | 197.9M | **31.4M** | 166.5M | 0.84 |
-| fqxv `-l9` (tiling + anchor-gap) | **197.1M** | 33.4M (seq) | 163.7M | 0.89 |
+| CoLoRd `-p ratio` | **191.6M** | **28.2M** | **163.3M** | 0.750 |
+| fqxv `-l9` (tiling + anchor-gap) | 197.1M | 33.4M | 163.7M | 0.887 |
+| CoLoRd (default) | 197.9M | 31.4M | 166.5M | 0.833 |
 
 **`ecoli_hifi`** (SRR11434954 subset, 1.55G bases, mean Q≈27, ~300× — narrow
 high-Q, low error):
 
-| tool | total | non-quality (seq+names) | qual | non-quality bits/base |
+| tool | total | seq | qual | seq bits/base |
 | --- | --- | --- | --- | --- |
-| CoLoRd `-q org` | 697.7M | **13.4M** | 684.3M | 0.069 |
-| fqxv `--max` (shared ref) | 649.5M | **12.3M** (seq) | 635.6M | 0.064 |
+| fqxv `--max` (shared ref) | **649.5M** | 12.3M | **635.6M** | 0.064 |
+| CoLoRd `-p ratio` | 658.3M | **9.0M** | 649.0M | 0.046 |
+| CoLoRd (default) | 661.3M | 9.7M | 651.2M | 0.050 |
+
+The two Revio sets are in [Benchmarks](../benchmarks.md#long-reads-ont-pacbio).
 
 (The fqxv rows in both tables are the serial `-l9`/`--max` layout. Since
 v0.7.0 the *default* level codes long-read quality in parallel-decodable
 chunks — mode 5/6, `docs/design/parallel-decode.md` — for +0.19–0.36% of
-archive; `--max` pins the serial smallest layout, so these numbers are
-unchanged.)
+archive; `--max` pins the serial smallest layout.)
 
-Two facts, confirmed on **both** platforms:
+Where that leaves the two streams:
 
-1. **Quality leads on both platforms.** fqxv's binary-decomposition
-   context-mixing quality coder codes the HiFi quality stream to **635.6M vs
-   CoLoRd's 684.3M** (~7% smaller) and ONT to **163.7M vs 166.5M** (~2% smaller).
-   Quality is a *credit* against CoLoRd on both sets — enough to carry the HiFi
-   lossless total ahead of CoLoRd (649.5M vs 697.7M), and on ONT to net the total
-   ahead of CoLoRd once the sequence lever lands. Lever 1 has flipped in fqxv's
-   favor.
-2. **The sequence stream — once the whole gap — is now closed on high-coverage
-   HiFi and near-closed on ONT.** HiFi Sequel II: the shared whole-file reference
-   codes seq to **0.065 vs CoLoRd's 0.069** — a *credit* (see Lever 2). ONT: the
-   multi-reference tiling codec plus anchor-restricted coding (#231, align only
-   inter-anchor gaps) brings seq to **0.89 vs ~0.84** (33.4M vs 31.4M, ~6% behind),
-   and the quality credit nets the total **ahead of CoLoRd** (3.06× vs 3.05×). The one regime the within-read model still loses badly is
-   **ordinary-coverage HiFi** (Revio WGS): a real genome at typical depth carries
-   exact cross-read matches the voted consensus can't reach, closed by the
-   raw-LZMA method (seq **1.39 → 0.68 bits/base**, archive **9.7× → 17×**). All
-   three levers are detailed in Lever 2.
+1. **Quality: fqxv leads on HiFi, and is level on ONT.** The binary-decomposition
+   context-mixing coder is smaller than CoLoRd's on `ecoli_hifi` (635.6M vs
+   649.0M, ~2%) and on both Revio sets. On ONT it matches `-p ratio` (163.7M vs
+   163.3M).
+2. **Sequence: CoLoRd leads everywhere.** ONT 33.4M vs 28.2M, `ecoli_hifi` 12.3M
+   vs 9.0M, and on **ordinary-coverage HiFi** (Revio WGS) 93.4M vs 31.3M. The
+   shared reference, raw-LZMA and tiling levers below closed most of the original
+   gap, not all of it. Revio WGS is now the largest one.
 
 ### Lossy regime
 
-Measured vs `colord-lossy` (CoLoRd's default lossy quality).
+Measured vs `colord-lossy` (CoLoRd's default lossy quality for the platform:
+`compress-ont` or `compress-pbhifi` with no `-q`). Sizes are decimal MB.
 
 | dataset | tool | total | ratio | seq | qual | Δqual mae |
 | --- | --- | --- | --- | --- | --- | --- |
-| ONT | colord-lossy | **73.2M** | 7.87 | — | — | — |
-| ONT | fqxv-binont | 86.2M | 6.68 | 41.3M (48%) | 44.8M (52%) | 3.35 |
-| HiFi | colord-lossy | **45.3M** | 65.3 | ~13M | ~32M | — |
-| HiFi | fqxv-binhifi | 113.9M | 26.0 | 12.1M (11%) | 100.3M (89%) | 14.33 |
+| ONT | colord-lossy | **76.8M** | 7.87 | 31.4M | 45.3M | 2.64 |
+| ONT | fqxv-binont | 85.7M | 7.05 | 38.6M (45%) | 47.0M (55%) | 3.35 |
+| HiFi | fqxv-binhifi | **119.1M** | 26.0 | 12.3M (10%) | 105.3M (88%) | 14.33 |
+| HiFi | colord-lossy | 132.1M | 23.5 | 9.7M (7%) | 122.1M (92%) | 6.27 |
 
-Binning removes the stream fqxv is *best* at (quality) and leaves sequence
-relatively larger, so the lossy gap to `colord-lossy` is wider than the lossless
-one — but far narrower than it once was, now that the sequence lever has landed. On
-ONT the gap is down to ~1.2× (86.2M vs 73.2M, from ~1.6×); on HiFi Sequel II the
-shared reference cut fqxv's sequence to 12.1M, so the once-8.8× lossy gap is now
-~2.5×. What keeps CoLoRd ahead on the aggressive HiFi point is its lossy *quality*
-model — `binhifi` keeps Q93 exact (mae 14.33), which costs ratio for fidelity.
+On ONT binning removes the stream fqxv is competitive on (quality) and leaves
+sequence relatively larger, so CoLoRd's lossy archive is ~10% smaller and also
+closer to the original qualities. The HiFi rows are **not at matched fidelity**:
+`binhifi` is smaller, but CoLoRd's default 5-level averaged table has less than
+half the mean error.
 
 ### Platform tables are not interchangeable
 
@@ -158,9 +135,7 @@ model — `binhifi` keeps Q93 exact (mae 14.33), which costs ratio for fidelity.
 HiFi's max-quality semantics (`binhifi` keeps Q93 exact → mae 14.33). On ONT the
 two tables are byte-identical (ONT never reaches Q93). Consider warning when the
 selected table mismatches the detected `Platform` (the `warn_redundant_binning`
-pattern already exists). With Lever 2 landed, CoLoRd's lossy HiFi archive is now
-~2.5× smaller than `binhifi` overall, and the remaining gap is its lossy *quality*
-model rather than sequence.
+pattern already exists).
 
 Cutpoints must ultimately be set by downstream fidelity (`concordance.sh`), not
 raw ratio.
@@ -201,7 +176,7 @@ byte-identical. It went further than the proposal: rather than spending the free
 bits on more quality history, the long-read context drops position and delta
 entirely for `q1 | q2 | current base | next base | homopolymer run-length`, and the
 coder decomposes each symbol into binary decisions with context mixing. That is
-what took HiFi quality below CoLoRd (see the tables above). The per-block context
+what took HiFi quality below CoLoRd's (see the tables above). The per-block context
 quantizer is trialled on top and kept only when it codes strictly smaller.
 
 **Binning — shipped.** `QualityBinning::Bin4/Bin8/Bin2` are Illumina-calibrated
@@ -283,16 +258,16 @@ own harness, `crates/fqxv-lroverlap/examples/encode.rs`:
 | --- | --- |
 | fqxv within-read order-k (the fallback) | 0.653 |
 | **`fqxv-lroverlap`, whole-file harness** | **0.067** |
-| CoLoRd | 0.068 |
+| CoLoRd `compress-pbhifi` (default / `-p ratio`) | 0.050 / 0.046 |
 | oracle (true reference, known placement) | 0.040 |
 
-This is **parity with CoLoRd, not a win.** Across minimizer strides 4–14 the
-result spans 0.067–0.072 bits/base, and that ~6% spread is sample noise — any
-claim finer than "parity" is unsupported by this data. The oracle bound at 0.040
-says roughly a further 40% is theoretically on the table; per the crate's own
-analysis, that margin is the difference between coding against another erroneous
-read (~0.005 edits/base — *both* reads' errors) and coding against a voted
-consensus (0.0025).
+**This is behind CoLoRd, not parity.** (CoLoRd's figure here was once given as
+0.068, from its Nanopore mode.) Across minimizer strides 4–14 the harness result
+spans 0.067–0.072 bits/base, and that ~6% spread is sample noise. The oracle bound
+at 0.040 was derived for coding against a voted consensus, versus ~0.005
+edits/base for coding against another erroneous read; CoLoRd's HiFi mode gets
+close to that bound anyway, so the read-versus-read estimate understated what it
+can reach.
 
 ### Wiring and the per-block coverage cap
 
@@ -328,9 +303,9 @@ the container could not without giving up the per-block invariants. With a
 per-block reference, a real round-trip-verified archive of the whole `ecoli_hifi`
 file (120k reads, 1.55 Gbase, 6 blocks at ~52×) put the sequence stream at 0.107
 bits/base — 6.1× smaller than the 0.653 fallback (total archive 4.04×) — but
-above CoLoRd's whole-file 0.068, the gap being coverage per reference. That is
+well above the harness figure, the gap being coverage per reference. That is
 what the shared whole-file reference below closes: the same archive now measures
-**0.064 bits/base at a 4.77× total, past CoLoRd's 0.068**.
+**0.064 bits/base at a 4.77× total** (CoLoRd: 0.046–0.050).
 
 **Shared whole-file reference (implemented).** The gap *is* reference
 duplication: each block re-stored the same assembled genome, so a ~300× file kept
@@ -377,15 +352,13 @@ reference, which draws on reads from the whole file, is 0.6× and wins the file.
 
 ### Cost / benefit
 
-The benchmark settled the priority, and the levers delivered. On ONT the tiling
-codec plus anchor-restricted coding took the sequence stream from 58.8M (the old
-within-read baseline) to 33.4M — against CoLoRd's 31.4M — so the once-decisive gap
-is down to ~2M, and the quality credit nets the total ahead of CoLoRd. On HiFi the
-shared whole-file reference made
-sequence a *credit* (0.065 vs 0.069), and on ordinary-coverage HiFi the raw-LZMA
-method halved it (1.39 → 0.68 bits/base). The remaining ONT headroom is
-consensus/reference quality — coding against another erroneous read carries *both*
-reads' errors — not the coverage available to it.
+The benchmark settled the priority, and the levers paid off without closing the
+gap. On ONT the tiling codec plus anchor-restricted coding took the sequence
+stream from 58.8M (the old within-read baseline) to 33.4M — against CoLoRd's
+31.4M at default and 28.2M at `-p ratio`. On high-coverage HiFi the shared
+whole-file reference reaches 0.064 bits/base against CoLoRd's 0.046–0.050. On
+ordinary-coverage HiFi raw-LZMA and then tiling took the stream from 1.39 to 0.55
+bits/base, against CoLoRd's 0.19–0.26; that is where the most is left to gain.
 
 ### Suggested sequencing
 
@@ -402,19 +375,21 @@ reads' errors — not the coverage available to it.
    **raw large-window LZMA** for ordinary-coverage long reads — the Revio WGS lever
    that took that archive from 9.7× to 17× — and **multi-reference tiling** for
    Nanopore, coding each read against earlier raw reads (best-of-N at `-l9`/`--max`)
-   and aligning only inter-anchor gaps (#231), which brought ONT ahead of CoLoRd.
+   and aligning only inter-anchor gaps (#231), which brought ONT level with CoLoRd's
+   default preset.
    What remains is consensus *quality* on ONT —
    the draft consensus still sits above a raw read's error rate, which bounds how far
    tiling and the reference path can go.
 3. Quality base-context (rest of Lever 1) — **shipped**, and it overshot the
    estimate: the sequence-conditioned, context-mixed coder took HiFi quality
-   below CoLoRd rather than the ~nil headroom predicted from this ONT data.
+   below CoLoRd's rather than the ~nil headroom predicted from this ONT data.
 
 ## Benchmark
 
 Long-read runs are rows of the main parallel matrix rather than separate job
 files — see `bench/README.md`. Both datasets live in `bench/panels/datasets.tsv`
-and are compared against CoLoRd (`-q org`, lossless) plus gzip/zstd/xz:
+and are compared against CoLoRd (`-q org`, lossless; the platform's mode, at
+default and `-p ratio`) plus gzip/zstd/xz:
 
 - **`ecoli_ont`** (DRR205413: 21,140 reads, mean 14.2 kb, max 91.7 kb, mean
   Q≈11.5 — ragged, noisy older-basecaller ONT, ~65× E. coli).

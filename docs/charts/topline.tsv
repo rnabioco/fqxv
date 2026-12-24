@@ -29,7 +29,11 @@ illumina_speed_novaseq	fqz_comp	other	107	107
 illumina_speed_novaseq	SPRING	other	71	71
 illumina_speed_novaseq	zstd -19	other	11	11
 illumina_speed_novaseq	xz -9	other	10	10
-longread_ratio	fqxv · HiFi	fqxv	4.77	4.77×
-longread_ratio	CoLoRd · HiFi	other	4.44	4.44×
+longread_ratio	fqxv · HiFi Sequel II	fqxv	4.77	4.77×
+longread_ratio	CoLoRd · HiFi Sequel II	other	4.71	4.71×
+longread_ratio	fqxv · HiFi Revio WGS	fqxv	19.63	19.6×
+longread_ratio	CoLoRd · HiFi Revio WGS	other	31.75	31.7×
+longread_ratio	fqxv · HiFi Revio amplicon	fqxv	21.80	21.8×
+longread_ratio	CoLoRd · HiFi Revio amplicon	other	21.49	21.5×
 longread_ratio	fqxv · ONT	fqxv	3.06	3.06×
-longread_ratio	CoLoRd · ONT	other	3.05	3.05×
+longread_ratio	CoLoRd · ONT	other	3.15	3.15×

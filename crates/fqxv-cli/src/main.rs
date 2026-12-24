@@ -608,16 +608,17 @@ fn level_to_quality_chunks(level: u8) -> usize {
 /// reference selection is the dominant ONT sequence-ratio lever, so it ramps with
 /// effort: the default levels keep the cheap single-reference cover (byte-identical
 /// to what ships without this knob), the upper levels turn on best-of-N, and
-/// `--max` (level 9) reaches the CoLoRd-parity operating point — measured
-/// band 768 / best-of-4 = ~0.89 b/base on `ecoli_ont`, below CoLoRd's ~0.91, at
-/// ~6× the tiler's alignment time. Above AVX2 the alignment is already vectorised,
-/// so the cost is purely the extra candidate alignments the user opted into.
+/// `--max` (level 9) reaches the best-ratio operating point — measured
+/// band 768 / best-of-4 = ~0.89 b/base on `ecoli_ont` (CoLoRd: 0.83 at its
+/// default priority, 0.75 at `-p ratio`), at ~6× the tiler's alignment time.
+/// Above AVX2 the alignment is already vectorised, so the cost is purely the
+/// extra candidate alignments the user opted into.
 fn level_to_tile(level: u8) -> (usize, usize) {
     match level {
         0..=6 => (256, 1), // codec default: single reference, current ONT speed
         7 => (256, 2),     // best-of-2: the cheap knee (~-14% for ~1.5× tiler time)
         8 => (256, 4),     // best-of-4 (~-19%)
-        _ => (768, 4),     // level 9 / --max: wide band + best-of-4 → CoLoRd parity
+        _ => (768, 4),     // level 9 / --max: wide band + best-of-4
     }
 }
 

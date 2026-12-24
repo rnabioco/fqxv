@@ -144,7 +144,7 @@ qual_distortion() {  # orig rt  ->  "mae rmse pct"
 is_fqxv() { [[ "$1" == fqxv || "$1" == fqxv-* || "$1" == fqxv[0-9] ]]; }
 # Lossy-quality tools (quality changed on purpose). Covers both the plain
 # fqxv-bin* points and the fqxv-reorder-bin* combos (reorder + binning).
-is_lossy() { [[ "$1" == fqxv*bin* || "$1" == spring-illbin || "$1" == spring-binary ]]; }
+is_lossy() { [[ "$1" == fqxv*bin* || "$1" == spring-illbin || "$1" == spring-binary || "$1" == colord-lossy ]]; }
 # The exact fqxv bin table a tool applies, for the binned-expected round-trip;
 # `none` for tools whose internal table we don't assert (the SPRING rivals).
 # Match on the bin suffix so fqxv-bin8 and fqxv-reorder-bin8 map alike.
@@ -197,11 +197,16 @@ compress() {  # tool input out_prefix
     fqzcomp5) COMP="$pfx.fqz5"; measure bash -c "fqzcomp5 < '$in' > '$COMP'" ;;
     spring)   COMP="$pfx.spring"; mkdir -p "$WORK/spring_c_$$"; measure spring -c -t "$THREADS" -i "$in" -o "$COMP" -w "$WORK/spring_c_$$/" ;;
     # CoLoRd long-read SOTA, lossless quality (`-q org`). Compresses sequence and
-    # quality; the meaningful bar for our ONT streams.
-    colord)   COMP="$pfx.colord"; measure bash -c "rm -f '$COMP'; colord compress-ont -t $THREADS -q org '$in' '$COMP'" ;;
-    # colord-lossy: CoLoRd's DEFAULT (lossy) quality mode — the apples-to-apples
-    # rival to fqxv-binont. rt is n/a (lossy, table not asserted), like colord.
-    colord-lossy) COMP="$pfx.colord"; measure bash -c "rm -f '$COMP'; colord compress-ont -t $THREADS '$in' '$COMP'" ;;
+    # quality. $COLORD_MODE is the platform's subcommand (compress-ont or
+    # compress-pbhifi), set per dataset below: the ONT mode on HiFi data is far
+    # weaker than the HiFi mode, so the wrong one understates CoLoRd badly.
+    # `colord` runs CoLoRd's default priority, `colord-ratio` its `-p ratio`.
+    colord)   COMP="$pfx.colord"; measure bash -c "rm -f '$COMP'; colord $COLORD_MODE -t $THREADS -q org '$in' '$COMP'" ;;
+    colord-ratio) COMP="$pfx.colord"; measure bash -c "rm -f '$COMP'; colord $COLORD_MODE -t $THREADS -p ratio -q org '$in' '$COMP'" ;;
+    # colord-lossy: CoLoRd's DEFAULT (lossy) quality mode for the platform — the
+    # apples-to-apples rival to fqxv-binont/binhifi. Its table is not asserted,
+    # so rt checks names and bases only.
+    colord-lossy) COMP="$pfx.colord"; measure bash -c "rm -f '$COMP'; colord $COLORD_MODE -t $THREADS '$in' '$COMP'" ;;
     # spring-illbin: Illumina 8-level binning (like-for-like vs fqxv-bin8).
     spring-illbin) COMP="$pfx.spring"; mkdir -p "$WORK/spring_c_$$"; measure spring -c -t "$THREADS" -q ill_bin -i "$in" -o "$COMP" -w "$WORK/spring_c_$$/" ;;
     # spring-binary thr=25 high=37 low=15 mirrors fqxv-bin2 (q<25 -> 15, else 37).
@@ -219,7 +224,7 @@ decompress() {  # tool comp out_rt
     fqz_comp) measure bash -c "fqz_comp -d < '$comp' > '$rt'" ;;
     fqzcomp5) measure bash -c "fqzcomp5 -d < '$comp' > '$rt'" ;;
     spring|spring-illbin|spring-binary)   mkdir -p "$WORK/spring_d_$$"; measure spring -d -t "$THREADS" -i "$comp" -o "$rt" -w "$WORK/spring_d_$$/" ;;
-    colord|colord-lossy)   measure bash -c "rm -f '$rt'; colord decompress '$comp' '$rt'" ;;
+    colord|colord-ratio|colord-lossy) measure bash -c "rm -f '$rt'; colord decompress '$comp' '$rt'" ;;
   esac
 }
 
@@ -246,6 +251,12 @@ for row in "${rows[@]}"; do
     MinION | GridION | PromethION | *[Nn]anopore* | ONT) PLAT_FLAG="--platform nanopore" ;;
     MiSeq | NovaSeq* | GAIIx | HiSeq* | NextSeq* | NovaSeq6000 | *[Ii]llumina*) PLAT_FLAG="--platform illumina" ;;
     *) PLAT_FLAG="" ;;
+  esac
+  # CoLoRd's subcommand for this platform. Every PacBio row in datasets.tsv is
+  # HiFi/CCS; a CLR dataset would need `compress-pbraw`.
+  case "$PLAT_FLAG" in
+    "--platform pacbio") COLORD_MODE="compress-pbhifi" ;;
+    *) COLORD_MODE="compress-ont" ;;
   esac
   # Tools for THIS dataset: its platform's set, unless FQXV_TOOLS pins one list.
   # Platform-filtering keeps the matrix meaningful rather than merely large —
@@ -316,7 +327,7 @@ for row in "${rows[@]}"; do
     case "$tool" in
       gzip) bin=pigz ;; zstd19) bin=zstd ;; xz9) bin=xz ;; pgrc) bin=PgRC ;;
       spring-illbin|spring-binary) bin=spring ;;
-      colord-lossy) bin=colord ;;
+      colord-ratio|colord-lossy) bin=colord ;;
       # Any fqxv variant (incl. fqxv-binont/binhifi) shares the one binary.
       *) if is_fqxv "$tool"; then bin="$FQXV_BIN"; else bin="$tool"; fi ;;
     esac
@@ -375,7 +386,7 @@ for row in "${rows[@]}"; do
     # Content round-trip + quality distortion. For fqxv lossy tools we know the
     # exact bin table, so the round-trip verifies the *full* binned content
     # (names + bases + input-quality-through-that-table). Competitor lossy tools
-    # (spring-*) are checked on names + bases only — we do not assert their
+    # (spring-*, colord-lossy) are checked on names + bases only — we do not assert their
     # internal table — but still get distortion metrics vs the original quality.
     rt_ok="no"; qmae=-1; qrmse=-1; qpct=-1
     if [[ -f "$rt" ]]; then

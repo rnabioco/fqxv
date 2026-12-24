@@ -153,7 +153,7 @@ pub struct Params {
     /// error patterns; trying `tile_max_refs` of them and keeping the cheapest edit
     /// script is the dominant ONT sequence-ratio lever. Ratio/speed only. Default 1
     /// (greedy single reference); the CLI raises it at the top effort levels, `--max`
-    /// to the CoLoRd-parity operating point.
+    /// to the best-ratio operating point.
     pub tile_max_refs: usize,
     /// Per-block raw-sequence byte budget; 0 (the default) means auto.
     ///

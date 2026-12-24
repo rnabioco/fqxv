@@ -11,7 +11,7 @@ consensus → a per-read banded edit script → rANS.
 container auto-selects the codec per block via the sequence stream's method byte
 and keeps this one only when it beats the order-k model, so it can never enlarge
 the archive. See [`docs/design/longread.md`](../../docs/design/longread.md) for
-the measurements (parity with CoLoRd at depth on HiFi).
+the measurements.
 
 Part of the [`fqxv`](https://github.com/rnabioco/fqxv) FASTQ-archiver workspace.
 
