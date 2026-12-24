@@ -23,19 +23,37 @@ either rejected or misdecoded. These fixtures are the only thing that notices.
 
 ## Coverage
 
-One fixture per on-disk layout and per sequence codec, because a fixture whose
-input is too thin falls back to the plain order-k path and pins nothing the
-`plain_se` fixture already covers:
+One fixture per on-disk path, because a fixture whose input is too thin falls
+back to another codec and pins nothing new.
 
 | fixture | what it pins |
 | --- | --- |
-| `plain_se` | plain layout, order-k sequence codec — the default path |
-| `paired_labels` | `G=2` interleaving, and the header extension region (non-critical tag `0x01`, member labels) |
-| `reorder` | the whole-file global-cluster reorder layout, which has its own header and framing |
-| `longread` | the long-read cross-read overlap codec (a sequence method byte other than 0) |
+| `plain_se` | plain layout, order-k sequence codec, position-context quality |
+| `paired_labels` | `G=2` interleaving, header extension tag `0x01` (member labels) |
+| `nonacgt` | order-k exception list (`N`, lowercase, IUPAC) |
+| `hashed` | hashed high-order sequence tier (`-l8` and up) |
+| `multiblock` | several row groups under one footer |
+| `bin8`, `bin4`, `bin2`, `bin_ont`, `bin_hifi` | each lossy binning tag |
+| `longread` | sequence method 4 (tiling), single reference; quality mode 3 |
+| `ont_tiled` | method 4 with best-of-4 references and a wide band |
+| `overlap` | method 1 (per-block overlap consensus); quality mode 4 |
+| `longread_ref` | method 2 and the whole-file reference frame |
+| `lzma` | method 3 (raw-sequence LZMA) |
+| `quality_chunked`, `quality_chunked_q` | chunked quality, modes 5 and 6 |
+| `reorder` | reorder layout, regenerated names, global reference (2-bit LZ) |
+| `reorder_keep`, `reorder_paired` | reorder with a stored permutation, single-end and `G=2` |
+| `reorder_discard` | reorder, names coded in clustered order |
+| `reorder_norescue`, `reorder_rescue` | sequence block versions 2 and 3 (the others use 4) |
+| `reorder_ref_orderk` | reorder global reference coded order-k |
+| `encrypted`, `encrypted_longread` | encryption envelope; sealed reference frame |
 
-`golden.rs` asserts this set is present, so dropping one cannot quietly leave a
-layout uncovered while the suite still passes.
+The passphrase of the encrypted fixtures is `support::PASSPHRASE` in
+`../support/mod.rs`. That file also lists the on-disk bytes each fixture must
+show; `golden.rs` asserts them, so a fixture cannot be dropped or quietly stop
+exercising its path.
+
+Not covered: forms that decode but that no 1.x release wrote (quality mode 1,
+the warm-frozen chunk variant, reorder reference method 0).
 
 ## Regenerating
 
@@ -43,10 +61,13 @@ layout uncovered while the suite still passes.
 cargo run --release -p fqxv --example make_fixtures -- crates/fqxv/tests/fixtures
 ```
 
+Only missing fixtures are written; an existing archive and its manifest row are
+left alone.
+
 **Regenerating is almost always the wrong response to a failing golden test.** A
 failure means this build no longer reproduces what an earlier one wrote, which is
-the regression the fixtures exist to catch; regenerating makes the red go away
-and ships it. Regenerate only when adding a fixture, or when a format change has
+the regression the fixtures exist to catch; regenerating (which takes deleting
+the fixture first) makes the red go away and ships it. Regenerate only when adding a fixture, or when a format change has
 been made deliberately and gated per the evolution policy in
 `docs/design/container.md` — and then keep the old fixtures as well, since the
 whole point is that they must still decode.

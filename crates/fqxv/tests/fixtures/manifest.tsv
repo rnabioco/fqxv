@@ -2,4 +2,26 @@
 plain_se	94800	2616439093	plain layout, order-k sequence
 paired_labels	100000	1304181949	G=2 interleaved, header extension tag 0x01 (member labels)
 reorder	838893	1005983735	whole-file global-cluster reorder layout (order discarded)
-longread	446360	3529751335	long-read cross-read overlap sequence codec
+longread	446360	3529751335	Nanopore long reads: tiling sequence codec, single reference
+nonacgt	47400	112080037	order-k exceptions: N, lowercase and IUPAC bases
+hashed	355788	2274745163	hashed high-order sequence tier (-l8+)
+multiblock	142294	2418811943	several row groups in one plain-layout footer
+bin8	47400	2770299298	lossy Illumina 8-level binning
+bin4	47400	1830792011	lossy Illumina 4-level binning
+bin2	47400	4004425036	lossy 2-level binning
+bin_ont	68442	3742280971	lossy ONT binning, long-read quality
+bin_hifi	68442	3742280971	lossy HiFi binning, long-read quality
+ont_tiled	442526	1791888924	Nanopore multi-reference tiled sequence (best-of-4, wide band)
+lzma	634500	3935594200	raw-sequence LZMA long-read codec
+longread_ref	1613600	659199912	shared whole-file long-read reference frame
+quality_chunked	34051000	1193255538	chunked long-read quality, context mode 5
+quality_chunked_q	34051000	3913204377	chunked long-read quality with per-block quantizer, context mode 6
+reorder_keep	2701333	2876304599	reorder layout with a stored permutation (--order any)
+reorder_discard	2576000	2741482128	reorder layout, names coded in clustered order, no permutation
+reorder_norescue	1858893	754783184	reorder layout with single-contig sequence blocks (--no-rescue)
+reorder_paired	3504666	3384655818	G=2 reorder layout (permutation forced)
+reorder_rescue	20008	2015574585	reorder layout with literal-rescue sequence blocks, no global reference
+reorder_ref_orderk	2802666	1278962637	reorder global reference coded order-k (not 2-bit LZ)
+overlap	806806	2478080078	per-block overlap-consensus long-read codec
+encrypted	71100	2344743086	encrypted plain layout (test passphrase)
+encrypted_longread	1613576	1668252839	encrypted archive with a sealed long-read reference frame

@@ -39,22 +39,17 @@ either rejected or silently misdecoded. Two mechanisms close that hole.
   plaintext is *not* checked in). `crates/fqxv/tests/golden.rs` decodes every one
   and compares, and separately re-runs `inspect` on each — the header/footer
   parsing path that random access and the remote/`Range` clients share, which a
-  decode-only check would not cover. One fixture per on-disk layout and per
-  sequence codec, since a fixture with too thin an input falls back to plain
-  order-k and pins nothing new:
+  decode-only check would not cover. There is one fixture per on-disk path (every
+  sequence method, chunked and binned quality, the reorder variants, encryption),
+  since a fixture with too thin an input falls back to another codec and pins
+  nothing new; `tests/fixtures/README.md` lists them.
 
-  | fixture | what it pins |
-  | --- | --- |
-  | `plain_se` | plain layout, order-k sequence codec — the default path |
-  | `paired_labels` | `G=2` interleaving, and the header extension region (non-critical tag `0x01`, member labels) |
-  | `reorder` | the whole-file global-cluster reorder layout, with its own header and framing |
-  | `longread` | the long-read cross-read overlap codec (a sequence method byte other than `0`) |
-
-  A second test pins that set by name, so dropping a fixture cannot quietly leave
-  a layout uncovered while the suite still passes. **Regenerating the fixtures is
+  A second test requires each fixture by name and checks, against the bytes on
+  disk, that it still exercises its path. **Regenerating the fixtures is
   almost always the wrong response to a failure** — it makes the red go away and
   ships the regression; regenerate (`cargo run --release -p fqxv --example
-  make_fixtures -- crates/fqxv/tests/fixtures`) only when adding a fixture or when
+  make_fixtures -- crates/fqxv/tests/fixtures`, which writes only missing
+  fixtures) only when adding a fixture or when
   a format change was made deliberately and gated per the
   [evolution policy](container.md#versioning-and-evolution-policy), and keep the
   old fixtures either way. The fixtures also seed the `container` fuzz target's
