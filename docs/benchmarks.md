@@ -28,12 +28,21 @@ uniquely among the tools here, **deterministic** (byte-identical output
 regardless of thread count):
 
 - **`fqxv`** (default) — fast, block-local, preserves everything.
-- **`--max`** — deepest context + read reordering, still preserves read order and
-  names exactly (a permutation is stored to restore order).
+- **`--max`** — deepest context + read reordering. Every read and name comes back
+  exactly. Paired and grouped input also keeps its order; single-end input may
+  come back reordered (see [Read order](#read-order-under-max)).
 - **`--order shuffle`** — the reorder-lossy best-ratio point: reads come back as
   the same sequence+quality multiset but **renumbered** (original names and order
   discarded), so no permutation is stored. This is the same trade SPRING makes by
   default, and it is where `fqxv` is smallest.
+
+### Read order under `--max`
+
+For single-end short reads, `--max` stores the original order only when that
+gives the smaller archive. Counter-style names, such as the SRA names in the runs
+below, favour keeping it, so these results are order-preserving. With other names,
+such as Illumina instrument names, reads can come back reordered. Add
+`--keep-order` to force the original order.
 
 ## NovaSeq 6000, binned quality (DRR174812) — 4M reads, 572 Mbase
 
@@ -88,8 +97,8 @@ fqxv is ~10× faster than zstd -19 / xz -9 while beating them on ratio.*
   an apples-to-apples ratio win from `fqxv`'s sequence and quality coding. It does
   not hold everywhere: on the hardest short-read case in the wider matrix
   (MGI/BGISEQ, `bench/RESULTS.md`) SPRING is still smaller.
-- **`fqxv --max` is the best-ratio *fully* lossless option** — it additionally
-  preserves original read order and names, which SPRING does not, and on the
+- **`fqxv --max` is the best-ratio *fully* lossless option** — on these runs it
+  also preserves original read order and names, which SPRING does not, and on the
   full-range set it now beats SPRING outright (10.48× vs 10.32×) despite that
   stronger guarantee. The guarantee costs a read-order permutation: on NovaSeq
   the `--max` archive is names 0.1 MB + sequence 42.7 MB (of which ~11 MB is the

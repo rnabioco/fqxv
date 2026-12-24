@@ -27,7 +27,7 @@ verified round-trips, random access, integrity) that the others do not make.
 
 | | Reference-free | Lossless seq+qual | Preserves order + names | Deterministic[^det] | Forward streaming[^stream] | Seekable random access[^ra] | Integrity + recovery[^crc] | Long-read overlap |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`fqxv`** | ✓ | ✓ | ✓ (default / `--max`) | **✓** | ✓ | ✓ | ✓ | ✓ |
+| **`fqxv`** | ✓ | ✓ | ✓ (default; `--max`[^maxorder]) | **✓** | ✓ | ✓ | ✓ | ✓ |
 | `gzip` (`.fastq.gz`) | ✓ | ✓[^blind] | ✓[^blind] | ✓ | ✓ | — | CRC only | — |
 | `zstd` / `xz` | ✓ | ✓[^blind] | ✓[^blind] | ✓ | ✓ | —[^xz] | checksum only | — |
 | `fqz_comp` | ✓ | configurable[^fqz] | ✓ | — | ✓ | — | — | — |
@@ -35,6 +35,10 @@ verified round-trips, random access, integrity) that the others do not make.
 | `CoLoRd` | ✓ | ✓ (`-q org`) | ✓ | — | ✗ | — | — | ✓ |
 | `CRAM` | **✗ (needs reference)** | configurable | ✓ | — | ✗[^seekonly] | ✓ | ✓ | n/a (aligned) |
 | `SRA` / VDB | ✓ | **✗ (`.sralite`; not byte-exact)**[^sra] | ✓[^sra] | — | ✗[^seekonly] | ✓ | ✓ | n/a |
+
+[^maxorder]: `--max` keeps names exactly, and keeps order for paired and grouped
+    input. Single-end input may come back reordered; add `--keep-order` to
+    prevent that.
 
 [^det]: **Deterministic** = the archive is byte-identical regardless of thread
     count. `fqxv` guarantees this end to end (fixed, thread-independent block
