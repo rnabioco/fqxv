@@ -1474,7 +1474,7 @@ fn info_json_report(fi: &FileInfo) -> InfoReport {
             0.0
         }
     };
-    let per_read = |x: u64| (info.reads > 0).then(|| x as f64 / info.reads as f64);
+    let per_read = |x: u64| (info.reads > 0).then_some(x as f64 / info.reads as f64);
     let layout = match info.group_size {
         1 => "single-end".to_string(),
         2 => "paired".to_string(),
@@ -1490,7 +1490,7 @@ fn info_json_report(fi: &FileInfo) -> InfoReport {
         _ => "unknown",
     };
     let spots = (info.group_size > 1).then(|| info.reads / info.group_size.max(1) as u64);
-    let bytes_per_read = (info.reads > 0).then(|| total as f64 / info.reads as f64);
+    let bytes_per_read = (info.reads > 0).then_some(total as f64 / info.reads as f64);
 
     let stream = |bytes: u64| StreamJson {
         bytes,
@@ -1568,7 +1568,7 @@ fn print_info_human(fi: &FileInfo) {
             0.0
         }
     };
-    let per_read = |x: u64| (info.reads > 0).then(|| x as f64 / info.reads as f64);
+    let per_read = |x: u64| (info.reads > 0).then_some(x as f64 / info.reads as f64);
     let layout = match info.group_size {
         1 => "single-end".to_string(),
         2 => "paired".to_string(),
@@ -1584,7 +1584,7 @@ fn print_info_human(fi: &FileInfo) {
         _ => "unknown",
     };
     let spots = (info.group_size > 1).then(|| info.reads / info.group_size.max(1) as u64);
-    let bytes_per_read = (info.reads > 0).then(|| total as f64 / info.reads as f64);
+    let bytes_per_read = (info.reads > 0).then_some(total as f64 / info.reads as f64);
 
     // Human report: a metadata table, a per-stream size table, and — with
     // `--stats` — a content-statistics table plus a quality histogram.
