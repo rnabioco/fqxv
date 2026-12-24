@@ -882,23 +882,32 @@ pub(crate) fn compress_buffered_plain<W: Write>(
         gstart: &gstart,
     };
     write_plain_layout(
-        writer, &source, &ranges, &params, group_size, platform, &pool, None, None,
+        writer,
+        &source,
+        &ranges,
+        &params,
+        group_size,
+        platform,
+        &pool,
+        PlainStreams::Sequence(&[], Consensus::Try),
     )
+}
+
+/// The per-block streams a caller of [`write_plain_layout`] already coded while
+/// deciding between layouts, so the writer does not code them again.
+#[derive(Clone, Copy)]
+pub(crate) enum PlainStreams<'a> {
+    /// The sequence streams of the leading blocks: all of them, just the ones a probe
+    /// coded, or none. The writer codes names and quality for those, and all three
+    /// streams for the rest.
+    Sequence(&'a [Vec<u8>], Consensus),
+    /// Every block's names and sequence streams; the writer codes only quality.
+    NamesSequence(&'a [(Vec<u8>, Vec<u8>)]),
 }
 
 /// Write the plain per-block layout: header, blocks in order, footer.
 ///
-/// `precoded_seq`, when present, supplies each block's already-coded sequence
-/// stream (indexed by block) and only names and quality are coded here. The
-/// long-read shared-reference path uses it to write the fallback layout without
-/// re-running the per-block overlap encode it already did in pass 1.
-///
-/// `precoded_ns`, when present, supplies each block's already-coded **names AND
-/// sequence** streams and only quality is coded here. The single-end reorder
-/// never-worse gate uses it to write the plain candidate it decided to keep
-/// without re-coding names/sequence. It takes precedence over `precoded_seq`;
-/// passing both `None` codes all three streams per block, the ordinary short-read
-/// path.
+/// `streams` says which per-block streams the caller has already coded.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_plain_layout<W: Write>(
     writer: W,
@@ -908,8 +917,7 @@ pub(crate) fn write_plain_layout<W: Write>(
     group_size: u8,
     platform: Platform,
     pool: &rayon::ThreadPool,
-    precoded_seq: Option<&[Vec<u8>]>,
-    precoded_ns: Option<&[(Vec<u8>, Vec<u8>)]>,
+    streams: PlainStreams<'_>,
 ) -> Result<Stats> {
     let setup = match &params.encrypt {
         Some(spec) => Some(setup_encryption(&spec.passphrase, spec.kdf)?),
@@ -941,14 +949,14 @@ pub(crate) fn write_plain_layout<W: Write>(
                 .map(|bi| {
                     let (gs, ge) = ranges[bi];
                     let blk = source.build(gs, ge);
-                    let payload = match (precoded_ns, precoded_seq) {
-                        (Some(ns), _) => {
+                    let payload = match streams {
+                        PlainStreams::Sequence(seqs, consensus) => match seqs.get(bi) {
+                            Some(seq) => compress_block_with_seq(&blk, params, platform, seq),
+                            None => compress_block(&blk, params, platform, consensus),
+                        },
+                        PlainStreams::NamesSequence(ns) => {
                             compress_block_with_names_seq(&blk, params, &ns[bi].0, &ns[bi].1)
                         }
-                        (None, Some(seqs)) => {
-                            compress_block_with_seq(&blk, params, platform, &seqs[bi])
-                        }
-                        (None, None) => compress_block(&blk, params, platform),
                     };
                     (blk, payload)
                 })
@@ -1057,7 +1065,10 @@ pub(crate) fn shortcut_to_shared_layout(
 /// Two passes over the buffered input:
 /// 1. build the reference and code each block's sequence **both ways** — against
 ///    the shared reference and with the plain per-block codec
-///    ([`encode_sequence_stream_shared`]) — holding the small streams;
+///    ([`encode_sequence_stream_shared`]) — holding the small streams. When neither
+///    consensus codec comes near winning block 0 ([`consensus_verdict`]), the reads
+///    do not collapse onto a consensus: stop there and write the plain layout, the
+///    consensus candidates left out of the remaining blocks;
 /// 2. whole-file never-worse gate — adopt the reference layout only when
 ///    `reference frame + Σ shared sequence` beats `Σ plain sequence`, the layout it
 ///    would otherwise use; else write the plain layout, reusing the pass-1 plain
@@ -1091,6 +1102,24 @@ fn compress_longread_shared_ref<W: Write>(
     let num_blocks = ranges.len();
     let batch = pool.current_num_threads().max(1);
 
+    let source = BlockSource::Parsed {
+        buf,
+        chunks: &chunks,
+        gstart: &gstart,
+    };
+    let write_plain = |writer: W, seqs: &[Vec<u8>], consensus: Consensus| {
+        write_plain_layout(
+            writer,
+            &source,
+            &ranges,
+            &params,
+            group_size,
+            platform,
+            &pool,
+            PlainStreams::Sequence(seqs, consensus),
+        )
+    };
+
     // Gather the whole file's read lengths and bases (sequence only — the reference
     // needs no quality) in read order, from the parsed record offsets into `buf`.
     let total_bases: usize = chunks
@@ -1123,19 +1152,28 @@ fn compress_longread_shared_ref<W: Write>(
     // shared layout can only add overhead, so use the plain per-block layout.
     if reference.is_empty() {
         debug!("shared reference assembled no contigs; using plain layout");
-        return compress_buffered_plain(buf, writer, params, group_size);
+        return write_plain(writer, &[], Consensus::Try);
     }
     let ref_frame = reference.encode()?;
 
     // Pass 1, probe: code the FIRST block both ways — against the shared reference
     // and with the plain per-block codec. Block 0 is a pure function of the input,
-    // so this decision is thread-count invariant.
+    // so the decisions taken from it are thread-count invariant.
     let blk0 = build_block(buf, &chunks, &gstart, ranges[0].0, ranges[0].1);
     let bases_0: u64 = blk0.lens.iter().map(|&l| u64::from(l)).sum();
-    let (shared_0, plain_0) = pool.install(|| {
+    let (shared_0, plain_0, verdict) = pool.install(|| {
         encode_sequence_stream_shared(&blk0.lens, &blk0.seq, &params, platform, &reference)
     })?;
     drop(blk0);
+
+    if verdict == Consensus::Skip {
+        info!(
+            shared_0 = shared_0.len(),
+            plain_0 = plain_0.len(),
+            "consensus codecs lose the block-0 probe by a wide margin; using plain layout"
+        );
+        return write_plain(writer, &[plain_0], Consensus::Skip);
+    }
 
     // When the reference wins the probe by a wide enough margin, skip the plain
     // candidate for the remaining blocks: it costs a second full long-read
@@ -1186,9 +1224,10 @@ fn compress_longread_shared_ref<W: Write>(
                 .par_iter()
                 .map(|&(gs, ge)| -> Result<(Vec<u8>, Vec<u8>)> {
                     let blk = build_block(buf, &chunks, &gstart, gs, ge);
-                    encode_sequence_stream_shared(
+                    let (shared, plain, _) = encode_sequence_stream_shared(
                         &blk.lens, &blk.seq, &params, platform, &reference,
-                    )
+                    )?;
+                    Ok((shared, plain))
                 })
                 .collect::<Result<_>>()
         })?;
@@ -1206,22 +1245,7 @@ fn compress_longread_shared_ref<W: Write>(
             let mut plain_seq = Vec::with_capacity(num_blocks);
             plain_seq.push(plain_0);
             plain_seq.extend(rest.into_iter().map(|(_, p)| p));
-            let source = BlockSource::Parsed {
-                buf,
-                chunks: &chunks,
-                gstart: &gstart,
-            };
-            return write_plain_layout(
-                writer,
-                &source,
-                &ranges,
-                &params,
-                group_size,
-                platform,
-                &pool,
-                Some(&plain_seq),
-                None,
-            );
+            return write_plain(writer, &plain_seq, Consensus::Try);
         }
         let mut v = Vec::with_capacity(num_blocks);
         v.push(shared_0);
@@ -1394,7 +1418,8 @@ where
                     let item = work_rx.lock().expect("work lock").recv();
                     match item {
                         Ok((idx, blk)) => {
-                            let payload = compress_block(&blk, params_ref, platform);
+                            let payload =
+                                compress_block(&blk, params_ref, platform, Consensus::Try);
                             if done_tx.send((idx, blk, payload)).is_err() {
                                 break; // writer gone
                             }

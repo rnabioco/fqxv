@@ -1344,7 +1344,8 @@ fn tile_candidate_is_never_worse_than_order_k_on_nanopore() {
         seq_order: 0,
         ..Params::default()
     };
-    let gated = encode_sequence_stream(&lens, &seq, &params, Platform::Nanopore).unwrap();
+    let gated =
+        encode_sequence_stream(&lens, &seq, &params, Platform::Nanopore, Consensus::Try).unwrap();
     let order_k = order_k_stream(&lens, &seq, &params).unwrap();
     assert!(
         gated.len() <= order_k.len(),
@@ -1358,6 +1359,133 @@ fn tile_candidate_is_never_worse_than_order_k_on_nanopore() {
         (lens, seq),
         "the Nanopore tiling path must be lossless"
     );
+}
+
+#[test]
+fn tile_wanted_includes_pacbio() {
+    for p in [Platform::Nanopore, Platform::PacBio] {
+        assert!(tile_wanted(p), "{p:?} must be offered the tiler");
+    }
+    for p in [Platform::Unknown, Platform::Illumina, Platform::MgiBgi] {
+        assert!(!tile_wanted(p), "{p:?} must not pay for the tiler");
+    }
+}
+
+#[test]
+fn hifi_tiled_block_roundtrip() {
+    // Leave the tiler only order-k to beat, so a PacBio archive really carries
+    // method-4 blocks, and read it back through the unchanged decoder.
+    // SAFETY: single-threaded test setup; nextest gives each test its own process.
+    unsafe {
+        std::env::set_var("FQXV_SEQ_NO_LZMA", "1");
+        std::env::set_var("FQXV_SEQ_NO_OVERLAP", "1");
+    }
+    let (lens, seq) = deep_longread_seq(120, 2000, 20, 4000, 300);
+    let params = Params {
+        seq_order: 0,
+        ..Params::default()
+    };
+    let coded =
+        encode_sequence_stream(&lens, &seq, &params, Platform::PacBio, Consensus::Try).unwrap();
+    assert_eq!(coded[0], SEQ_METHOD_TILE);
+    let decoded = decode_sequence_stream(&coded, None).expect("decode tiled HiFi block");
+    assert_eq!(decoded, (lens, seq));
+}
+
+#[test]
+fn hifi_keep_smaller_never_worse() {
+    // Offering the tiler can only shrink a PacBio block, at any error rate.
+    let params = Params {
+        seq_order: 0,
+        ..Params::default()
+    };
+    for err_period in [1000u64, 300, 50] {
+        let (lens, seq) = deep_longread_seq(120, 2000, 90, 20_000, err_period);
+        let encode = || {
+            encode_sequence_stream(&lens, &seq, &params, Platform::PacBio, Consensus::Try).unwrap()
+        };
+        let with = encode();
+        // SAFETY: no other thread is live between encodes; nextest isolates tests.
+        unsafe { std::env::set_var("FQXV_SEQ_NO_TILE", "1") };
+        let without = encode();
+        unsafe { std::env::remove_var("FQXV_SEQ_NO_TILE") };
+        assert!(
+            with.len() <= without.len(),
+            "1/{err_period} errors: {} bytes with the tiler, {} without",
+            with.len(),
+            without.len(),
+        );
+        let decoded = decode_sequence_stream(&with, None).expect("decode");
+        assert_eq!(decoded, (lens.clone(), seq.clone()));
+    }
+}
+
+#[test]
+fn consensus_verdict_needs_both_codecs_to_lose_by_a_wide_margin() {
+    // Block 0 of real runs: (shared-reference, per-block overlap, best other).
+    // SRR36938642: the reads collapse onto neither consensus.
+    assert_eq!(
+        consensus_verdict(45_250_465, Some(44_325_444), 16_746_995),
+        Consensus::Skip
+    );
+    // SRR26131795: hopeless per block, but the whole-file reference wins the file.
+    assert_eq!(
+        consensus_verdict(2_773_924, Some(18_348_080), 4_591_590),
+        Consensus::Try
+    );
+    // SRR39457985: the per-block stream loses by 2.3x because of the reference it
+    // stores, while the shared one is the smallest of all, frame aside.
+    assert_eq!(
+        consensus_verdict(2_885_207, Some(7_527_807), 3_221_908),
+        Consensus::Try
+    );
+    // The per-block codec alone still in reach.
+    assert_eq!(consensus_verdict(300, Some(150), 100), Consensus::Try);
+}
+
+#[test]
+fn hopeless_consensus_is_skipped_after_block_0() {
+    // Raw LZMA wins this fixture outright, so block 0 must rule the consensus codecs
+    // out. The plain layout then written reuses block 0's stream and codes the rest;
+    // it must match the archive of a fresh plain pass at every thread count.
+    let input = deep_longread_fastq(120, 2000, 20, 4000, 300);
+    let whole_file_reference = |n| {
+        let (lens, seq) = deep_longread_seq(n, 2000, 20, 4000, 300);
+        let opts = fqxv_lroverlap::EncodeOpts {
+            sketch: sketch_for(Platform::PacBio, SeedContext::WholeFile),
+            ..Default::default()
+        };
+        fqxv_lroverlap::build_reference(&lens, &seq, &opts).unwrap()
+    };
+    let params = |threads| Params {
+        threads,
+        seq_order: 0,
+        block_reads: 40,
+        platform: Some(Platform::PacBio),
+        ..Params::default()
+    };
+    let (lens, seq) = deep_longread_seq(40, 2000, 20, 4000, 300);
+    let (_, _, verdict) = encode_sequence_stream_shared(
+        &lens,
+        &seq,
+        &params(1),
+        Platform::PacBio,
+        &whole_file_reference(120),
+    )
+    .unwrap();
+    assert_eq!(verdict, Consensus::Skip);
+
+    let mut plain = Vec::new();
+    compress_buffered_plain(&input, &mut plain, params(4), 1).expect("plain layout");
+    for threads in [1, 4] {
+        let mut archive = Vec::new();
+        let stats = compress_auto(&input[..], &mut archive, params(threads)).expect("compress");
+        assert_eq!(stats.blocks, 3);
+        assert_eq!(archive, plain, "{threads} threads");
+    }
+    let mut out = Vec::new();
+    decompress(&plain[..], &mut out, 4).expect("decompress");
+    assert_eq!(out, input);
 }
 
 /// Deep-tiling long-read sequence: `n` reads of ~`read_len` bp tiling a genome at a
@@ -1571,8 +1699,10 @@ fn lzma_candidate_is_gated_off_on_nanopore_platform() {
         seq_order: 0,
         ..Params::default()
     };
-    let coded = encode_sequence_stream(&lens, &seq, &params, Platform::Unknown).unwrap();
-    let gated = encode_sequence_stream(&lens, &seq, &params, Platform::Nanopore).unwrap();
+    let coded =
+        encode_sequence_stream(&lens, &seq, &params, Platform::Unknown, Consensus::Try).unwrap();
+    let gated =
+        encode_sequence_stream(&lens, &seq, &params, Platform::Nanopore, Consensus::Try).unwrap();
 
     assert_eq!(
         coded[0], SEQ_METHOD_LZMA,

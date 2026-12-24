@@ -121,7 +121,7 @@ self-describing and one file may mix codecs block to block:
 | `1` | long-read overlap-consensus, block-local (`fqxv-lroverlap`) |
 | `2` | long-read overlap against the archive's shared reference frame |
 | `3` | raw large-window LZMA over the block's bases (`fqxv-seq`'s clean-room LZMA) |
-| `4` | multi-reference tiling against earlier raw reads (Nanopore) |
+| `4` | multi-reference tiling against earlier raw reads (Nanopore, PacBio) |
 
 The encoder codes several candidates and keeps the smallest, so the method byte
 records a measured outcome rather than a mode the user selected; order-k is always

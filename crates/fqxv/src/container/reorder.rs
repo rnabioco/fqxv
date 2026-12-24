@@ -231,8 +231,13 @@ pub(crate) fn encode_reordered<W: Write>(
             .map(|&(gs, ge)| -> Result<(Vec<u8>, Vec<u8>)> {
                 let blk = source.build(gs, ge);
                 let names_c = fqxv_tokenizer::encode(&blk.header_refs())?;
-                let seq_c =
-                    encode_sequence_stream(&blk.lens, &blk.seq, &plain_params, plain_platform)?;
+                let seq_c = encode_sequence_stream(
+                    &blk.lens,
+                    &blk.seq,
+                    &plain_params,
+                    plain_platform,
+                    Consensus::Try,
+                )?;
                 Ok((names_c, seq_c))
             })
             .collect::<Result<_>>()
@@ -259,8 +264,7 @@ pub(crate) fn encode_reordered<W: Write>(
             group_size,
             plain_platform,
             &prepared.pool,
-            None,
-            Some(&plain_ns),
+            PlainStreams::NamesSequence(&plain_ns),
         );
     }
     info!(
