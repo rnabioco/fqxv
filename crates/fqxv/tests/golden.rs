@@ -16,6 +16,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+mod support;
+
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
@@ -71,8 +73,12 @@ fn golden_archives_still_decode() {
         let path = fixture_dir().join(format!("{}.fqxv", f.name));
         let archive = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
 
+        let opts = fqxv::DecodeOptions {
+            threads: 1,
+            password: Some(support::PASSPHRASE.to_vec()),
+        };
         let mut got = Vec::new();
-        fqxv::decompress(&archive[..], &mut got, 1).unwrap_or_else(|e| {
+        fqxv::decompress(&archive[..], &mut got, opts).unwrap_or_else(|e| {
             panic!(
                 "BACKWARD COMPATIBILITY BROKEN: fixture `{}` ({}) no longer decodes: {e}\n\
                  This archive was written by an earlier release and must stay readable.",
@@ -103,21 +109,36 @@ fn golden_archives_still_decode() {
 }
 
 /// The fixtures are only worth their bytes if they cover distinct paths. This
-/// pins the set so a future edit cannot quietly drop one — losing, say, the only
-/// reorder-layout fixture would leave that layout with no compatibility coverage
-/// while this file still looked green.
+/// pins the set, and what each archive carries on disk, so a future edit cannot
+/// quietly drop one or swap in an input that fell back to another codec.
 #[test]
 fn golden_fixtures_cover_every_layout() {
     let names: Vec<String> = manifest().into_iter().map(|f| f.name).collect();
-    for required in [
-        "plain_se",      // plain layout, order-k sequence
-        "paired_labels", // grouped, and the header extension region
-        "reorder",       // the whole-file reorder layout
-        "longread",      // the cross-read overlap sequence codec
-    ] {
+    for (required, _) in support::REQUIRED {
         assert!(
             names.iter().any(|n| n == required),
             "golden fixture `{required}` is missing; every on-disk layout needs one"
+        );
+    }
+    for name in &names {
+        let path = fixture_dir().join(format!("{name}.fqxv"));
+        support::assert_exercises(name, &fs::read(path).expect("read fixture"));
+    }
+}
+
+#[test]
+fn golden_encrypted_archives_need_the_passphrase() {
+    for f in manifest() {
+        let path = fixture_dir().join(format!("{}.fqxv", f.name));
+        let archive = fs::read(&path).expect("read fixture");
+        if !support::traits(&archive).contains("encrypted") {
+            continue;
+        }
+        let err = fqxv::decompress(&archive[..], std::io::sink(), 1).unwrap_err();
+        assert!(
+            matches!(err, fqxv::Error::PasswordRequired),
+            "fixture `{}`: {err}",
+            f.name
         );
     }
 }
