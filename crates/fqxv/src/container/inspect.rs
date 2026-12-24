@@ -411,6 +411,13 @@ pub struct Info {
     /// fabricating a per-stream split that can't be known without decrypting
     /// every block (whole-block encryption; see `docs/design/encryption.md`).
     pub encrypted_bytes: u64,
+    /// Whether blocks hold overlapping reads instead of consecutive ones
+    /// ([`crate::feature::GROUPED`]). Decompression still restores the original
+    /// order.
+    pub grouped: bool,
+    /// Compressed bytes that record the original read order of a grouped archive.
+    /// Included in `seq_bytes`, as a reordered archive's permutation is.
+    pub order_bytes: u64,
 }
 
 /// Highest Phred quality value tracked in [`ContentStats::qual_hist`]. Raw
@@ -518,8 +525,9 @@ pub fn peek<R: Read>(reader: R) -> Result<Info> {
         platform: Platform::from_code(header.platform),
         format_version: (u16::from(header.major) << 8) | u16::from(header.minor),
         required_features: header.required_features,
-        member_labels: header.member_labels,
+        member_labels: header.member_labels.clone(),
         encrypted: header.encryption.is_some(),
+        grouped: header.is_grouped(),
         ..Info::default()
     })
 }
@@ -560,8 +568,9 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
         platform: Platform::from_code(header.platform),
         format_version: (u16::from(header.major) << 8) | u16::from(header.minor),
         required_features: header.required_features,
-        member_labels: header.member_labels,
+        member_labels: header.member_labels.clone(),
         encrypted: header.encryption.is_some(),
+        grouped: header.is_grouped(),
         ..Info::default()
     };
     // Whole-file global-cluster layout: [u64 n][flip][perm][name template]
@@ -597,11 +606,13 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
     // download loses the EOF trailer, corruption can fail its CRC — fall back to
     // scanning block frames forward from the header so a partial file still
     // reports what it contains.
-    match read_footer(&mut r, info.encrypted) {
+    match read_footer(&mut r, &header) {
         Ok(footer) => {
             info.reads = footer.total_reads;
             info.blocks = footer.groups.len() as u64;
             info.whole_file_crc = Some(footer.whole_file_crc);
+            info.order_bytes = footer.order.map_or(0, |o| u64::from(o.len));
+            info.seq_bytes += info.order_bytes;
             if info.encrypted {
                 // All three StreamLoc entries point at the same whole-block
                 // ciphertext (see `block::write_blocks`) — sum just one of them
@@ -622,7 +633,20 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
                 }
             }
         }
-        Err(_) => scan_blocks_sequentially(&mut r, header.header_len, &mut info)?,
+        Err(_) => {
+            // The blocks start past the whole-file frame, if there is one.
+            r.seek(SeekFrom::Start(header.header_len))?;
+            let mut first_block = header.header_len;
+            if header.is_grouped() || header.flags & FLAG_GLOBAL_REFERENCE != 0 {
+                let len = skip_framed(&mut r)? as u64;
+                first_block += 4 + CRC_LEN as u64 + len;
+                if header.is_grouped() {
+                    info.order_bytes = len;
+                    info.seq_bytes += len;
+                }
+            }
+            scan_blocks_sequentially(&mut r, first_block, &mut info)?;
+        }
     }
     Ok(info)
 }
@@ -657,19 +681,16 @@ pub(crate) fn scan_block_header<R: Read + Seek>(
     Ok(n)
 }
 
-/// Footer-less fallback for [`inspect`]: scan block frames forward from the
-/// header until the terminator, a clean EOF, or the first structurally
+/// Footer-less fallback for [`inspect`]: scan block frames forward from
+/// `first_block` until the terminator, a clean EOF, or the first structurally
 /// implausible frame (a truncated download's boundary). Best-effort — the block
 /// CRCs are not checked here, only the framing is followed.
 pub(crate) fn scan_blocks_sequentially<R: Read + Seek>(
     r: &mut R,
-    header_len: u64,
+    first_block: u64,
     info: &mut Info,
 ) -> Result<()> {
-    // Start at the archive's actual header length, not the ext-empty HEADER_LEN
-    // constant, so a header carrying extension records is scanned from the true
-    // block-region start.
-    let mut off = header_len;
+    let mut off = first_block;
     loop {
         r.seek(SeekFrom::Start(off))?;
         // Frame head: [4] marker, [8] length, [4] CRC.

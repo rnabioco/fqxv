@@ -29,6 +29,11 @@ the shape). A short async example:
     index.verify_stream(0, "names", coded)
     names = fqxv.decode_names_bytes(coded)
 
+Long-read archives written with ``--max`` may store overlapping reads together. A whole
+column still comes back in the original read order (one more small range request), but
+the rows of selected ``groups`` come back as stored; a client driving the primitives
+itself finds the order with ``Index.read_order_range``.
+
 The globally-reordered layout (``--order shuffle``) has no footer index and cannot
 be projected; :func:`fqxv.parse_index_suffix` raises for it. An encrypted archive
 also cannot be projected — whole-block encryption means a single stream can't be
@@ -47,6 +52,7 @@ from __future__ import annotations
 
 import urllib.request
 from collections import namedtuple
+from itertools import accumulate
 from typing import Iterable, List, Optional, Tuple, Union
 
 from . import _fqxv
@@ -145,19 +151,31 @@ class RemoteArchive:
     def _groups(self, groups: Optional[Iterable[int]]) -> List[int]:
         return list(range(self.index.num_groups)) if groups is None else list(groups)
 
+    def _restore(self, column: list, groups: Optional[Iterable[int]]) -> list:
+        """Put a whole column into the original read order. Chosen ``groups`` stay as
+        stored."""
+        order = self.index.read_order_range() if groups is None else None
+        if order is None:
+            return column
+        coded = self._get_range(*order)
+        self.index.verify_read_order(coded)
+        starts = list(accumulate((g.read_count for g in self.index.groups()), initial=0))
+        rows = [iter(range(a, b)) for a, b in zip(starts, starts[1:])]
+        return [column[next(rows[g])] for g in _fqxv.decode_read_order_bytes(coded)]
+
     def names(self, groups: Optional[Iterable[int]] = None) -> List[bytes]:
         """Fetch and decode the read names (one range GET per row group)."""
         out: List[bytes] = []
         for g in self._groups(groups):
             out.extend(_decode_column("names", self._column("names", g)))
-        return out
+        return self._restore(out, groups)
 
     def sequences(self, groups: Optional[Iterable[int]] = None) -> List[bytes]:
         """Fetch and decode the sequences, skipping the quality stream entirely."""
         out: List[bytes] = []
         for g in self._groups(groups):
             out.extend(_decode_column("sequence", self._column("sequence", g)))
-        return out
+        return self._restore(out, groups)
 
     def qualities(self, groups: Optional[Iterable[int]] = None) -> List[bytes]:
         """Fetch and decode the qualities. Long-read quality is coded against the
@@ -169,7 +187,7 @@ class RemoteArchive:
             if _fqxv.quality_needs_sequence_bytes(qcoded):
                 seq = b"".join(_decode_column("sequence", self._column("sequence", g)))
             out.extend(_decode_column("quality", qcoded, seq))
-        return out
+        return self._restore(out, groups)
 
     def records(self, groups: Optional[Iterable[int]] = None) -> List[RemoteRecord]:
         """Fetch all three columns for the selected groups and zip them into
@@ -182,7 +200,7 @@ class RemoteArchive:
             seq = b"".join(seqs) if _fqxv.quality_needs_sequence_bytes(qcoded) else None
             quals = _decode_column("quality", qcoded, seq)
             out.extend(RemoteRecord(n, s, q) for n, s, q in zip(names, seqs, quals))
-        return out
+        return self._restore(out, groups)
 
 
 def open_index(url: str, *, tail: int = DEFAULT_TAIL, headers=None) -> RemoteArchive:
@@ -216,10 +234,13 @@ def stream(
     threads: int = 0,
     streams: Optional[Union[str, Iterable[str]]] = None,
     password: Optional[Union[str, bytes]] = None,
+    any_order: bool = False,
 ):
     """Iterate records from a remote archive without staging it to disk. The HTTP
     response feeds straight into the streaming decoder, so records flow out as
-    blocks arrive. Yields fqxv ``Record`` objects in original order.
+    blocks arrive. Yields fqxv ``Record`` objects in original order; see
+    :func:`fqxv.open` for ``any_order``, without which a ``--max`` long-read archive
+    may be decoded whole before the first record.
 
     ``streams`` selects which per-read streams to decode (see :func:`fqxv.open`):
     e.g. ``streams=("seq",)`` skips the names and quality decode entirely —
@@ -236,7 +257,7 @@ def stream(
     :func:`fqxv.open` directly (``fqxv.open(s3.get_object(...)["Body"])``) or use the
     CLI (``aws s3 cp s3://… - | fqxv decompress -``)."""
     return _fqxv.open(
-        _urlopen(url, headers), threads=threads, streams=streams, password=password
+        _urlopen(url, headers), threads=threads, streams=streams, password=password, any_order=any_order
     )
 
 

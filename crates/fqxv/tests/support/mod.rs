@@ -39,6 +39,8 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
     // Chunked long-read quality.
     ("quality_chunked", &["qual:5", "chunk:1"]),
     ("quality_chunked_q", &["qual:6", "chunk:1"]),
+    // Overlapping long reads grouped into blocks.
+    ("grouped", &["grouped", "multiblock", "platform:3"]),
     // Whole-file reorder layout.
     (
         "reorder",
@@ -188,6 +190,10 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
         return out;
     }
 
+    if features & 4 != 0 {
+        c.framed(); // read order
+        out.insert("grouped".to_string());
+    }
     if flags & 0x20 != 0 {
         c.framed(); // whole-file long-read reference
         out.insert("longread_ref".to_string());

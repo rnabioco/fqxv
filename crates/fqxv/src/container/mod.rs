@@ -146,10 +146,12 @@ pub(crate) use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFr
 pub(crate) use xxhash_rust::xxh3::Xxh3;
 
 mod block;
+mod cluster;
 mod compress;
 mod decompress;
 mod estimate;
 mod format;
+mod grouped;
 mod inspect;
 mod parse;
 mod random_access;
@@ -157,18 +159,22 @@ mod records;
 mod records_par;
 mod reorder;
 mod select;
+mod spool;
 mod stream_select;
 mod verify;
 
 // Internal flat namespace: every submodule item is `pub(crate)`, re-globbed here
 // so each submodule's `use super::*` sees the whole set.
 pub(crate) use block::*;
+pub(crate) use cluster::*;
 pub(crate) use compress::*;
 pub(crate) use format::*;
+pub(crate) use grouped::*;
 pub(crate) use inspect::*;
 pub(crate) use parse::*;
 pub(crate) use reorder::*;
 pub(crate) use select::*;
+pub(crate) use spool::*;
 pub(crate) use stream_select::*;
 // `decompress` and `verify` expose only their public surface (below) to the rest
 // of the crate; their internals stay module-private, so no `*` glob here.
@@ -185,8 +191,9 @@ pub use decompress::{
 // Crate-internal only: builds an `ArchiveCipher` from a header + `DecodeOptions`,
 // shared by every decode entry point that reads blocks directly (not through
 // `decompress` itself).
-pub(crate) use decompress::cipher_for_header;
+pub(crate) use decompress::{cipher_for_header, decode_grouped};
 pub use estimate::{Estimate, estimate};
+pub use grouped::decode_read_order;
 pub use inspect::{ContentStats, Info, Platform, QUAL_MAX, inspect, peek};
 pub use random_access::{
     BlockContents, GroupLoc, Index, Stream, SuffixParse, decode_block_contents, decode_names,
@@ -194,6 +201,7 @@ pub use random_access::{
 };
 pub use records::{Record, RecordReader, decompress_records};
 pub use records_par::{RecordRef, decompress_records_par, decompress_records_par_select};
+pub use spool::SpoolOptions;
 pub use stream_select::{StreamSelection, decompress_fasta, decompress_records_select};
 pub use verify::{
     VerifyCheck, VerifyReport, expected_reads, verify, verify_quick, verify_report,

@@ -609,6 +609,7 @@ dependencies = [
  "noodles-fastq",
  "proptest",
  "rayon",
+ "tempfile",
  "thiserror",
  "tracing",
  "xxhash-rust",

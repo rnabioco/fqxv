@@ -247,6 +247,19 @@ pub(crate) fn decompress_select<R: Read>(
                     read_reference_frame(&mut r, header.flags, cipher.as_ref())?
                 };
             let reference = reference.as_ref();
+            let order = read_order_frame(&mut r, &header)?;
+            if let Some(order) = order.as_ref().filter(|_| !opts.stored_order) {
+                let mut stats =
+                    decode_grouped(&mut r, &pool, order, sel, &opts.spool, |name, seq, qual| {
+                        emit2(Record {
+                            name: name.to_vec(),
+                            seq: seq.to_vec(),
+                            qual: qual.to_vec(),
+                        })
+                    })?;
+                stats.out_bytes = out_bytes;
+                return Ok(stats);
+            }
             stats = Stats::default();
             decode_ordered(
                 &mut r,
@@ -258,6 +271,9 @@ pub(crate) fn decompress_select<R: Read>(
                     decode_block_records_select(&buf, reference, sel)
                 },
                 |(reads, recs)| {
+                    if let Some(o) = &order {
+                        o.check_block(stats.blocks, reads)?;
+                    }
                     for rec in recs {
                         emit2(rec)?;
                     }
@@ -266,6 +282,9 @@ pub(crate) fn decompress_select<R: Read>(
                     Ok(())
                 },
             )?;
+            if let Some(o) = &order {
+                o.check_complete(stats.blocks)?;
+            }
         }
     }
     stats.out_bytes = out_bytes;

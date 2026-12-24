@@ -137,6 +137,15 @@ pub struct Params {
     /// preserved exactly). Ignored unless the names are detected as regenerable;
     /// ignored for grouped input. Opt-in.
     pub regenerate_names: bool,
+    /// Put overlapping long reads in the same block, wherever they are in the file,
+    /// if that makes the archive smaller ([`crate::feature::GROUPED`]). The original
+    /// read order is stored and restored. Honoured by [`compress_auto`] for
+    /// single-end long reads and ignored for anything else. Takes over twice as long
+    /// and reads the whole input before writing anything, holding it as
+    /// [`Params::spool`] says.
+    pub group_reads: bool,
+    /// Where the input waits while its reads are grouped.
+    pub spool: SpoolOptions,
     /// Worker threads (0 = all available cores); clamped to available cores.
     pub threads: usize,
     /// Sequencing platform to record. `None` (default) auto-detects it from the
@@ -237,6 +246,8 @@ impl Default for Params {
             keep_order: false,
             rescue: true,
             regenerate_names: false,
+            group_reads: false,
+            spool: SpoolOptions::default(),
             threads: 0,
             platform: None,
             tile_band: 256,
@@ -468,6 +479,11 @@ pub fn compress_auto<'a, R: Read + Send + 'a, W: Write>(
         long_read,
         "detected layout"
     );
+
+    if params.group_reads && long_read && g == 1 {
+        let platform = resolve_platform_buf(params.platform, &prefix);
+        return compress_grouped(prefix.as_slice().chain(reader), writer, params, platform);
+    }
 
     // Single-end, non-reorder: stream the peeked prefix then the rest through the
     // drive path (#112) instead of buffering the whole input. The other layouts

@@ -1597,6 +1597,13 @@ fn deep_longread_fastq(
     input
 }
 
+/// The parsed footer of an intact archive.
+fn footer_of(archive: &[u8]) -> Footer {
+    let mut r = io::Cursor::new(archive);
+    let header = read_header(&mut r).unwrap();
+    read_footer(&mut r, &header).unwrap()
+}
+
 /// `fastq` with every other read reverse-complemented (its quality left alone).
 fn both_strands(fastq: &[u8]) -> Vec<u8> {
     let lines: Vec<&[u8]> = fastq.split(|&b| b == b'\n').collect();
@@ -3200,7 +3207,7 @@ fn verify_report_intact_lists_passing_checks() {
 #[test]
 fn verify_report_localizes_corrupt_block() {
     let archive = multiblock_archive(40, 8);
-    let footer = read_footer(&mut io::Cursor::new(&archive), false).unwrap();
+    let footer = footer_of(&archive);
     assert!(footer.groups.len() >= 3, "need multiple blocks to localize");
     // Corrupt the payload of the second block (index 1): its footer offset
     // points at the frame head ([4 marker][8 len][4 crc]), so the payload follows.
@@ -3424,7 +3431,7 @@ fn oversized_block_length_is_rejected_not_allocated() {
 #[test]
 fn recover_skips_corrupt_block_and_keeps_the_rest() {
     let mut archive = multiblock_archive(40, 8);
-    let footer = read_footer(&mut io::Cursor::new(&archive), false).unwrap();
+    let footer = footer_of(&archive);
     assert!(
         footer.groups.len() >= 3,
         "need several blocks for this test"
@@ -3455,7 +3462,7 @@ fn recover_skips_corrupt_block_and_keeps_the_rest() {
 #[test]
 fn recover_scans_when_footer_is_lost() {
     let full = multiblock_archive(40, 8);
-    let footer = read_footer(&mut io::Cursor::new(&full), false).unwrap();
+    let footer = footer_of(&full);
     assert!(footer.groups.len() >= 3, "need several blocks");
     // Drop the footer + trailer at the terminator boundary — a truncated tail.
     let n = full.len();
@@ -3478,7 +3485,7 @@ fn recover_scans_when_footer_is_lost() {
 #[test]
 fn recover_scans_past_a_corrupt_block_without_footer() {
     let full = multiblock_archive(40, 8);
-    let footer = read_footer(&mut io::Cursor::new(&full), false).unwrap();
+    let footer = footer_of(&full);
     assert!(footer.groups.len() >= 3, "need several blocks");
     let n = full.len();
     let footer_offset =
@@ -3961,6 +3968,7 @@ fn decode_opts(threads: usize, passphrase: &[u8]) -> DecodeOptions {
     DecodeOptions {
         threads,
         password: Some(passphrase.to_vec()),
+        ..DecodeOptions::default()
     }
 }
 
@@ -4205,7 +4213,7 @@ fn decompress_recover_skips_a_corrupted_block_in_an_encrypted_archive() {
             ..Params::default()
         },
     );
-    let footer = format::read_footer(&mut io::Cursor::new(&archive), true).unwrap();
+    let footer = footer_of(&archive);
     assert!(footer.groups.len() >= 3, "fixture must have several blocks");
     // Corrupt the second block's ciphertext.
     let (off, _) = footer.groups[1];
@@ -4236,10 +4244,7 @@ fn footer_auth_tag_catches_a_forged_but_crc_consistent_footer() {
     let footer_offset = u64::from_le_bytes(archive[n - 12..n - 4].try_into().unwrap()) as usize;
     let body_end = n - 12;
 
-    let n_groups = format::read_footer(&mut io::Cursor::new(&archive), true)
-        .unwrap()
-        .groups
-        .len();
+    let n_groups = footer_of(&archive).groups.len();
     let total_reads_off = footer_offset + 4 + n_groups * format::FOOTER_GROUP_BYTES;
     let whole_file_crc_off = total_reads_off + 8;
     let footer_crc_off = body_end - 4;
@@ -4359,4 +4364,297 @@ fn auto_ont_streams_and_matches_explicit_platform() {
     let mut p = Params::default();
     assert!(!auto_stream_ok(&hifi, true, &mut p));
     assert_eq!(p.platform, None);
+}
+
+/// `n` overlapping reads from each of four unrelated genomes, dealt out in turn, so
+/// that consecutive reads have nothing in common.
+fn dealt_longreads(n: usize) -> Vec<u8> {
+    let mut x = 0x9E37_79B9_97F4_A7C1u64;
+    let mut next = move |m: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % m as u64) as usize
+    };
+    let genomes: Vec<Vec<u8>> = (0..4)
+        .map(|_| (0..12_000).map(|_| b"ACGT"[next(4)]).collect())
+        .collect();
+    let mut out = Vec::new();
+    for i in 0..4 * n {
+        let len = 2_000 + next(1_000);
+        let at = next(12_000 - len);
+        let mut s = genomes[i % 4][at..at + len].to_vec();
+        if i % 7 == 0 {
+            s[100] = b'N';
+        }
+        if i / 4 % 2 == 1 {
+            s = fqxv_dna::revcomp(&s);
+        }
+        let q: Vec<u8> = (0..len).map(|j| b'5' + (j % 9) as u8).collect();
+        write_record(&mut out, format!("read.{i}").as_bytes(), &s, &q);
+    }
+    out
+}
+
+fn grouped_params(threads: usize) -> Params {
+    Params {
+        threads,
+        platform: Some(Platform::PacBio),
+        group_reads: true,
+        block_seq_bytes: 100_000,
+        ..Params::default()
+    }
+}
+
+fn grouped_archive(input: &[u8]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    compress_auto(input, &mut archive, grouped_params(2)).expect("compress");
+    assert!(
+        read_header(&mut &archive[..]).unwrap().is_grouped(),
+        "input must adopt grouping"
+    );
+    archive
+}
+
+/// Restore the order from a file rather than from memory.
+fn on_disk() -> SpoolOptions {
+    SpoolOptions {
+        memory: 0,
+        dir: None,
+    }
+}
+
+#[test]
+fn grouped_long_reads_roundtrip_in_original_order() {
+    let input = dealt_longreads(30);
+    let archive = grouped_archive(&input);
+    let plain = {
+        let mut a = Vec::new();
+        let params = Params {
+            group_reads: false,
+            ..grouped_params(2)
+        };
+        compress_auto(&input[..], &mut a, params).unwrap();
+        a
+    };
+    assert!(archive.len() < plain.len());
+
+    for (threads, spool) in [(1, SpoolOptions::default()), (3, on_disk())] {
+        let mut again = Vec::new();
+        let params = Params {
+            spool: spool.clone(),
+            ..grouped_params(threads)
+        };
+        let stats = compress_auto(&input[..], &mut again, params).unwrap();
+        assert!(again == archive, "same bytes for {threads} threads");
+        assert_eq!(stats.out_bytes, archive.len() as u64);
+        assert_eq!(stats.reads, 120);
+
+        let mut out = Vec::new();
+        let opts = DecodeOptions {
+            threads,
+            spool: spool.clone(),
+            ..DecodeOptions::default()
+        };
+        let stats = decompress(&archive[..], &mut out, opts.clone()).unwrap();
+        assert!(out == input);
+        assert_eq!((stats.reads, stats.out_bytes), (120, input.len() as u64));
+
+        let mut split = [Vec::new()];
+        decompress_split(&archive[..], &mut split, opts.clone()).unwrap();
+        assert!(split[0] == input);
+
+        // As stored: the same reads in another order.
+        let mut stored = Vec::new();
+        let opts = DecodeOptions {
+            stored_order: true,
+            ..opts
+        };
+        decompress(&archive[..], &mut stored, opts).unwrap();
+        assert!(stored != input);
+        assert_eq!(record_set(&stored), record_set(&input));
+    }
+}
+
+#[test]
+fn grouped_archives_work_with_every_reader() {
+    let input = dealt_longreads(30);
+    let archive = grouped_archive(&input);
+
+    verify(io::Cursor::new(&archive), 2).unwrap();
+    assert_eq!(verify_roundtrip(io::Cursor::new(&archive), 2).unwrap(), 120);
+    assert_eq!(content_stats(&archive[..], 2).unwrap().reads, 120);
+
+    let info = inspect(io::Cursor::new(&archive)).unwrap();
+    assert!(info.grouped && info.order_bytes > 0);
+    assert_eq!(info.reads, 120);
+    // The footer lost: the block scan has to step over the order frame.
+    let cut = inspect(io::Cursor::new(&archive[..archive.len() - 30])).unwrap();
+    assert_eq!((cut.blocks, cut.seq_bytes), (info.blocks, info.seq_bytes));
+
+    let mut all = Vec::new();
+    decompress_records(&archive[..], 2, |r| all.push(r)).unwrap();
+    for sel in [
+        StreamSelection::ALL,
+        StreamSelection::SEQUENCE_ONLY,
+        StreamSelection::NAMES_ONLY,
+        StreamSelection::QUALITY_ONLY,
+    ] {
+        let mut serial = Vec::new();
+        decompress_records_select(&archive[..], 2, sel, |r| serial.push(r)).unwrap();
+        let (mut par, _) = decompress_records_par_select(
+            &archive[..],
+            4,
+            sel,
+            Vec::new,
+            |v: &mut Vec<(u64, crate::Record)>, i, rec| {
+                v.push((i, rec.to_record()));
+                Ok(())
+            },
+            |mut a, mut b| {
+                a.append(&mut b);
+                a
+            },
+        )
+        .unwrap();
+        par.sort_by_key(|&(i, _)| i);
+        assert_eq!(serial.len(), 120);
+        for (k, ((i, p), s)) in par.iter().zip(&serial).enumerate() {
+            assert_eq!(*i, k as u64);
+            assert_eq!((&p.name, &p.seq, &p.qual), (&s.name, &s.seq, &s.qual));
+            let e = &all[k];
+            assert_eq!(s.name.is_empty(), !sel.names);
+            assert!(!sel.names || s.name == e.name);
+            assert!(!sel.sequence || s.seq == e.seq);
+            assert!(!sel.quality || s.qual == e.qual);
+        }
+    }
+
+    // Projection: the order frame puts a column's rows back.
+    let index = Index::read(io::Cursor::new(&archive)).unwrap();
+    let at = index.read_order_range().unwrap();
+    let coded = &archive[at.start as usize..at.end as usize];
+    index.verify_read_order(coded).unwrap();
+    let mut names: Vec<_> = index
+        .groups()
+        .iter()
+        .map(|g| {
+            let r = g.stream_range(Stream::Names);
+            decode_names(&archive[r.start as usize..r.end as usize])
+                .unwrap()
+                .into_iter()
+        })
+        .collect();
+    for (b, e) in decode_read_order(coded).unwrap().iter().zip(&all) {
+        assert_eq!(names[*b as usize].next().as_ref(), Some(&e.name));
+    }
+}
+
+#[test]
+fn a_damaged_grouped_archive_recovers_what_it_can() {
+    let input = dealt_longreads(30);
+    let archive = grouped_archive(&input);
+    let index = Index::read(io::Cursor::new(&archive)).unwrap();
+    let in_order = |out: &[u8]| {
+        let mut want = input.split_inclusive(|&b| b == b'\n').collect::<Vec<_>>();
+        let got = out.split_inclusive(|&b| b == b'\n').collect::<Vec<_>>();
+        want.retain(|l| got.contains(l));
+        got.chunks(4)
+            .map(|r| r[0])
+            .eq(want.into_iter().filter(|l| l.starts_with(b"@read")))
+    };
+
+    // One block damaged: the others keep their order.
+    let mut bad = archive.clone();
+    bad[index.groups()[1].stream_range(Stream::Sequence).start as usize + 40] ^= 1;
+    assert!(decompress(&bad[..], io::sink(), 2).is_err());
+    let mut out = Vec::new();
+    let rec = decompress_recover(io::Cursor::new(&bad), &mut out, 2).unwrap();
+    assert_eq!((rec.blocks_skipped, rec.order_lost), (1, false));
+    assert_eq!(rec.stats.reads + rec.reads_lost, 120);
+    assert!(in_order(&out));
+
+    // The order itself damaged, or the footer: every read, as stored.
+    let mut bad_order = archive.clone();
+    bad_order[index.read_order_range().unwrap().start as usize + 30] ^= 1;
+    for bad in [&bad_order[..], &archive[..archive.len() - 10]] {
+        let mut out = Vec::new();
+        let rec = decompress_recover(io::Cursor::new(bad), &mut out, 2).unwrap();
+        assert!(rec.order_lost);
+        assert_eq!(rec.stats.reads, 120);
+        assert_eq!(record_set(&out), record_set(&input));
+    }
+    assert!(matches!(
+        decompress(&bad_order[..], io::sink(), 2),
+        Err(Error::Corrupt { .. })
+    ));
+
+    // Cut off before the last block: an error, and nothing written.
+    let mut out = Vec::new();
+    let end = index.groups().last().unwrap().block_offset as usize;
+    assert!(decompress(&archive[..end], &mut out, 2).is_err());
+    assert!(out.is_empty());
+}
+
+#[test]
+fn grouping_is_dropped_when_it_does_not_pay() {
+    // Every read overlaps its neighbours in the file already.
+    let input = both_strands(&deep_longread_fastq(300, 2000, 60, 40_000, 200));
+    let run = |group_reads| {
+        let mut a = Vec::new();
+        let params = Params {
+            group_reads,
+            ..grouped_params(2)
+        };
+        compress_auto(&input[..], &mut a, params).unwrap();
+        a
+    };
+    let (with, without) = (run(true), run(false));
+    assert!(with.len() <= without.len());
+    let mut out = Vec::new();
+    decompress(&with[..], &mut out, 2).unwrap();
+    assert!(out == input);
+
+    // Unrelated reads: byte for byte the archive that would have been written.
+    let (lens, seq) = random_reads(40, 5_000);
+    let mut input = Vec::new();
+    for (i, s) in seq.chunks(5_000).enumerate().take(lens.len()) {
+        write_record(&mut input, format!("r.{i}").as_bytes(), s, &[b'I'; 5_000]);
+    }
+    let run = |group_reads| {
+        let mut a = Vec::new();
+        let params = Params {
+            group_reads,
+            ..grouped_params(2)
+        };
+        compress_auto(&input[..], &mut a, params).unwrap();
+        a
+    };
+    assert!(run(true) == run(false));
+}
+
+#[test]
+fn grouping_refuses_encryption_and_ignores_other_layouts() {
+    let long = dealt_longreads(10);
+    let params = Params {
+        encrypt: Some(EncryptSpec {
+            passphrase: b"x".to_vec(),
+            kdf: fqxv_crypt::KdfParams::DEFAULT,
+        }),
+        ..grouped_params(2)
+    };
+    assert!(compress_auto(&long[..], io::sink(), params).is_err());
+
+    // Short reads: as if it had not been asked for.
+    let short = make_reads("s", 200);
+    let run = |group_reads| {
+        let mut a = Vec::new();
+        let params = Params {
+            group_reads,
+            ..Params::default()
+        };
+        compress_auto(&short[..], &mut a, params).unwrap();
+        a
+    };
+    assert!(run(true) == run(false));
 }

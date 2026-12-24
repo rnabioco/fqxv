@@ -234,6 +234,7 @@ impl Fixtures<'_> {
             DecodeOptions {
                 threads: 1,
                 password: Some(support::PASSPHRASE.to_vec()),
+                ..DecodeOptions::default()
             },
         )
         .unwrap_or_else(|e| panic!("fixture `{name}` does not round-trip: {e}"));
@@ -741,6 +742,42 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
                 Params {
                     platform: Some(Platform::PacBio),
                     block_reads: 80,
+                    ..Params::default()
+                },
+            )
+        },
+    );
+
+    f.emit(
+        "grouped",
+        Expect::Exact,
+        "overlapping long reads grouped into blocks, original order stored",
+        || {
+            let mut r = rng(21);
+            // Reads of four genomes dealt out in turn, so that neighbours in the file
+            // have nothing in common.
+            let sets: Vec<Vec<u8>> = (0..4)
+                .map(|k| {
+                    let reference = genome(&mut r, 20_000);
+                    both_strands(&flat_reads(&mut r, 40, 3_000, &reference, 5, |i| {
+                        long_name(4 * i + k)
+                    }))
+                })
+                .collect();
+            let lines: Vec<Vec<&[u8]>> = sets
+                .iter()
+                .map(|s| s.split_inclusive(|&c| c == b'\n').collect())
+                .collect();
+            let input: Vec<u8> = (0..40)
+                .flat_map(|i| lines.iter().flat_map(move |l| &l[4 * i..4 * i + 4]))
+                .flat_map(|l| l.iter().copied())
+                .collect();
+            run_auto(
+                input,
+                Params {
+                    platform: Some(Platform::PacBio),
+                    group_reads: true,
+                    block_seq_bytes: 130_000,
                     ..Params::default()
                 },
             )

@@ -38,7 +38,7 @@ pub fn verify<R: Read + Seek>(reader: R, opts: impl Into<DecodeOptions>) -> Resu
         )?;
         return Ok(());
     }
-    let footer = read_footer(&mut r, header.encryption.is_some())?;
+    let footer = read_footer(&mut r, &header)?;
     if let (Some(enc), Some(pw)) = (&header.encryption, &opts.password) {
         let cipher = open_encryption(pw, enc)?;
         let tag = footer
@@ -94,9 +94,15 @@ pub fn verify_roundtrip<R: Read + Seek>(
         return Ok(decompress(reader, io::sink(), opts)?.reads);
     }
 
-    // Plain layout: whole-file CRC (structure/framing) then decode (content).
+    // Plain layout: whole-file CRC (structure/framing) then decode (content). Reads of
+    // a grouped archive need no reordering for that: the order frame has a digest of
+    // its own and is checked against every block.
     verify(&mut reader, opts.clone())?;
     reader.seek(SeekFrom::Start(0))?;
+    let opts = DecodeOptions {
+        stored_order: true,
+        ..opts
+    };
     Ok(decompress(reader, io::sink(), opts)?.reads)
 }
 
@@ -120,9 +126,7 @@ pub fn expected_reads<R: Read + Seek>(reader: R) -> Result<Option<u64>> {
     if header.flags & FLAG_GLOBAL_REORDER != 0 {
         return Ok(None);
     }
-    Ok(Some(
-        read_footer(&mut r, header.encryption.is_some())?.total_reads,
-    ))
+    Ok(Some(read_footer(&mut r, &header)?.total_reads))
 }
 
 /// CRC-32C of the first `covered` bytes of `r`, computed in parallel.
@@ -196,8 +200,15 @@ pub fn verify_quick(file: &File, threads: usize) -> Result<()> {
         r.seek(SeekFrom::Start(0))?;
         return verify(r, threads);
     }
-    let footer = read_footer(&mut r, header.encryption.is_some())?;
+    let footer = read_footer(&mut r, &header)?;
+    check_order_frame(&mut r, &header)?;
     quick_check_blocks(file, &footer, threads)
+}
+
+/// Verify a grouped archive's read-order frame; a no-op for any other.
+fn check_order_frame<R: Read + Seek>(r: &mut R, header: &Header) -> Result<()> {
+    r.seek(SeekFrom::Start(header.header_len))?;
+    read_order_frame(r, header).map(drop)
 }
 
 /// Verify each block's stored CRC in parallel via positioned reads (Unix).
@@ -355,7 +366,7 @@ pub fn verify_report(
     );
 
     // Footer (read_footer verifies the footer's own CRC).
-    let footer = match read_footer(&mut r, header.encryption.is_some()) {
+    let footer = match read_footer(&mut r, &header) {
         Ok(footer) => footer,
         Err(e) => {
             report.push("footer", false, e.to_string());
@@ -371,6 +382,13 @@ pub fn verify_report(
             report.blocks_total, footer.total_reads
         ),
     );
+
+    if header.is_grouped() {
+        match check_order_frame(&mut r, &header) {
+            Ok(()) => report.push("read order", true, ""),
+            Err(e) => report.push("read order", false, e.to_string()),
+        }
+    }
 
     if let Some(enc) = &header.encryption {
         match &opts.password {

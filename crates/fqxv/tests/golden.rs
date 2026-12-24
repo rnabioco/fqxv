@@ -76,6 +76,7 @@ fn golden_archives_still_decode() {
         let opts = fqxv::DecodeOptions {
             threads: 1,
             password: Some(support::PASSPHRASE.to_vec()),
+            ..Default::default()
         };
         let mut got = Vec::new();
         fqxv::decompress(&archive[..], &mut got, opts).unwrap_or_else(|e| {

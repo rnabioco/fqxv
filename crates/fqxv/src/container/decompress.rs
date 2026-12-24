@@ -18,13 +18,19 @@ pub struct DecodeOptions {
     /// Ignored (no error) against a plain archive. Against an encrypted one,
     /// `None` surfaces [`Error::PasswordRequired`] before any block is read.
     pub password: Option<Vec<u8>>,
+    /// Emit the reads of a grouped archive ([`crate::feature::GROUPED`]) in the
+    /// order they are stored instead of their original one. Output then starts with
+    /// the first block and nothing is spooled. Every other layout ignores this.
+    pub stored_order: bool,
+    /// Where a grouped archive's reads wait while their original order is restored.
+    pub spool: SpoolOptions,
 }
 
 impl From<usize> for DecodeOptions {
     fn from(threads: usize) -> Self {
         DecodeOptions {
             threads,
-            password: None,
+            ..DecodeOptions::default()
         }
     }
 }
@@ -45,7 +51,57 @@ pub(crate) fn cipher_for_header(
     }
 }
 
+/// Decode every block of a grouped archive under `sel`, then hand the reads to `emit`
+/// in their original order as `(name, sequence, quality)`. `r` is just past the
+/// read-order frame. Nothing is emitted until every block has been decoded and
+/// checked. Returns the read and block counts.
+pub(crate) fn decode_grouped<R: Read>(
+    r: &mut R,
+    pool: &rayon::ThreadPool,
+    order: &ReadOrder,
+    sel: StreamSelection,
+    spool: &SpoolOptions,
+    emit: impl FnMut(&[u8], &[u8], &[u8]) -> Result<()>,
+) -> Result<Stats> {
+    let mut stats = Stats::default();
+    let mut restorer = Restorer::new(spool);
+    decode_ordered(
+        r,
+        pool,
+        pool.current_num_threads(),
+        |_, raw| Ok(raw),
+        |raw| frame_records(decode_block_parts_select(&raw, None, sel)?, sel),
+        |(reads, framed)| {
+            order.check_block(stats.blocks, reads)?;
+            restorer.push(&framed)?;
+            stats.reads += reads;
+            stats.blocks += 1;
+            Ok(())
+        },
+    )?;
+    order.check_complete(stats.blocks)?;
+    restorer.finish(order, emit)?;
+    Ok(stats)
+}
+
+/// Write one record as FASTQ text, returning its size.
+fn write_fastq<W: Write>(w: &mut W, name: &[u8], seq: &[u8], qual: &[u8]) -> Result<u64> {
+    w.write_all(b"@")?;
+    w.write_all(name)?;
+    w.write_all(b"\n")?;
+    w.write_all(seq)?;
+    w.write_all(b"\n+\n")?;
+    w.write_all(qual)?;
+    w.write_all(b"\n")?;
+    Ok((name.len() + seq.len() + qual.len() + 6) as u64)
+}
+
 /// Decompress a `.fqxv` stream into interleaved FASTQ on `writer`.
+///
+/// Reads come out in their original order. For a grouped archive that means holding
+/// all of them until the last block is decoded: in memory up to
+/// [`SpoolOptions::memory`], then in a temporary file ([`DecodeOptions::spool`]).
+/// [`DecodeOptions::stored_order`] streams such an archive instead.
 ///
 /// For grouped archives this yields interleaved output — exactly what aligners
 /// that accept interleaved paired reads want (`fqxv decompress x.fqxv | bwa mem -p`).
@@ -82,6 +138,7 @@ pub fn decompress<R: Read, W: Write>(
     // right after the header, and thread it into every block's sequence decode.
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
     let reference = reference.as_ref();
+    let order = read_order_frame(&mut r, &header)?;
     let mut w = BufWriter::new(writer);
 
     debug!(
@@ -90,6 +147,23 @@ pub fn decompress<R: Read, W: Write>(
         backend = ?fqxv_rans::Backend::detect(),
         "decompress pool ready"
     );
+    if let Some(order) = order.as_ref().filter(|_| !opts.stored_order) {
+        let mut bytes = 0;
+        let mut stats = decode_grouped(
+            &mut r,
+            &pool,
+            order,
+            StreamSelection::ALL,
+            &opts.spool,
+            |name, seq, qual| {
+                bytes += write_fastq(&mut w, name, seq, qual)?;
+                Ok(())
+            },
+        )?;
+        w.flush()?;
+        stats.out_bytes = bytes;
+        return Ok(stats);
+    }
     let mut stats = Stats::default();
     decode_ordered(
         &mut r,
@@ -101,6 +175,9 @@ pub fn decompress<R: Read, W: Write>(
             decode_block(&buf, reference)
         },
         |(reads, fastq)| {
+            if let Some(o) = &order {
+                o.check_block(stats.blocks, reads)?;
+            }
             w.write_all(&fastq)?;
             trace!(reads, bytes = fastq.len(), "block decoded");
             stats.reads += reads;
@@ -109,6 +186,9 @@ pub fn decompress<R: Read, W: Write>(
             Ok(())
         },
     )?;
+    if let Some(o) = &order {
+        o.check_complete(stats.blocks)?;
+    }
     w.flush()?;
     Ok(stats)
 }
@@ -206,6 +286,11 @@ impl Write for StatsSink {
 /// for an encrypted archive).
 pub fn content_stats<R: Read>(reader: R, opts: impl Into<DecodeOptions>) -> Result<ContentStats> {
     let mut sink = StatsSink::default();
+    // None of the statistics depend on the order of the reads.
+    let opts = DecodeOptions {
+        stored_order: true,
+        ..opts.into()
+    };
     decompress(reader, &mut sink, opts)?;
     Ok(sink.stats)
 }
@@ -250,6 +335,25 @@ pub fn decompress_split<R: Read, W: Write>(
     let cipher = cipher_for_header(&header, &opts)?;
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
     let reference = reference.as_ref();
+    // A grouped archive is single-end (`read_header`), so there is nothing to split.
+    if let Some(order) = read_order_frame(&mut r, &header)?.filter(|_| !opts.stored_order) {
+        let mut w = BufWriter::new(&mut writers[0]);
+        let mut bytes = 0;
+        let mut stats = decode_grouped(
+            &mut r,
+            &pool,
+            &order,
+            StreamSelection::ALL,
+            &opts.spool,
+            |name, seq, qual| {
+                bytes += write_fastq(&mut w, name, seq, qual)?;
+                Ok(())
+            },
+        )?;
+        w.flush()?;
+        stats.out_bytes = bytes;
+        return Ok(stats);
+    }
     debug!(
         threads = pool.current_num_threads(),
         batch,
@@ -294,6 +398,9 @@ pub struct Recovery {
     pub blocks_skipped: u64,
     /// Reads lost to the skipped blocks (from the footer's per-group counts).
     pub reads_lost: u64,
+    /// The recovered reads are not in their original order: the archive groups
+    /// overlapping reads, and its read-order frame or its footer was damaged.
+    pub order_lost: bool,
 }
 
 /// Decompress as much of a corrupted archive as possible, skipping bad blocks.
@@ -312,6 +419,10 @@ pub struct Recovery {
 /// 0 in that mode). Only the plain layout is recoverable; the globally-clustered
 /// reorder layout is all-or-nothing (its streams are mutually dependent) and
 /// returns an error directing the caller to plain [`decompress`].
+///
+/// The surviving reads of a grouped archive are put back in their original order, as
+/// [`decompress`] does, unless what that needs is itself damaged
+/// ([`Recovery::order_lost`]).
 pub fn decompress_recover<R: Read + Seek, W: Write>(
     reader: R,
     writer: W,
@@ -332,6 +443,10 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     // its blocks then simply won't decode and are skipped like any other bad block.
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
     let reference = reference.as_ref();
+    let order = read_order_frame(&mut r, &header).unwrap_or_else(|e| {
+        warn!(error = %e, "read order is damaged; recovering reads in stored order");
+        None
+    });
     // Prefer the footer's row-group index — it carries per-group read counts, so
     // losses can be tallied exactly. If the footer is unreadable (the common
     // truncated-tail case, which also loses the trailing blocks), fall back to
@@ -348,10 +463,21 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     // index has no such gap (each entry is the true ordinal regardless of what
     // corruption exists in the blocks themselves), so footer-driven recovery is
     // unaffected and remains the recommended path.
-    let rec = match read_footer(&mut r, header.encryption.is_some()) {
-        Ok(footer) => {
-            recover_via_footer(&mut r, &pool, &footer, writer, reference, cipher.as_ref())?
+    let restore = order.as_ref().filter(|_| !opts.stored_order);
+    let mut rec = match read_footer(&mut r, &header) {
+        Ok(footer)
+            if footer.groups.len() == restore.map_or(footer.groups.len(), ReadOrder::blocks) =>
+        {
+            let mut rec = match restore {
+                Some(o) => recover_grouped(&mut r, &pool, &footer, writer, o, &opts.spool)?,
+                None => {
+                    recover_via_footer(&mut r, &pool, &footer, writer, reference, cipher.as_ref())?
+                }
+            };
+            rec.order_lost = header.is_grouped() && restore.is_none();
+            rec
         }
+        Ok(_) => return Err(Error::Malformed("footer disagrees with the read order")),
         Err(footer_err) => {
             if cipher.is_some() {
                 return Err(Error::Malformed(
@@ -361,15 +487,71 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
                 ));
             }
             debug!(error = %footer_err, "footer unreadable; scanning for block markers");
-            recover_via_scan(&mut r, &pool, writer, reference, header.header_len)?
+            let mut rec = recover_via_scan(&mut r, &pool, writer, reference, header.header_len)?;
+            // The scan cannot tell which block a frame was, so it cannot place reads.
+            rec.order_lost = header.is_grouped();
+            rec
         }
     };
+    if opts.stored_order {
+        rec.order_lost = false;
+    }
     info!(
         recovered = rec.blocks_recovered,
         skipped = rec.blocks_skipped,
         reads_lost = rec.reads_lost,
         "recovery complete"
     );
+    Ok(rec)
+}
+
+/// [`recover_via_footer`] for a grouped archive: the surviving blocks' reads, in
+/// original order.
+fn recover_grouped<R: Read + Seek, W: Write>(
+    r: &mut BufReader<R>,
+    pool: &rayon::ThreadPool,
+    footer: &Footer,
+    writer: W,
+    order: &ReadOrder,
+    spool: &SpoolOptions,
+) -> Result<Recovery> {
+    let mut rec = Recovery::default();
+    let mut restorer = Restorer::new(spool);
+    for (i, &(off, read_count)) in footer.groups.iter().enumerate() {
+        let i = i as u64;
+        r.seek(SeekFrom::Start(off))?;
+        let outcome = read_block(r, i).and_then(|payload| {
+            let payload = payload.ok_or(Error::Malformed(
+                "row-group offset points at the terminator",
+            ))?;
+            let framed = pool.install(|| {
+                let parts = decode_block_parts(&payload, None)?;
+                frame_records(parts, StreamSelection::ALL)
+            })?;
+            order.check_block(i, framed.0)?;
+            Ok(framed)
+        });
+        match outcome {
+            Ok((reads, framed)) => {
+                restorer.push(&framed)?;
+                rec.stats.reads += reads;
+                rec.stats.blocks += 1;
+                rec.blocks_recovered += 1;
+            }
+            Err(e) => {
+                warn!(block = i, off, reads_lost = read_count, error = %e, "skipping corrupt block");
+                restorer.skip();
+                rec.blocks_skipped += 1;
+                rec.reads_lost += u64::from(read_count);
+            }
+        }
+    }
+    let mut w = BufWriter::new(writer);
+    restorer.finish(order, |name, seq, qual| {
+        rec.stats.out_bytes += write_fastq(&mut w, name, seq, qual)?;
+        Ok(())
+    })?;
+    w.flush()?;
     Ok(rec)
 }
 
