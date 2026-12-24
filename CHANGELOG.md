@@ -18,17 +18,7 @@ misreading. Compatibility fails loudly, never silently. A format major bump woul
 be announced as a breaking change; see the
 [evolution policy](docs/design/container.md#versioning-and-evolution-policy).
 
-## [Unreleased]
-
-### Fixed
-
-- **Published HiFi comparisons against CoLoRd were wrong.** The benchmark harness
-  ran CoLoRd's Nanopore mode (`compress-ont`) on PacBio HiFi data. With
-  `compress-pbhifi`, CoLoRd is ahead of fqxv on sequence on every long-read set and
-  much smaller overall on a Revio WGS run (31.7× at `-p ratio` against fqxv's
-  19.6×). CoLoRd's `-p ratio` preset, now measured too, is also ahead on the
-  Nanopore set (3.15× against 3.06×). Claims in earlier entries below that fqxv
-  reached or passed CoLoRd rest on the old runs; see `docs/benchmarks.md`.
+<!-- towncrier release notes start -->
 
 ## [0.8.1] - 2026-10-17
 
