@@ -34,7 +34,9 @@ best-ratio number (ONT 3.06×, HiFi 4.77×) is unchanged. See
 
 `fqxv --order shuffle` (rename-and-renumber, lossless) beats SPRING on the three
 Illumina datasets and on ultra-short miRNA reads, but **loses to SPRING on the
-hard MGI case**. `fqxv-max` is the order-preserving lossless point.
+hard MGI case**. `fqxv-max` kept
+read order on these datasets; on single-end input that depends on the read names
+(`--keep-order` forces it).
 
 | dataset          | fqxv | fqxv-max | fqxv-shuffle | spring | zstd19 | xz9 | gzip |
 |------------------|-----:|---------:|-------------:|-------:|-------:|----:|-----:|
