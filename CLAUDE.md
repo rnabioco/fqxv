@@ -159,11 +159,16 @@ evolution policy (what warrants a minor bump vs a feature bit vs a major bump) i
 - Every crate is independently publishable to crates.io (path + version deps in
   the workspace `Cargo.toml`); dual-licensed MIT OR Apache-2.0. Releasing is
   bump-merge-tag: land a `chore(release): vX.Y.Z` PR (workspace version, the
-  internal path-dep pins, `Cargo.lock`, and a dated `CHANGELOG.md` section), then
+  internal path-dep pins, `Cargo.lock`, and `pixi run changelog X.Y.Z`, which
+  writes the dated `CHANGELOG.md` section from `changelog.d/`), then
   tag the squash commit and push. `.github/workflows/release.yml` does the rest —
   it creates the GitHub Release with that changelog section as the notes and
   attaches the CLI binaries; `wheels.yml` publishes the Python wheels. Distribution
   is via bioconda and PyPI, not crates.io.
+- Behaviour changes get a towncrier fragment,
+  `changelog.d/<PR-or-issue>.<added|changed|removed|fixed|performance|security>.md`
+  (see `changelog.d/README.md`). Never edit `CHANGELOG.md` in a feature PR; CI
+  fails a PR with no fragment unless it carries the `skip-changelog` label.
 - Workspace lints forbid `unsafe_op_in_unsafe_fn` and warn on missing docs /
   debug impls / unreachable pub. `cast_possible_truncation` and
   `needless_range_loop` are allowed workspace-wide because the coders rely on

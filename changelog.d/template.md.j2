@@ -1,0 +1,12 @@
+{#- Keep a Changelog layout: one "### Type" block per category, entries as
+    bullets with continuation lines indented two spaces. Newlines are emitted
+    explicitly because towncrier renders with trim_blocks. -#}
+{%- for section, _ in sections.items() -%}
+{%- for category, val in definitions.items() if category in sections[section] -%}
+{{ ("" if loop.first else "\n") ~ "### " ~ definitions[category]['name'] ~ "\n" }}
+{%- for text, values in sections[section][category].items() -%}
+{{ "- " ~ (text | indent(2)) ~ "\n" }}
+{%- endfor -%}
+{%- endfor -%}
+{%- endfor -%}
+{{ "\n" }}

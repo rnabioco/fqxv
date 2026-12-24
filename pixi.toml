@@ -41,6 +41,9 @@ tapes = { cmd = "docs/tapes/generate.sh", depends-on = ["release"] }
 charts = "python docs/charts/generate.py && python docs/charts/sra_generate.py"
 docs-serve = "zensical serve"
 docs-build = "zensical build"
+# Changelog (towncrier). Fragments live in changelog.d/.
+changelog-draft = "uvx towncrier build --draft --version Unreleased"
+changelog = "uvx towncrier build --yes --version"
 
 # ── bench environment ────────────────────────────────────────────────────────
 # Was bench/pixi.toml. Declared as a feature so its bioconda channel and
