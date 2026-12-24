@@ -13,7 +13,7 @@ Where each lever stands:
 | Quality base-context (long-read) | **shipped** — sequence-conditioned context-mixing took HiFi quality *below* CoLoRd |
 | Overlap sequence codec (`fqxv-lroverlap`) | **shipped** — auto-selected for long-read blocks (not Nanopore, where tiling replaces it), kept only when it beats order-k; a shared whole-file reference codes the HiFi sequence stream ~10× smaller. See [Wiring](#wiring-and-the-per-block-coverage-cap). |
 | Raw-LZMA sequence method | **shipped** — ordinary-coverage long reads (Revio WGS: seq 1.39 → 0.68 bits/base, archive 9.7× → 17×). |
-| Multi-reference tiling + anchor-restricted coding (Nanopore) | **shipped** — best-of-N references at `-l9`/`--max`, align only inter-anchor gaps (#231); ONT seq 1.15 → 0.89 bits/base, total ahead of CoLoRd. |
+| Multi-reference tiling + anchor-restricted coding (Nanopore, PacBio) | **shipped** — best-of-N references at `-l9`/`--max`, align only inter-anchor gaps (#231); ONT seq 1.15 → 0.89 bits/base, total ahead of CoLoRd. On ordinary-coverage HiFi (Revio WGS) seq 0.68 → 0.56 bits/base (#301). |
 
 The rest of this note is the analysis that set those priorities; it is written
 against the pre-`lroverlap` baseline, so the "fqxv seq" rows below are the
@@ -306,17 +306,18 @@ length over 500 bp) codes several candidates and keeps the **smallest**:
 | overlap-consensus, block-local | `1` | every platform *but* Nanopore |
 | overlap against the shared whole-file reference | `2` | the shared-reference layout only (see below) |
 | raw large-window LZMA | `3` | every platform *but* Nanopore |
-| multi-reference tiling | `4` | Nanopore only |
+| multi-reference tiling | `4` | Nanopore and PacBio |
 
 Order-k is always among them, so no long-read codec can regress a block. The
 platform gates are not merely "throw the loser away": a candidate that cannot win
 on a platform is never *coded* there, which is what keeps the never-worse rule from
-costing encode time. They are disjoint by construction — the overlap-consensus and
-tiling gates are mirror images, so exactly one of the two runs per block. Selection
-is automatic (no CLI flag), the archive round-trips exactly (per-block content
-digest plus `compress --verify`), and it is byte-identical across thread counts.
-The choice is per block, so a file of mixed lengths codes each block with whichever
-fits.
+costing encode time. PacBio codes every candidate, because which one wins depends
+on coverage: the consensus codecs at high coverage, the tiler at ordinary coverage
+(#301), where reads do not collapse onto a consensus and raw LZMA has to restart
+its match at every mismatch. Selection is automatic (no CLI flag), the archive
+round-trips exactly (per-block content digest plus `compress --verify`), and it is
+byte-identical across thread counts. The choice is per block, so a file of mixed
+lengths codes each block with whichever fits.
 
 **The wired codec runs per block, and that caps its coverage.** Each 256 MiB
 block self-assembles its own reference — which is what preserves blocked
@@ -363,6 +364,16 @@ reference and so streams one block at a time (byte-identically, since the block
 cuts and the per-block codec are the same either way). Random-access single-stream
 projection of a shared-reference block fails closed: it has no access to the frame.
 See issues #168 and #211.
+
+**Block 0 can rule the consensus codecs out for the whole file.** On
+ordinary-coverage HiFi most reads do not place on a consensus at all, and coding
+every block against two of them costs more than all the other candidates together.
+So block 0 is coded with every candidate first. When its shared-reference stream
+(the frame not counted) *and* its per-block overlap stream are both at least twice
+the smallest other candidate, the plain layout is written and no later block codes
+either one. Both have to be measured, because the per-block stream does not predict
+the shared one: on SRR26131795 it is 4× the best other candidate while the shared
+reference, which draws on reads from the whole file, is 0.6× and wins the file.
 
 ### Cost / benefit
 

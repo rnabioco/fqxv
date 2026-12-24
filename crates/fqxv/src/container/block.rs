@@ -440,23 +440,22 @@ fn lzma_candidate(lens: &[u32], seq: &[u8], want: bool) -> Result<Option<Vec<u8>
 
 /// Whether to code the multi-reference tiling candidate (see [`SEQ_METHOD_TILE`]).
 ///
-/// Tiling codes each read against earlier *raw* reads. That only pays where a read
-/// sits closer to another single read than to a voted consensus — the high-error
-/// regime, where the consensus is itself divergent. On Nanopore (~10% error) that
-/// is the measured ONT ratio lever; on low-error PacBio the consensus wins and the
-/// tiler would only be coded and discarded, at the cost of a second full overlap
-/// search (the most expensive candidate). So it is gated to Nanopore — the same
-/// platform that (post-#211) takes this plain per-block path in the first place,
-/// and the mirror image of how [`lzma_wanted`] gates LZMA to everything *but*
-/// Nanopore, so the two never both run.
-fn tile_wanted(platform: Platform) -> bool {
-    matches!(platform, Platform::Nanopore)
+/// Tiling codes each read against earlier *raw* reads. On Nanopore (~10% error)
+/// the voted consensus is itself divergent, so a read sits closer to another
+/// single read — the measured ONT ratio lever. On PacBio HiFi at ordinary
+/// coverage (#301) the reads do not collapse onto a consensus either, and the
+/// tiler codes a neighbour span as copy runs across the ~1/200-base mismatches
+/// that make raw LZMA restart its match. At high HiFi coverage the consensus
+/// codecs win instead and keep-the-smaller drops the tiler. Platforms without
+/// long reads, and undetected ones, do not pay for the extra overlap search.
+pub(crate) fn tile_wanted(platform: Platform) -> bool {
+    matches!(platform, Platform::Nanopore | Platform::PacBio)
 }
 
 /// Whether the tiling candidate is enabled at all. `FQXV_SEQ_NO_TILE` disables it
 /// — for A/B measurement of the tiling lever against the pre-tiling layout, and for
 /// tests that must exercise a layout the tiler would otherwise win. Off by default
-/// (tiling on for Nanopore), zero-cost when unset.
+/// (tiling on for Nanopore and PacBio), zero-cost when unset.
 fn tile_candidate_enabled() -> bool {
     std::env::var_os("FQXV_SEQ_NO_TILE").is_none()
 }
@@ -522,10 +521,7 @@ fn tile_candidate(
 /// (1.207 vs 1.970 b/base measured, #221) and order-k floors the block regardless.
 /// The overlap candidate is then only ever coded and discarded there, at the cost
 /// of a full overlap search plus a consensus assembly — ~20-30% of ONT compress at
-/// the default level (#221). Skip it. This is the mirror image of [`tile_wanted`]
-/// (Nanopore-only): overlap runs on every platform *but* Nanopore, the tiler only
-/// on Nanopore, so exactly one of the two ever runs per block — the discarded
-/// candidate is never coded, not merely thrown away.
+/// the default level (#221). Skip it.
 fn overlap_wanted(platform: Platform) -> bool {
     !matches!(platform, Platform::Nanopore)
 }
@@ -591,6 +587,121 @@ pub(crate) fn order_k_stream(lens: &[u32], seq: &[u8], params: &Params) -> Resul
     Ok(tag_orderk(keep_smaller(hashed, plain)))
 }
 
+/// Whether the consensus codecs (per-block overlap and the shared whole-file
+/// reference) are still in contention for a file's blocks.
+///
+/// Decided once per file from block 0 (see [`consensus_verdict`]) and
+/// passed down to every later block, so the choice is a pure function of the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Consensus {
+    /// Code the per-block overlap candidate wherever [`overlap_wanted`] allows it.
+    Try,
+    /// Block 0 showed the consensus codecs far out of reach; do not code them.
+    Skip,
+}
+
+/// How many times larger than block 0's smallest candidate both consensus streams
+/// must be before they are dropped for the rest of the file.
+///
+/// Of 16 PacBio runs measured for #301 this drops them on six, none of them ending up a
+/// byte larger: the closest a consensus stream came on a later full block was 1.5x. Files
+/// where one wins, or nearly does, sit at 1.6x and below on block 0.
+const HOPELESS_FACTOR: usize = 2;
+
+/// Judge the consensus codecs by the whole of block 0, given the sizes of its
+/// shared-reference stream (`against`, not counting the reference frame), its
+/// per-block `overlap` stream when one was coded, and its smallest self-contained
+/// candidate (`best`).
+///
+/// Both are measured because neither predicts the other. The shared reference draws
+/// on reads from the whole file, so it can win where block 0's own assembly is
+/// hopeless: on SRR26131795 the per-block stream is 4x the best candidate and the
+/// shared one 0.6x. The frame is left out because it is paid for once, however many
+/// blocks follow.
+pub(crate) fn consensus_verdict(against: usize, overlap: Option<usize>, best: usize) -> Consensus {
+    let hopeless = |n: usize| n >= HOPELESS_FACTOR.saturating_mul(best);
+    if hopeless(against) && overlap.is_none_or(hopeless) {
+        Consensus::Skip
+    } else {
+        Consensus::Try
+    }
+}
+
+/// The self-contained candidates for one long-read block, coded but not yet
+/// reduced to a winner.
+struct PlainCandidates {
+    /// The per-block overlap-consensus stream, when it was coded.
+    overlap: Option<Vec<u8>>,
+    /// Order-k, the always-present floor. The shared-reference layout falls back
+    /// to it too, so it is kept apart from the others.
+    order_k: Vec<u8>,
+    lzma: Option<Vec<u8>>,
+    tile: Option<Vec<u8>>,
+}
+
+impl PlainCandidates {
+    /// Code every candidate `platform` and `consensus` allow for a long-read block.
+    ///
+    /// Sequential, not a `rayon::join` fan, so the overlap assembly's working set,
+    /// the LZMA `prev` array and the tiler's index are never resident at once. Each
+    /// candidate parallelizes internally.
+    fn encode(
+        lens: &[u32],
+        seq: &[u8],
+        params: &Params,
+        platform: Platform,
+        consensus: Consensus,
+    ) -> Result<Self> {
+        let want_overlap = consensus == Consensus::Try && overlap_wanted(platform);
+        let c = Self {
+            overlap: overlap_candidate(lens, seq, platform, want_overlap)?,
+            order_k: order_k_stream(lens, seq, params)?,
+            lzma: lzma_candidate(lens, seq, lzma_wanted(platform))?,
+            tile: tile_candidate(lens, seq, platform, tile_wanted(platform), params)?,
+        };
+        if std::env::var_os("FQXV_DIAG_SEQ").is_some() {
+            c.report(lens);
+        }
+        Ok(c)
+    }
+
+    /// `FQXV_DIAG_SEQ`: the per-block contest (bytes and bits/base), so
+    /// seeding/consensus changes can be judged against the real keep-the-smaller
+    /// outcome, not a proxy. A candidate that was not coded reports `-`.
+    fn report(&self, lens: &[u32]) {
+        let bases: u64 = lens.iter().map(|&l| u64::from(l)).sum::<u64>().max(1);
+        let show = |c: Option<&Vec<u8>>| {
+            c.map_or_else(
+                || "-".to_owned(),
+                |v| {
+                    format!(
+                        "{} B ({:.3} b/base)",
+                        v.len(),
+                        v.len() as f64 * 8.0 / bases as f64
+                    )
+                },
+            )
+        };
+        eprintln!(
+            "[diag seq] {} reads, {} bases | overlap {} | order-k {} | lzma {} | tile {}",
+            lens.len(),
+            bases,
+            show(self.overlap.as_ref()),
+            show(Some(&self.order_k)),
+            show(self.lzma.as_ref()),
+            show(self.tile.as_ref()),
+        );
+    }
+
+    /// The smallest candidate. Order-k is the floor; every other can only shrink it.
+    fn into_smallest(self) -> Vec<u8> {
+        [self.overlap, self.lzma, self.tile]
+            .into_iter()
+            .flatten()
+            .fold(self.order_k, |best, c| keep_smaller(c, best))
+    }
+}
+
 /// Encode the sequence stream, choosing the codec by a leading method byte.
 ///
 /// Short reads always use the order-k context model. Long reads (mean length over
@@ -610,54 +721,12 @@ pub(crate) fn encode_sequence_stream(
     seq: &[u8],
     params: &Params,
     platform: Platform,
+    consensus: Consensus,
 ) -> Result<Vec<u8>> {
     if !super::reorder::is_long_read(lens) {
         return order_k_stream(lens, seq, params);
     }
-    // Four candidates, coded sequentially and kept by the smaller (#197, #210). The
-    // overlap codec assembles a consensus reference from THIS block's reads only (a
-    // per-block index, see `SeedContext`); order-k is the within-read fallback; raw
-    // LZMA catches the cross-read *exact* matches a real genome at ordinary coverage
-    // carries; and the tiler codes reads against earlier raw reads (the ONT lever,
-    // Nanopore-only — the same platform that reaches this plain path post-#211).
-    // The overlap-consensus, LZMA, and tiling candidates each gate off the platform
-    // where they cannot win, and their gates are disjoint (overlap: not Nanopore;
-    // LZMA: not Nanopore; tiler: Nanopore only), so a Nanopore block codes only
-    // order-k + the tiler and every other platform codes only order-k + overlap
-    // (+ LZMA) — the discarded candidate is never coded, not merely thrown away.
-    //
-    // Sequential, not a `rayon::join` fan, so the overlap assembly's working set
-    // and the LZMA `prev` array are not resident at once — see the same rationale
-    // in `encode_sequence_stream_shared`. Byte-identical (keep_smaller is
-    // order-independent); each candidate parallelizes internally.
-    let overlap = overlap_candidate(lens, seq, platform, overlap_wanted(platform))?;
-    let order_k = order_k_stream(lens, seq, params)?;
-    let lzma = lzma_candidate(lens, seq, lzma_wanted(platform))?;
-    let tile = tile_candidate(lens, seq, platform, tile_wanted(platform), params)?;
-    // `FQXV_DIAG_SEQ` reports the per-block contest (bytes and bits/base) so
-    // seeding/consensus changes can be judged against the real keep-the-smaller
-    // outcome, not a proxy. Off by default, zero-cost. A gated-off candidate reports
-    // `usize::MAX` bytes (an astronomically large b/base), the "did not run" signal.
-    if std::env::var_os("FQXV_DIAG_SEQ").is_some() {
-        let bases: u64 = lens.iter().map(|&l| u64::from(l)).sum::<u64>().max(1);
-        let bpb = |n: usize| (n as f64 * 8.0) / bases as f64;
-        let overlap_len = overlap.as_ref().map_or(usize::MAX, Vec::len);
-        let lzma_len = lzma.as_ref().map_or(usize::MAX, Vec::len);
-        let tile_len = tile.as_ref().map_or(usize::MAX, Vec::len);
-        eprintln!(
-            "[diag seq] {} reads, {} bases | overlap {} B ({:.3} b/base) | order-k {} B ({:.3} b/base) | lzma {} B ({:.3} b/base) | tile {} B ({:.3} b/base)",
-            lens.len(),
-            bases,
-            overlap_len,
-            bpb(overlap_len),
-            order_k.len(),
-            bpb(order_k.len()),
-            lzma_len,
-            bpb(lzma_len),
-            tile_len,
-            bpb(tile_len),
-        );
-    }
+    let candidates = PlainCandidates::encode(lens, seq, params, platform, consensus)?;
     // `FQXV_DIAG_TILECHUNK` prices the tiler's chunk-confined reference
     // selection — the encoder-side change a chunk-parallel `tile_decode` would
     // need (see `EncodeOpts::diag_confine_chunks`): re-encode the tiling
@@ -667,7 +736,7 @@ pub(crate) fn encode_sequence_stream(
     // or unset. Costs two extra tile encodes per block when set; off by
     // default, zero-cost when unset.
     if std::env::var_os("FQXV_DIAG_TILECHUNK").is_some()
-        && let Some(t) = &tile
+        && let Some(t) = &candidates.tile
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Arrival-order line id (blocks code in parallel), not a stable
@@ -698,18 +767,27 @@ pub(crate) fn encode_sequence_stream(
             }
         }
     }
-    // order-k is the always-present floor; every other candidate can only shrink it.
-    let mut plain = order_k;
-    if let Some(o) = overlap {
-        plain = keep_smaller(o, plain);
-    }
-    if let Some(l) = lzma {
-        plain = keep_smaller(l, plain);
-    }
-    if let Some(t) = tile {
-        plain = keep_smaller(t, plain);
-    }
-    Ok(plain)
+    Ok(candidates.into_smallest())
+}
+
+/// Code a block against the shared whole-file reference, method-tagged
+/// ([`SEQ_METHOD_OVERLAP_REF`]). Valid only in an archive that carries the frame.
+fn shared_ref_stream(
+    lens: &[u32],
+    seq: &[u8],
+    platform: Platform,
+    reference: &fqxv_lroverlap::Reference,
+) -> Result<Vec<u8>> {
+    // Placement uses the same whole-file sketch the reference was built with.
+    let opts = fqxv_lroverlap::EncodeOpts {
+        sketch: sketch_for(platform, SeedContext::WholeFile),
+        ..Default::default()
+    };
+    let coded = fqxv_lroverlap::encode_against(reference, lens, seq, &opts)?;
+    let mut out = Vec::with_capacity(coded.len() + 1);
+    out.push(SEQ_METHOD_OVERLAP_REF);
+    out.extend_from_slice(&coded);
+    Ok(out)
 }
 
 /// Code **only** the shared-reference candidate: the smaller of the
@@ -731,19 +809,9 @@ pub(crate) fn encode_sequence_stream_shared_only(
     platform: Platform,
     reference: &fqxv_lroverlap::Reference,
 ) -> Result<Vec<u8>> {
-    let opts_shared = fqxv_lroverlap::EncodeOpts {
-        sketch: sketch_for(platform, SeedContext::WholeFile),
-        ..Default::default()
-    };
-    // Sequential (see `encode_sequence_stream_shared`): the reference assembly's
-    // working set is freed before order-k allocates. Byte-identical.
-    let against =
-        fqxv_lroverlap::encode_against(reference, lens, seq, &opts_shared).map(|coded| {
-            let mut out = Vec::with_capacity(coded.len() + 1);
-            out.push(SEQ_METHOD_OVERLAP_REF);
-            out.extend_from_slice(&coded);
-            out
-        })?;
+    // Sequential: the reference assembly's working set is freed before order-k
+    // allocates.
+    let against = shared_ref_stream(lens, seq, platform, reference)?;
     let order_k = order_k_stream(lens, seq, params)?;
     Ok(keep_smaller(against, order_k))
 }
@@ -755,9 +823,10 @@ pub(crate) fn encode_sequence_stream_shared_only(
 ///   [`SEQ_METHOD_OVERLAP_REF`] stream and order-k. Valid only in an archive that
 ///   carries the reference frame.
 /// - `.1` — the **plain** candidate: exactly what [`encode_sequence_stream`] would
-///   produce for this block, i.e. the smallest of the per-block
-///   [`SEQ_METHOD_OVERLAP`] stream, order-k, and raw [`SEQ_METHOD_LZMA`].
+///   produce for this block, the smallest of the [`PlainCandidates`].
 ///   Self-contained.
+/// - `.2` — the [`consensus_verdict`] on this block, which the caller acts on when
+///   the block is the file's first.
 ///
 /// Both are needed because the gate must compare the shared-reference layout
 /// against *the layout it would otherwise use*. Gating on order-k alone measures
@@ -772,80 +841,34 @@ pub(crate) fn encode_sequence_stream_shared_only(
 /// input, so these streams are byte-identical to a fresh
 /// [`compress_buffered_plain`] pass.
 ///
-/// The raw-LZMA plain candidate is coded only when [`lzma_wanted`] of `platform`
-/// allows it — skipped on high-error Nanopore, where it cannot win and is the
-/// slowest candidate.
+/// Coded sequentially: the two long-read assemblies never hold their working sets
+/// at once.
 pub(crate) fn encode_sequence_stream_shared(
     lens: &[u32],
     seq: &[u8],
     params: &Params,
     platform: Platform,
     reference: &fqxv_lroverlap::Reference,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    // The two candidates index different amounts of data and take the seeding
-    // scheme that suits each: `encode_against` places reads on the whole-file
-    // reference (built with the same whole-file sketch by the caller), while
-    // `encode` assembles a reference from this block alone.
-    let opts_shared = fqxv_lroverlap::EncodeOpts {
-        sketch: sketch_for(platform, SeedContext::WholeFile),
-        ..Default::default()
-    };
-    let opts_block = fqxv_lroverlap::EncodeOpts {
-        sketch: sketch_for(platform, SeedContext::PerBlock),
-        ..Default::default()
-    };
-    // Code the candidates SEQUENTIALLY rather than in a `rayon::join` fan. The fan
-    // held every candidate's working set resident at once — TWO full long-read
-    // assemblies (whole-file `encode_against` + per-block `encode`) plus the LZMA
-    // `prev` array — the dominant long-read memory peak. Sequential coding frees
-    // each working set before the next allocates, roughly halving per-block peak.
-    // It is ~throughput-neutral: each assembly parallelizes internally across the
-    // block's reads and saturates the pool on its own, so two of them serialized
-    // do the same total core-work as two sharing the pool. `keep_smaller` is
-    // order-independent, so the output is byte-identical.
-    let against =
-        fqxv_lroverlap::encode_against(reference, lens, seq, &opts_shared).map(|coded| {
-            let mut out = Vec::with_capacity(coded.len() + 1);
-            out.push(SEQ_METHOD_OVERLAP_REF);
-            out.extend_from_slice(&coded);
-            out
-        })?;
-    let overlap = fqxv_lroverlap::encode(lens, seq, &opts_block).map(|coded| {
-        let mut out = Vec::with_capacity(coded.len() + 1);
-        out.push(SEQ_METHOD_OVERLAP);
-        out.extend_from_slice(&coded);
-        out
-    })?;
-    let order_k = order_k_stream(lens, seq, params)?;
-    let lzma = lzma_candidate(lens, seq, lzma_wanted(platform))?;
+) -> Result<(Vec<u8>, Vec<u8>, Consensus)> {
+    let against = shared_ref_stream(lens, seq, platform, reference)?;
     if std::env::var_os("FQXV_DIAG_SEQ").is_some() {
         let bases: u64 = lens.iter().map(|&l| u64::from(l)).sum::<u64>().max(1);
-        let bpb = |n: usize| (n as f64 * 8.0) / bases as f64;
-        let lzma_len = lzma.as_ref().map_or(usize::MAX, Vec::len);
         eprintln!(
-            "[diag seq/shared] {} reads, {} bases | shared-ref {} B ({:.3} b/base) | per-block overlap {} B ({:.3} b/base) | order-k {} B ({:.3} b/base) | lzma {} B ({:.3} b/base)",
+            "[diag seq/shared] {} reads, {} bases | shared-ref {} B ({:.3} b/base)",
             lens.len(),
             bases,
             against.len(),
-            bpb(against.len()),
-            overlap.len(),
-            bpb(overlap.len()),
-            order_k.len(),
-            bpb(order_k.len()),
-            lzma_len,
-            bpb(lzma_len),
+            against.len() as f64 * 8.0 / bases as f64,
         );
     }
-    // Shared candidate: the reference-coded stream vs order-k. Plain candidate: the
-    // layout the whole-file gate falls back to — the smallest of the per-block
-    // overlap codec, order-k, and raw LZMA (#197). Order-k feeds both sides, so it
-    // is cloned once (a cheap memcpy beside the encodes above).
-    let shared = keep_smaller(against, order_k.clone());
-    let mut plain = keep_smaller(overlap, order_k);
-    if let Some(l) = lzma {
-        plain = keep_smaller(l, plain);
-    }
-    Ok((shared, plain))
+    let candidates = PlainCandidates::encode(lens, seq, params, platform, Consensus::Try)?;
+    let against_len = against.len();
+    let overlap_len = candidates.overlap.as_ref().map(Vec::len);
+    // Order-k feeds both sides, so it is cloned once.
+    let shared = keep_smaller(against, candidates.order_k.clone());
+    let plain = candidates.into_smallest();
+    let verdict = consensus_verdict(against_len, overlap_len, plain.len());
+    Ok((shared, plain, verdict))
 }
 
 /// Decode a method-tagged sequence stream back to `(per-read lengths, bases)`.
@@ -882,7 +905,12 @@ pub(crate) fn decode_sequence_stream(
 /// Code one non-reorder block: names (tokenizer), sequence (method-tagged), and
 /// quality (fqzcomp), each length-prefixed, behind three leading per-stream
 /// [`stream_digests`]. Reorder uses the whole-file path instead.
-pub(crate) fn compress_block(b: &RawBlock, params: &Params, platform: Platform) -> Result<Vec<u8>> {
+pub(crate) fn compress_block(
+    b: &RawBlock,
+    params: &Params,
+    platform: Platform,
+    consensus: Consensus,
+) -> Result<Vec<u8>> {
     let header_refs = b.header_refs();
     // The three streams are independent; code them concurrently so a block's
     // wall time is its slowest stream, not their sum. Nested inside the
@@ -893,7 +921,7 @@ pub(crate) fn compress_block(b: &RawBlock, params: &Params, platform: Platform) 
         || fqxv_tokenizer::encode(&header_refs),
         || {
             rayon::join(
-                || encode_sequence_stream(&b.lens, &b.seq, params, platform),
+                || encode_sequence_stream(&b.lens, &b.seq, params, platform, consensus),
                 // Hand the bases to the quality coder: on long reads it conditions
                 // quality on sequence (base + next + homopolymer run); on short
                 // reads it ignores them and codes the position context as before.
