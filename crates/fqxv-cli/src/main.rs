@@ -2630,7 +2630,7 @@ impl FastqSink {
     fn finish(self) -> io::Result<()> {
         match self {
             FastqSink::Raw(mut w) => w.flush(),
-            FastqSink::Bgzf(mut w) => w.finish().and_then(|mut inner| inner.flush()),
+            FastqSink::Bgzf(w) => w.finish().and_then(|mut inner| inner.flush()),
         }
     }
 }
