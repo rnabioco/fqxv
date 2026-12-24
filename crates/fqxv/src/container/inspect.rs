@@ -486,12 +486,12 @@ impl ContentStats {
 
     /// Mean read length, or `None` when there are no reads.
     pub fn mean_len(&self) -> Option<f64> {
-        (self.reads > 0).then(|| self.bases as f64 / self.reads as f64)
+        (self.reads > 0).then_some(self.bases as f64 / self.reads as f64)
     }
 
     /// Mean Phred quality over every base, or `None` when there are no bases.
     pub fn mean_quality(&self) -> Option<f64> {
-        (self.bases > 0).then(|| self.qual_sum as f64 / self.bases as f64)
+        (self.bases > 0).then_some(self.qual_sum as f64 / self.bases as f64)
     }
 
     /// Whether every read has the same length (fixed-length run). True for the
