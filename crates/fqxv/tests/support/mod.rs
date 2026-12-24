@@ -1,0 +1,221 @@
+//! Shared by `golden.rs` and `examples/make_fixtures.rs`: reads the on-disk
+//! discriminator bytes of an archive, so a fixture can be *shown* to exercise the
+//! path it is named for rather than assumed to. A thin input silently falls back
+//! to another codec, and the decode test alone would never notice.
+//!
+//! This is deliberately a second, minimal reading of the layout documented in
+//! `src/container/mod.rs`, not a call into the reader under test.
+
+use std::collections::BTreeSet;
+
+/// Passphrase of every encrypted fixture. Test material only.
+pub(crate) const PASSPHRASE: &[u8] = b"fqxv-golden-fixture-passphrase";
+
+/// Every fixture that must be present, with the traits (see [`traits`]) it has to
+/// show. Adding a fixture means adding a row here.
+pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
+    // Plain layout and header.
+    ("plain_se", &["seq:0", "qual:0", "qbin:0"]),
+    ("paired_labels", &["group:2", "ext:0x01"]),
+    ("nonacgt", &["seq:0"]),
+    ("hashed", &["seq:0", "seq_hashed"]),
+    ("multiblock", &["multiblock"]),
+    // Lossy quality binning, one per tag.
+    ("bin8", &["qbin:1"]),
+    ("bin4", &["qbin:2"]),
+    ("bin2", &["qbin:3"]),
+    ("bin_ont", &["qbin:4", "qual:3"]),
+    ("bin_hifi", &["qbin:5", "platform:3"]),
+    // Long-read sequence methods.
+    ("longread", &["seq:4", "qual:3"]),
+    ("overlap", &["seq:1", "qual:4"]),
+    (
+        "longread_ref",
+        &["seq:2", "global_reference", "longread_ref"],
+    ),
+    ("lzma", &["seq:3"]),
+    ("ont_tiled", &["seq:4", "platform:2"]),
+    // Chunked long-read quality.
+    ("quality_chunked", &["qual:5", "chunk:1"]),
+    ("quality_chunked_q", &["qual:6", "chunk:1"]),
+    // Whole-file reorder layout.
+    (
+        "reorder",
+        &["reorder", "regen_names", "reorder_seq:4", "reorder_ref:4"],
+    ),
+    ("reorder_keep", &["reorder", "keep_order", "permutation"]),
+    // No flag beyond `reorder`; see `ABSENT`.
+    ("reorder_discard", &["reorder"]),
+    ("reorder_norescue", &["reorder_seq:2"]),
+    ("reorder_rescue", &["reorder_seq:3"]),
+    ("reorder_paired", &["reorder", "group:2", "permutation"]),
+    ("reorder_ref_orderk", &["reorder_ref:1"]),
+    // Encryption.
+    ("encrypted", &["encrypted", "ext:0x81"]),
+    (
+        "encrypted_longread",
+        &["encrypted", "ext:0x81", "global_reference"],
+    ),
+];
+
+/// Traits a fixture must *not* show, where the absence is the path.
+pub(crate) const ABSENT: &[(&str, &[&str])] = &[(
+    "reorder_discard",
+    &["keep_order", "regen_names", "permutation"],
+)];
+
+/// Panic unless the archive of fixture `name` exercises what it is listed for.
+pub(crate) fn assert_exercises(name: &str, archive: &[u8]) {
+    let got = traits(archive);
+    let (_, want) = REQUIRED
+        .iter()
+        .find(|r| r.0 == name)
+        .unwrap_or_else(|| panic!("fixture `{name}` has no row in REQUIRED"));
+    for t in *want {
+        assert!(
+            got.contains(*t),
+            "`{name}` does not exercise `{t}`: {got:?}"
+        );
+    }
+    for t in ABSENT.iter().filter(|r| r.0 == name).flat_map(|r| r.1) {
+        assert!(
+            !got.contains(*t),
+            "`{name}` unexpectedly shows `{t}`: {got:?}"
+        );
+    }
+}
+
+struct Cur<'a>(&'a [u8], usize);
+
+impl<'a> Cur<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let s = &self.0[self.1..self.1 + n];
+        self.1 += n;
+        s
+    }
+    fn u8(&mut self) -> u8 {
+        self.take(1)[0]
+    }
+    fn u16(&mut self) -> usize {
+        usize::from(u16::from_le_bytes(self.take(2).try_into().unwrap()))
+    }
+    fn u32(&mut self) -> usize {
+        u32::from_le_bytes(self.take(4).try_into().unwrap()) as usize
+    }
+    fn u64(&mut self) -> u64 {
+        u64::from_le_bytes(self.take(8).try_into().unwrap())
+    }
+    /// A `[u32 len][u32 crc][bytes]` frame.
+    fn framed(&mut self) -> &'a [u8] {
+        let len = self.u32();
+        self.take(4);
+        self.take(len)
+    }
+}
+
+/// Quality stream: `[version][binning][mode][k][syms; k]`, then for the chunked
+/// modes a qtable (mode 6 only) and the chunk variant.
+fn quality_traits(q: &[u8], out: &mut BTreeSet<String>) {
+    let (mode, k) = (q[2], usize::from(q[3]));
+    out.insert(format!("qbin:{}", q[1]));
+    out.insert(format!("qual:{mode}"));
+    match mode {
+        5 => out.insert(format!("chunk:{}", q[4 + k])),
+        6 => out.insert(format!("chunk:{}", q[4 + 3 * k])),
+        _ => false,
+    };
+}
+
+/// The on-disk paths `a` exercises. The blocks of an encrypted archive are
+/// sealed, so only its header traits are visible.
+pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut c = Cur(a, 0);
+    assert_eq!(c.take(4), b"FQXV");
+    c.take(2); // version
+    let features = c.u64();
+    let _order = c.u8();
+    let _binning = c.u8();
+    let flags = c.u8();
+    let group = c.u8();
+    let platform = c.u8();
+    let ext_len = c.u16();
+    let mut ext = Cur(c.take(ext_len), 0);
+    c.take(4); // header crc
+    while ext.1 < ext.0.len() {
+        let tag = ext.u8();
+        let len = ext.u16();
+        ext.take(len);
+        out.insert(format!("ext:{tag:#04x}"));
+    }
+    out.insert(format!("group:{group}"));
+    out.insert(format!("platform:{platform}"));
+    for (bit, name) in [
+        (0x02, "reorder"),
+        (0x04, "keep_order"),
+        (0x10, "regen_names"),
+        (0x20, "global_reference"),
+    ] {
+        if flags & bit != 0 {
+            out.insert(name.to_string());
+        }
+    }
+    if features & 2 != 0 {
+        out.insert("encrypted".to_string());
+        return out;
+    }
+
+    if flags & 0x08 != 0 {
+        // Whole-file reorder layout.
+        c.u64(); // n
+        c.framed(); // flip
+        if !c.framed().is_empty() {
+            out.insert("permutation".to_string());
+        }
+        c.framed(); // name template
+        if flags & 0x20 != 0 {
+            out.insert(format!("reorder_ref:{}", c.framed()[0]));
+        }
+        let n_blocks = c.u32();
+        for _ in 0..n_blocks {
+            out.insert(format!("reorder_seq:{}", c.framed()[0]));
+        }
+        for _ in 0..n_blocks {
+            c.framed(); // names
+            quality_traits(c.framed(), &mut out);
+        }
+        return out;
+    }
+
+    if flags & 0x20 != 0 {
+        c.framed(); // whole-file long-read reference
+        out.insert("longread_ref".to_string());
+    }
+    let mut blocks = 0;
+    loop {
+        assert_eq!(c.take(4), b"FQXB");
+        let len = c.u64() as usize;
+        if len == 0 {
+            break;
+        }
+        c.take(4); // payload crc
+        let mut p = Cur(c.take(len), 0);
+        p.take(24 + 4); // stream digests, n_reads
+        let names_len = p.u32();
+        p.take(names_len);
+        let seq_len = p.u32();
+        let seq = p.take(seq_len);
+        out.insert(format!("seq:{}", seq[0]));
+        // Order-k: `[method][version][k][hash order][hash bits]`.
+        if seq[0] == 0 && seq[3] != 0 {
+            out.insert("seq_hashed".to_string());
+        }
+        let qual_len = p.u32();
+        quality_traits(p.take(qual_len), &mut out);
+        blocks += 1;
+    }
+    if blocks > 1 {
+        out.insert("multiblock".to_string());
+    }
+    out
+}

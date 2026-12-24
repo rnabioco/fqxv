@@ -18,14 +18,24 @@
 //! Inputs are generated here rather than checked in: only the archives and a
 //! manifest of the expected decode (length + CRC-32C) are stored, which keeps the
 //! directory small enough that each input can have the coverage its codec needs.
-//! A fixture whose input is too thin silently falls back to the plain order-k path
-//! and pins nothing the `plain_se` fixture does not already cover.
+//! A fixture whose input is too thin silently falls back to another codec and pins
+//! nothing new, so each one is checked against the on-disk bytes it is meant to
+//! carry (`tests/support/mod.rs`) before it is written.
+//!
+//! A fixture that already exists is never rewritten; only missing ones are
+//! generated.
 
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use fqxv::{Params, compress, compress_multi};
+use fqxv::{
+    DecodeOptions, EncryptSpec, KdfParams, Params, Platform, QualityBinning, compress,
+    compress_auto, compress_multi,
+};
+
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 /// Deterministic, dependency-free PRNG (xorshift64*). Reproducibility across
 /// platforms matters more here than statistical quality — the fixtures must come
@@ -166,6 +176,586 @@ fn interleave(a: &[u8], b: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Records of a FASTQ buffer as `(name, sequence, quality)`.
+fn records(s: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let lines: Vec<&[u8]> = s.split(|&c| c == b'\n').collect();
+    lines
+        .chunks(4)
+        .filter(|c| c.len() == 4)
+        .map(|c| (c[0].to_vec(), c[1].to_vec(), c[3].to_vec()))
+        .collect()
+}
+
+/// What a fixture's decode must preserve of its input.
+#[derive(Clone, Copy)]
+enum Expect {
+    /// Byte-exact.
+    Exact,
+    /// Same reads and qualities, in any order, possibly renamed.
+    Reordered,
+    /// Same names and sequences in order; quality is binned.
+    Lossy,
+}
+
+struct Fixtures<'a> {
+    dir: &'a Path,
+    old_manifest: String,
+    manifest: String,
+}
+
+impl Fixtures<'_> {
+    /// Write `name.fqxv` unless it already exists. An existing fixture is never
+    /// rewritten and keeps its manifest row verbatim: what an earlier build wrote,
+    /// and what it decoded to, is the whole point.
+    fn emit(
+        &mut self,
+        name: &str,
+        expect: Expect,
+        note: &str,
+        build: impl FnOnce() -> (Vec<u8>, Vec<u8>),
+    ) {
+        let path = self.dir.join(format!("{name}.fqxv"));
+        if let Ok(archive) = fs::read(&path) {
+            let row = self
+                .old_manifest
+                .lines()
+                .find(|l| l.split('\t').next() == Some(name))
+                .unwrap_or_else(|| panic!("`{name}` exists but has no manifest row"));
+            let _ = writeln!(self.manifest, "{row}");
+            support::assert_exercises(name, &archive);
+            println!("  {name:<20} kept      {:?}", support::traits(&archive));
+            return;
+        }
+        let (archive, input) = build();
+        let mut decoded = Vec::new();
+        fqxv::decompress(
+            &archive[..],
+            &mut decoded,
+            DecodeOptions {
+                threads: 1,
+                password: Some(support::PASSPHRASE.to_vec()),
+            },
+        )
+        .unwrap_or_else(|e| panic!("fixture `{name}` does not round-trip: {e}"));
+        match expect {
+            Expect::Exact => assert!(decoded == input, "`{name}` did not round-trip"),
+            Expect::Reordered => {
+                let sorted = |s: &[u8]| {
+                    let mut r: Vec<_> = records(s).into_iter().map(|r| (r.1, r.2)).collect();
+                    // A read may come back with its quality, in either order.
+                    r.sort();
+                    r
+                };
+                assert!(sorted(&decoded) == sorted(&input), "`{name}` lost reads");
+            }
+            Expect::Lossy => {
+                let kept =
+                    |s: &[u8]| -> Vec<_> { records(s).into_iter().map(|r| (r.0, r.1)).collect() };
+                assert!(
+                    kept(&decoded) == kept(&input),
+                    "`{name}` did not round-trip"
+                );
+                assert!(decoded != input, "`{name}` binned nothing");
+            }
+        }
+        let traits = support::traits(&archive);
+        println!("  {name:<20} {:>8} B {traits:?}", archive.len());
+        support::assert_exercises(name, &archive);
+        fs::write(&path, &archive).expect("write fixture");
+        let _ = writeln!(
+            self.manifest,
+            "{name}\t{}\t{}\t{note}",
+            decoded.len(),
+            crc32c(&decoded)
+        );
+    }
+}
+
+fn run(input: Vec<u8>, params: Params) -> (Vec<u8>, Vec<u8>) {
+    let mut out = Vec::new();
+    compress(&input[..], &mut out, params).expect("compress");
+    (out, input)
+}
+
+/// The buffered entry point, the only one that takes the shared-reference path.
+fn run_auto(input: Vec<u8>, params: Params) -> (Vec<u8>, Vec<u8>) {
+    let mut out = Vec::new();
+    compress_auto(&input[..], &mut out, params).expect("compress_auto");
+    (out, input)
+}
+
+fn record(out: &mut Vec<u8>, name: &str, seq: &[u8], qual: &[u8]) {
+    for part in [name.as_bytes(), b"\n", seq, b"\n+\n", qual, b"\n"] {
+        out.extend_from_slice(part);
+    }
+}
+
+/// Reads with a near-constant quality (so the archive stays small) over a
+/// reference, with `per_mille` errors.
+fn flat_reads(
+    rng: &mut Rng,
+    n: usize,
+    len: usize,
+    reference: &[u8],
+    per_mille: u64,
+    name: impl Fn(usize) -> String,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..n {
+        let p = rng.below(reference.len() - len);
+        let s = mutate(rng, &reference[p..p + len], per_mille);
+        let q: Vec<u8> = (0..s.len())
+            .map(|_| if rng.below(500) == 0 { b'5' } else { b'I' })
+            .collect();
+        record(&mut out, &name(i), &s, &q);
+    }
+    out
+}
+
+/// Reverse-complement every other read: an overlap codec sees through the strand,
+/// a plain LZ does not.
+fn both_strands(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, (name, s, q)) in records(input).into_iter().enumerate() {
+        let s = if i % 2 == 0 { s } else { revcomp(&s) };
+        record(&mut out, &String::from_utf8(name).unwrap(), &s, &q);
+    }
+    out
+}
+
+fn long_name(i: usize) -> String {
+    format!("@read_{i:05} runid=fixture")
+}
+
+/// Error-free long reads totalling just over the 16 MiB of quality bases below
+/// which quality is never chunked. Everything is highly repetitive so that the
+/// archive stays small. `quals` gives the quality at a read position.
+fn chunk_sized(rng: &mut Rng, quals: impl Fn(&mut Rng, usize) -> u8) -> Vec<u8> {
+    let reference = genome(rng, 30_000);
+    let mut out = Vec::new();
+    for i in 0..1_700 {
+        let p = rng.below(reference.len() - 10_000);
+        let q: Vec<u8> = (0..10_000).map(|j| quals(rng, j)).collect();
+        record(&mut out, &long_name(i), &reference[p..p + 10_000], &q);
+    }
+    out
+}
+
+fn new_fixtures(f: &mut Fixtures<'_>) {
+    // Each input gets its own seed, so adding a fixture never changes another's.
+    let rng = |seed: u64| Rng(0x5EED_0000_0000_0001 ^ (seed << 20));
+    let illumina_name = |i: usize| {
+        format!(
+            "@INST7:41:HFXXX:2:{}:{}:{}",
+            1101 + i % 8,
+            1000 + i,
+            2000 + i * 3
+        )
+    };
+    let encrypt = || {
+        Some(EncryptSpec {
+            passphrase: support::PASSPHRASE.to_vec(),
+            kdf: KdfParams::DEFAULT,
+        })
+    };
+
+    f.emit(
+        "nonacgt",
+        Expect::Exact,
+        "order-k exceptions: N, lowercase and IUPAC bases",
+        || {
+            let mut r = rng(1);
+            let reference = genome(&mut r, 5_000);
+            let mut out = Vec::new();
+            for i in 0..200 {
+                let p = r.below(reference.len() - 100);
+                let mut s = reference[p..p + 100].to_vec();
+                for _ in 0..3 {
+                    let at = r.below(100);
+                    s[at] = *b"NnacgtRY".get(r.below(8)).unwrap();
+                }
+                record(&mut out, &illumina_name(i), &s, &[b'F'; 100]);
+            }
+            run(out, Params::default())
+        },
+    );
+
+    f.emit(
+        "hashed",
+        Expect::Exact,
+        "hashed high-order sequence tier (-l8+)",
+        || {
+            let mut r = rng(2);
+            let unit = genome(&mut r, 400);
+            let reference: Vec<u8> = (0..60).flat_map(|_| mutate(&mut r, &unit, 40)).collect();
+            let input = flat_reads(&mut r, 1_500, 100, &reference, 1, illumina_name);
+            run(
+                input,
+                Params {
+                    seq_hash_order: 13,
+                    seq_hash_bits: 25,
+                    ..Params::default()
+                },
+            )
+        },
+    );
+
+    f.emit(
+        "multiblock",
+        Expect::Exact,
+        "several row groups in one plain-layout footer",
+        || {
+            let mut r = rng(3);
+            let reference = genome(&mut r, 5_000);
+            let input = flat_reads(&mut r, 600, 100, &reference, 2, illumina_name);
+            run(
+                input,
+                Params {
+                    block_reads: 200,
+                    ..Params::default()
+                },
+            )
+        },
+    );
+
+    for (name, binning, note) in [
+        (
+            "bin8",
+            QualityBinning::Bin8,
+            "lossy Illumina 8-level binning",
+        ),
+        (
+            "bin4",
+            QualityBinning::Bin4,
+            "lossy Illumina 4-level binning",
+        ),
+        ("bin2", QualityBinning::Bin2, "lossy 2-level binning"),
+    ] {
+        f.emit(name, Expect::Lossy, note, || {
+            let mut r = rng(4);
+            let reference = genome(&mut r, 5_000);
+            let input = illumina(&mut r, 200, 100, &reference, None);
+            run(
+                input,
+                Params {
+                    quality_binning: binning,
+                    ..Params::default()
+                },
+            )
+        });
+    }
+    for (name, binning, platform, note) in [
+        (
+            "bin_ont",
+            QualityBinning::BinOnt,
+            Platform::Nanopore,
+            "lossy ONT binning, long-read quality",
+        ),
+        (
+            "bin_hifi",
+            QualityBinning::BinHifi,
+            Platform::PacBio,
+            "lossy HiFi binning, long-read quality",
+        ),
+    ] {
+        f.emit(name, Expect::Lossy, note, || {
+            let mut r = rng(5);
+            let reference = genome(&mut r, 3_000);
+            let input = longread(&mut r, 30, 800, 1_500, &reference);
+            run(
+                input,
+                Params {
+                    quality_binning: binning,
+                    platform: Some(platform),
+                    ..Params::default()
+                },
+            )
+        });
+    }
+
+    f.emit(
+        "ont_tiled",
+        Expect::Exact,
+        "Nanopore multi-reference tiled sequence (best-of-4, wide band)",
+        || {
+            let mut r = rng(6);
+            let reference = genome(&mut r, 6_000);
+            let input = longread(&mut r, 120, 1_200, 2_500, &reference);
+            let params = |refs| Params {
+                platform: Some(Platform::Nanopore),
+                tile_band: 768,
+                tile_max_refs: refs,
+                ..Params::default()
+            };
+            let single = run(input.clone(), params(1)).0;
+            let multi = run(input, params(4));
+            assert!(multi.0 != single, "best-of-4 chose nothing new");
+            multi
+        },
+    );
+
+    f.emit(
+        "lzma",
+        Expect::Exact,
+        "raw-sequence LZMA long-read codec",
+        || {
+            let mut r = rng(7);
+            let segments: Vec<Vec<u8>> = (0..20).map(|_| genome(&mut r, 700)).collect();
+            let mut out = Vec::new();
+            for i in 0..150 {
+                // Exact segments in shuffled combinations: long matches, but no
+                // linear genome for a consensus to assemble.
+                let s: Vec<u8> = (0..3).flat_map(|_| segments[r.below(20)].clone()).collect();
+                record(&mut out, &long_name(i), &s, &vec![b'I'; s.len()]);
+            }
+            run(
+                out,
+                Params {
+                    platform: Some(Platform::PacBio),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+
+    let hifi = |seed: u64| {
+        let mut r = rng(seed);
+        let reference = genome(&mut r, 30_000);
+        both_strands(&flat_reads(&mut r, 400, 2_000, &reference, 1, long_name))
+    };
+    let hifi_params = || Params {
+        platform: Some(Platform::PacBio),
+        block_reads: 25,
+        ..Params::default()
+    };
+    f.emit(
+        "longread_ref",
+        Expect::Exact,
+        "shared whole-file long-read reference frame",
+        || run_auto(hifi(8), hifi_params()),
+    );
+
+    f.emit(
+        "quality_chunked",
+        Expect::Exact,
+        "chunked long-read quality, context mode 5",
+        || {
+            let mut r = rng(9);
+            let input = chunk_sized(&mut r, |r, _| if r.below(2_000) == 0 { b'5' } else { b'I' });
+            // Nanopore never trials the quantizer, so this is mode 5 by construction.
+            run(
+                input,
+                Params {
+                    platform: Some(Platform::Nanopore),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+    f.emit(
+        "quality_chunked_q",
+        Expect::Exact,
+        "chunked long-read quality with per-block quantizer, context mode 6",
+        || {
+            let mut r = rng(10);
+            // Neighbouring values that the fixed `q >> 1` context cannot tell
+            // apart but that have different successors.
+            let input = chunk_sized(&mut r, |r, j| {
+                if r.below(2_000) == 0 {
+                    b'5'
+                } else {
+                    b"FHGI"[j % 4]
+                }
+            });
+            run(
+                input,
+                Params {
+                    platform: Some(Platform::PacBio),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+
+    let deep = |seed: u64, n: usize| {
+        let mut r = rng(seed);
+        let reference = genome(&mut r, 30_000);
+        flat_reads(&mut r, n, 150, &reference, 0, illumina_name)
+    };
+    let reorder = || Params {
+        reorder: true,
+        rescue: true,
+        ..Params::default()
+    };
+    f.emit(
+        "reorder_keep",
+        Expect::Exact,
+        "reorder layout with a stored permutation (--order any)",
+        || {
+            run(
+                deep(11, 8_000),
+                Params {
+                    keep_order: true,
+                    ..reorder()
+                },
+            )
+        },
+    );
+    f.emit(
+        "reorder_discard",
+        Expect::Reordered,
+        "reorder layout, names coded in clustered order, no permutation",
+        || {
+            let mut r = rng(12);
+            let reference = genome(&mut r, 30_000);
+            let input = flat_reads(&mut r, 8_000, 150, &reference, 0, |i| {
+                // Unrelated names, so original order buys nothing over clustered.
+                let h = Rng(0x9E37_79B9_7F4A_7C15 ^ (i as u64 + 1)).next();
+                format!("@{h:016x}")
+            });
+            run(input, reorder())
+        },
+    );
+    f.emit(
+        "reorder_norescue",
+        Expect::Reordered,
+        "reorder layout with single-contig sequence blocks (--no-rescue)",
+        || {
+            run(
+                deep(13, 6_000),
+                Params {
+                    rescue: false,
+                    regenerate_names: true,
+                    ..reorder()
+                },
+            )
+        },
+    );
+    f.emit(
+        "reorder_paired",
+        Expect::Exact,
+        "G=2 reorder layout (permutation forced)",
+        || {
+            let mut r = rng(14);
+            let reference = genome(&mut r, 30_000);
+            let name = |m: u8| move |i: usize| format!("{} {m}:N:0:ATCACG", illumina_name(i));
+            let r1 = flat_reads(&mut r, 5_000, 150, &reference, 0, name(1));
+            let r2 = flat_reads(&mut r, 5_000, 150, &reference, 0, name(2));
+            let mut out = Vec::new();
+            compress_multi(
+                vec![Box::new(&r1[..]), Box::new(&r2[..])],
+                &mut out,
+                reorder(),
+            )
+            .expect("reorder_paired");
+            (out, interleave(&r1, &r2))
+        },
+    );
+
+    f.emit(
+        "reorder_rescue",
+        Expect::Exact,
+        "reorder layout with literal-rescue sequence blocks, no global reference",
+        || {
+            // Reads that hardly overlap, so a shared reference cannot pay.
+            let mut r = rng(17);
+            let reference = genome(&mut r, 1_000_000);
+            let name = |m: u8| move |i: usize| format!("{} {m}:N:0:ATCACG", illumina_name(i));
+            let r1 = flat_reads(&mut r, 40, 100, &reference, 1, name(1));
+            let r2 = flat_reads(&mut r, 40, 100, &reference, 1, name(2));
+            let mut out = Vec::new();
+            compress_multi(
+                vec![Box::new(&r1[..]), Box::new(&r2[..])],
+                &mut out,
+                reorder(),
+            )
+            .expect("reorder_rescue");
+            (out, interleave(&r1, &r2))
+        },
+    );
+    f.emit(
+        "reorder_ref_orderk",
+        Expect::Exact,
+        "reorder global reference coded order-k (not 2-bit LZ)",
+        || {
+            // Strong short-range structure and no long repeats: an order-k model
+            // beats LZ over the 2-bit packing.
+            let mut r = rng(18);
+            let mut reference = genome(&mut r, 2);
+            for i in 2..30_000 {
+                let ctx = usize::from(reference[i - 2]) * 7 + usize::from(reference[i - 1]);
+                let b = if r.below(100) < 25 {
+                    ACGT[r.below(4)]
+                } else {
+                    ACGT[(ctx / 2) % 4]
+                };
+                reference.push(b);
+            }
+            let name = |m: u8| move |i: usize| format!("{} {m}:N:0:ATCACG", illumina_name(i));
+            let r1 = flat_reads(&mut r, 4_000, 150, &reference, 0, name(1));
+            let r2 = flat_reads(&mut r, 4_000, 150, &reference, 0, name(2));
+            let mut out = Vec::new();
+            compress_multi(
+                vec![Box::new(&r1[..]), Box::new(&r2[..])],
+                &mut out,
+                reorder(),
+            )
+            .expect("reorder_ref_orderk");
+            (out, interleave(&r1, &r2))
+        },
+    );
+
+    f.emit(
+        "overlap",
+        Expect::Exact,
+        "per-block overlap-consensus long-read codec",
+        || {
+            let mut r = rng(19);
+            let reference = genome(&mut r, 30_000);
+            let input = flat_reads(&mut r, 200, 2_000, &reference, 1, long_name);
+            run(
+                both_strands(&input),
+                Params {
+                    platform: Some(Platform::PacBio),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+
+    f.emit(
+        "encrypted",
+        Expect::Exact,
+        "encrypted plain layout (test passphrase)",
+        || {
+            let mut r = rng(15);
+            let reference = genome(&mut r, 5_000);
+            let input = illumina(&mut r, 300, 100, &reference, None);
+            run(
+                input,
+                Params {
+                    encrypt: encrypt(),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+    f.emit(
+        "encrypted_longread",
+        Expect::Exact,
+        "encrypted archive with a sealed long-read reference frame",
+        || {
+            run_auto(
+                hifi(16),
+                Params {
+                    encrypt: encrypt(),
+                    ..hifi_params()
+                },
+            )
+        },
+    );
+}
+
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| {
         eprintln!("usage: make_fixtures <output-dir>");
@@ -178,60 +768,42 @@ fn main() {
     let ref_short = genome(&mut rng, 20_000);
     let ref_long = genome(&mut rng, 6_000);
     let ref_dense = genome(&mut rng, 1_200);
-    let mut manifest = String::from("# name\texpected_len\texpected_crc32c\tnote\n");
-
-    // Record what the archive actually decodes to, not what went in, and check the
-    // two agree wherever the layout promises to preserve order. The reorder-lossy
-    // layout deliberately renumbers, so there the decoded stream *is* the contract
-    // and the input is not — recording the input would pin a value no build ever
-    // produced.
-    let mut emit =
-        |name: &str, archive: Vec<u8>, input: &[u8], order_preserved: bool, note: &str| {
-            let mut decoded = Vec::new();
-            fqxv::decompress(&archive[..], &mut decoded, 1)
-                .unwrap_or_else(|e| panic!("fixture `{name}` does not round-trip: {e}"));
-            if order_preserved {
-                assert!(
-                    decoded == input,
-                    "fixture `{name}` claims to preserve order but did not round-trip"
-                );
-            }
-            fs::write(dir.join(format!("{name}.fqxv")), &archive).expect("write fixture");
-            let _ = writeln!(
-                manifest,
-                "{name}\t{}\t{}\t{note}",
-                decoded.len(),
-                crc32c(&decoded)
-            );
-            println!("  {name:<16} {:>8} B archive   {note}", archive.len());
-        };
+    let mut f = Fixtures {
+        dir,
+        old_manifest: fs::read_to_string(dir.join("manifest.tsv")).unwrap_or_default(),
+        manifest: String::from("# name\texpected_len\texpected_crc32c\tnote\n"),
+    };
 
     // 1. Plain layout, order-k sequence codec — the default path.
     let se = illumina(&mut rng, 400, 100, &ref_short, None);
-    let mut out = Vec::new();
-    compress(&se[..], &mut out, Params::default()).expect("plain_se");
-    emit("plain_se", out, &se, true, "plain layout, order-k sequence");
+    f.emit(
+        "plain_se",
+        Expect::Exact,
+        "plain layout, order-k sequence",
+        || run(se.clone(), Params::default()),
+    );
 
     // 2. G=2 interleaved, and the only user of the header extension region: the
     //    member-label record, non-critical tag 0x01.
     let r1 = illumina(&mut rng, 200, 100, &ref_short, Some(1));
     let r2 = illumina(&mut rng, 200, 100, &ref_short, Some(2));
-    let mut out = Vec::new();
-    compress_multi(
-        vec![Box::new(&r1[..]), Box::new(&r2[..])],
-        &mut out,
-        Params {
-            member_labels: vec!["R1".into(), "R2".into()],
-            ..Params::default()
-        },
-    )
-    .expect("paired_labels");
-    emit(
+    f.emit(
         "paired_labels",
-        out,
-        &interleave(&r1, &r2),
-        true,
+        Expect::Exact,
         "G=2 interleaved, header extension tag 0x01 (member labels)",
+        || {
+            let mut out = Vec::new();
+            compress_multi(
+                vec![Box::new(&r1[..]), Box::new(&r2[..])],
+                &mut out,
+                Params {
+                    member_labels: vec!["R1".into(), "R2".into()],
+                    ..Params::default()
+                },
+            )
+            .expect("paired_labels");
+            (out, interleave(&r1, &r2))
+        },
     );
 
     // 3. The whole-file reorder layout — a different header and block structure
@@ -240,43 +812,41 @@ fn main() {
     //    with the permutation stored, plain is genuinely smaller and the gate
     //    rightly says so.
     let ro = illumina(&mut rng, 4_000, 100, &ref_dense, None);
-    let mut out = Vec::new();
-    compress(
-        &ro[..],
-        &mut out,
-        Params {
-            reorder: true,
-            keep_order: false,
-            // What `--order shuffle` sets. Regenerating names is most of why this
-            // layout wins here: it drops the name stream entirely rather than
-            // coding it, which is what tips the never-worse gate at fixture scale.
-            regenerate_names: true,
-            rescue: true,
-            ..Params::default()
-        },
-    )
-    .expect("reorder");
-    emit(
+    f.emit(
         "reorder",
-        out,
-        &ro,
-        false,
+        Expect::Reordered,
         "whole-file global-cluster reorder layout (order discarded)",
+        || {
+            run(
+                ro.clone(),
+                Params {
+                    reorder: true,
+                    keep_order: false,
+                    // What `--order shuffle` sets. Regenerating names is most of why
+                    // this layout wins here: it drops the name stream entirely rather
+                    // than coding it, which is what tips the never-worse gate at
+                    // fixture scale.
+                    regenerate_names: true,
+                    rescue: true,
+                    ..Params::default()
+                },
+            )
+        },
     );
 
-    // 4. Long reads at real coverage, so the cross-read overlap codec wins its
-    //    gate and the fixture pins a sequence method byte other than 0.
+    // 4. Long reads at real coverage, so a cross-read codec wins its gate and the
+    //    fixture pins a sequence method byte other than 0. The read names mark it
+    //    Nanopore, so that codec is the tiler.
     let lr = longread(&mut rng, 120, 1_200, 2_500, &ref_long);
-    let mut out = Vec::new();
-    compress(&lr[..], &mut out, Params::default()).expect("longread");
-    emit(
+    f.emit(
         "longread",
-        out,
-        &lr,
-        true,
-        "long-read cross-read overlap sequence codec",
+        Expect::Exact,
+        "Nanopore long reads: tiling sequence codec, single reference",
+        || run(lr.clone(), Params::default()),
     );
 
-    fs::write(dir.join("manifest.tsv"), manifest).expect("write manifest");
+    new_fixtures(&mut f);
+
+    fs::write(dir.join("manifest.tsv"), f.manifest).expect("write manifest");
     println!("wrote manifest.tsv");
 }
