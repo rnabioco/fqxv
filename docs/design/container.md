@@ -317,7 +317,9 @@ reference, which would need several times the input in memory.
 to know which reads belong together, the decoder because the first read may be
 followed by one from the last block. The FASTQ is held in memory up to 2 GiB and
 otherwise in an unnamed temporary file (`--temp-dir`, `$TMPDIR`), so memory is
-bounded by the blocks being coded and the sketch. A decoder that does not care about
+bounded by the blocks being coded, one per thread, and the sketch. With 32 threads,
+compression peaked at 18 GB on 1.35 Gbase of human HiFi (6 blocks), 41 GB on 5.4 Gbase
+(21) and 61 GB on 37.7 Gbase (145), and decompression of the last at 19 GB. A decoder that does not care about
 order skips all that: `fqxv decompress --any-order` emits block by block, and
 `decompress_records_par` hands out records with their original index as blocks
 finish.
