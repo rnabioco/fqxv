@@ -100,3 +100,41 @@ fn stdin_split_is_rejected() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// An archive of grouped long reads comes back in its original order from a pipe, and
+/// as stored on request.
+#[test]
+fn grouped_archive_from_stdin() {
+    let archive = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fqxv/tests/fixtures/grouped.fqxv"
+    );
+    let decode = |extra: &[&str]| {
+        let out = Command::new(FQXV)
+            .args(["--quiet", "decompress", "-", "-Z"])
+            .args(extra)
+            .stdin(Stdio::from(std::fs::File::open(archive).unwrap()))
+            .output()
+            .expect("run fqxv");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines()
+            .step_by(4)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let dir = std::env::temp_dir();
+    let mut names = decode(&["--temp-dir", dir.to_str().unwrap()]);
+    assert_eq!(names.len(), 160);
+    assert!(names.is_sorted(), "reads are numbered in file order");
+
+    let stored = decode(&["--any-order"]);
+    assert_ne!(stored, names);
+    names = stored;
+    names.sort();
+    assert_eq!(names, decode(&[]));
+}

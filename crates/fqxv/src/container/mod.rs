@@ -50,6 +50,14 @@
 //!       offsets start past this frame. A reader without the GLOBAL_REFERENCE
 //!       feature refuses the archive (upgrade signal); a block referencing a
 //!       missing frame fails closed.
+//! read-order frame (present iff the GROUPED feature bit is set, never together
+//!   with the reference frame, reordering, encryption or G > 1):
+//!   [4] len (LE)  [4] CRC-32C  [len] order bytes:
+//!     [4] n_blocks  [8] n_reads  [8] xxh3-64 of the block numbers (LE u16 each)
+//!     [4] low_len  [low_len] low byte of each read's block number (rANS)
+//!     [ ] high byte of the same (rANS), only when n_blocks > 256
+//!       Read i of the original file is the next unread one of its block, because
+//!       reads keep their file order within a block.
 //! repeated until the terminator:
 //!   [4] BLOCK_MAGIC "FQXB" -- per-block sync marker; recovery scans for it to
 //!       resynchronize to a block boundary when the footer is lost or a length
@@ -73,6 +81,8 @@
 //!     request and verify it against `stream_crc32c` (the block content digests
 //!     cover the DECODED streams, so they can't check a projected fetch of coded
 //!     bytes in isolation).
+//!   only with the GROUPED feature bit:
+//!     [4] magic "FQXO"  [8] offset  [4] len  [4] CRC-32C of the order bytes
 //!   [8] total_reads (LE)
 //!   [4] whole_file_crc (LE)  -- CRC-32C of the archive from byte 0 through the
 //!       total_reads field; a one-pass end-to-end integrity check (`verify`)
@@ -146,10 +156,12 @@ pub(crate) use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFr
 pub(crate) use xxhash_rust::xxh3::Xxh3;
 
 mod block;
+mod cluster;
 mod compress;
 mod decompress;
 mod estimate;
 mod format;
+mod grouped;
 mod inspect;
 mod parse;
 mod random_access;
@@ -157,18 +169,22 @@ mod records;
 mod records_par;
 mod reorder;
 mod select;
+mod spool;
 mod stream_select;
 mod verify;
 
 // Internal flat namespace: every submodule item is `pub(crate)`, re-globbed here
 // so each submodule's `use super::*` sees the whole set.
 pub(crate) use block::*;
+pub(crate) use cluster::*;
 pub(crate) use compress::*;
 pub(crate) use format::*;
+pub(crate) use grouped::*;
 pub(crate) use inspect::*;
 pub(crate) use parse::*;
 pub(crate) use reorder::*;
 pub(crate) use select::*;
+pub(crate) use spool::*;
 pub(crate) use stream_select::*;
 // `decompress` and `verify` expose only their public surface (below) to the rest
 // of the crate; their internals stay module-private, so no `*` glob here.
@@ -185,8 +201,9 @@ pub use decompress::{
 // Crate-internal only: builds an `ArchiveCipher` from a header + `DecodeOptions`,
 // shared by every decode entry point that reads blocks directly (not through
 // `decompress` itself).
-pub(crate) use decompress::cipher_for_header;
+pub(crate) use decompress::{cipher_for_header, decode_grouped};
 pub use estimate::{Estimate, estimate};
+pub use grouped::decode_read_order;
 pub use inspect::{ContentStats, Info, Platform, QUAL_MAX, inspect, peek};
 pub use random_access::{
     BlockContents, GroupLoc, Index, Stream, SuffixParse, decode_block_contents, decode_names,
@@ -194,6 +211,7 @@ pub use random_access::{
 };
 pub use records::{Record, RecordReader, decompress_records};
 pub use records_par::{RecordRef, decompress_records_par, decompress_records_par_select};
+pub use spool::SpoolOptions;
 pub use stream_select::{StreamSelection, decompress_fasta, decompress_records_select};
 pub use verify::{
     VerifyCheck, VerifyReport, expected_reads, verify, verify_quick, verify_report,

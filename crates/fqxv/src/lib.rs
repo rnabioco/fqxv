@@ -17,11 +17,11 @@ mod crc;
 
 pub use container::{
     BlockContents, ContentStats, DecodeOptions, EncryptSpec, Estimate, GroupLoc, Index, Info,
-    Params, Platform, QUAL_MAX, Record, RecordReader, RecordRef, Recovery, Stats, Stream,
-    StreamSelection, SuffixParse, VerifyCheck, VerifyReport, compress, compress_auto,
+    Params, Platform, QUAL_MAX, Record, RecordReader, RecordRef, Recovery, SpoolOptions, Stats,
+    Stream, StreamSelection, SuffixParse, VerifyCheck, VerifyReport, compress, compress_auto,
     compress_interleaved, compress_multi, content_stats, decode_block_contents, decode_names,
-    decode_quality, decode_quality_with_seq, decode_sequence, decompress, decompress_fasta,
-    decompress_records, decompress_records_par, decompress_records_par_select,
+    decode_quality, decode_quality_with_seq, decode_read_order, decode_sequence, decompress,
+    decompress_fasta, decompress_records, decompress_records_par, decompress_records_par_select,
     decompress_records_select, decompress_recover, decompress_split, estimate, expected_reads,
     inspect, peek, quality_needs_sequence, verify, verify_quick, verify_report, verify_roundtrip,
 };
@@ -46,7 +46,7 @@ pub const MAGIC: [u8; 4] = *b"FQXV";
 /// guarantee above. `fqxv --version` reports the former, `fqxv info` the latter.
 ///
 /// A major bump is a last resort, not a planned step. The additive mechanisms —
-/// 63 free [`feature`] bits, a 64 KiB extension region with 127 free non-critical
+/// 61 free [`feature`] bits, a 64 KiB extension region with 127 free non-critical
 /// and 128 free critical tags, and 250 unused sequence method-byte values — are
 /// meant to carry foreseeable evolution without one. Should a format 2 ever
 /// happen, readers will keep a format-1 read path rather than orphan existing
@@ -121,12 +121,16 @@ pub mod feature {
     /// decode even one byte of the block region without it — the textbook
     /// case this mechanism exists for. See `docs/design/encryption.md`.
     pub const ENCRYPTED: u64 = 1 << 1;
+    /// Blocks hold overlapping reads instead of consecutive ones, and a read-order
+    /// frame between the header and the first block records which block each read
+    /// is in. A reader without this would emit the reads in the wrong order.
+    pub const GROUPED: u64 = 1 << 2;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
 /// word with any bit outside this mask is rejected by
 /// `read_header`.
-pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE | feature::ENCRYPTED;
+pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE | feature::ENCRYPTED | feature::GROUPED;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]

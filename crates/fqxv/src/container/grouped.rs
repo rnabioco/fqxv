@@ -1,0 +1,656 @@
+//! The grouped long-read layout: overlapping reads share a block, wherever they
+//! were in the file.
+//!
+//! A block can only save what its own reads have in common, and at ordinary coverage
+//! consecutive long reads have almost nothing in common. This layout chooses the
+//! reads of each block by overlap ([`Sketch`]) and otherwise writes the plain layout.
+//! Within a block reads keep their file order, so one block number per read, in the
+//! read-order frame ahead of the first block, is enough to restore the original
+//! order: read `i` is the next unread one of block `order[i]`.
+//!
+//! Both sides need the whole file before they can finish, which is what [`Spool`] is
+//! for. Neither holds more than the blocks being coded in memory besides that.
+
+use super::*;
+use tracing::info;
+
+// --- read order -------------------------------------------------------------------
+
+/// Which block each read is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadOrder {
+    block: Vec<u16>,
+    /// Reads per block.
+    counts: Vec<u32>,
+}
+
+/// Most reads the frame may declare per byte it occupies. Blocks are about equally
+/// full, so a read costs a good fraction of a bit; a writer that would exceed this
+/// does not group, and a reader can bound its allocations by the frame's size.
+const MAX_READS_PER_ORDER_BYTE: usize = 512;
+
+impl ReadOrder {
+    /// `blocks` lists the reads of each block; together they are `0..n`.
+    fn new(blocks: &[Vec<u32>], n: usize) -> Self {
+        let mut block = vec![0u16; n];
+        for (b, reads) in blocks.iter().enumerate() {
+            for &r in reads {
+                block[r as usize] = b as u16;
+            }
+        }
+        ReadOrder {
+            block,
+            counts: blocks.iter().map(|b| b.len() as u32).collect(),
+        }
+    }
+
+    pub(crate) fn reads(&self) -> usize {
+        self.block.len()
+    }
+
+    pub(crate) fn blocks(&self) -> usize {
+        self.counts.len()
+    }
+
+    fn digest(&self) -> u64 {
+        let mut h = Xxh3::new();
+        for b in &self.block {
+            h.update(&b.to_le_bytes());
+        }
+        h.digest()
+    }
+
+    /// `[4 blocks][8 reads][8 xxh3-64][4 len][low bytes, rANS][high bytes, rANS]`,
+    /// the high bytes only above 256 blocks. `None` if it breaks
+    /// [`MAX_READS_PER_ORDER_BYTE`].
+    fn encode(&self) -> Result<Option<Vec<u8>>> {
+        let plane = |shift: u32| -> Result<Vec<u8>> {
+            let bytes: Vec<u8> = self.block.iter().map(|&b| (b >> shift) as u8).collect();
+            Ok(fqxv_rans::encode(&bytes, fqxv_rans::Order::Zero)?)
+        };
+        let low = plane(0)?;
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.blocks() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.reads() as u64).to_le_bytes());
+        out.extend_from_slice(&self.digest().to_le_bytes());
+        out.extend_from_slice(&(low.len() as u32).to_le_bytes());
+        out.extend_from_slice(&low);
+        if self.blocks() > 256 {
+            out.extend_from_slice(&plane(8)?);
+        }
+        Ok((self.reads() <= out.len() * MAX_READS_PER_ORDER_BYTE).then_some(out))
+    }
+
+    pub(crate) fn decode(buf: &[u8]) -> Result<Self> {
+        let mut c = Cursor::new(buf);
+        let n_blocks = c.u32()? as usize;
+        let n = usize::try_from(c.u64()?).unwrap_or(usize::MAX);
+        let digest = c.u64()?;
+        if !(2..=1 << 16).contains(&n_blocks)
+            || n < n_blocks
+            || n > buf.len().saturating_mul(MAX_READS_PER_ORDER_BYTE)
+        {
+            return Err(Error::Malformed("read order: counts out of range"));
+        }
+        let plane = |src: &[u8]| -> Result<Vec<u8>> {
+            let bytes = fqxv_rans::decode_bounded(src, n)?;
+            if bytes.len() != n {
+                return Err(Error::Malformed("read order: wrong number of reads"));
+            }
+            Ok(bytes)
+        };
+        let mut block: Vec<u16> = plane(c.slice_u32()?)?.into_iter().map(u16::from).collect();
+        if n_blocks > 256 {
+            for (b, high) in block.iter_mut().zip(plane(c.rest())?) {
+                *b |= u16::from(high) << 8;
+            }
+        } else if !c.rest().is_empty() {
+            return Err(Error::Malformed("read order: trailing bytes"));
+        }
+        let mut counts = vec![0u32; n_blocks];
+        for &b in &block {
+            *counts
+                .get_mut(usize::from(b))
+                .ok_or(Error::Malformed("read order: block out of range"))? += 1;
+        }
+        let order = ReadOrder { block, counts };
+        if order.counts.contains(&0) {
+            return Err(Error::Malformed("read order: empty block"));
+        }
+        if order.digest() != digest {
+            return Err(Error::Corrupt {
+                what: "read order digest".to_string(),
+            });
+        }
+        Ok(order)
+    }
+
+    /// Check a decoded block's read count against the order frame.
+    pub(crate) fn check_block(&self, block: u64, reads: u64) -> Result<()> {
+        let expected = usize::try_from(block).ok().and_then(|b| self.counts.get(b));
+        if expected.map(|&c| u64::from(c)) != Some(reads) {
+            return Err(Error::Malformed(
+                "block read count disagrees with the read order",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check that `blocks` blocks were all there are.
+    pub(crate) fn check_complete(&self, blocks: u64) -> Result<()> {
+        if blocks != self.blocks() as u64 {
+            return Err(Error::Truncated);
+        }
+        Ok(())
+    }
+
+    /// The original index of every read, block by block.
+    pub(crate) fn positions(&self) -> Vec<Vec<u64>> {
+        let mut at: Vec<Vec<u64>> = self
+            .counts
+            .iter()
+            .map(|&c| Vec::with_capacity(c as usize))
+            .collect();
+        for (i, &b) in self.block.iter().enumerate() {
+            at[usize::from(b)].push(i as u64);
+        }
+        at
+    }
+}
+
+/// Read the read-order frame if the archive has one. `r` is just past the header.
+pub(crate) fn read_order_frame<R: Read>(r: &mut R, header: &Header) -> Result<Option<ReadOrder>> {
+    if !header.is_grouped() {
+        return Ok(None);
+    }
+    Ok(Some(ReadOrder::decode(&read_framed(r, "read order")?)?))
+}
+
+/// Decode the read-order frame of a grouped archive, fetched by
+/// [`Index::read_order_range`]: the row group each read is in, in original order.
+/// Read `i` is the next unread one of its group.
+pub fn decode_read_order(coded: &[u8]) -> Result<Vec<u32>> {
+    let order = ReadOrder::decode(coded)?;
+    Ok(order.block.iter().map(|&b| u32::from(b)).collect())
+}
+
+// --- restoring the order ----------------------------------------------------------
+
+/// Decoded blocks waiting to be merged back into the original read order.
+pub(crate) struct Restorer {
+    spool: SpoolWriter,
+    /// Where each block starts, `None` for one that could not be decoded.
+    start: Vec<Option<u64>>,
+}
+
+/// Record framing within the spool: three `u32` lengths, then the fields.
+const RECORD_HEAD: usize = 12;
+
+/// Frame a decoded block's records for [`Restorer::push`]. Deselected fields are
+/// empty.
+pub(crate) fn frame_records(parts: BlockParts, sel: StreamSelection) -> Result<(u64, Vec<u8>)> {
+    let (n, names, lens, seq, qual) = parts;
+    let mut out = Vec::with_capacity(seq.len() + qual.len() + n * (RECORD_HEAD + 32));
+    let mut off = 0usize;
+    for i in 0..n {
+        let len = lens.get(i).map_or(0, |&l| l as usize);
+        let end = off
+            .checked_add(len)
+            .ok_or(Error::Malformed("read length overflow"))?;
+        let name: &[u8] = names.get(i).map_or(&[], Vec::as_slice);
+        let field = |on: bool, all: &'_ [u8]| -> Result<std::ops::Range<usize>> {
+            match on {
+                true if end <= all.len() => Ok(off..end),
+                true => Err(Error::Malformed("stream shorter than its read lengths")),
+                false => Ok(0..0),
+            }
+        };
+        let s = &seq[field(sel.sequence, &seq)?];
+        let q = &qual[field(sel.quality, &qual)?];
+        for f in [name, s, q] {
+            out.extend_from_slice(&(f.len() as u32).to_le_bytes());
+        }
+        for f in [name, s, q] {
+            out.extend_from_slice(f);
+        }
+        off = end;
+    }
+    Ok((n as u64, out))
+}
+
+impl Restorer {
+    pub(crate) fn new(opts: &SpoolOptions) -> Self {
+        Restorer {
+            spool: SpoolWriter::new(opts),
+            start: Vec::new(),
+        }
+    }
+
+    /// Add the next block, as framed by [`frame_records`].
+    pub(crate) fn push(&mut self, framed: &[u8]) -> Result<()> {
+        self.start.push(Some(self.spool.len()));
+        self.spool.write_all(framed)?;
+        Ok(())
+    }
+
+    /// Record that the next block is lost; its reads are left out.
+    pub(crate) fn skip(&mut self) {
+        self.start.push(None);
+    }
+
+    /// Hand every read to `emit` as `(name, sequence, quality)`, in original order.
+    pub(crate) fn finish(
+        self,
+        order: &ReadOrder,
+        mut emit: impl FnMut(&[u8], &[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let end = self.spool.len();
+        let spool = self.spool.finish()?;
+        // One read-ahead buffer per block, 256 MiB between them.
+        let chunk = ((256 << 20) / self.start.len().max(1)).clamp(64 << 10, 4 << 20);
+        let mut blocks: Vec<Option<SpoolReader>> = self
+            .start
+            .iter()
+            .enumerate()
+            .map(|(b, &start)| {
+                let next = self.start[b + 1..].iter().flatten().next();
+                start.map(|at| SpoolReader {
+                    at,
+                    end: next.copied().unwrap_or(end),
+                    buf: Vec::new(),
+                    used: 0,
+                    chunk,
+                })
+            })
+            .collect();
+        for &b in &order.block {
+            let r = blocks
+                .get_mut(usize::from(b))
+                .ok_or(Error::Malformed("read order names a missing block"))?;
+            let Some(r) = r else { continue };
+            let head = r.take(&spool, RECORD_HEAD)?;
+            let len = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap()) as usize;
+            let (n, s, q) = (len(0), len(4), len(8));
+            let body = r.take(&spool, n + s + q)?;
+            emit(&body[..n], &body[n..n + s], &body[n + s..])?;
+        }
+        Ok(())
+    }
+}
+
+/// Buffered sequential reads of one block's part of the spool.
+struct SpoolReader {
+    at: u64,
+    end: u64,
+    buf: Vec<u8>,
+    used: usize,
+    chunk: usize,
+}
+
+impl SpoolReader {
+    fn take(&mut self, spool: &Spool, n: usize) -> Result<&[u8]> {
+        if self.buf.len() - self.used < n {
+            self.buf.drain(..self.used);
+            self.used = 0;
+            let missing = n - self.buf.len();
+            let left = usize::try_from(self.end - self.at).unwrap_or(usize::MAX);
+            if missing > left {
+                return Err(Error::Malformed("read order names more reads than decoded"));
+            }
+            let get = missing.max(self.chunk).min(left);
+            spool.read_into(self.at, get, &mut self.buf)?;
+            self.at += get as u64;
+        }
+        self.used += n;
+        Ok(&self.buf[self.used - n..self.used])
+    }
+}
+
+// --- compressing ------------------------------------------------------------------
+
+/// Input text above which the ungrouped archive is written without trying a
+/// whole-file reference, which would need several times this much memory.
+const SHARED_REFERENCE_MAX_TEXT: u64 = 8 << 30;
+
+/// FASTQ text parsed and sketched at a time.
+const INGEST_BATCH: usize = 64 << 20;
+
+/// Where one read's record starts in the spooled text, and its name and sequence
+/// lengths.
+#[derive(Clone, Copy)]
+struct RecordAt {
+    off: u64,
+    name: u32,
+    seq: u32,
+}
+
+impl RecordAt {
+    /// `@name\nseq\n+\nqual\n`
+    fn text_len(self) -> usize {
+        self.name as usize + 2 * self.seq as usize + 6
+    }
+}
+
+/// The whole input, as FASTQ text with bare `+` lines.
+struct SpooledInput {
+    text: Spool,
+    text_len: u64,
+    records: Vec<RecordAt>,
+}
+
+impl SpooledInput {
+    fn read<R: Read>(
+        reader: R,
+        opts: &SpoolOptions,
+        pool: &rayon::ThreadPool,
+    ) -> Result<(Self, Sketch)> {
+        let mut r = BufReader::with_capacity(1 << 20, reader);
+        let (mut def, mut seq, mut qual) = (Vec::new(), Vec::new(), Vec::new());
+        let mut text = SpoolWriter::new(opts);
+        let mut records: Vec<RecordAt> = Vec::new();
+        let mut sketch = Sketch::new();
+        let mut batch: Vec<u8> = Vec::new();
+        loop {
+            batch.clear();
+            let first = records.len();
+            while batch.len() < INGEST_BATCH
+                && read_raw_record(&mut r, &mut def, &mut seq, &mut qual)?
+            {
+                records.push(RecordAt {
+                    off: text.len() + batch.len() as u64,
+                    name: def.len() as u32,
+                    seq: seq.len() as u32,
+                });
+                write_record(&mut batch, &def, &seq, &qual);
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let seqs: Vec<&[u8]> = records[first..]
+                .iter()
+                .map(|rec| {
+                    let at = (rec.off - text.len()) as usize + rec.name as usize + 2;
+                    &batch[at..at + rec.seq as usize]
+                })
+                .collect();
+            pool.install(|| sketch.extend(&seqs));
+            text.write_all(&batch)?;
+        }
+        let input = SpooledInput {
+            text_len: text.len(),
+            text: text.finish()?,
+            records,
+        };
+        Ok((input, sketch))
+    }
+
+    fn block(&self, reads: &[u32]) -> Result<RawBlock> {
+        let mut b = RawBlock::default();
+        let mut text = Vec::new();
+        for &r in reads {
+            let rec = self.records[r as usize];
+            text.clear();
+            self.text.read_into(rec.off, rec.text_len(), &mut text)?;
+            let seq = rec.name as usize + 2;
+            let qual = seq + rec.seq as usize + 3;
+            b.push_raw(
+                &text[1..seq - 1],
+                &text[seq..seq + rec.seq as usize],
+                &text[qual..qual + rec.seq as usize],
+            );
+        }
+        Ok(b)
+    }
+}
+
+/// Compress single-end long reads into whichever is smaller: the grouped layout, or
+/// exactly what [`Params::group_reads`] off would have written.
+///
+/// The second is a real archive too, written until it is complete or has outgrown the
+/// first, so the choice is measured. Above [`SHARED_REFERENCE_MAX_TEXT`] it is the
+/// plain layout without a whole-file reference.
+pub(crate) fn compress_grouped<R: Read, W: Write>(
+    reader: R,
+    mut writer: W,
+    params: Params,
+    platform: Platform,
+) -> Result<Stats> {
+    if params.encrypt.is_some() {
+        return Err(Error::Malformed(
+            "encryption is not supported with read grouping (--max) in this release",
+        ));
+    }
+    let params = Params {
+        reorder: false,
+        group_reads: false,
+        platform: Some(platform),
+        ..params
+    };
+    let pool = build_pool(params.threads)?;
+    let (input, sketch) = SpooledInput::read(reader, &params.spool, &pool)?;
+    let lens: Vec<u32> = input.records.iter().map(|r| r.seq).collect();
+    let budget = resolve_block_seq_bytes(&params, platform);
+    let blocks = pool.install(|| sketch.into_blocks(&lens, budget as u64));
+    let order = match &blocks {
+        Some(blocks) if blocks.len() <= 1 << 16 => ReadOrder::new(blocks, lens.len()).encode()?,
+        _ => None,
+    };
+    let (Some(blocks), Some(order)) = (blocks, order) else {
+        return compress_ungrouped(input, &lens, budget, writer, params, platform, &pool);
+    };
+
+    let mut grouped = SpoolWriter::new(&params.spool);
+    let stats = write_grouped(
+        &mut grouped,
+        &input,
+        &blocks,
+        Some(&order),
+        &params,
+        platform,
+        &pool,
+    )?;
+    drop(blocks);
+    let mut capped = Capped {
+        inner: SpoolWriter::new(&params.spool),
+        limit: grouped.len(),
+        outgrown: false,
+    };
+    let plain = compress_ungrouped(input, &lens, budget, &mut capped, params, platform, &pool);
+    info!(
+        grouped = grouped.len(),
+        ungrouped = if capped.outgrown {
+            None
+        } else {
+            Some(capped.inner.len())
+        },
+        "comparing grouped and ungrouped archives"
+    );
+    if capped.outgrown {
+        grouped.finish()?.copy_to(&mut writer)?;
+        writer.flush()?;
+        return Ok(stats);
+    }
+    let stats = plain?;
+    capped.inner.finish()?.copy_to(&mut writer)?;
+    writer.flush()?;
+    Ok(stats)
+}
+
+/// Fails once more than `limit` bytes are written.
+struct Capped {
+    inner: SpoolWriter,
+    limit: u64,
+    outgrown: bool,
+}
+
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.inner.len() + buf.len() as u64 > self.limit {
+            self.outgrown = true;
+            return Err(io::Error::other("larger than the grouped archive"));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compress_ungrouped<W: Write>(
+    input: SpooledInput,
+    lens: &[u32],
+    budget: usize,
+    writer: W,
+    params: Params,
+    platform: Platform,
+    pool: &rayon::ThreadPool,
+) -> Result<Stats> {
+    if input.text_len <= SHARED_REFERENCE_MAX_TEXT {
+        drop(input.records);
+        return compress_buffered(&input.text.into_memory()?, writer, params, 1);
+    }
+    let blocks: Vec<Vec<u32>> =
+        block_ranges_from_lens(lens.iter().copied(), params.block_reads.max(1), budget, 1)
+            .into_iter()
+            .map(|(s, e)| (s as u32..e as u32).collect())
+            .collect();
+    write_grouped(writer, &input, &blocks, None, &params, platform, pool)
+}
+
+/// Write the plain layout with the given reads in each block, behind the read-order
+/// frame when there is one.
+fn write_grouped<W: Write>(
+    writer: W,
+    input: &SpooledInput,
+    blocks: &[Vec<u32>],
+    order: Option<&[u8]>,
+    params: &Params,
+    platform: Platform,
+    pool: &rayon::ThreadPool,
+) -> Result<Stats> {
+    let mut w = CrcWriter::new(BufWriter::new(writer));
+    let header_len = write_header_prefix(
+        &mut w,
+        &HeaderPrefix {
+            seq_order: params.seq_order,
+            binning: binning_tag(params.quality_binning),
+            flags: FLAG_PLUS_NORMALIZED,
+            group_size: 1,
+            platform,
+            required_features: match order {
+                Some(_) => crate::feature::GROUPED,
+                None => 0,
+            },
+        },
+        &encode_member_labels(&params.member_labels, 1),
+    )?;
+    let mut index = FooterIndex::new_at(header_len);
+    if let Some(order) = order {
+        write_framed(&mut w, order)?;
+        index.order = Some(StreamLoc {
+            offset: header_len + 4 + CRC_LEN as u64,
+            len: order.len() as u32,
+            crc: crc32c(order),
+        });
+        index.offset += (4 + CRC_LEN + order.len()) as u64;
+    }
+    let mut stats = Stats {
+        group_size: 1,
+        out_bytes: index.offset,
+        ..Stats::default()
+    };
+
+    // The first block decides whether the consensus codec is worth trying on the rest.
+    let first = input.block(&blocks[0])?;
+    let (seq, consensus) =
+        pool.install(|| encode_sequence_stream_probe(&first.lens, &first.seq, params, platform))?;
+    let payload = pool.install(|| compress_block_with_seq(&first, params, platform, &seq));
+    write_blocks(
+        &mut w,
+        &[first],
+        vec![payload],
+        &mut stats,
+        &mut index,
+        None,
+    )?;
+
+    let threads = pool.current_num_threads().max(1);
+    let mut rest = blocks[1..].iter();
+    map_ordered(
+        pool,
+        threads,
+        || Ok(rest.next()),
+        |reads| {
+            let blk = input.block(reads)?;
+            let payload = compress_block(&blk, params, platform, consensus)?;
+            // Only the read count is needed from here on.
+            let counted = RawBlock {
+                header_ends: blk.header_ends,
+                ..RawBlock::default()
+            };
+            Ok((counted, payload))
+        },
+        |(blk, payload)| {
+            write_blocks(
+                &mut w,
+                &[blk],
+                vec![Ok(payload)],
+                &mut stats,
+                &mut index,
+                None,
+            )
+        },
+    )?;
+    let footer_bytes = write_footer(&mut w, &index, stats.reads, None)?;
+    w.flush()?;
+    stats.out_bytes += footer_bytes;
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(blocks: usize, reads: usize) -> ReadOrder {
+        let mut lists = vec![Vec::new(); blocks];
+        for r in 0..reads {
+            let b = if r < blocks { r } else { r * 7919 % blocks };
+            lists[b].push(r as u32);
+        }
+        ReadOrder::new(&lists, reads)
+    }
+
+    #[test]
+    fn read_order_roundtrips_on_both_sides_of_a_byte() {
+        for blocks in [2, 5, 256, 257, 700] {
+            let o = order(blocks, 5_000);
+            let coded = o.encode().unwrap().unwrap();
+            assert_eq!(ReadOrder::decode(&coded).unwrap(), o);
+            for (b, reads) in o.positions().iter().enumerate() {
+                assert_eq!(reads.len(), o.counts[b] as usize);
+                assert!(reads.iter().all(|&r| usize::from(o.block[r as usize]) == b));
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_read_orders_are_refused() {
+        let o = order(5, 3_000);
+        let coded = o.encode().unwrap().unwrap();
+        for at in 0..coded.len() {
+            let mut bad = coded.clone();
+            bad[at] ^= 0x41;
+            // An entropy coder may ignore a bit; it must not change the result.
+            assert!(
+                ReadOrder::decode(&bad).map_or(true, |d| d == o),
+                "byte {at}"
+            );
+            assert!(ReadOrder::decode(&coded[..at]).is_err(), "cut at {at}");
+        }
+        let mut bomb = coded;
+        bomb[4..12].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        assert!(ReadOrder::decode(&bomb).is_err());
+    }
+}

@@ -733,6 +733,30 @@ impl PlainCandidates {
     }
 }
 
+/// Code a file's first long-read block with every candidate, and say whether the
+/// consensus codec came close enough to try on the others. The shared-reference path
+/// asks [`consensus_verdict`] the same thing about two consensus streams; here there
+/// is one.
+pub(crate) fn encode_sequence_stream_probe(
+    lens: &[u32],
+    seq: &[u8],
+    params: &Params,
+    platform: Platform,
+) -> Result<(Vec<u8>, Consensus)> {
+    if !is_long_read(lens) {
+        let s = encode_sequence_stream(lens, seq, params, platform, Consensus::Try)?;
+        return Ok((s, Consensus::Try));
+    }
+    let mut c = PlainCandidates::encode(lens, seq, params, platform, Consensus::Try)?;
+    let overlap = c.overlap.take();
+    let best = c.into_smallest();
+    let Some(overlap) = overlap else {
+        return Ok((best, Consensus::Try));
+    };
+    let verdict = consensus_verdict(overlap.len(), None, best.len());
+    Ok((keep_smaller(overlap, best), verdict))
+}
+
 /// Encode the sequence stream, choosing the codec by a leading method byte.
 ///
 /// Short reads always use the order-k context model. Long reads (mean length over
@@ -1102,7 +1126,7 @@ pub(crate) fn decode_ordered<R, P, T, Pr, D, S>(
     cap: usize,
     mut prep: Pr,
     decode: D,
-    mut sink: S,
+    sink: S,
 ) -> Result<()>
 where
     R: Read,
@@ -1112,35 +1136,59 @@ where
     D: Fn(P) -> Result<T> + Sync,
     S: FnMut(T) -> Result<()>,
 {
+    let mut index = 0u64;
+    let next = || {
+        let Some(raw) = read_block(r, index)? else {
+            return Ok(None);
+        };
+        let p = prep(index, raw)?;
+        index += 1;
+        Ok(Some(p))
+    };
+    map_ordered(pool, cap, next, decode, sink)
+}
+
+/// Pull items from `next` until it returns `None`, run `work` on them on `pool`, and
+/// hand the results to `sink` in order. `next` and `sink` run on the calling thread,
+/// and at most `cap` items are in flight. This is the pipeline behind
+/// [`decode_ordered`], which documents how errors are ordered.
+pub(crate) fn map_ordered<P, T, N, W, S>(
+    pool: &rayon::ThreadPool,
+    cap: usize,
+    mut next: N,
+    work: W,
+    mut sink: S,
+) -> Result<()>
+where
+    P: Send,
+    T: Send,
+    N: FnMut() -> Result<Option<P>>,
+    W: Fn(P) -> Result<T> + Sync,
+    S: FnMut(T) -> Result<()>,
+{
     use std::collections::VecDeque;
     use std::sync::mpsc;
     let cap = cap.max(1);
-    let decode = &decode;
+    let work = &work;
     pool.in_place_scope(|scope| {
         let mut inflight: VecDeque<mpsc::Receiver<Result<T>>> = VecDeque::with_capacity(cap);
-        let mut next = 0u64;
-        let mut read_err: Option<Error> = None;
-        let mut eof = false;
+        let mut next_err: Option<Error> = None;
+        let mut done = false;
         loop {
-            while !eof && read_err.is_none() && inflight.len() < cap {
-                match read_block(r, next) {
-                    Ok(Some(raw)) => {
-                        let p = match prep(next, raw) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                read_err = Some(e);
-                                break;
-                            }
-                        };
-                        next += 1;
+            while !done && inflight.len() < cap {
+                match next() {
+                    Ok(Some(p)) => {
                         let (tx, rx) = mpsc::sync_channel(1);
                         scope.spawn(move |_| {
-                            let _ = tx.send(decode(p));
+                            let _ = tx.send(work(p));
                         });
                         inflight.push_back(rx);
                     }
-                    Ok(None) => eof = true,
-                    Err(e) => read_err = Some(e),
+                    Ok(None) => done = true,
+                    Err(e) => {
+                        next_err = Some(e);
+                        done = true;
+                    }
                 }
             }
             let Some(rx) = inflight.pop_front() else {
@@ -1148,10 +1196,10 @@ where
             };
             let out = rx
                 .recv()
-                .map_err(|_| Error::Malformed("decode worker terminated"))??;
+                .map_err(|_| Error::Malformed("block worker terminated"))??;
             sink(out)?;
         }
-        read_err.map_or(Ok(()), Err)
+        next_err.map_or(Ok(()), Err)
     })
 }
 

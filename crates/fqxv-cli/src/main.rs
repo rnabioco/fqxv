@@ -171,9 +171,10 @@ enum Command {
         ///
         /// The deepest sequence context plus read reordering *where it helps*.
         /// Reordering is applied to short-read data and automatically skipped
-        /// for long reads (nanopore/PacBio), where it costs ~10x the time and
-        /// memory for no ratio gain — so `--max` adapts to the input rather than
-        /// forcing one fixed setting. Single-end short reads may come back
+        /// for long reads (nanopore/PacBio), which instead have overlapping reads
+        /// stored together when that is smaller; their original order is kept. That
+        /// takes over twice the time, and an input of more than 2 GiB is held in a
+        /// temporary file (`--temp-dir`). Single-end short reads may come back
         /// reordered; names, sequence, and quality are preserved exactly (still
         /// lossless).
         #[arg(long)]
@@ -274,6 +275,12 @@ enum Command {
         /// for unusual name conventions the detector doesn't recognize).
         #[arg(long, value_enum, help_heading = "Advanced")]
         platform: Option<Platform>,
+        /// Directory for temporary files (default: `$TMPDIR`, or the system's).
+        ///
+        /// Used only by `--max` on long reads, and only above 2 GiB of FASTQ. Needs
+        /// about as much space as the uncompressed FASTQ.
+        #[arg(long, value_name = "DIR", help_heading = "Advanced")]
+        temp_dir: Option<PathBuf>,
         /// Encrypt the archive with a passphrase (ChaCha20-Poly1305, per-block AEAD).
         ///
         /// The passphrase is read from --password-file, the FQXV_PASSWORD
@@ -368,6 +375,20 @@ enum Command {
         /// decompress would emit them.
         #[arg(long, conflicts_with_all = ["split", "recover"])]
         fasta: bool,
+        /// Let reads come out in the order they are stored.
+        ///
+        /// Only matters for long-read archives written with `--max`, which may keep
+        /// overlapping reads together. Restoring the original order of those means
+        /// decoding everything before the first read can be written; with this flag
+        /// output starts at once and needs no temporary space.
+        #[arg(long, help_heading = "Advanced")]
+        any_order: bool,
+        /// Directory for temporary files (default: `$TMPDIR`, or the system's).
+        ///
+        /// Used only while restoring the read order of a `--max` long-read archive
+        /// that decodes to more than 2 GiB. Needs about as much space as the FASTQ.
+        #[arg(long, value_name = "DIR", help_heading = "Advanced")]
+        temp_dir: Option<PathBuf>,
         /// Passphrase for an encrypted archive (see FQXV_PASSWORD / --password-file
         /// on `compress`).
         ///
@@ -585,6 +606,14 @@ fn level_to_seq_budget(level: u8) -> usize {
     }
 }
 
+/// `--temp-dir` with the library's default memory limit.
+fn spool_options(dir: Option<PathBuf>) -> fqxv::SpoolOptions {
+    fqxv::SpoolOptions {
+        dir,
+        ..Default::default()
+    }
+}
+
 /// Map a 1-9 effort level to `Params::quality_chunks` — the within-block
 /// quality-decode parallelism lever for long-read input (#278).
 ///
@@ -674,6 +703,7 @@ fn main() -> anyhow::Result<()> {
             keep_order,
             quality_bin,
             platform,
+            temp_dir,
             estimate,
             verify,
             encrypt,
@@ -748,6 +778,10 @@ fn main() -> anyhow::Result<()> {
                 keep_order: keep_order && reorders,
                 rescue: !no_rescue && reorders,
                 regenerate_names: order == ReadOrder::Shuffle,
+                // The library compares the result with the ungrouped archive and
+                // keeps the smaller, at more than twice the time.
+                group_reads: max,
+                spool: spool_options(temp_dir),
                 threads: cli.threads,
                 platform: platform.map(Into::into),
                 tile_band,
@@ -843,6 +877,7 @@ fn main() -> anyhow::Result<()> {
                         let opts = fqxv::DecodeOptions {
                             threads: cli.threads,
                             password: verify_password.clone(),
+                            ..Default::default()
                         };
                         fqxv::verify_roundtrip(f, opts).context("verifying the archive")
                     });
@@ -903,6 +938,8 @@ fn main() -> anyhow::Result<()> {
             recover,
             force,
             fasta,
+            any_order,
+            temp_dir,
             password_file,
         } => {
             // Input is a local path or stdin (`-`). stdin streams the archive body
@@ -942,6 +979,8 @@ fn main() -> anyhow::Result<()> {
             let opts = fqxv::DecodeOptions {
                 threads: cli.threads,
                 password,
+                stored_order: any_order,
+                spool: spool_options(temp_dir),
             };
             // Where the decoded FASTQ is headed, for the summary line. Computed
             // from borrows before `split`/`output` are consumed below.
@@ -986,6 +1025,12 @@ fn main() -> anyhow::Result<()> {
                     eprintln!(
                         "warning: recovered {} block(s), skipped {} corrupt block(s) — {} read(s) lost",
                         rec.blocks_recovered, rec.blocks_skipped, rec.reads_lost
+                    );
+                }
+                if rec.order_lost {
+                    eprintln!(
+                        "warning: the original read order could not be restored — reads are in \
+                         stored order"
                     );
                 }
                 if !cli.quiet {
@@ -1175,6 +1220,8 @@ struct InfoReport {
     quality_binning: u8,
     reordered: bool,
     read_order_preserved: bool,
+    /// Whether blocks hold overlapping reads instead of consecutive ones.
+    grouped: bool,
     plus_normalized: bool,
     /// Per-stream compressed sizes. Absent for an encrypted archive: whole-block
     /// encryption means the per-stream split can't be known without decrypting
@@ -1513,6 +1560,7 @@ fn info_json_report(fi: &FileInfo) -> InfoReport {
         quality_binning: info.quality_binning,
         reordered: info.reordered,
         read_order_preserved: info.keep_order,
+        grouped: info.grouped,
         plus_normalized: info.plus_normalized,
         streams: (!info.encrypted).then(|| InfoStreams {
             names: stream(info.names_bytes),
@@ -1589,7 +1637,9 @@ fn print_info_human(fi: &FileInfo) {
 
     // Human report: a metadata table, a per-stream size table, and — with
     // `--stats` — a content-statistics table plus a quality histogram.
-    let read_order = if info.keep_order {
+    let read_order = if info.grouped {
+        "preserved (overlapping reads grouped)"
+    } else if info.keep_order {
         "preserved (permutation stored)"
     } else if info.regenerated_names {
         "discarded (reads renumbered, names regenerated)"
@@ -1622,7 +1672,7 @@ fn print_info_human(fi: &FileInfo) {
     meta_row("sequence order", info.seq_order.to_string());
     meta_row("quality", quality.to_string());
     meta_row("reordered", bool_word(info.reordered, "yes", "no"));
-    if info.reordered {
+    if info.reordered || info.grouped {
         meta_row("read order", read_order.to_string());
     }
     meta_row(
@@ -1847,6 +1897,7 @@ fn print_verify(
         let opts = fqxv::DecodeOptions {
             threads,
             password: password.clone(),
+            ..Default::default()
         };
         let r = File::open(path)
             .map_err(|e| format!("opening input {}: {e}", path.display()))

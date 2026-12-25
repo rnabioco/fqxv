@@ -13,7 +13,8 @@ seek to any of them without scanning the file.
 [1]  format version minor (LE)  (tolerated within a major; informational)
 [8]  required_features (LE u64) (coarse capability bits; an unknown set bit is
                                  refused rather than mis-decoded; bit0
-                                 GLOBAL_REFERENCE, bit1 ENCRYPTED)
+                                 GLOBAL_REFERENCE, bit1 ENCRYPTED,
+                                 bit2 GROUPED)
 [1]  sequence context order (k)
 [1]  quality binning tag        (0 lossless, 1 bin8, 2 bin4, 3 bin2,
                                  4 ont, 5 hifi)
@@ -41,6 +42,10 @@ the GLOBAL_REFERENCE feature bit are set):
                                 (one framed long-read consensus reference,
                                  assembled once over the whole file; the footer's
                                  block offsets start past it)
+read-order frame (present iff the GROUPED feature bit is set):
+  [4]  len (LE)  [4] CRC-32C  [len] order bytes
+                                (which block each read is in; see
+                                 [Grouped long reads](#grouped-long-reads))
 repeated until the terminator:
   [4]  block sync marker "FQXB"          (recovery scans for it to resync)
   [8]  block payload length (LE, nonzero)
@@ -55,6 +60,8 @@ footer:
                    [8] stream_offset (LE)   (absolute offset of the coded bytes)
                    [4] stream_len    (LE)   (coded length)
                    [4] stream_crc32c (LE)   (over exactly those coded bytes)
+  only with GROUPED: [4] "FQXO"  [8] offset  [4] len  [4] CRC-32C (LE)
+                                        (of the order bytes)
   [8]  total_reads (LE)
   [4]  whole_file_crc (LE)              (CRC-32C of byte 0 .. total_reads)
   [4]  footer_crc (LE)                  (CRC-32C of the footer body above)
@@ -136,7 +143,9 @@ method `2` fails closed when the archive carries no reference frame. See
 The block region carries an inline `[8]` length before every payload, so a
 **streaming** decoder reads row groups one after another and stops at the
 zero-length terminator — it never needs to seek, so `fqxv decompress` stays
-bounded-memory and pipe-friendly (`fqxv decompress x.fqxv -Z | bwa mem -p`). A
+bounded-memory and pipe-friendly (`fqxv decompress x.fqxv -Z | bwa mem -p`). The
+exception is a [grouped](#grouped-long-reads) archive, which streams only when
+asked for its reads in stored order. A
 **seeking** reader instead jumps to the EOF trailer, follows `footer_offset` back
 to the footer, and reads the row-group index directly. The terminator is what
 lets the same file serve both: the streaming reader stops before the footer, the
@@ -172,7 +181,8 @@ the plain layout; reordered archives use a distinct self-describing layout
 
 The per-group record size is a compile-time constant recorded nowhere on disk, so
 a reader checks the footer body's length **exactly** against its `n_row_groups` —
-`4 + 60 × n_row_groups + 8 + 4` bytes — and rejects any other size. Merely
+`4 + 60 × n_row_groups + 8 + 4` bytes, 20 more in a grouped archive — and rejects
+any other size. Merely
 requiring "large enough" would let a footer written at a different stride pass its
 own CRC and then be walked at the wrong one, producing offsets that survive the
 range checks and get reported as fact. The consequence is deliberate: **the footer
@@ -268,6 +278,59 @@ never-worse gate adopts the layout only when the frame plus the reference-coded
 sequence beats the plain layout it would otherwise fall back to (which is itself
 the per-block best of the other methods, not order-k alone). See
 [long reads](longread.md#wiring-and-the-per-block-coverage-cap).
+
+## Grouped long reads
+
+At ordinary coverage consecutive long reads almost never overlap, so a block of
+them has little to share: on a full Revio WGS run, coding the file as one block
+needs about a third of the sequence bytes that file-order blocks do. Under `--max`
+the container therefore chooses which reads share a block (`GROUPED` feature bit).
+
+**Choosing.** Every read is sketched by its canonical 25-mers, one in 64 kept by
+hash. Reads sharing sampled k-mers are neighbours, weighted by how many; k-mers in
+too many reads are ignored as repeats. The strongest pairs merge first, into
+clusters of at most half a block. Clusters are packed into blocks next to the ones
+they overlap, and a few passes then move single reads to the block holding most of
+their overlaps. The sketch is thinned rather than allowed to pass 2²⁷ entries. The
+result depends only on the reads and the block size.
+
+**Order.** Reads keep their file order within a block, so the original order needs
+one block number per read: read `i` is the next unread one of its block. That is the
+read-order frame ahead of the first block,
+
+```text
+[4]  n_blocks (LE)   [8] n_reads (LE)
+[8]  xxh3-64 of the block numbers, as LE u16
+[4]  low_len (LE)    [low_len] low byte of each block number (rANS)
+[ ]  high byte of each block number (rANS), only above 256 blocks
+```
+
+It costs a few bits a read. It is a requirement and not a hint, so its count is
+checked against every block and its place is recorded in the footer.
+
+**Never worse.** The encoder writes the grouped archive, then the archive it would
+have written without grouping, and keeps the smaller. The second stops as soon as it
+outgrows the first. Above 8 GiB of FASTQ the second does not try the whole-file
+reference, which would need several times the input in memory.
+
+**Memory.** Both directions need the whole file before they can finish: the encoder
+to know which reads belong together, the decoder because the first read may be
+followed by one from the last block. The FASTQ is held in memory up to 2 GiB and
+otherwise in an unnamed temporary file (`--temp-dir`, `$TMPDIR`), so memory is
+bounded by the blocks being coded, one per thread, and the sketch. With 32 threads,
+compression peaked at 18 GB on 1.35 Gbase of human HiFi (6 blocks), 41 GB on 5.4 Gbase
+(21) and 61 GB on 37.7 Gbase (145), and decompression of the last at 19 GB. A decoder that does not care about
+order skips all that: `fqxv decompress --any-order` emits block by block, and
+`decompress_records_par` hands out records with their original index as blocks
+finish.
+
+**What does not combine.** Only single-end long reads are grouped. Paired and
+single-cell input, short reads and every level below `--max` are laid out as before.
+`GROUPED` together with encryption, a reference frame, reordering or `G > 1` is
+refused. `--recover` restores the order of the surviving reads as long as the order
+frame and the footer are intact, and otherwise emits them as stored and says so.
+Column projection returns a row group as stored; `Index::read_order_range` and
+`decode_read_order` give a client what it needs to reorder whole columns.
 
 ## Grouping (paired-end and single-cell)
 
@@ -435,7 +498,8 @@ one question: *what must an old reader do when it meets this?*
   whole-file `GLOBAL_REFERENCE` frame is the existing one, and `ENCRYPTED`
   (see [encryption.md](encryption.md)) the second — an old reader cannot
   decode even one byte of ciphertext, so it refuses at the header rather than
-  attempt it. (An unknown *flags* bit
+  attempt it. `GROUPED` is the third: an old reader would decode every block and
+  return the reads in the wrong order. (An unknown *flags* bit
   is refused the same way, as `UnsupportedFlags` — every flag changes how the
   archive is read, so a bit a reader does not act on must not be ignored — but the
   flags byte has only two free bits, so it is not an evolution mechanism. A new flag
@@ -470,8 +534,8 @@ feature bit would otherwise still pass every checksum, because the CRCs and cont
 digests only attest to what a reader chose to look at. So the reader closes both
 implicit extension points itself:
 
-- a footer body whose length is not exactly `4 + 60 × n_row_groups + 8 + 4` is
-  rejected, rather than walked at a stride it guessed;
+- a footer body whose length is not exactly `4 + 60 × n_row_groups + 8 + 4` (plus
+  20 for a grouped archive, whose order entry must carry its marker) is rejected, rather than walked at a stride it guessed;
 - a block payload with bytes left over after its three streams is rejected, rather
   than decoded as three streams and silently shortened.
 
@@ -480,7 +544,7 @@ plausible-looking newer archive now stops at a clear error instead of being
 mis-read as valid.
 
 **On major bumps.** A major bump is a last resort. The extension mechanisms are
-sized so it should not be needed: 63 unused `required_features` bits, a TLV
+sized so it should not be needed: 61 unused `required_features` bits, a TLV
 extension region that can hold up to 64 KiB of skippable or critical header
 records, and 250 unused sequence method-byte values. Between them, foreseeable
 evolution — new codecs, new metadata, new whole-file structures — fits inside

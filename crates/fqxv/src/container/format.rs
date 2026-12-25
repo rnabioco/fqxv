@@ -401,6 +401,15 @@ pub(crate) struct StreamLoc {
     pub(crate) crc: u32,
 }
 
+/// Bytes the grouped layout adds to the footer, between the row groups and
+/// `total_reads`: `[4 "FQXO"][8 off][4 len][4 crc]`, locating the read-order frame's
+/// contents. Besides letting an index reader fetch the order, it makes the footer a
+/// size that builds without [`crate::feature::GROUPED`] refuse, which matters to
+/// [`Index::from_suffix`]: it never sees the header. The magic tells it apart from the
+/// tag an encrypted footer carries.
+pub(crate) const FOOTER_ORDER_BYTES: usize = 20;
+const FOOTER_ORDER_MAGIC: [u8; 4] = *b"FQXO";
+
 /// Per-group footer bytes: `[8 off][4 read_count]` plus a `[8 off][4 len][4 crc]`
 /// triple for each of the three streams (names, sequence, quality).
 pub(crate) const FOOTER_GROUP_BYTES: usize = 12 + 3 * 16;
@@ -413,6 +422,8 @@ pub(crate) struct FooterIndex {
     pub(crate) entries: Vec<(u64, u32)>,
     pub(crate) streams: Vec<[StreamLoc; 3]>,
     pub(crate) offset: u64,
+    /// The read-order frame's contents, for the grouped layout.
+    pub(crate) order: Option<StreamLoc>,
 }
 
 impl FooterIndex {
@@ -425,6 +436,7 @@ impl FooterIndex {
             entries: Vec::new(),
             streams: Vec::new(),
             offset,
+            order: None,
         }
     }
 }
@@ -473,6 +485,12 @@ pub(crate) fn write_footer<W: Write>(
             body.extend_from_slice(&s.len.to_le_bytes());
             body.extend_from_slice(&s.crc.to_le_bytes());
         }
+    }
+    if let Some(o) = &index.order {
+        body.extend_from_slice(&FOOTER_ORDER_MAGIC);
+        body.extend_from_slice(&o.offset.to_le_bytes());
+        body.extend_from_slice(&o.len.to_le_bytes());
+        body.extend_from_slice(&o.crc.to_le_bytes());
     }
     body.extend_from_slice(&total_reads.to_le_bytes());
     // Feed the body-so-far through the tee; the tee's CRC is now the digest of
@@ -606,6 +624,13 @@ pub(crate) struct Header {
     pub(crate) encryption: Option<EncryptionHeader>,
 }
 
+impl Header {
+    /// Whether this is the grouped layout ([`crate::feature::GROUPED`]).
+    pub(crate) fn is_grouped(&self) -> bool {
+        self.required_features & crate::feature::GROUPED != 0
+    }
+}
+
 pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     let mut prefix = [0u8; HEADER_PREFIX_LEN];
     // A file too short to even hold the fixed header prefix (empty, a stray byte, a
@@ -681,6 +706,16 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         return Err(Error::Malformed(
             "encryption feature bit and header extension disagree",
         ));
+    }
+
+    // Grouping is defined only for the plain single-end layout. A writer that
+    // combines it with anything else is newer than this build.
+    if required_features & crate::feature::GROUPED != 0
+        && (required_features != crate::feature::GROUPED
+            || prefix[16] != FLAG_PLUS_NORMALIZED
+            || group_size != 1)
+    {
+        return Err(Error::UnsupportedFeature(required_features));
     }
 
     Ok(Header {
@@ -792,6 +827,8 @@ pub(crate) struct Footer {
     /// Parallel to `groups`: `stream_locs[i]` locates group `i`'s three coded
     /// streams (names, sequence, quality) for single-stream projection.
     pub(crate) stream_locs: Vec<[StreamLoc; 3]>,
+    /// The read-order frame's contents; present iff the layout is grouped.
+    pub(crate) order: Option<StreamLoc>,
     pub(crate) total_reads: u64,
     /// CRC-32C of the archive from byte 0 through the `total_reads` field.
     pub(crate) whole_file_crc: u32,
@@ -845,10 +882,11 @@ pub(crate) fn footer_crc_tail(encrypted: bool) -> usize {
 }
 
 /// Read the footer by seeking to the EOF trailer and following its back-pointer,
-/// then verify the footer's own CRC before trusting any offset in it. `encrypted`
-/// (the header's [`crate::feature::ENCRYPTED`] bit) selects which tail shape to
-/// expect — see [`footer_crc_tail`].
-pub(crate) fn read_footer<R: Read + Seek>(r: &mut R, encrypted: bool) -> Result<Footer> {
+/// then verify the footer's own CRC before trusting any offset in it. `header` says
+/// which shape to expect: encryption widens the tail ([`footer_crc_tail`]) and
+/// grouping adds [`FOOTER_ORDER_BYTES`].
+pub(crate) fn read_footer<R: Read + Seek>(r: &mut R, header: &Header) -> Result<Footer> {
+    let encrypted = header.encryption.is_some();
     let end = r.seek(SeekFrom::End(0))?;
     if end < (HEADER_LEN + TRAILER_LEN) as u64 {
         return Err(Error::Truncated);
@@ -877,7 +915,13 @@ pub(crate) fn read_footer<R: Read + Seek>(r: &mut R, encrypted: bool) -> Result<
     body.resize(body_len, 0);
     r.seek(SeekFrom::Start(footer_offset))?;
     r.read_exact(&mut body)?;
-    parse_footer_body(&body, footer_offset, encrypted)
+    let footer = parse_footer_body(&body, footer_offset, encrypted)?;
+    if footer.order.is_some() != header.is_grouped() {
+        return Err(Error::Malformed(
+            "footer and header disagree about read grouping",
+        ));
+    }
+    Ok(footer)
 }
 
 /// Parse and CRC-check a footer body already in memory. `body` is the bytes from
@@ -927,8 +971,12 @@ pub(crate) fn parse_footer_body(
     // Consequence, and it is deliberate: the footer cannot grow within format
     // major 1. Any change to its shape must set a `required_features` bit so an
     // older reader refuses at the header, long before it seeks here.
+    // The one other shape is the grouped layout's, which has that bit.
     let expected = 4 + FOOTER_GROUP_BYTES * n_groups + 8 + CRC_LEN;
-    if covered.len() != expected {
+    let at_order = 4 + FOOTER_GROUP_BYTES * n_groups;
+    let grouped = covered.len() == expected + FOOTER_ORDER_BYTES
+        && covered[at_order..].starts_with(&FOOTER_ORDER_MAGIC);
+    if covered.len() != expected && !grouped {
         return Err(Error::Malformed(
             "footer size does not match its row-group count",
         ));
@@ -964,6 +1012,21 @@ pub(crate) fn parse_footer_body(
         groups.push((off, rc));
         stream_locs.push(streams);
     }
+    let order = if grouped {
+        c.take(FOOTER_ORDER_MAGIC.len())?;
+        let loc = StreamLoc {
+            offset: c.u64()?,
+            len: c.u32()?,
+            crc: c.u32()?,
+        };
+        let end = loc.offset.checked_add(u64::from(loc.len));
+        if loc.offset < HEADER_LEN as u64 || end.is_none_or(|e| e > footer_offset) {
+            return Err(Error::Malformed("footer read-order location out of range"));
+        }
+        Some(loc)
+    } else {
+        None
+    };
     let total_reads = u64::from_le_bytes(c.take(8)?.try_into().unwrap());
     let whole_file_crc = c.u32()?;
     // whole_file_crc covers everything up to its own field: the archive prefix
@@ -974,6 +1037,7 @@ pub(crate) fn parse_footer_body(
     Ok(Footer {
         groups,
         stream_locs,
+        order,
         total_reads,
         whole_file_crc,
         covered_len,

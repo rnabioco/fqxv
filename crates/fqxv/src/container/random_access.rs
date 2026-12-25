@@ -79,6 +79,7 @@ impl GroupLoc {
 #[derive(Debug, Clone)]
 pub struct Index {
     groups: Vec<GroupLoc>,
+    order: Option<StreamLoc>,
     total_reads: u64,
     whole_file_crc: u32,
 }
@@ -124,7 +125,7 @@ impl Index {
         if header.encryption.is_some() {
             return Err(Error::EncryptedArchiveNotSupported);
         }
-        Index::from_footer(read_footer(&mut reader, false)?)
+        Index::from_footer(read_footer(&mut reader, &header)?)
     }
 
     /// Parse the index from a buffer holding the archive's *tail*, IO-free.
@@ -187,9 +188,29 @@ impl Index {
             .collect();
         Ok(Index {
             groups,
+            order: footer.order,
             total_reads: footer.total_reads,
             whole_file_crc: footer.whole_file_crc,
         })
+    }
+
+    /// Where the read order is stored, for an archive whose row groups hold
+    /// overlapping reads instead of consecutive ones (long reads under `--max`).
+    /// Fetch it, check it with [`Index::verify_read_order`] and pass it to
+    /// [`decode_read_order`]. `None` means the reads are in original order as they
+    /// stand, group after group.
+    pub fn read_order_range(&self) -> Option<Range<u64>> {
+        self.order.map(|o| o.offset..o.offset + u64::from(o.len))
+    }
+
+    /// Verify the bytes fetched for [`Index::read_order_range`].
+    pub fn verify_read_order(&self, coded: &[u8]) -> Result<()> {
+        if self.order.is_some_and(|o| o.crc != crc32c(coded)) {
+            return Err(Error::Corrupt {
+                what: "read order".to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// The row groups, in archive order.

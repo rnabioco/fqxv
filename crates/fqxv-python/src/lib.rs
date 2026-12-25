@@ -27,8 +27,8 @@ use pyo3::types::{PyBytes, PyList, PyTuple};
 
 use fqxv_core::{
     Index, Params, Platform, QualityBinning, Stream, StreamSelection, SuffixParse,
-    decode_block_contents, decode_names, decode_quality, decode_quality_with_seq, decode_sequence,
-    quality_needs_sequence,
+    decode_block_contents, decode_names, decode_quality, decode_quality_with_seq,
+    decode_read_order, decode_sequence, quality_needs_sequence,
 };
 
 /// Map a stream name (`"names"`, `"sequence"`, `"quality"`, plus the obvious
@@ -382,6 +382,12 @@ impl PyInfo {
     fn required_features(&self) -> u64 {
         self.inner.required_features
     }
+    /// Whether row groups hold overlapping reads instead of consecutive ones (long
+    /// reads under `--max`). Decoding still restores the original order.
+    #[getter]
+    fn grouped(&self) -> bool {
+        self.inner.grouped
+    }
     /// Whether the archive is encrypted. Readable without a passphrase.
     #[getter]
     fn encrypted(&self) -> bool {
@@ -491,6 +497,17 @@ impl PyIndex {
         self.inner.verify_stream(group, s, coded).map_err(map_err)
     }
 
+    /// `(start, end)` of the read-order frame, or `None` when reads are stored in
+    /// their original order. See `decode_read_order_bytes`.
+    fn read_order_range(&self) -> Option<(u64, u64)> {
+        self.inner.read_order_range().map(|r| (r.start, r.end))
+    }
+
+    /// Verify the bytes fetched for `read_order_range`, raising on corruption.
+    fn verify_read_order(&self, coded: &[u8]) -> PyResult<()> {
+        self.inner.verify_read_order(coded).map_err(map_err)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Index(total_reads={}, num_groups={})",
@@ -517,6 +534,7 @@ fn project(
     groups: Option<Vec<usize>>,
 ) -> Result<Vec<Vec<u8>>, fqxv_core::Error> {
     let index = Index::read(&mut r)?;
+    let whole = groups.is_none();
     let selected: Vec<usize> = groups.unwrap_or_else(|| (0..index.groups().len()).collect());
     let ranges = index.byte_ranges(&selected, stream)?;
     let mut out = Vec::new();
@@ -554,7 +572,43 @@ fn project(
             }
         }
     }
-    Ok(out)
+    // A whole column comes back in the original read order. Chosen groups come back
+    // as they are stored: there is no telling where a caller wants the gaps.
+    match index.read_order_range().filter(|_| whole) {
+        Some(range) => {
+            r.seek(SeekFrom::Start(range.start))?;
+            let mut buf = vec![0u8; (range.end - range.start) as usize];
+            r.read_exact(&mut buf)?;
+            index.verify_read_order(&buf)?;
+            restore_order(&index, &decode_read_order(&buf)?, out)
+        }
+        None => Ok(out),
+    }
+}
+
+/// Put a whole column, in stored order, back into the original read order.
+fn restore_order(
+    index: &Index,
+    order: &[u32],
+    mut column: Vec<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>, fqxv_core::Error> {
+    let mut next: Vec<usize> = Vec::with_capacity(index.groups().len());
+    let mut at = 0;
+    for g in index.groups() {
+        next.push(at);
+        at += g.read_count as usize;
+    }
+    order
+        .iter()
+        .map(|&g| {
+            let i = next.get_mut(g as usize)?;
+            *i += 1;
+            column.get_mut(*i - 1).map(std::mem::take)
+        })
+        .collect::<Option<_>>()
+        .ok_or(fqxv_core::Error::Malformed(
+            "read order names a missing read",
+        ))
 }
 
 /// Fetch and decode one whole block into records.
@@ -610,13 +664,19 @@ fn to_bytes_list<'py>(py: Python<'py>, items: Vec<Vec<u8>>) -> Vec<Bound<'py, Py
 /// stream's integrity digest cannot be checked (use `verify` for a full
 /// check), and on long-read archives quality is coded against the bases, so
 /// selecting quality still decodes the sequence stream internally.
+///
+/// Records come in their original order. A long-read archive written with `--max`
+/// may store overlapping reads together (`inspect(...).grouped`); restoring the order
+/// then decodes everything before the first record, holding more than 2 GiB of reads
+/// in a file under `$TMPDIR`. `any_order=True` yields them as stored instead, at once.
 #[pyfunction]
-#[pyo3(signature = (source, *, threads = 0, streams = None, password = None))]
+#[pyo3(signature = (source, *, threads = 0, streams = None, password = None, any_order = false))]
 fn open(
     source: &Bound<'_, PyAny>,
     threads: usize,
     streams: Option<&Bound<'_, PyAny>>,
     password: Option<&Bound<'_, PyAny>>,
+    any_order: bool,
 ) -> PyResult<PyReader> {
     let selection = match streams {
         None => StreamSelection::ALL,
@@ -626,6 +686,8 @@ fn open(
     let opts = fqxv_core::DecodeOptions {
         threads,
         password: password_bytes(password)?,
+        stored_order: any_order,
+        ..Default::default()
     };
     // A full selection rides the pre-existing constructor (the canonical decode
     // path with every integrity check), byte-for-byte what this API always did.
@@ -646,7 +708,7 @@ fn open(
 /// and ~1.3-1.6x single-threaded on short-read Illumina. The skipped quality
 /// stream's integrity digest is not checked (use `verify` for a full check).
 #[pyfunction]
-#[pyo3(signature = (source, dest, *, threads = 0, fasta = false, password = None))]
+#[pyo3(signature = (source, dest, *, threads = 0, fasta = false, password = None, any_order = false))]
 fn decompress_to_path(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
@@ -654,6 +716,7 @@ fn decompress_to_path(
     threads: usize,
     fasta: bool,
     password: Option<&Bound<'_, PyAny>>,
+    any_order: bool,
 ) -> PyResult<u64> {
     let reader = open_read_source(source)?;
     let file =
@@ -661,6 +724,8 @@ fn decompress_to_path(
     let opts = fqxv_core::DecodeOptions {
         threads,
         password: password_bytes(password)?,
+        stored_order: any_order,
+        ..Default::default()
     };
     let stats = py
         .detach(move || {
@@ -679,18 +744,21 @@ fn decompress_to_path(
 /// single-line FASTA with `fasta=True`, which skips the quality stream's
 /// decode entirely (see [`decompress_to_path`]).
 #[pyfunction]
-#[pyo3(signature = (source, *, threads = 0, fasta = false, password = None))]
+#[pyo3(signature = (source, *, threads = 0, fasta = false, password = None, any_order = false))]
 fn decompress_to_bytes<'py>(
     py: Python<'py>,
     source: &Bound<'_, PyAny>,
     threads: usize,
     fasta: bool,
     password: Option<&Bound<'_, PyAny>>,
+    any_order: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let reader = open_read_source(source)?;
     let opts = fqxv_core::DecodeOptions {
         threads,
         password: password_bytes(password)?,
+        stored_order: any_order,
+        ..Default::default()
     };
     let out = py
         .detach(move || {
@@ -742,6 +810,13 @@ fn parse_index_suffix(
         SuffixParse::Parsed(inner) => Ok((Some(Py::new(py, PyIndex { inner })?), None)),
         SuffixParse::NeedAtLeast(n) => Ok((None, Some(n))),
     }
+}
+
+/// Decode a fetched read-order frame (`Index.read_order_range`) into the row group
+/// each read is in, in original order: read `i` is the next unread one of its group.
+#[pyfunction]
+fn decode_read_order_bytes(coded: &[u8]) -> PyResult<Vec<u32>> {
+    decode_read_order(coded).map_err(map_err)
 }
 
 /// Decode a fetched **names** column (coded bytes from one row group) into per-read
@@ -1119,6 +1194,7 @@ fn verify(
     let opts = fqxv_core::DecodeOptions {
         threads,
         password: password_bytes(password)?,
+        ..Default::default()
     };
     py.detach(move || fqxv_core::verify(reader, opts))
         .map_err(map_err)
@@ -1148,6 +1224,7 @@ fn _fqxv(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify, m)?)?;
     // Random-access primitives for the remote (HTTP Range) reader.
     m.add_function(wrap_pyfunction!(parse_index_suffix, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_read_order_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(decode_names_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(decode_sequences_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(decode_qualities_bytes, m)?)?;

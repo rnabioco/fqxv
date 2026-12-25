@@ -18,6 +18,7 @@ from ._fqxv import (
     Reader,
     Record,
     decode_names_bytes,
+    decode_read_order_bytes,
     decode_qualities_bytes,
     decode_sequences_bytes,
     decompress_to_bytes,
@@ -66,6 +67,7 @@ __all__ = [
     # Random-access primitives (used by fqxv.remote; rarely called directly)
     "parse_index_suffix",
     "decode_names_bytes",
+    "decode_read_order_bytes",
     "decode_sequences_bytes",
     "decode_qualities_bytes",
     "quality_needs_sequence_bytes",

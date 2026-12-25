@@ -371,6 +371,10 @@ where
         read_reference_frame(&mut r, header.flags, cipher)?
     };
     let reference = reference.as_ref();
+    // A grouped archive's reads are visited block by block like any other's, under
+    // the index they had in the original file.
+    let order = read_order_frame(&mut r, header)?;
+    let mut positions = order.as_ref().map(ReadOrder::positions);
     let batch = pool.current_num_threads().max(1);
     let mut stats = Stats {
         group_size: header.group_size.max(1),
@@ -385,11 +389,18 @@ where
         // n_reads field is readable, and assign the block's record-index base.
         |i, raw| {
             let opened = open_block_payload(&raw, cipher.map(|c| (c, i)))?.into_owned();
-            let block_base = base;
-            base += u64::from(peek_block_reads(&opened)?);
-            Ok((opened, block_base))
+            let reads = u64::from(peek_block_reads(&opened)?);
+            let at = match (&order, &mut positions) {
+                (Some(order), Some(positions)) => {
+                    order.check_block(i, reads)?;
+                    BlockIndices::Listed(std::mem::take(&mut positions[i as usize]))
+                }
+                _ => BlockIndices::From(base),
+            };
+            base += reads;
+            Ok((opened, at))
         },
-        |(opened, block_base)| visit_block(&opened, block_base, reference, sel, states, visit),
+        |(opened, at)| visit_block(&opened, &at, reference, sel, states, visit),
         |(reads, bytes)| {
             stats.reads += reads;
             stats.blocks += 1;
@@ -397,7 +408,28 @@ where
             Ok(())
         },
     )?;
+    if let Some(o) = &order {
+        o.check_complete(stats.blocks)?;
+    }
     Ok(stats)
+}
+
+/// The original-file indices of one block's records.
+enum BlockIndices {
+    /// Consecutive, from this one.
+    From(u64),
+    Listed(Vec<u64>),
+}
+
+impl BlockIndices {
+    fn get(&self, i: usize) -> Result<u64> {
+        match self {
+            BlockIndices::From(base) => Ok(base + i as u64),
+            BlockIndices::Listed(at) => at.get(i).copied().ok_or(Error::Malformed(
+                "block holds more reads than the read order",
+            )),
+        }
+    }
 }
 
 /// Decode one plain-layout block under `sel` and visit its records in index
@@ -405,7 +437,7 @@ where
 /// Returns `(reads, emitted field bytes)`.
 fn visit_block<S, I, V>(
     payload: &[u8],
-    base: u64,
+    at: &BlockIndices,
     reference: Option<&fqxv_lroverlap::Reference>,
     sel: StreamSelection,
     states: &StatePool<'_, S, I>,
@@ -448,7 +480,7 @@ where
         bytes += (name.len() + s.len() + q.len()) as u64;
         visit(
             &mut st,
-            base + i as u64,
+            at.get(i)?,
             RecordRef {
                 name,
                 seq: s,
