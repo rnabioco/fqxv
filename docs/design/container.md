@@ -145,6 +145,24 @@ unrecognized value is refused (`UnsupportedMethod`) rather than guessed at, and
 methods `2` and `6` fail closed without the reference they need. See
 [long reads](longread.md#wiring-and-the-per-block-coverage-cap).
 
+### Quality mode bytes
+
+The `qual` stream opens `[version = 2] [binning tag] [mode]`, and the mode names
+its context model:
+
+| byte | model | written |
+| --- | --- | --- |
+| `0` | position contexts, sequence-blind | short reads |
+| `1` | single sequence context | no released 1.x writer |
+| `3`, `4` | mixing coder, fixed / per-block context buckets | long reads, through 0.8 |
+| `5`, `6` | `3` and `4` in parallel chunks | long reads, 0.7 through 0.8 |
+| `7` | mixing coder with sequence-geometry contexts, serial or in chunks | long reads |
+
+Every mode but `0` needs the block's decoded sequence. An unrecognized mode is
+refused as `unsupported quality context mode N; this archive needs a newer fqxv`.
+Like a sequence method byte, it is an alternative coding of the same stream, so it
+takes no feature bit. The layouts are in `fqxv-fqzcomp`'s `MODE_*` docs.
+
 ## Streaming vs. seeking
 
 The block region carries an inline `[8]` length before every payload, so a

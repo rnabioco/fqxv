@@ -261,10 +261,258 @@ pub fn assemble_global(reads: &[&[u8]], anchors: &[u32]) -> (GlobalReference, Ve
     assemble_window(reads, anchors)
 }
 
+/// The window fold's own assembler. It makes [`Assembler`]'s decisions exactly -- same candidates,
+/// same acceptance test, same tie-breaks, same plurality consensus -- in a layout sized for the
+/// fold, which runs once per window over every read of the file:
+///
+/// * the consensus bytes of a contig are one contiguous `Vec<u8>`, so scoring a candidate compares
+///   the read against bytes that sit next to each other (a `Column` is 20 bytes, so the same test
+///   on `Assembler` reads one byte in every twenty);
+/// * a column carries one counter, the votes for its current consensus base. Only a column that
+///   takes a vote *against* its consensus needs all four counts, and those live in a sparse map;
+/// * nothing is allocated per read.
+///
+/// Five bytes per reference column instead of twenty: eight of these run side by side, one per
+/// window, and what they contend for is cache.
+#[derive(Default)]
+struct WindowAssembler {
+    /// Per contig: the consensus byte of each column.
+    bases: Vec<Vec<u8>>,
+    /// Per contig: how many votes each column's current consensus base holds.
+    wins: Vec<Vec<u32>>,
+    /// All four vote counts of each column that ever took a vote against its consensus, keyed
+    /// `(contig << 32) | column`. The slot of the column's *current* consensus base is stale --
+    /// `wins` holds that count -- and is refreshed when the consensus changes hands.
+    minority: IntMap<u64, [u32; 4]>,
+    ref_anchors: Vec<u32>,
+    /// k-mer -> (contig index, column position); most-recent occurrence wins.
+    index: IntMap<u64, (u32, u32)>,
+    /// Scratch: candidate `(contig, offset)` placements of the read in hand.
+    cands: Vec<(usize, usize)>,
+    /// Scratch: overlap positions of the read in hand that are not a plain agreeing vote.
+    odd: Vec<u32>,
+}
+
+impl WindowAssembler {
+    /// [`cast_vote`], for the votes the fast path in [`Self::commit`] does not take: a vote
+    /// against the consensus, a first vote on a non-ACGT column, a lower-case base.
+    fn vote_slow(&mut self, ci: usize, pos: usize, b: u8) {
+        let c = code_fold(b);
+        if c >= 4 {
+            return;
+        }
+        let cw = c as usize;
+        // The consensus base's index; a column no ACGT vote has reached yet (every count zero)
+        // maps to 0, exactly as in `cast_vote`.
+        let ob = match self.bases[ci][pos] {
+            b'C' => 1,
+            b'G' => 2,
+            b'T' => 3,
+            _ => 0,
+        };
+        let win = &mut self.wins[ci][pos];
+        if cw == ob {
+            *win += 1;
+            self.bases[ci][pos] = b"ACGT"[ob];
+            return;
+        }
+        let counts = self
+            .minority
+            .entry(((ci as u64) << 32) | pos as u64)
+            .or_insert([0; 4]);
+        counts[cw] += 1;
+        // Highest count wins, ties to the lowest index. Otherwise the consensus stands, and it is
+        // already an ACGT byte: on a column with no ACGT vote yet `*win` is 0, so this vote won.
+        if counts[cw] > *win || (counts[cw] == *win && cw < ob) {
+            counts[ob] = *win;
+            *win = counts[cw];
+            self.bases[ci][pos] = b"ACGT"[cw];
+        }
+    }
+
+    /// Append a column seeded with `b` ([`seed_column`]).
+    #[inline]
+    fn push_column(&mut self, ci: usize, b: u8) {
+        self.bases[ci].push(b);
+        if matches!(b, b'A' | b'C' | b'G' | b'T') {
+            self.wins[ci].push(1);
+        } else {
+            self.wins[ci].push(0);
+            let pos = self.bases[ci].len() - 1;
+            self.vote_slow(ci, pos, b);
+        }
+    }
+
+    /// `Assembler::index_range` over the consensus bytes.
+    fn index_range(&mut self, ci: usize, from: usize, to: usize) {
+        const MASK: u64 = (1u64 << (2 * RESCUE_K)) - 1;
+        let Self { bases, index, .. } = self;
+        let contig = &bases[ci];
+        let n = contig.len();
+        let hi = to.min(n.saturating_sub(RESCUE_K - 1)); // k-mer starts are `< hi`
+        if from >= hi {
+            return;
+        }
+        let last = hi + RESCUE_K - 1; // exclusive column bound, `<= n`
+        let mut v = 0u64;
+        let mut run = 0usize;
+        for (p, &b) in contig.iter().enumerate().take(last).skip(from) {
+            let c = code_fold(b);
+            if c >= 4 {
+                run = 0;
+                continue;
+            }
+            v = ((v << 2) | u64::from(c)) & MASK;
+            run += 1;
+            if run >= RESCUE_K {
+                index.insert(v, (ci as u32, (p + 1 - RESCUE_K) as u32));
+            }
+        }
+    }
+
+    /// `Assembler::place` without the winner's mismatch positions, which the fold never reads:
+    /// the best `(contig, offset, overlap)` for `cur`, or `None` to seed a new contig.
+    fn place(&mut self, cur: &[u8], anchor: u32) -> Option<(usize, usize, usize)> {
+        if cur.is_empty() || self.bases.is_empty() {
+            return None;
+        }
+        self.cands.clear();
+        let last = self.bases.len() - 1;
+        let center = self.ref_anchors[last] as i64 - anchor as i64;
+        if center >= 0 && center as usize <= self.bases[last].len() {
+            self.cands.push((last, center as usize));
+        }
+        let mut start = 0;
+        while start + RESCUE_K <= cur.len() {
+            if let Some(code) = kmer_at(cur, start, RESCUE_K)
+                && let Some(&(ci, cpos)) = self.index.get(&code)
+            {
+                let off = cpos as i64 - start as i64;
+                if off >= 0 && off as usize <= self.bases[ci as usize].len() {
+                    self.cands.push((ci as usize, off as usize));
+                }
+            }
+            start += RESCUE_K;
+        }
+        self.cands.sort_unstable();
+        self.cands.dedup();
+
+        let mut best: Option<(usize, usize, usize)> = None;
+        let mut best_key = (usize::MAX, usize::MAX, usize::MAX);
+        for &(ci, off) in &self.cands {
+            // `try_place`, on the consensus bytes.
+            let contig = &self.bases[ci];
+            let overlap = cur.len().min(contig.len() - off);
+            if overlap == 0 || overlap < MIN_CONTIG_OVERLAP.min(cur.len()) {
+                continue;
+            }
+            let mism = cur[..overlap]
+                .iter()
+                .zip(&contig[off..off + overlap])
+                .filter(|(a, b)| a != b)
+                .count();
+            let novel_n = cur.len() - overlap;
+            if mism <= overlap / 4 && novel_n + mism * 2 < cur.len() {
+                let key = (mism, last - ci, off);
+                if key < best_key {
+                    best_key = key;
+                    best = Some((ci, off, overlap));
+                }
+            }
+        }
+        best
+    }
+
+    /// `Assembler::commit`: vote the overlap into the consensus and append the read's novel tail.
+    fn commit(&mut self, ci: usize, cur: &[u8], off: usize, overlap: usize) {
+        let old_len = self.bases[ci].len();
+        // A read base equal to an upper-case ACGT consensus is one more vote for it and changes
+        // nothing else. That is nearly every vote, so take those in one pass over two flat slices
+        // and leave the rest (in order) to `vote_slow`.
+        let mut odd = std::mem::take(&mut self.odd);
+        odd.clear();
+        {
+            let bases = &self.bases[ci][off..off + overlap];
+            let wins = &mut self.wins[ci][off..off + overlap];
+            for (j, ((&b, &base), win)) in cur.iter().zip(bases).zip(wins.iter_mut()).enumerate() {
+                if b == base && matches!(base, b'A' | b'C' | b'G' | b'T') {
+                    *win += 1;
+                } else {
+                    odd.push(j as u32);
+                }
+            }
+        }
+        for &j in &odd {
+            self.vote_slow(ci, off + j as usize, cur[j as usize]);
+        }
+        self.odd = odd;
+        for &b in &cur[overlap..] {
+            self.push_column(ci, b);
+        }
+        let new_len = self.bases[ci].len();
+        if new_len > old_len {
+            self.index_range(ci, old_len.saturating_sub(RESCUE_K - 1), new_len);
+        }
+    }
+
+    /// `Assembler::seed`: start a new contig from `cur`.
+    fn seed(&mut self, cur: &[u8], anchor: u32) {
+        let ci = self.bases.len();
+        self.bases.push(Vec::with_capacity(cur.len()));
+        self.wins.push(Vec::with_capacity(cur.len()));
+        for &b in cur {
+            self.push_column(ci, b);
+        }
+        self.ref_anchors.push(anchor);
+        self.index_range(ci, 0, cur.len());
+    }
+}
+
 /// The serial greedy fold over one window of reads: place each read on the
 /// growing multi-contig assembly (or seed a new contig), then freeze the
 /// consensus. Contig ids in the returned placements are local to this window.
 pub(crate) fn assemble_window(reads: &[&[u8]], anchors: &[u32]) -> (GlobalReference, Vec<Place4>) {
+    let mut asm = WindowAssembler::default();
+    let mut places: Vec<Place4> = Vec::with_capacity(reads.len());
+    for (i, &cur) in reads.iter().enumerate() {
+        if i > 0 && cur == reads[i - 1] {
+            places.push(places[i - 1]);
+            continue;
+        }
+        match asm.place(cur, anchors[i]) {
+            Some((ci, off, overlap)) => {
+                places.push(Place4 {
+                    ci: ci as u32,
+                    off: off as u32,
+                });
+                asm.commit(ci, cur, off, overlap);
+            }
+            None => {
+                let ci = asm.bases.len();
+                asm.seed(cur, anchors[i]);
+                places.push(Place4 {
+                    ci: ci as u32,
+                    off: 0,
+                });
+            }
+        }
+    }
+    // Freeze: concatenate every contig's final consensus bytes.
+    let total: usize = asm.bases.iter().map(Vec::len).sum();
+    let mut seq = Vec::with_capacity(total);
+    let mut offs = Vec::with_capacity(asm.bases.len() + 1);
+    offs.push(0);
+    for c in &asm.bases {
+        seq.extend_from_slice(c);
+        offs.push(seq.len());
+    }
+    (GlobalReference { seq, offs }, places)
+}
+
+/// [`assemble_window`] as first written, on the shared [`Assembler`] and its `Column`s: the reference
+/// the lean fold is tested against.
+#[cfg(test)]
+fn assemble_window_columns(reads: &[&[u8]], anchors: &[u32]) -> (GlobalReference, Vec<Place4>) {
     let mut asm = Assembler::default();
     let mut places: Vec<Place4> = Vec::with_capacity(reads.len());
     for (i, &cur) in reads.iter().enumerate() {
@@ -559,3 +807,90 @@ pub fn decode_global_block(src: &[u8], reference: &GlobalReference) -> Result<Ve
 // reference. It is format-transparent — [`encode_global_block`] recomputes each
 // read's mismatches against whatever reference it is handed — so it is a pure
 // encoder-side swap the decoder never sees. Deterministic.
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    fn same(reads: &[Vec<u8>], anchors: &[u32]) -> std::result::Result<(), String> {
+        let refs: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
+        let (lean, lean_places) = assemble_window(&refs, anchors);
+        let (cols, col_places) = assemble_window_columns(&refs, anchors);
+        if lean.seq != cols.seq || lean.offs != cols.offs {
+            return Err("reference differs".into());
+        }
+        let key = |p: &[Place4]| p.iter().map(|x| (x.ci, x.off)).collect::<Vec<_>>();
+        if key(&lean_places) != key(&col_places) {
+            return Err("placements differ".into());
+        }
+        Ok(())
+    }
+
+    /// Votes that tie, overturn a consensus and hand it back; lower-case and non-ACGT seeds.
+    #[test]
+    fn lean_fold_matches_columns_on_contested_columns() {
+        let g = b"ACGTTGCAAGGCTTACCGATAGGCTAACGTTAGC".to_vec();
+        let mut reads = vec![g.clone()];
+        for (pos, b) in [
+            (5, b'A'),
+            (5, b'A'),
+            (5, b'C'),
+            (5, b'C'),
+            (5, b'C'),
+            (5, b'G'),
+            (5, b'G'),
+            (5, b'G'),
+            (5, b'G'),
+        ] {
+            let mut r = g.clone();
+            r[pos] = b;
+            reads.push(r);
+        }
+        let mut lower = g.to_ascii_lowercase();
+        lower.extend_from_slice(b"nnACGTNNacgtRYGGATCCA");
+        reads.push(lower.clone());
+        reads.push(lower.to_ascii_uppercase());
+        reads.push(lower);
+        reads.push(b"NNNNNNNNNNNNNNNNNNNNNNNN".to_vec());
+        reads.push(b"NNNNNNNNNNNNNNNNNNNNNNNNACGT".to_vec());
+        reads.push(Vec::new());
+        let anchors = vec![0u32; reads.len()];
+        same(&reads, &anchors).unwrap();
+    }
+
+    proptest::proptest! {
+        /// Reads cut from one small genome (so they overlap and share k-mers), with substitutions,
+        /// `N`s, lower-case bases, repeats and arbitrary anchors: the lean fold returns the reference
+        /// and the placements of the `Column` fold, byte for byte.
+        #[test]
+        fn lean_fold_matches_columns(
+            genome in proptest::collection::vec(proptest::sample::select(b"ACGT".to_vec()), 40..260usize),
+            specs in proptest::collection::vec(
+                (0..1000usize, 0..70usize,
+                 proptest::collection::vec((0..70usize, proptest::sample::select(b"ACGTNacgtn".to_vec())), 0..5usize),
+                 0..24u32, 0..6u8),
+                0..120usize),
+        ) {
+            let mut reads: Vec<Vec<u8>> = Vec::new();
+            let mut anchors = Vec::new();
+            for (start, len, muts, anchor, kind) in specs {
+                if kind == 0 && !reads.is_empty() {
+                    reads.push(reads[reads.len() - 1].clone()); // an exact repeat of the previous read
+                    anchors.push(anchor);
+                    continue;
+                }
+                let s = start * genome.len() / 1000;
+                let mut r = genome[s..(s + len).min(genome.len())].to_vec();
+                for (pos, b) in muts {
+                    if pos < r.len() {
+                        r[pos] = b;
+                    }
+                }
+                reads.push(r);
+                anchors.push(anchor);
+            }
+            let res = same(&reads, &anchors);
+            proptest::prop_assert!(res.is_ok(), "{:?}", res);
+        }
+    }
+}

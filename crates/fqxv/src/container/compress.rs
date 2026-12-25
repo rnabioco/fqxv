@@ -531,7 +531,9 @@ pub fn compress_auto<'a, R: Read + Send + 'a, W: Write>(
         check_spot_coherence(&prefix, g as usize);
     }
     if params.reorder {
-        return encode_reordered(buffer_records(&prefix)?, writer, params, g);
+        let all = buffer_records(&prefix)?;
+        drop(prefix); // the whole input: not needed once its records are buffered
+        return encode_reordered(all, writer, params, g);
     }
     compress_buffered(&prefix, writer, params, g)
 }
@@ -681,7 +683,9 @@ pub fn compress_interleaved<R: Read + Send, W: Write>(
     reader.read_to_end(&mut buf)?;
     check_spot_coherence(&buf, g as usize);
     if params.reorder {
-        return encode_reordered(buffer_records(&buf)?, writer, params, g);
+        let all = buffer_records(&buf)?;
+        drop(buf); // the whole input: not needed once its records are buffered
+        return encode_reordered(all, writer, params, g);
     }
     compress_buffered(&buf, writer, params, g)
 }
@@ -749,6 +753,58 @@ fn compress_streams<'a, W: Write>(
         // Buffer every spot in interleaved order (m0₀, m1₀, …), then globally
         // cluster; the stored permutation restores this spot order on decode, so
         // grouped reorder is order-preserving and de-interleaves cleanly.
+        if g > 1 {
+            // Members are independent files: parse each on its own thread, then interleave the
+            // parsed records. Same `RawBlock`, same errors, so the archive is unchanged.
+            let parts: Vec<Result<RawBlock>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = fqs
+                    .iter_mut()
+                    .map(|fq| {
+                        sc.spawn(move || -> Result<RawBlock> {
+                            let mut blk = RawBlock::default();
+                            let (mut d, mut s, mut q) = (Vec::new(), Vec::new(), Vec::new());
+                            while read_raw_record(fq, &mut d, &mut s, &mut q)? {
+                                blk.push_raw(&d, &s, &q);
+                            }
+                            Ok(blk)
+                        })
+                    })
+                    .collect();
+                hs.into_iter()
+                    .map(|h| h.join().expect("reader thread panicked"))
+                    .collect()
+            });
+            let parts: Vec<RawBlock> = parts.into_iter().collect::<Result<_>>()?;
+            let n0 = parts[0].n_reads();
+            if parts.iter().any(|p| p.n_reads() != n0) {
+                return Err(Error::Malformed("inputs have unequal read counts"));
+            }
+            let mut all = RawBlock::default();
+            all.header_buf
+                .reserve_exact(parts.iter().map(|p| p.header_buf.len()).sum());
+            all.header_ends.reserve_exact(n0 * g);
+            all.lens.reserve_exact(n0 * g);
+            all.seq
+                .reserve_exact(parts.iter().map(|p| p.seq.len()).sum());
+            all.qual
+                .reserve_exact(parts.iter().map(|p| p.qual.len()).sum());
+            let mut so = vec![0usize; g];
+            let mut hdrs: Vec<&[u8]> = Vec::with_capacity(g);
+            for i in 0..n0 {
+                hdrs.clear();
+                for (j, p) in parts.iter().enumerate() {
+                    let l = p.lens[i] as usize;
+                    let h = p.header(i);
+                    all.push_raw(h, &p.seq[so[j]..so[j] + l], &p.qual[so[j]..so[j] + l]);
+                    so[j] += l;
+                    hdrs.push(h);
+                }
+                cohere.observe(&hdrs);
+            }
+            drop(parts);
+            cohere.finish(g);
+            return encode_reordered(all, writer, params, g as u8);
+        }
         let mut all = RawBlock::default();
         loop {
             for j in 0..g {
