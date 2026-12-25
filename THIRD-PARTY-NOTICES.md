@@ -64,6 +64,12 @@ implement.
 - The 64-bit range coder with carry propagation (`fqxv_range::wide`) follows the
   textbook construction (Martin 1979). No source was used.
 
+## Static-table quality coding (`fqxv-qtable`)
+
+- The model, the multiscale order, the lane layout and the table fit are this
+  project's own, written from `docs/design/static-quality.md`. The entropy coder
+  is a binary rANS (see [rANS](#rans)); no source was used.
+
 ## Long reads (quality binning, overlap codec)
 
 - CoLoRd (Kokot, Gudyś, Li & Deorowicz, *Nature Methods* 2022, MIT) —

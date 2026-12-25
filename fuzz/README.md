@@ -23,6 +23,7 @@ explore the raw byte space with coverage feedback (finding cases mutation won't)
 | `reorder` | `fqxv_reorder::decode_clustered_auto` + `GlobalReference::{decode,decode_blocked,decode_lzma,decode_packed}` |
 | `shortref` | `fqxv_shortref::{Histogram::decode, decode_slice}` |
 | `shortref_reference` | `fqxv_shortref::{ReferenceDecoder, ChunkLiterals}` |
+| `qtable` | `fqxv_qtable::{Table::from_bytes, decode}` |
 
 ## Running
 

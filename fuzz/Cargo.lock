@@ -286,6 +286,7 @@ dependencies = [
  "fqxv",
  "fqxv-fqzcomp",
  "fqxv-lroverlap",
+ "fqxv-qtable",
  "fqxv-rans",
  "fqxv-reorder",
  "fqxv-seq",
@@ -304,6 +305,14 @@ dependencies = [
  "fqxv-range",
  "fqxv-rans",
  "fqxv-seq",
+ "rayon",
+ "thiserror",
+]
+
+[[package]]
+name = "fqxv-qtable"
+version = "0.8.1"
+dependencies = [
  "rayon",
  "thiserror",
 ]
