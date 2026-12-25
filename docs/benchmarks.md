@@ -184,7 +184,9 @@ and 20.17× on the amplicon set.
     chunks (context mode 5/6), trading a little archive size (**+0.36%** ONT,
     **+0.19%** `ecoli_hifi`) for full decode **~1.9× faster at 16+ threads** and
     HiFi compress **17% faster** — see [Decode scaling](decode-scaling.md).
-    `--max` pins the serial smallest-archive layout.
+    `--max` pins the serial smallest-archive layout. Releases after 0.8 code
+    long-read quality as context mode 7, which is smaller and slower to decode;
+    these tables predate it ([contexts](design/longread.md#quality-contexts)).
 
 What the streams show:
 

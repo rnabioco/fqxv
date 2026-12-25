@@ -112,6 +112,31 @@ Where that leaves the two streams:
    shared reference, raw-LZMA and tiling levers below closed most of the original
    gap, not all of it. Revio WGS is now the largest one.
 
+### Quality contexts
+
+The tables above were measured with quality modes 3-6. Long reads are now coded as
+mode **7** (`fqxv-fqzcomp`'s `ctxmix`), whose quality stream is 4.6%
+smaller on ONT, 5.8% on Sequel II HiFi and 8.6% on Revio WGS (first 64 MiB of bases,
+serial). It is the same kind of coder, a mixture of binary context models, with these differences:
+
+- **Homopolymers on both sides.** Error rate in a run depends on the whole run, and
+  the decoder already has the sequence, so the context holds the bases left in the
+  run as well as those before.
+- **Read-level mean.** A running mean of the read's qualities separates good reads
+  from bad ones.
+- **Six-base windows.** One spans -2..+3 around the base and one -4..+1 behind it,
+  each with the previous quality. The second helps Nanopore, where the pore still
+  holds bases already called.
+- **Adaptive counters and a final correction.** Sparse contexts learn quickly and
+  then settle, and an adaptive probability map corrects the mixed prediction.
+- **Ranked symbols for small alphabets.** With eight levels or fewer (Revio, or
+  `--quality-bin`), a quality is coded as "the most frequent one? the second?"
+  rather than bit by bit, which is smaller and about twice as fast.
+
+The model takes 430 to 500 MiB per concurrently coded chunk for a full-range alphabet
+(modes 3-6: 336 MiB), and about 34 MiB for Revio's seven levels. Full-range alphabets
+decode at roughly half the speed of modes 3-6.
+
 ### Lossy regime
 
 Measured vs `colord-lossy` (CoLoRd's default lossy quality for the platform:
@@ -178,8 +203,9 @@ byte-identical. It went further than the proposal: rather than spending the free
 bits on more quality history, the long-read context drops position and delta
 entirely for `q1 | q2 | current base | next base | homopolymer run-length`, and the
 coder decomposes each symbol into binary decisions with context mixing. That is
-what took HiFi quality below CoLoRd's (see the tables above). The per-block context
-quantizer is trialled on top and kept only when it codes strictly smaller.
+what took HiFi quality below CoLoRd's (see the tables above). Its successor,
+mode 7, adds [more context](#quality-contexts) and always fits the context buckets to
+the block.
 
 **Binning — shipped.** `QualityBinning::Bin4/Bin8/Bin2` are Illumina-calibrated
 (HiSeq / NovaSeq cutpoints, absolute Phred). On HiFi's narrow high-Q band they
