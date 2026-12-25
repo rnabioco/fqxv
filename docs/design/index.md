@@ -74,8 +74,8 @@ They are omitted from some edges above to keep the graph legible.
   rANS). **Wired into the container**: it is the sequence path for long-read
   blocks, auto-selected per block via the sequence stream's method byte and kept
   only when it beats the order-k model — see [Long-read support](longread.md).
-- **`fqxv-shortref`** — codes short reads as positions on a shared reference plus
-  their differences, keeping file order. Not wired into the container yet.
+- **`fqxv-shortref`** — assembles a reference from short reads and codes them as
+  positions on it plus their differences, keeping file order. Not wired into the container yet.
 - **`fqxv-dna`** — a leaf crate of shared nucleotide primitives (the 2-bit ACGT
   lookup and reverse complement) that `fqxv-seq`, `fqxv-reorder`, and
   `fqxv-lroverlap` build on; the single source of truth so those variants can't

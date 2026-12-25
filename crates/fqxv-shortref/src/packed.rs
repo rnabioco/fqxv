@@ -20,6 +20,16 @@ static UNPACK: [[u8; 4]; 256] = {
     t
 };
 
+/// Reverse complement of the low `n` bases of `w`, in the low `n` bases.
+#[inline]
+pub(crate) fn revcomp_word(w: u64, n: usize) -> u64 {
+    debug_assert!((1..=WORD).contains(&n));
+    let mut x = (!w).swap_bytes();
+    x = ((x >> 4) & 0x0F0F_0F0F_0F0F_0F0F) | ((x & 0x0F0F_0F0F_0F0F_0F0F) << 4);
+    x = ((x >> 2) & 0x3333_3333_3333_3333) | ((x & 0x3333_3333_3333_3333) << 2);
+    x >> (2 * (WORD - n))
+}
+
 /// Mask covering the low `n` bases of a word.
 #[inline]
 pub(crate) fn low_bases(n: usize) -> u64 {
@@ -121,6 +131,73 @@ impl PackedSeq {
         }
     }
 
+    /// Append bases `start..start + n` of `from`.
+    ///
+    /// The caller checks that the range lies inside `from`.
+    pub(crate) fn extend_from(&mut self, from: &Self, start: usize, n: usize) {
+        debug_assert!(start + n <= from.len);
+        let mut done = 0;
+        while done < n {
+            let k = (n - done).min(WORD);
+            self.push_word(from.word(start + done), k);
+            done += k;
+        }
+    }
+
+    /// Append `n` bases of this sequence from `start` on, which may run into the
+    /// bases being appended. The caller checks that `start < len`.
+    pub(crate) fn extend_from_self(&mut self, start: usize, n: usize) {
+        debug_assert!(start < self.len);
+        let mut done = 0;
+        while done < n {
+            let k = (n - done).min(WORD).min(self.len - (start + done));
+            self.push_word(self.word(start + done), k);
+            done += k;
+        }
+    }
+
+    /// The reverse complement of the `n` bases of this sequence that end with base
+    /// `last`. The caller checks that they exist.
+    #[inline]
+    pub(crate) fn revcomp_ending(&self, last: usize, n: usize) -> u64 {
+        debug_assert!(last < self.len && n <= last + 1);
+        revcomp_word(self.word(last + 1 - n), n)
+    }
+
+    /// Length of the common prefix, up to `max`, of this sequence from `i` and `o`
+    /// from `j`.
+    #[inline]
+    pub(crate) fn common_prefix(&self, i: usize, o: &Self, j: usize, max: usize) -> usize {
+        let mut n = 0;
+        while n < max {
+            let same = (self.word(i + n) ^ o.word(j + n)).trailing_zeros() as usize / 2;
+            n += same;
+            if same < WORD {
+                break;
+            }
+        }
+        n.min(max)
+    }
+
+    /// Length of the common prefix, up to `max`, of this sequence from `i` and the
+    /// reverse complement of `o` read backwards from base `j`. `max` is at most
+    /// `j + 1`.
+    #[inline]
+    pub(crate) fn common_prefix_rc(&self, i: usize, o: &Self, j: usize, max: usize) -> usize {
+        debug_assert!(max <= j + 1);
+        let mut n = 0;
+        while n < max {
+            let k = (max - n).min(WORD);
+            let x = self.word(i + n) ^ o.revcomp_ending(j - n, k);
+            let same = (x.trailing_zeros() as usize / 2).min(k);
+            n += same;
+            if same < k {
+                break;
+            }
+        }
+        n
+    }
+
     /// Hint base `i` into cache.
     #[inline]
     pub(crate) fn prefetch(&self, i: usize) {
@@ -189,6 +266,7 @@ impl PackedSeq {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fqxv_dna::revcomp;
     use proptest::prelude::*;
 
     fn bases(max: usize) -> impl Strategy<Value = Vec<u8>> {
@@ -221,6 +299,46 @@ mod tests {
             v.extend_from_slice(b"GATTACA");
             prop_assert_eq!(&unpack(&p), &v);
             prop_assert_eq!(p, PackedSeq::from_bases(&v));
+        }
+
+        #[test]
+        fn revcomp_word_matches_bytes(s in bases(33).prop_filter("nonempty", |s| !s.is_empty())) {
+            let w = PackedSeq::from_bases(&s).word(0);
+            let r = PackedSeq::from_bases(&revcomp(&s)).word(0);
+            prop_assert_eq!(revcomp_word(w, s.len()), r);
+        }
+
+        #[test]
+        fn copies_match_bytes(s in bases(200).prop_filter("nonempty", |s| !s.is_empty()), a: usize, n in 0usize..300) {
+            let a = a % s.len();
+            let from = PackedSeq::from_bases(&s);
+            let k = n.min(s.len() - a);
+            let mut p = PackedSeq::from_bases(b"ACG");
+            p.extend_from(&from, a, k);
+            prop_assert_eq!(unpack(&p), [b"ACG", &s[a..a + k]].concat());
+            let (mut p, mut v) = (from, s);
+            p.extend_from_self(a, n);
+            for i in 0..n {
+                v.push(v[a + i]);
+            }
+            prop_assert_eq!(unpack(&p), v);
+        }
+
+        #[test]
+        fn common_prefixes_match_bytes(
+            s in bases(150).prop_filter("nonempty", |s| !s.is_empty()), i: usize, edit: usize,
+        ) {
+            let i = i % s.len();
+            let n = s.len() - i;
+            let mut t = s[i..].to_vec();
+            let e = edit % (2 * n);
+            if e < n {
+                t[e] = crate::align::complement(t[e]);
+            }
+            let (p, q) = (PackedSeq::from_bases(&s), PackedSeq::from_bases(&t));
+            prop_assert_eq!(p.common_prefix(i, &q, 0, n), e.min(n));
+            let q = PackedSeq::from_bases(&revcomp(&t));
+            prop_assert_eq!(p.common_prefix_rc(i, &q, n - 1, n), e.min(n));
         }
 
         #[test]
