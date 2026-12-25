@@ -27,9 +27,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
 
 use fqxv_core::{
-    Index, Params, Platform, QualityBinning, SequenceReader, Stream, StreamSelection, SuffixParse,
-    decode_block_contents, decode_names, decode_quality, decode_quality_with_seq,
-    decode_read_order, decode_sequence, quality_needs_sequence,
+    Index, Params, Platform, QualityBinning, QualityTable, SequenceReader, Stream,
+    StreamSelection, SuffixParse, decode_block_contents_with_table, decode_names, decode_quality,
+    decode_quality_table, decode_quality_with_seq, decode_quality_with_table, decode_read_order,
+    decode_sequence, quality_needs_sequence, quality_needs_table,
 };
 
 /// Map a stream name (`"names"`, `"sequence"`, `"quality"`, plus the obvious
@@ -402,6 +403,22 @@ impl PyInfo {
     fn encrypted_bytes(&self) -> u64 {
         self.inner.encrypted_bytes
     }
+    /// Whether the archive has a quality table, which its quality streams may be
+    /// coded from.
+    #[getter]
+    fn static_quality(&self) -> bool {
+        self.inner.static_quality
+    }
+    /// Bytes the quality table takes, both copies. Counted in `quality_bytes`.
+    #[getter]
+    fn quality_table_bytes(&self) -> u64 {
+        self.inner.quality_table_bytes
+    }
+    /// Row groups whose quality is coded from the table.
+    #[getter]
+    fn static_quality_blocks(&self) -> u64 {
+        self.inner.static_quality_blocks
+    }
     fn __repr__(&self) -> String {
         // `format_version` is packed `(major << 8) | minor`; show it as `major.minor`.
         let v = self.inner.format_version;
@@ -516,6 +533,21 @@ impl PyIndex {
         self.inner.verify_read_order(coded).map_err(map_err)
     }
 
+    /// `(start, end)` of each of the two copies of the quality table, or `None`
+    /// when the archive has none. Fetch the first, check it with
+    /// `verify_quality_table`, and fall back to the second if that raises. See
+    /// `decode_qualities_with_table_bytes`.
+    fn quality_table_ranges(&self) -> Option<Vec<(u64, u64)>> {
+        let ranges = self.inner.quality_table_ranges()?;
+        Some(ranges.iter().map(|r| (r.start, r.end)).collect())
+    }
+
+    /// Verify the bytes fetched for either of `quality_table_ranges`, raising on
+    /// corruption.
+    fn verify_quality_table(&self, table: &[u8]) -> PyResult<()> {
+        self.inner.verify_quality_table(table).map_err(map_err)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Index(total_reads={}, num_groups={})",
@@ -600,6 +632,31 @@ fn slice_reads(lengths: &[u32], data: &[u8], out: &mut Vec<Vec<u8>>) {
     }
 }
 
+/// Read the archive's quality table from whichever copy is intact. `None` for an
+/// archive without one.
+fn read_quality_table(
+    r: &mut SeekReader,
+    index: &Index,
+) -> Result<Option<QualityTable>, fqxv_core::Error> {
+    let Some(ranges) = index.quality_table_ranges() else {
+        return Ok(None);
+    };
+    let mut last = None;
+    for range in ranges {
+        r.seek(SeekFrom::Start(range.start))?;
+        let mut buf = vec![0u8; (range.end - range.start) as usize];
+        r.read_exact(&mut buf)?;
+        match index
+            .verify_quality_table(&buf)
+            .and_then(|()| decode_quality_table(&buf))
+        {
+            Ok(table) => return Ok(Some(table)),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or(fqxv_core::Error::Malformed("no quality table")))
+}
+
 /// Fetch and decode one projected stream across the requested groups (or all).
 fn project(
     mut r: SeekReader,
@@ -620,6 +677,8 @@ fn project(
         }
         return Ok(out);
     }
+    // The quality table, read the first time a group's quality needs it.
+    let mut table: Option<QualityTable> = None;
     for (&g, range) in selected.iter().zip(ranges) {
         r.seek(SeekFrom::Start(range.start))?;
         let mut buf = vec![0u8; (range.end - range.start) as usize];
@@ -645,8 +704,18 @@ fn project(
                     let mut sbuf = vec![0u8; (srange.end - srange.start) as usize];
                     r.read_exact(&mut sbuf)?;
                     index.verify_stream(g, Stream::Sequence, &sbuf)?;
-                    let (_slens, bases) = decode_sequence(&sbuf)?;
-                    decode_quality_with_seq(&buf, &bases)?
+                    let (slens, bases) = decode_sequence(&sbuf)?;
+                    if quality_needs_table(&buf) {
+                        if table.is_none() {
+                            table = read_quality_table(&mut r, &index)?;
+                        }
+                        let table = table.as_ref().ok_or(fqxv_core::Error::Malformed(
+                            "quality coded from a table the archive does not have",
+                        ))?;
+                        decode_quality_with_table(&buf, &slens, &bases, table)?
+                    } else {
+                        decode_quality_with_seq(&buf, &bases)?
+                    }
                 } else {
                     decode_quality(&buf)?
                 };
@@ -716,7 +785,11 @@ fn read_one_block(
     let len = u64::from_le_bytes(head[4..12].try_into().unwrap()) as usize;
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload)?;
-    Ok(records_of(decode_block_contents(&payload)?))
+    let table = read_quality_table(&mut r, &index)?;
+    Ok(records_of(decode_block_contents_with_table(
+        &payload,
+        table.as_ref(),
+    )?))
 }
 
 /// The records of a decoded block.
@@ -955,6 +1028,31 @@ fn decode_qualities_bytes<'py>(
 #[pyfunction]
 fn quality_needs_sequence_bytes(coded: &[u8]) -> bool {
     quality_needs_sequence(coded)
+}
+
+/// Whether a fetched quality column is coded from the archive's quality table and
+/// so must be decoded with [`decode_qualities_with_table_bytes`].
+#[pyfunction]
+fn quality_needs_table_bytes(coded: &[u8]) -> bool {
+    quality_needs_table(coded)
+}
+
+/// Decode a fetched **quality** column that is coded from the archive's quality
+/// table. `sequence` is the same row group's fetched sequence column, still coded,
+/// and `table` the bytes of one of `Index.quality_table_ranges`.
+#[pyfunction]
+fn decode_qualities_with_table_bytes<'py>(
+    py: Python<'py>,
+    coded: &[u8],
+    sequence: &[u8],
+    table: &[u8],
+) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+    let table = decode_quality_table(table).map_err(map_err)?;
+    let (lens, bases) = decode_sequence(sequence).map_err(map_err)?;
+    let (lens, qual) = decode_quality_with_table(coded, &lens, &bases, &table).map_err(map_err)?;
+    let mut out = Vec::new();
+    slice_reads(&lens, &qual, &mut out);
+    Ok(to_bytes_list(py, out))
 }
 
 /// Decode just the read names for the given row groups (or all). `list[bytes]`.
@@ -1321,5 +1419,7 @@ fn _fqxv(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_sequences_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(decode_qualities_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(quality_needs_sequence_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(quality_needs_table_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_qualities_with_table_bytes, m)?)?;
     Ok(())
 }

@@ -115,6 +115,7 @@ class RemoteArchive:
         self.url = url
         self.index = index
         self.size = size
+        self._table: Optional[bytes] = None
         self.headers = dict(headers or {})
         self.bytes_fetched = bytes_fetched
         self._reader: Optional[_fqxv.SequenceReader] = None
@@ -193,16 +194,55 @@ class RemoteArchive:
             out.extend(self._sequences(g))
         return self._restore(out, groups)
 
+    def _quality_table(self) -> bytes:
+        """The archive's quality table, fetched once: the first copy, or the second
+        if the first does not verify."""
+        if self._table is None:
+            ranges = self.index.quality_table_ranges()
+            if ranges is None:
+                raise _fqxv.FqxvError("quality coded from a table the archive does not have")
+            for i, (start, end) in enumerate(ranges):
+                table = self._get_range(start, end)
+                try:
+                    self.index.verify_quality_table(table)
+                except _fqxv.FqxvError:
+                    if i + 1 == len(ranges):
+                        raise
+                    continue
+                self._table = table
+                break
+        assert self._table is not None
+        return self._table
+
+    def _qualities_of(
+        self,
+        group: int,
+        qcoded: bytes,
+        seqs: Optional[List[bytes]] = None,
+        scoded: Optional[bytes] = None,
+    ) -> List[bytes]:
+        """Decode one row group's quality column. ``seqs`` are its decoded sequences
+        and ``scoded`` its sequence column as stored, where they have been fetched
+        already."""
+        if not _fqxv.quality_needs_sequence_bytes(qcoded):
+            return _decode_column("quality", qcoded)
+        if _fqxv.quality_needs_table_bytes(qcoded):
+            # No archive has both a quality table and a shared reference, so the
+            # sequence column decodes by itself here.
+            if scoded is None:
+                scoded = self._column("sequence", group)
+            return _fqxv.decode_qualities_with_table_bytes(qcoded, scoded, self._quality_table())
+        if seqs is None:
+            seqs = self._sequences(group)
+        return _decode_column("quality", qcoded, b"".join(seqs))
+
     def qualities(self, groups: Optional[Iterable[int]] = None) -> List[bytes]:
         """Fetch and decode the qualities. Long-read quality is coded against the
-        sequence, so those groups also fetch their sequence column."""
+        sequence, and quality coded from the archive's quality table needs the read
+        lengths, so those groups also fetch their sequence column."""
         out: List[bytes] = []
         for g in self._groups(groups):
-            qcoded = self._column("quality", g)
-            seq = None
-            if _fqxv.quality_needs_sequence_bytes(qcoded):
-                seq = b"".join(self._sequences(g))
-            out.extend(_decode_column("quality", qcoded, seq))
+            out.extend(self._qualities_of(g, self._column("quality", g), None))
         return self._restore(out, groups)
 
     def records(self, groups: Optional[Iterable[int]] = None) -> List[RemoteRecord]:
@@ -211,10 +251,11 @@ class RemoteArchive:
         out: List[RemoteRecord] = []
         for g in self._groups(groups):
             names = _decode_column("names", self._column("names", g))
-            seqs = self._sequences(g)
-            qcoded = self._column("quality", g)
-            seq = b"".join(seqs) if _fqxv.quality_needs_sequence_bytes(qcoded) else None
-            quals = _decode_column("quality", qcoded, seq)
+            # A shared reference has a reader of its own for sequence; any other archive's
+            # sequence column is fetched once, for the reads and for quality that needs it.
+            scoded = None if self.index.needs_reference else self._column("sequence", g)
+            seqs = self._sequences(g) if scoded is None else _decode_column("sequence", scoded)
+            quals = self._qualities_of(g, self._column("quality", g), seqs, scoded)
             out.extend(RemoteRecord(n, s, q) for n, s, q in zip(names, seqs, quals))
         return self._restore(out, groups)
 
