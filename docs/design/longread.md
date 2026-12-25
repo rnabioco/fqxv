@@ -365,7 +365,7 @@ the copy survives it. Bases without a copy come from a small order-k model.
 
 That suits reads that overlap a few earlier ones almost exactly, which is
 ordinary-coverage HiFi. It loses where one consensus covers everything (300× HiFi)
-and on noisy Nanopore, where few 20-mers survive the error rate. Memory in both
+and on older, noisy Nanopore data, where few 20-mers survive the error rate. Memory in both
 directions is at most two bytes per base of the block. The decoder runs the same model
 as the encoder, so it is slower than the LZMA and tiling decoders.
 
