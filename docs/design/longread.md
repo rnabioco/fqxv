@@ -14,6 +14,7 @@ Where each lever stands:
 | Overlap sequence codec (`fqxv-lroverlap`) | **shipped** — auto-selected for long-read blocks (not Nanopore, where tiling replaces it), kept only when it beats order-k; a shared whole-file reference codes the HiFi sequence stream ~10× smaller. See [Wiring](#wiring-and-the-per-block-coverage-cap). |
 | Raw-LZMA sequence method | **shipped** — ordinary-coverage long reads (Revio WGS: seq 1.39 → 0.68 bits/base, archive 9.7× → 17×). |
 | Multi-reference tiling + anchor-restricted coding (Nanopore, PacBio) | **shipped** — best-of-N references at `-l9`/`--max`, align only inter-anchor gaps (#231); ONT seq 1.15 → 0.89 bits/base, total level with CoLoRd's default and behind its `-p ratio`. On ordinary-coverage HiFi (Revio WGS) seq 0.68 → 0.56 bits/base (#301). |
+| Match model (`fqxv_seq::matchcm`) | **shipped** — a base-by-base coder that follows the best earlier match on either strand. Ordinary-coverage HiFi (Revio WGS) seq 0.56 → 0.46 bits/base; offered on every platform. See [The match model](#the-match-model). |
 
 The rest of this note is the analysis that set those priorities; it is written
 against the pre-`lroverlap` baseline, so the "fqxv seq" rows below are the
@@ -280,16 +281,19 @@ length over 500 bp) codes several candidates and keeps the **smallest**:
 | order-k context model | `0` | always — the floor |
 | overlap-consensus, block-local | `1` | every platform *but* Nanopore |
 | overlap against the shared whole-file reference | `2` | the shared-reference layout only (see below) |
-| raw large-window LZMA | `3` | every platform *but* Nanopore |
+| raw large-window LZMA | `3` | blocks of up to 4 Mbases on every platform *but* Nanopore |
 | multi-reference tiling | `4` | Nanopore and PacBio |
+| match model | `5` | always |
 
 Order-k is always among them, so no long-read codec can regress a block. The
 platform gates are not merely "throw the loser away": a candidate that cannot win
 on a platform is never *coded* there, which is what keeps the never-worse rule from
 costing encode time. PacBio codes every candidate, because which one wins depends
-on coverage: the consensus codecs at high coverage, the tiler at ordinary coverage
-(#301), where reads do not collapse onto a consensus and raw LZMA has to restart
-its match at every mismatch. Selection is automatic (no CLI flag), the archive
+on coverage: the consensus codecs at high coverage, the match model or the tiler at ordinary
+coverage (#301), where reads do not collapse onto a consensus. Raw LZMA, which has to
+restart its match at every mismatch, was coded there too until the match model beat
+it on every full-size block measured, by 1.2 to 2.1 times, at a fraction of the time.
+It is still coded for small blocks, where it costs little and can win. Selection is automatic (no CLI flag), the archive
 round-trips exactly (per-block content digest plus `compress --verify`), and it is
 byte-identical across thread counts. The choice is per block, so a file of mixed
 lengths codes each block with whichever fits.
@@ -344,11 +348,28 @@ See issues #168 and #211.
 ordinary-coverage HiFi most reads do not place on a consensus at all, and coding
 every block against two of them costs more than all the other candidates together.
 So block 0 is coded with every candidate first. When its shared-reference stream
-(the frame not counted) *and* its per-block overlap stream are both at least twice
-the smallest other candidate, the plain layout is written and no later block codes
+(the frame not counted) *and* its per-block overlap stream are both at least 15%
+larger than the smallest other candidate, the plain layout is written and no later block codes
 either one. Both have to be measured, because the per-block stream does not predict
 the shared one: on SRR26131795 it is 4× the best other candidate while the shared
 reference, which draws on reads from the whole file, is 0.6× and wins the file.
+
+### The match model
+
+The candidates above choose an alignment, a consensus or an LZ parse first and then
+write it down. `fqxv_seq::matchcm` writes no positions or lengths at all. Encoder and
+decoder keep the same table of sampled 20-mers over the bases coded so far, both
+follow the copy it finds, on either strand, and the stream holds one flag per base
+saying whether the copy was right. The flag is almost free after a long agreement.
+After a miss the encoder looks ahead and signals how the copy goes on (substitution,
+insertion, short deletion, or dropped), so a sequencing error costs a few bits and
+the copy survives it. Bases without a copy come from a small order-k model.
+
+That suits reads that overlap a few earlier ones almost exactly, which is
+ordinary-coverage HiFi. It loses where one consensus covers everything (300× HiFi)
+and on older, noisy Nanopore data, where few 20-mers survive the error rate. Memory in both
+directions is at most two bytes per base of the block. The decoder runs the same model
+as the encoder, so it is slower than the LZMA and tiling decoders.
 
 ### Cost / benefit
 
@@ -357,8 +378,9 @@ gap. On ONT the tiling codec plus anchor-restricted coding took the sequence
 stream from 58.8M (the old within-read baseline) to 33.4M — against CoLoRd's
 31.4M at default and 28.2M at `-p ratio`. On high-coverage HiFi the shared
 whole-file reference reaches 0.064 bits/base against CoLoRd's 0.046–0.050. On
-ordinary-coverage HiFi raw-LZMA and then tiling took the stream from 1.39 to 0.55
-bits/base, against CoLoRd's 0.19–0.26; that is where the most is left to gain.
+ordinary-coverage HiFi raw-LZMA, tiling and then the match model took the stream
+from 1.39 to 0.46 bits/base, against CoLoRd's 0.19–0.26; that is where the most is
+left to gain. What remains there is overlaps between reads of different blocks.
 
 ### Suggested sequencing
 

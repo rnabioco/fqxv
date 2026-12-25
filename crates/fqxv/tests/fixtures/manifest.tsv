@@ -23,5 +23,6 @@ reorder_paired	3504666	3384655818	G=2 reorder layout (permutation forced)
 reorder_rescue	20008	2015574585	reorder layout with literal-rescue sequence blocks, no global reference
 reorder_ref_orderk	2802666	1278962637	reorder global reference coded order-k (not 2-bit LZ)
 overlap	806806	2478080078	per-block overlap-consensus long-read codec
+match_model	964800	1007938503	match-model long-read sequence codec, with non-ACGT runs
 encrypted	71100	2344743086	encrypted plain layout (test passphrase)
 encrypted_longread	1613576	1668252839	encrypted archive with a sealed long-read reference frame

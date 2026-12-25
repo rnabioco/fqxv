@@ -47,7 +47,7 @@ pub const MAGIC: [u8; 4] = *b"FQXV";
 ///
 /// A major bump is a last resort, not a planned step. The additive mechanisms —
 /// 63 free [`feature`] bits, a 64 KiB extension region with 127 free non-critical
-/// and 128 free critical tags, and 251 unused sequence method-byte values — are
+/// and 128 free critical tags, and 250 unused sequence method-byte values — are
 /// meant to carry foreseeable evolution without one. Should a format 2 ever
 /// happen, readers will keep a format-1 read path rather than orphan existing
 /// archives. See `docs/design/container.md` for the full evolution policy: which

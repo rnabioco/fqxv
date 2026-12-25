@@ -3,7 +3,7 @@ name: Fuzz
 # Non-blocking: a separate workflow from CI, so it never gates a PR. See
 # fuzz/README.md.
 #
-# The weekly `schedule:` runs ALL six targets. It used to be held back because
+# The weekly `schedule:` runs every target in the matrix. It used to be held back because
 # seq, fqzcomp and reorder surfaced decompression-bomb OOMs — a header could
 # declare a large output that the codec allocated for — which would have made a
 # scheduled run go red on known findings. #104 bounded those allocations by input
@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [container, rans, tokenizer, seq, fqzcomp, reorder]
+        target: [container, rans, tokenizer, seq, matchcm, fqzcomp, reorder]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly

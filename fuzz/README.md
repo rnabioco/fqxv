@@ -18,6 +18,7 @@ explore the raw byte space with coverage feedback (finding cases mutation won't)
 | `rans` | `fqxv_rans::decode` |
 | `tokenizer` | `fqxv_tokenizer::decode` |
 | `seq` | `fqxv_seq::decode` |
+| `matchcm` | `fqxv_seq::matchcm::decode` |
 | `fqzcomp` | `fqxv_fqzcomp::decode` |
 | `reorder` | `fqxv_reorder::decode_clustered_auto` + `GlobalReference::{decode,decode_blocked,decode_lzma,decode_packed}` |
 

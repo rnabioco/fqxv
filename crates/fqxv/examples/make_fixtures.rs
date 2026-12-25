@@ -724,6 +724,30 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
     );
 
     f.emit(
+        "match_model",
+        Expect::Exact,
+        "match-model long-read sequence codec, with non-ACGT runs",
+        || {
+            let mut r = rng(20);
+            let reference = genome(&mut r, 40_000);
+            let mut input = both_strands(&flat_reads(&mut r, 160, 3_000, &reference, 5, long_name));
+            // The sequence line of every seventh read.
+            for text in input.split_mut(|&c| c == b'\n').skip(1).step_by(28) {
+                text[500..540].fill(b'N');
+                text[900] = b'r';
+            }
+            run(
+                input,
+                Params {
+                    platform: Some(Platform::PacBio),
+                    block_reads: 80,
+                    ..Params::default()
+                },
+            )
+        },
+    );
+
+    f.emit(
         "encrypted",
         Expect::Exact,
         "encrypted plain layout (test passphrase)",
