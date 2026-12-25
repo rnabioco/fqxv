@@ -50,7 +50,9 @@ back to another codec and pins nothing new.
 | `reorder_ref_orderk` | reorder global reference coded order-k |
 | `shared_paired` | method 6, `G=2`: extend, rewrite and literals frames, a block without the reference |
 | `shared_single` | method 6, single-end 50-base reads |
+| `shared_parity` | the reads of `shared_paired`, with parity on the frames; the two above were written without it |
 | `encrypted`, `encrypted_longread` | encryption envelope; sealed reference frame |
+| `encrypted_shared` | sealed frames of a short-read reference; feature bits 0xA |
 
 The passphrase of the encrypted fixtures is `support::PASSPHRASE` in
 `../support/mod.rs`. That file also lists the on-disk bytes each fixture must

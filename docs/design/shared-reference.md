@@ -1,6 +1,6 @@
 # Shared reference for short reads
 
-> **Status: steps 1 to 3 of the [plan](#implementation-plan) are implemented**
+> **Status: steps 1 to 4 of the [plan](#implementation-plan) are implemented**
 > (#342), behind the hidden `--shared-reference` flag. The sizes and times on this
 > page come from the prototype, unless they say otherwise.
 
@@ -88,8 +88,8 @@ Not checked:
 - variable read lengths, or qualities with more than four values. The prototype's
   input format allowed neither;
 - a genome over 4.29 Gbases;
-- damaged or hostile input, recovery, restarts, random access and encryption. These
-  are designed below but have not been built or measured.
+- damaged or hostile input, recovery, restarts, random access and encryption, none of
+  which the prototype had.
 
 ## Algorithm
 
@@ -203,7 +203,8 @@ there. Such files are what the never-larger check is for.
 
 The feature bit is needed as well as the method byte, because the stream gains
 frames that old readers do not know. `0x8` cannot be combined with `0x1` or `0x4`,
-nor with the reordered layout.
+nor with the reordered layout. It can be with `0x2`, which readers from before step 4
+refuse as an unknown combination, asking for an upgrade.
 
 **Frames.** Each chunk is written as its frames, then its blocks:
 
@@ -219,8 +220,8 @@ payload:
       kind 3: literal bases, and where each slice's begin
 ```
 
-The parity length is 0 until step 4, and a reader skips parity it cannot use, so
-adding it will not need another feature bit.
+Archives written before step 4 have parity length 0. Readers from before it skip the
+parity, so adding it took no other feature bit.
 
 The state digest is a hash of the previous digest and this frame's payload, so it
 identifies the whole chain. The histogram describes one chunk but sits in the
@@ -272,8 +273,7 @@ survive. Truncation costs nothing extra, because a block needs only what comes
 before it.
 
 Extend and rewrite frames total about 1.11 GB of the 4.95 GB on the human run.
-None of these options has been built or measured. The costs are arithmetic from
-that run:
+Parity is built; the other options are not. The costs are arithmetic from that run:
 
 | option | adds to sequence | to archive | protects against |
 | --- | --- | --- | --- |
@@ -282,13 +282,14 @@ that run:
 | standalone reference, each time | ~13-18% | ~6-8% | everything before it |
 | second copy of the frames | ~22% | ~10% | loss of any whole frame |
 
-**Recommendation: parity.** Split each payload into 64 segments with a CRC each, and
-add two parity segments, one over the even segments and one over the odd. A run no
+**Parity** was chosen. Each payload is split into 64 segments with a CRC each, and
+there are two parity segments, one over the even segments and one over the odd. A run no
 longer than a segment touches at most two neighbours, so it can be rebuilt. For a 2
-MB frame that is 32 KB, which covers a bad disk sector. Reserve the standalone
-option in the format so readers support it from the start, but do not write it.
+MB frame that is 32 KB, which covers a bad disk sector. [The
+layout](container.md#shared-reference-for-short-reads) has the details. The standalone
+option is reserved: readers support it, and nothing writes it.
 
-`decompress --recover` then works as follows:
+`decompress --recover` works as follows:
 
 - Repair frames from parity where possible, and say so.
 - If a reference frame is lost, skip the blocks that need it and report the reads
@@ -340,10 +341,10 @@ the user set a lower one.
 
 | area | effect |
 | --- | --- |
-| Random access | Names and quality: unchanged. Sequence: needs every extend and rewrite frame before the block, and its chunk's literals. For the last block of the human run that is 1.1 GB and about 3 minutes, mostly serial. A reader going through blocks in order pays once. Python's `fqxv.remote` needs a call that loads the reference. |
+| Random access | Names and quality: unchanged. Sequence, through `SequenceReader`: needs every extend and rewrite frame before the block, and its chunk's literals. For the last block of the human run that is 1.1 GB and about 3 minutes, mostly serial. A reader going through blocks in order pays once. Python's `read_sequences`, `read_block` and `fqxv.remote` use it. |
 | Streaming decode | Works from a pipe. Memory rises from a few blocks to the figures above. |
 | Streaming encode | Works from a pipe, but writes nothing until the first chunk is in. |
-| Encryption | Each frame is sealed on its own, with a new domain tag. **All domains share one key and build the nonce from the index alone, so frames need indexes that blocks can never use**, such as 2^63 + ordinal. Parity covers the sealed bytes. This would also allow `--max --encrypt` for short reads, which is refused today. |
+| Encryption | Each frame is sealed on its own, with a new domain tag. **All domains share one key and build the nonce from the index alone, so frames need indexes that blocks can never use**: 2^63 + ordinal. Parity covers the sealed bytes. With step 5 this would also allow `--max --encrypt` for short reads, which is refused today. |
 | Paired reads | Mates are coded together, as measured. |
 | Single-end | Measured with the earlier prototype only: 99.3 MB against 118.9 for `--max` on DRR174812 read 1. |
 | Groups of 3 or 4 (10x) | Untested. Map each member alone, and pair only members of similar length. Barcode reads will be literals or order-k. |

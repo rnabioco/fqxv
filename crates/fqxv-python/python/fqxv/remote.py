@@ -34,6 +34,13 @@ column still comes back in the original read order (one more small range request
 the rows of selected ``groups`` come back as stored; a client driving the primitives
 itself finds the order with ``Index.read_order_range``.
 
+Short-read archives may code sequence against a reference that is stored between the row
+groups (``Index.needs_reference``). Names and qualities are read as above. Sequence then
+also needs every part of the reference before the row group, so reading a late one can
+fetch and decode much of what comes before; the archive object keeps the reference, so
+going through groups in order fetches each part once. A client driving the primitives
+itself uses ``fqxv.SequenceReader``.
+
 The globally-reordered layout (``--order shuffle``) has no footer index and cannot
 be projected; :func:`fqxv.parse_index_suffix` raises for it. An encrypted archive
 also cannot be projected — whole-block encryption means a single stream can't be
@@ -110,6 +117,7 @@ class RemoteArchive:
         self.size = size
         self.headers = dict(headers or {})
         self.bytes_fetched = bytes_fetched
+        self._reader: Optional[_fqxv.SequenceReader] = None
 
     def _get(self, range_header: str) -> Tuple[bytes, Optional[str]]:
         headers = dict(self.headers)
@@ -148,6 +156,14 @@ class RemoteArchive:
         self.index.verify_stream(group, stream_name, coded)
         return coded
 
+    def _sequences(self, group: int) -> List[bytes]:
+        if not self.index.needs_reference:
+            return _decode_column("sequence", self._column("sequence", group))
+        if self._reader is None:
+            header = self._get_range(0, min(self.size, _fqxv.SequenceReader.MAX_HEADER))
+            self._reader = _fqxv.SequenceReader(self.index, header)
+        return self._reader.sequences(group, self._get_range)
+
     def _groups(self, groups: Optional[Iterable[int]]) -> List[int]:
         return list(range(self.index.num_groups)) if groups is None else list(groups)
 
@@ -174,7 +190,7 @@ class RemoteArchive:
         """Fetch and decode the sequences, skipping the quality stream entirely."""
         out: List[bytes] = []
         for g in self._groups(groups):
-            out.extend(_decode_column("sequence", self._column("sequence", g)))
+            out.extend(self._sequences(g))
         return self._restore(out, groups)
 
     def qualities(self, groups: Optional[Iterable[int]] = None) -> List[bytes]:
@@ -185,7 +201,7 @@ class RemoteArchive:
             qcoded = self._column("quality", g)
             seq = None
             if _fqxv.quality_needs_sequence_bytes(qcoded):
-                seq = b"".join(_decode_column("sequence", self._column("sequence", g)))
+                seq = b"".join(self._sequences(g))
             out.extend(_decode_column("quality", qcoded, seq))
         return self._restore(out, groups)
 
@@ -195,7 +211,7 @@ class RemoteArchive:
         out: List[RemoteRecord] = []
         for g in self._groups(groups):
             names = _decode_column("names", self._column("names", g))
-            seqs = _decode_column("sequence", self._column("sequence", g))
+            seqs = self._sequences(g)
             qcoded = self._column("quality", g)
             seq = b"".join(seqs) if _fqxv.quality_needs_sequence_bytes(qcoded) else None
             quals = _decode_column("quality", qcoded, seq)

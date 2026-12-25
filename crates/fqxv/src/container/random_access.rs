@@ -16,6 +16,8 @@
 //! - [`decode_names`] / [`decode_sequence`] / [`decode_quality`] decode a single
 //!   fetched stream; [`decode_block_contents`] decodes a whole fetched block
 //!   payload.
+//! - [`SequenceReader`] decodes sequence that needs the archive's shared reference
+//!   ([`Index::needs_reference`]).
 //!
 //! Only the plain layout carries this index. The globally-clustered reorder
 //! layout is self-describing and has no footer, so [`Index::read`] rejects it
@@ -80,6 +82,8 @@ impl GroupLoc {
 pub struct Index {
     groups: Vec<GroupLoc>,
     order: Option<StreamLoc>,
+    /// The frames of a shared reference.
+    frames: Option<Vec<FrameLoc>>,
     total_reads: u64,
     whole_file_crc: u32,
 }
@@ -189,6 +193,7 @@ impl Index {
         Ok(Index {
             groups,
             order: footer.order,
+            frames: footer.frames,
             total_reads: footer.total_reads,
             whole_file_crc: footer.whole_file_crc,
         })
@@ -211,6 +216,17 @@ impl Index {
             });
         }
         Ok(())
+    }
+
+    /// Whether sequence is coded against a reference that the archive stores between its
+    /// row groups ([`crate::feature::SHARED_REFERENCE`]). It takes a [`SequenceReader`] to
+    /// decode then. Names and quality are read as in any other archive.
+    pub fn needs_reference(&self) -> bool {
+        self.frames.is_some()
+    }
+
+    pub(crate) fn frames(&self) -> &[FrameLoc] {
+        self.frames.as_deref().unwrap_or(&[])
     }
 
     /// The row groups, in archive order.
@@ -326,11 +342,16 @@ pub fn decode_block_contents(payload: &[u8]) -> Result<BlockContents> {
     // As with [`decode_sequence`], a shared-reference block (issue #168) needs the
     // archive's reference frame, which a projected block payload does not carry, so
     // it fails closed. Order-k / self-contained overlap blocks decode as before.
-    let (_n, names, lengths, sequence, quality) = decode_block_parts(payload, None)?;
-    Ok(BlockContents {
-        names,
-        lengths,
-        sequence,
-        quality,
-    })
+    Ok(decode_block_parts(payload, None)?.into())
+}
+
+impl From<BlockParts> for BlockContents {
+    fn from((_n, names, lengths, sequence, quality): BlockParts) -> Self {
+        BlockContents {
+            names,
+            lengths,
+            sequence,
+            quality,
+        }
+    }
 }

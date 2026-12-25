@@ -211,6 +211,19 @@ Notes and limits:
   decrypting blocks under the wrong position. Recompress from source if both are
   lost.
 
+- An archive that codes short reads against a **shared reference** (written behind an
+  experimental flag so far) stores it in frames between the blocks. A frame with one
+  short run of damage is repaired. If one is lost, the blocks that need it are skipped,
+  which can be all that follow. Both are reported:
+
+    ```text
+    warning: repaired 1 damaged reference frame(s) — nothing is lost by that, but recompress the output to have an intact archive
+    warning: 1 reference frame(s) could not be repaired — blocks that need them are skipped
+    ```
+
+    Without a footer, "reads lost" counts the reads of the skipped blocks that are
+    themselves intact. An encrypted archive needs its footer here too.
+
 ## Encryption
 
 `--password-file <PATH>` supplies the passphrase for an [encrypted](compress.md#encryption)

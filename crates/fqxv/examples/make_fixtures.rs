@@ -342,17 +342,72 @@ fn chunk_sized(rng: &mut Rng, quals: impl Fn(&mut Rng, usize) -> u8) -> Vec<u8> 
     out
 }
 
+/// Each input gets its own seed, so adding a fixture never changes another's.
+fn rng(seed: u64) -> Rng {
+    Rng(0x5EED_0000_0000_0001 ^ (seed << 20))
+}
+
+fn illumina_name(i: usize) -> String {
+    format!(
+        "@INST7:41:HFXXX:2:{}:{}:{}",
+        1101 + i % 8,
+        1000 + i,
+        2000 + i * 3
+    )
+}
+
+/// Pairs that are coded against a shared reference, but for one block.
+fn shared_pairs(encrypt: Option<EncryptSpec>) -> (Vec<u8>, Vec<u8>) {
+    let mut r = rng(30);
+    let reference = genome(&mut r, 60_000);
+    let (mut r1, mut r2) = (Vec::new(), Vec::new());
+    for i in 0..6_000 {
+        let name = |m: u8| format!("{} {m}:N:0:ATCACG", illumina_name(i));
+        // One block is unlike the genome, too doubtful to enter the reference,
+        // and easy for order-k.
+        let (mut a, mut b, q) = if (4_500..5_000).contains(&i) {
+            let mut low = || (0..100).map(|_| b"AC"[r.below(2)]).collect::<Vec<u8>>();
+            (low(), low(), b'+')
+        } else {
+            let at = r.below(reference.len() - 300);
+            let end = at + 200 + r.below(100);
+            let a = reference[at..at + 100].to_vec();
+            (a, revcomp(&reference[end - 100..end]), b'I')
+        };
+        if i % 50 == 0 {
+            a[r.below(100)] = b'N';
+            b[40..50].make_ascii_lowercase();
+        }
+        if i % 7 == 0 {
+            b.truncate(60 + r.below(40));
+        }
+        record(&mut r1, &name(1), &a, &vec![q; a.len()]);
+        record(&mut r2, &name(2), &b, &vec![q; b.len()]);
+    }
+    let mut out = Vec::new();
+    compress_multi(
+        vec![Box::new(&r1[..]), Box::new(&r2[..])],
+        &mut out,
+        Params {
+            block_reads: 1_000,
+            member_labels: vec!["R1".into(), "R2".into()],
+            shared_reference: Some(SharedReference {
+                // Too few to cover the genome, so later chunks fill gaps and
+                // the rewrite has something to merge.
+                first_chunk_spots: 1_000,
+                chunk_spots: 1_000,
+                rewrite_after: vec![3_000],
+                ..SharedReference::default()
+            }),
+            encrypt,
+            ..Params::default()
+        },
+    )
+    .expect("shared_pairs");
+    (out, interleave(&r1, &r2))
+}
+
 fn new_fixtures(f: &mut Fixtures<'_>) {
-    // Each input gets its own seed, so adding a fixture never changes another's.
-    let rng = |seed: u64| Rng(0x5EED_0000_0000_0001 ^ (seed << 20));
-    let illumina_name = |i: usize| {
-        format!(
-            "@INST7:41:HFXXX:2:{}:{}:{}",
-            1101 + i % 8,
-            1000 + i,
-            2000 + i * 3
-        )
-    };
     let encrypt = || {
         Some(EncryptSpec {
             passphrase: support::PASSPHRASE.to_vec(),
@@ -843,54 +898,19 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
         "shared_paired",
         Expect::Exact,
         "G=2 short reads against a shared reference: rewritten, extended, one block without it",
-        || {
-            let mut r = rng(30);
-            let reference = genome(&mut r, 60_000);
-            let (mut r1, mut r2) = (Vec::new(), Vec::new());
-            for i in 0..6_000 {
-                let name = |m: u8| format!("{} {m}:N:0:ATCACG", illumina_name(i));
-                // One block is unlike the genome, too doubtful to enter the reference,
-                // and easy for order-k.
-                let (mut a, mut b, q) = if (4_500..5_000).contains(&i) {
-                    let mut low = || (0..100).map(|_| b"AC"[r.below(2)]).collect::<Vec<u8>>();
-                    (low(), low(), b'+')
-                } else {
-                    let at = r.below(reference.len() - 300);
-                    let end = at + 200 + r.below(100);
-                    let a = reference[at..at + 100].to_vec();
-                    (a, revcomp(&reference[end - 100..end]), b'I')
-                };
-                if i % 50 == 0 {
-                    a[r.below(100)] = b'N';
-                    b[40..50].make_ascii_lowercase();
-                }
-                if i % 7 == 0 {
-                    b.truncate(60 + r.below(40));
-                }
-                record(&mut r1, &name(1), &a, &vec![q; a.len()]);
-                record(&mut r2, &name(2), &b, &vec![q; b.len()]);
-            }
-            let mut out = Vec::new();
-            compress_multi(
-                vec![Box::new(&r1[..]), Box::new(&r2[..])],
-                &mut out,
-                Params {
-                    block_reads: 1_000,
-                    member_labels: vec!["R1".into(), "R2".into()],
-                    shared_reference: Some(SharedReference {
-                        // Too few to cover the genome, so later chunks fill gaps and
-                        // the rewrite has something to merge.
-                        first_chunk_spots: 1_000,
-                        chunk_spots: 1_000,
-                        rewrite_after: vec![3_000],
-                        ..SharedReference::default()
-                    }),
-                    ..Params::default()
-                },
-            )
-            .expect("shared_paired");
-            (out, interleave(&r1, &r2))
-        },
+        || shared_pairs(None),
+    );
+    f.emit(
+        "shared_parity",
+        Expect::Exact,
+        "the same reads, with parity on every reference frame",
+        || shared_pairs(None),
+    );
+    f.emit(
+        "encrypted_shared",
+        Expect::Exact,
+        "the same reads encrypted: sealed reference frames",
+        || shared_pairs(encrypt()),
     );
     f.emit(
         "shared_single",

@@ -188,6 +188,7 @@ pub fn decompress<R: Read, W: Write>(
             &mut r,
             &pool,
             &header,
+            cipher.as_ref(),
             &opts,
             all,
             |_, _| Ok(()),
@@ -399,6 +400,7 @@ pub fn decompress_split<R: Read, W: Write>(
             &mut r,
             &pool,
             &header,
+            cipher.as_ref(),
             &opts,
             all,
             |_, _| Ok(()),
@@ -438,6 +440,12 @@ pub struct Recovery {
     /// The recovered reads are not in their original order: the archive groups
     /// overlapping reads, and its read-order frame or its footer was damaged.
     pub order_lost: bool,
+    /// Frames of a shared reference ([`crate::feature::SHARED_REFERENCE`]) that were
+    /// damaged and could be repaired. Nothing is lost by these.
+    pub frames_repaired: u64,
+    /// Frames of a shared reference that were lost. The blocks that needed them are
+    /// among those skipped.
+    pub frames_lost: u64,
 }
 
 /// Decompress as much of a corrupted archive as possible, skipping bad blocks.
@@ -457,6 +465,12 @@ pub struct Recovery {
 /// reorder layout is all-or-nothing (its streams are mutually dependent) and
 /// returns an error directing the caller to plain [`decompress`].
 ///
+/// Sequence in a shared-reference archive needs the reference frames before it. A frame
+/// with one short run of damage is rebuilt from its parity
+/// ([`Recovery::frames_repaired`]). Losing one ([`Recovery::frames_lost`]) costs every
+/// block that needed it. Without a footer, `reads_lost` then counts the reads of the
+/// blocks that are themselves intact.
+///
 /// The surviving reads of a grouped archive are put back in their original order, as
 /// [`decompress`] does, unless what that needs is itself damaged
 /// ([`Recovery::order_lost`]).
@@ -472,11 +486,6 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     if header.flags & FLAG_GLOBAL_REORDER != 0 {
         return Err(Error::Malformed(
             "recover supports only the plain layout; reordered archives decode all-or-nothing",
-        ));
-    }
-    if header.is_shared() {
-        return Err(Error::Malformed(
-            "recover does not support shared-reference archives yet; use decompress",
         ));
     }
     let cipher = cipher_for_header(&header, &opts)?;
@@ -506,7 +515,21 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     // corruption exists in the blocks themselves), so footer-driven recovery is
     // unaffected and remains the recommended path.
     let restore = order.as_ref().filter(|_| !opts.stored_order);
-    let mut rec = match read_footer(&mut r, &header) {
+    let footer = read_footer(&mut r, &header);
+    if header.is_shared() && (footer.is_ok() || cipher.is_none()) {
+        let (footer, cipher) = (footer.as_ref().ok(), cipher.as_ref());
+        let rec = recover_shared(&mut r, &pool, &header, footer, writer, &opts, cipher)?;
+        info!(
+            recovered = rec.blocks_recovered,
+            skipped = rec.blocks_skipped,
+            reads_lost = rec.reads_lost,
+            frames_repaired = rec.frames_repaired,
+            frames_lost = rec.frames_lost,
+            "recovery complete"
+        );
+        return Ok(rec);
+    }
+    let mut rec = match footer {
         Ok(footer)
             if footer.groups.len() == restore.map_or(footer.groups.len(), ReadOrder::blocks) =>
         {

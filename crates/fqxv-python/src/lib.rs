@@ -8,7 +8,8 @@
 //! access over the footer
 //! index ([`open_index`], [`read_names`], [`read_sequences`], [`read_qualities`],
 //! [`read_block`]); and the IO-free primitives the `fqxv.remote` module drives
-//! over HTTP range requests ([`parse_index_suffix`], `decode_*_bytes`).
+//! over HTTP range requests ([`parse_index_suffix`], `decode_*_bytes`,
+//! [`PySequenceReader`]).
 //!
 //! Every entry point accepts a filesystem path (`str` / `os.PathLike`) or
 //! in-memory `bytes`; the streaming ones additionally accept any file-like object
@@ -26,7 +27,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
 
 use fqxv_core::{
-    Index, Params, Platform, QualityBinning, Stream, StreamSelection, SuffixParse,
+    Index, Params, Platform, QualityBinning, SequenceReader, Stream, StreamSelection, SuffixParse,
     decode_block_contents, decode_names, decode_quality, decode_quality_with_seq,
     decode_read_order, decode_sequence, quality_needs_sequence,
 };
@@ -503,6 +504,13 @@ impl PyIndex {
         self.inner.read_order_range().map(|r| (r.start, r.end))
     }
 
+    /// Whether sequence is coded against a reference stored between the row groups, so
+    /// that decoding it takes a `SequenceReader`.
+    #[getter]
+    fn needs_reference(&self) -> bool {
+        self.inner.needs_reference()
+    }
+
     /// Verify the bytes fetched for `read_order_range`, raising on corruption.
     fn verify_read_order(&self, coded: &[u8]) -> PyResult<()> {
         self.inner.verify_read_order(coded).map_err(map_err)
@@ -514,6 +522,71 @@ impl PyIndex {
             self.inner.total_reads(),
             self.inner.groups().len()
         )
+    }
+}
+
+/// Decodes the sequence of single row groups, also of an archive that stores a reference
+/// for it (`Index.needs_reference`). `header` is the first `MAX_HEADER` bytes of the
+/// archive, or all of it if it is shorter. Keep one reader and go through the groups in
+/// file order, so that each part of the reference is fetched once.
+#[pyclass(name = "SequenceReader")]
+struct PySequenceReader {
+    inner: SequenceReader,
+}
+
+#[pymethods]
+impl PySequenceReader {
+    #[classattr]
+    const MAX_HEADER: usize = SequenceReader::MAX_HEADER;
+
+    #[new]
+    #[pyo3(signature = (index, header, *, max_reference = None))]
+    fn new(index: &PyIndex, header: &[u8], max_reference: Option<u64>) -> PyResult<Self> {
+        let inner =
+            SequenceReader::new(header, index.inner.clone(), max_reference).map_err(map_err)?;
+        Ok(PySequenceReader { inner })
+    }
+
+    /// The sequence of each read in row group `group`. `fetch(start, end)` returns the
+    /// archive's bytes in that range; an exception it raises comes through.
+    fn sequences<'py>(
+        &mut self,
+        py: Python<'py>,
+        group: usize,
+        fetch: Py<PyAny>,
+    ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        let mut raised = None;
+        let inner = &mut self.inner;
+        let got = py.detach(|| {
+            inner.sequence(group, |r| {
+                Python::attach(|py| fetch.call1(py, (r.start, r.end))?.extract::<Vec<u8>>(py))
+                    .map_err(|e| {
+                        raised = Some(e);
+                        io::Error::other("fetch raised an exception")
+                    })
+            })
+        });
+        if let Some(e) = raised {
+            return Err(e);
+        }
+        let (lens, bases) = got.map_err(map_err)?;
+        let mut out = Vec::new();
+        slice_reads(&lens, &bases, &mut out);
+        Ok(to_bytes_list(py, out))
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.inner)
+    }
+}
+
+/// A `fetch` for [`SequenceReader`] on a local archive.
+fn fetch_from(r: &mut SeekReader) -> impl FnMut(std::ops::Range<u64>) -> io::Result<Vec<u8>> + '_ {
+    |range| {
+        r.seek(SeekFrom::Start(range.start))?;
+        let mut buf = vec![0u8; (range.end - range.start) as usize];
+        r.read_exact(&mut buf)?;
+        Ok(buf)
     }
 }
 
@@ -538,6 +611,15 @@ fn project(
     let selected: Vec<usize> = groups.unwrap_or_else(|| (0..index.groups().len()).collect());
     let ranges = index.byte_ranges(&selected, stream)?;
     let mut out = Vec::new();
+    if stream == Stream::Sequence && index.needs_reference() {
+        r.seek(SeekFrom::Start(0))?;
+        let mut reader = SequenceReader::new(&mut r, index, None)?;
+        for &g in &selected {
+            let (lens, bases) = reader.sequence(g, fetch_from(&mut r))?;
+            slice_reads(&lens, &bases, &mut out);
+        }
+        return Ok(out);
+    }
     for (&g, range) in selected.iter().zip(ranges) {
         r.seek(SeekFrom::Start(range.start))?;
         let mut buf = vec![0u8; (range.end - range.start) as usize];
@@ -617,6 +699,11 @@ fn read_one_block(
     group: usize,
 ) -> Result<Vec<fqxv_core::Record>, fqxv_core::Error> {
     let index = Index::read(&mut r)?;
+    if index.needs_reference() {
+        r.seek(SeekFrom::Start(0))?;
+        let mut reader = SequenceReader::new(&mut r, index, None)?;
+        return Ok(records_of(reader.block(group, fetch_from(&mut r))?));
+    }
     let loc = *index
         .groups()
         .get(group)
@@ -629,7 +716,11 @@ fn read_one_block(
     let len = u64::from_le_bytes(head[4..12].try_into().unwrap()) as usize;
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload)?;
-    let bc = decode_block_contents(&payload)?;
+    Ok(records_of(decode_block_contents(&payload)?))
+}
+
+/// The records of a decoded block.
+fn records_of(bc: fqxv_core::BlockContents) -> Vec<fqxv_core::Record> {
     let mut recs = Vec::with_capacity(bc.names.len());
     let mut off = 0usize;
     for (i, name) in bc.names.into_iter().enumerate() {
@@ -641,7 +732,7 @@ fn read_one_block(
         });
         off += l;
     }
-    Ok(recs)
+    recs
 }
 
 /// Convert a list of raw byte vectors into a Python `list[bytes]`.
@@ -1208,6 +1299,7 @@ fn _fqxv(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyReader>()?;
     m.add_class::<PyInfo>()?;
     m.add_class::<PyIndex>()?;
+    m.add_class::<PySequenceReader>()?;
     m.add_class::<PyGroupLoc>()?;
     m.add_class::<PyEstimate>()?;
     m.add("FqxvError", m.py().get_type::<FqxvError>())?;

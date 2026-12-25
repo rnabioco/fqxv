@@ -216,6 +216,15 @@ without `groups=` is still in the original order, but the rows of chosen groups,
 `read_block`, are as stored. `Index.read_order_range()` locates the record of the
 original order, `None` for every other archive.
 
+!!! note "Short reads coded against a shared reference"
+
+    Such an archive (`Index.needs_reference`) stores the reference between its row
+    groups. Names, qualities and whole columns cost what they always do. The *sequence*
+    of a single row group, by `read_sequences(groups=…)` or `read_block`, also needs
+    every part of the reference before it, so a late one takes much of the time and
+    memory of decoding the archive. Ask for several groups in one call, in file order,
+    or keep a `SequenceReader`.
+
 !!! note "Reordered archives"
 
     Projection and `open_index` require the plain (per-block) layout. A
@@ -361,6 +370,17 @@ at most one extra round trip. Long-read quality is coded against the sequence:
 `quality_needs_sequence_bytes(coded)` reports that, and
 `decode_qualities_bytes(coded, seq)` takes the group's concatenated decoded bases.
 
+If `index.needs_reference`, sequence columns are decoded by a `SequenceReader` instead.
+It needs the start of the archive, and asks for the byte ranges it wants, so a late row
+group may take many. It checks all of them, and keeps the reference from one call to the
+next:
+
+```python
+header = get(0, min(file_size, fqxv.SequenceReader.MAX_HEADER))
+reader = fqxv.SequenceReader(index, header)
+seqs = reader.sequences(0, get)      # get(start, end) -> bytes
+```
+
 ## Errors
 
 Decode and I/O failures raise exceptions: a missing or unreadable file raises
@@ -410,11 +430,13 @@ remote client; `fqxv.remote` is built on them:
 | `decode_sequences_bytes(coded)` | `list[bytes]` | Decode one fetched sequence column |
 | `decode_qualities_bytes(coded, seq=None)` | `list[bytes]` | Decode one fetched quality column |
 | `quality_needs_sequence_bytes(coded)` | `bool` | Whether that column needs `seq` |
+| `SequenceReader(index, header, *, max_reference=None).sequences(group, fetch)` | `list[bytes]` | Sequence of one row group, also if `Index.needs_reference`; `max_reference` limits the reference, in bases |
 
 `source` is a path (`str` / `os.PathLike`) or `bytes`; `open`,
 `decompress_to_path`, and `decompress_to_bytes` also accept a file-like object
 with `.read()`. `Record` has `.name` / `.sequence` / `.quality` (bytes) and
-`len()`; `Index` has `.total_reads` / `.num_groups` / `.whole_file_crc`,
+`len()`; `Index` has `.total_reads` / `.num_groups` / `.whole_file_crc` /
+`.needs_reference`,
 `.groups()`, and `.stream_range()` / `.stream_crc()` / `.verify_stream()` / `.read_order_range()` /
 `.verify_read_order()`;
 `GroupLoc` has `.block_offset` / `.read_count`.

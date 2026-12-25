@@ -65,6 +65,11 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
         ],
     ),
     ("shared_single", &["group:1", "seq:6", "frame:1", "frame:3"]),
+    // The two above predate parity; every later one has it.
+    (
+        "shared_parity",
+        &["group:2", "seq:6", "seq:0", "frame:2", "parity"],
+    ),
     // Whole-file reorder layout.
     (
         "reorder",
@@ -83,13 +88,21 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
         "encrypted_longread",
         &["encrypted", "ext:0x81", "global_reference"],
     ),
+    (
+        "encrypted_shared",
+        &["encrypted", "ext:0x81", "ext:0x01", "shared_reference"],
+    ),
 ];
 
 /// Traits a fixture must *not* show, where the absence is the path.
-pub(crate) const ABSENT: &[(&str, &[&str])] = &[(
-    "reorder_discard",
-    &["keep_order", "regen_names", "permutation"],
-)];
+pub(crate) const ABSENT: &[(&str, &[&str])] = &[
+    (
+        "reorder_discard",
+        &["keep_order", "regen_names", "permutation"],
+    ),
+    ("shared_paired", &["parity"]),
+    ("shared_single", &["parity"]),
+];
 
 /// Panic unless the archive of fixture `name` exercises what it is listed for.
 pub(crate) fn assert_exercises(name: &str, archive: &[u8]) {
@@ -196,6 +209,9 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
     if features & 16 != 0 {
         out.insert("quality_feature".to_string());
     }
+    if features & 8 != 0 {
+        out.insert("shared_reference".to_string());
+    }
     if features & 2 != 0 {
         out.insert("encrypted".to_string());
         return out;
@@ -238,8 +254,13 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
         if features & 8 != 0 && marker == b"FQXR" {
             let len = c.u64() as usize;
             c.take(4); // payload crc
-            assert_eq!(c.u32(), 0, "parity");
+            let parity = c.u32();
             let kind = c.take(len)[0];
+            if parity > 0 {
+                assert_eq!(parity, 2 * len.div_ceil(64) + 256);
+                out.insert("parity".to_string());
+            }
+            c.take(parity);
             frames[usize::from(kind)] += 1;
             out.insert(format!("frame:{kind}"));
             if frames[1] > 1 {

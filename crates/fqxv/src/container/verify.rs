@@ -202,7 +202,8 @@ pub fn verify_quick(file: &File, threads: usize) -> Result<()> {
     }
     let footer = read_footer(&mut r, &header)?;
     check_order_frame(&mut r, &header)?;
-    if let Some(&frame) = failed_frames(&mut r, footer.frames.as_deref().unwrap_or(&[])).first() {
+    let damaged = failed_frames(&mut r, footer.frames.as_deref().unwrap_or(&[]));
+    if let Some((frame, _)) = damaged.first() {
         return Err(Error::Corrupt {
             what: format!("reference frame {frame}"),
         });
@@ -398,8 +399,12 @@ pub fn verify_report(
     if let Some(frames) = &footer.frames {
         let failed = failed_frames(&mut r, frames);
         let mut detail = format!("{}/{} intact", frames.len() - failed.len(), frames.len());
-        if !failed.is_empty() {
-            detail += &format!("; failed: {}", summarize_indices(&failed));
+        for (repairable, what) in [(true, "can be repaired"), (false, "lost")] {
+            let of = failed.iter().filter(|f| f.1 == repairable);
+            let of: Vec<u64> = of.map(|f| f.0).collect();
+            if !of.is_empty() {
+                detail += &format!("; {what}: {}", summarize_indices(&of));
+            }
         }
         report.push("reference frames", failed.is_empty(), detail);
     }

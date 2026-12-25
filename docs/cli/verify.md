@@ -127,6 +127,10 @@ fqxv verify archives/ --tsv | awk -F'\t' '$3=="fail"'
   footer, or framing bytes is not detected, and a single-block archive gains no
   parallelism. The globally-reordered layout has no per-block index, so both
   modes verify it by decoding into a sink (one `streams (decode)` check).
+- In an archive that codes short reads against a shared reference, `verify` also checks
+  the frames that hold it (`reference frames`), with and without `--quick`. It lists
+  those that `decompress --recover` can repair apart from those that are lost, which
+  cost the blocks that need them.
 - To *recover data* from an archive that fails verification rather than just
   detect the damage, use [`decompress --recover`](decompress.md#recovering-a-corrupted-archive),
   which skips the corrupt blocks and decodes the rest.

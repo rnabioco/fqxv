@@ -62,9 +62,12 @@
 //!       Read i of the original file is the next unread one of its block, because
 //!       reads keep their file order within a block.
 //! reference frames (between the blocks, present iff the SHARED_REFERENCE feature bit
-//!   is set, never together with any other feature bit, reordering or G > 4):
+//!   is set, never together with any other feature bit but ENCRYPTED, reordering or
+//!   G > 4):
 //!   [4] "FQXR"  [8] payload length (LE)  [4] CRC-32C of the payload (LE)
-//!   [4] parity length (LE), written as 0  [ ] payload  [ ] parity (skipped)
+//!   [4] parity length (LE)  [ ] payload, sealed if ENCRYPTED  [ ] parity
+//!     parity: empty, or 2 * ceil(payload length / 64) + 256 bytes that rebuild a
+//!       damaged run of the payload as stored (see `parity.rs`); skipped otherwise
 //!     payload: [1] kind (1 extend, 2 rewrite, 3 literals)
 //!              [1] options (bit0: applies to an empty reference)
 //!              [4] ordinal (LE), counting all frames from 0
@@ -164,7 +167,7 @@
 //! slot with gaps (`_2` and `_4`, no `_1`/`_3`), and positional naming alone would
 //! silently renumber them on the way back out.
 
-pub(crate) use crate::crc::{CrcWriter, crc32c, crc32c_combine};
+pub(crate) use crate::crc::{CrcWriter, Hasher, crc32c, crc32c_combine};
 pub(crate) use crate::{Error, FORMAT_MAJOR, FORMAT_MINOR, KNOWN_FEATURES, MAGIC, Result};
 pub(crate) use fqxv_fqzcomp::QualityBinning;
 pub(crate) use std::borrow::Cow;
@@ -180,13 +183,16 @@ mod estimate;
 mod format;
 mod grouped;
 mod inspect;
+mod parity;
 mod parse;
 mod random_access;
 mod records;
 mod records_par;
 mod reorder;
 mod select;
+mod shared_access;
 mod shared_read;
+mod shared_recover;
 mod shared_write;
 mod spool;
 mod stream_select;
@@ -200,10 +206,12 @@ pub(crate) use compress::*;
 pub(crate) use format::*;
 pub(crate) use grouped::*;
 pub(crate) use inspect::*;
+pub(crate) use parity::*;
 pub(crate) use parse::*;
 pub(crate) use reorder::*;
 pub(crate) use select::*;
 pub(crate) use shared_read::*;
+pub(crate) use shared_recover::*;
 pub(crate) use shared_write::*;
 pub(crate) use spool::*;
 pub(crate) use stream_select::*;
@@ -232,6 +240,7 @@ pub use random_access::{
 };
 pub use records::{Record, RecordReader, decompress_records};
 pub use records_par::{RecordRef, decompress_records_par, decompress_records_par_select};
+pub use shared_access::SequenceReader;
 pub use shared_write::SharedReference;
 pub use spool::SpoolOptions;
 pub use stream_select::{StreamSelection, decompress_fasta, decompress_records_select};
@@ -240,6 +249,8 @@ pub use verify::{
     verify_roundtrip,
 };
 
+#[cfg(test)]
+mod shared_damage_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]

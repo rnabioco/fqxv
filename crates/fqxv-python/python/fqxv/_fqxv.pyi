@@ -6,7 +6,7 @@ here, so this is what a type checker sees for ``import fqxv``.
 """
 
 import os
-from typing import Iterable, List, Optional, Protocol, Sequence, Tuple, Union, final
+from typing import Callable, Iterable, List, Optional, Protocol, Sequence, Tuple, Union, final
 
 # A path or in-memory archive: what the seekable entry points (inspect, open_index,
 # read_*, verify) accept.
@@ -128,6 +128,20 @@ class Index:
     def verify_stream(self, group: int, stream: str, coded: bytes) -> None: ...
     def read_order_range(self) -> Optional[Tuple[int, int]]: ...
     def verify_read_order(self, coded: bytes) -> None: ...
+    @property
+    def needs_reference(self) -> bool: ...
+    def __repr__(self) -> str: ...
+
+@final
+class SequenceReader:
+    """Decodes the sequence of single row groups, also of an archive that stores a
+    reference for it (``Index.needs_reference``)."""
+
+    MAX_HEADER: int
+    def __new__(
+        cls, index: Index, header: bytes, *, max_reference: Optional[int] = ...
+    ) -> "SequenceReader": ...
+    def sequences(self, group: int, fetch: Callable[[int, int], bytes]) -> List[bytes]: ...
     def __repr__(self) -> str: ...
 
 @final

@@ -165,6 +165,24 @@ sealed too whenever both it and `feature::ENCRYPTED` are set —
 using a reserved nonce/AAD index (`GREF_INDEX = u64::MAX - 1`) distinct from
 any real block ordinal.
 
+### Short-read reference frames: sealed one by one
+
+An archive with a [shared reference for short
+reads](container.md#shared-reference-for-short-reads) (`feature::SHARED_REFERENCE`)
+stores it in frames between the blocks. Each frame's payload is sealed whole with
+`ArchiveCipher::seal_shared_frame(ordinal, …)`, under the domain tag `FQXVSRF1` and the
+index `2^63 + ordinal`, where the ordinal counts the archive's frames from 0. A reader
+takes the ordinal from the frame's position, so a frame that was moved, dropped or
+repeated does not authenticate, and it also checks the ordinal inside.
+
+The frame's CRC-32C and parity are over the sealed bytes. They reveal nothing more than
+the ciphertext does, `verify` can check frames without the passphrase, and what
+`--recover` rebuilds from parity must still authenticate. The footer's frame list is
+covered by the footer tag.
+
+What stays visible is the number, kind and size of the frames, as the number and size of
+blocks does in every encrypted archive.
+
 ### Reorder layout: out of scope
 
 `FLAG_GLOBAL_REORDER` (`--order any`/`shuffle`/`--max`) is a different,
@@ -187,8 +205,18 @@ archive's `nonce_id` and a position index — callers never construct one:
   repeats within an archive — the property a stream cipher's nonce must have.
   It's a pure function of position rather than a stored random value, so it
   costs nothing on disk.
+  All domains share the key, and the nonce does not depend on the domain, so their
+  indexes must not overlap:
+
+  | index | what it seals |
+  | --- | --- |
+  | `0 … 2^63 - 1` | blocks (a higher one is refused by an assertion) |
+  | `2^63 … 2^63 + 2^32 - 1` | short-read reference frames |
+  | `2^64 - 2` | the long-read reference frame |
+  | `2^64 - 1` | the footer tag |
+
 - `aad(domain, idx) = domain ‖ nonce_id ‖ LE64(idx)`, with distinct 8-byte
-  domain tags for blocks, the footer, and the reference frame. This binds
+  domain tags for blocks, the footer, and each kind of reference frame. This binds
   three things: domain separation (a block ciphertext can't be replayed as a
   footer tag or reference frame even though all three share one key), archive
   identity (`nonce_id`), and — for blocks — *position*.

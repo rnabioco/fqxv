@@ -307,11 +307,7 @@ enum Command {
         ///
         /// Read order is preserved, and the reference is dropped if it does not make the
         /// archive smaller. Needs a release that reads this layout to decompress.
-        #[arg(
-            long,
-            hide = true,
-            conflicts_with_all = ["max", "order", "encrypt"]
-        )]
+        #[arg(long, hide = true, conflicts_with_all = ["max", "order"])]
         shared_reference: bool,
     },
     /// Decompress a `.fqxv` file to FASTQ.
@@ -1033,6 +1029,20 @@ fn main() -> anyhow::Result<()> {
                 }
                 let secs = t0.elapsed().as_secs_f64();
                 sp.abandon();
+                if rec.frames_repaired > 0 {
+                    eprintln!(
+                        "warning: repaired {} damaged reference frame(s) — nothing is lost by \
+                         that, but recompress the output to have an intact archive",
+                        rec.frames_repaired
+                    );
+                }
+                if rec.frames_lost > 0 {
+                    eprintln!(
+                        "warning: {} reference frame(s) could not be repaired — blocks that need \
+                         them are skipped",
+                        rec.frames_lost
+                    );
+                }
                 if rec.blocks_skipped > 0 {
                     // On stderr so it shows even when decoded FASTQ is piped out.
                     eprintln!(
@@ -1690,7 +1700,8 @@ fn print_info_human(fi: &FileInfo) {
     }
     if info.shared_reference {
         let size = human_bytes(info.reference_bytes);
-        meta_row("shared reference", format!("{size}, part of the sequence"));
+        let of = bool_word(info.encrypted, "encrypted data", "sequence");
+        meta_row("shared reference", format!("{size}, part of the {of}"));
     }
     meta_row(
         "plus line",
