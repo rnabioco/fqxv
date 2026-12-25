@@ -281,7 +281,7 @@ length over 500 bp) codes several candidates and keeps the **smallest**:
 | order-k context model | `0` | always — the floor |
 | overlap-consensus, block-local | `1` | every platform *but* Nanopore |
 | overlap against the shared whole-file reference | `2` | the shared-reference layout only (see below) |
-| raw large-window LZMA | `3` | every platform *but* Nanopore |
+| raw large-window LZMA | `3` | blocks of up to 4 Mbases on every platform *but* Nanopore |
 | multi-reference tiling | `4` | Nanopore and PacBio |
 | match model | `5` | always |
 
@@ -290,8 +290,10 @@ platform gates are not merely "throw the loser away": a candidate that cannot wi
 on a platform is never *coded* there, which is what keeps the never-worse rule from
 costing encode time. PacBio codes every candidate, because which one wins depends
 on coverage: the consensus codecs at high coverage, the match model or the tiler at ordinary
-coverage (#301), where reads do not collapse onto a consensus and raw LZMA has to
-restart its match at every mismatch. Selection is automatic (no CLI flag), the archive
+coverage (#301), where reads do not collapse onto a consensus. Raw LZMA, which has to
+restart its match at every mismatch, was coded there too until the match model beat
+it on every full-size block measured, by 1.2 to 2.1 times, at a fraction of the time.
+It is still coded for small blocks, where it costs little and can win. Selection is automatic (no CLI flag), the archive
 round-trips exactly (per-block content digest plus `compress --verify`), and it is
 byte-identical across thread counts. The choice is per block, so a file of mixed
 lengths codes each block with whichever fits.
@@ -346,8 +348,8 @@ See issues #168 and #211.
 ordinary-coverage HiFi most reads do not place on a consensus at all, and coding
 every block against two of them costs more than all the other candidates together.
 So block 0 is coded with every candidate first. When its shared-reference stream
-(the frame not counted) *and* its per-block overlap stream are both at least twice
-the smallest other candidate, the plain layout is written and no later block codes
+(the frame not counted) *and* its per-block overlap stream are both at least 15%
+larger than the smallest other candidate, the plain layout is written and no later block codes
 either one. Both have to be measured, because the per-block stream does not predict
 the shared one: on SRR26131795 it is 4× the best other candidate while the shared
 reference, which draws on reads from the whole file, is 0.6× and wins the file.

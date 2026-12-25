@@ -1453,7 +1453,7 @@ fn hifi_keep_smaller_never_worse() {
 }
 
 #[test]
-fn consensus_verdict_needs_both_codecs_to_lose_by_a_wide_margin() {
+fn consensus_verdict_needs_both_codecs_to_lose_clearly() {
     // Block 0 of real runs: (shared-reference, per-block overlap, best other).
     // SRR36938642: the reads collapse onto neither consensus.
     assert_eq!(
@@ -1471,8 +1471,13 @@ fn consensus_verdict_needs_both_codecs_to_lose_by_a_wide_margin() {
         consensus_verdict(2_885_207, Some(7_527_807), 3_221_908),
         Consensus::Try
     );
+    // SRR29405828: both lose to the match model, by less than on SRR36938642.
+    assert_eq!(
+        consensus_verdict(63_702_081, Some(59_589_958), 49_648_346),
+        Consensus::Skip
+    );
     // The per-block codec alone still in reach.
-    assert_eq!(consensus_verdict(300, Some(150), 100), Consensus::Try);
+    assert_eq!(consensus_verdict(300, Some(110), 100), Consensus::Try);
 }
 
 #[test]

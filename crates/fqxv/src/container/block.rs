@@ -444,6 +444,12 @@ fn lzma_candidate(lens: &[u32], seq: &[u8], want: bool) -> Result<Option<Vec<u8>
     }
 }
 
+/// Largest block to code with LZMA when the match model has coded it too. LZMA takes
+/// most of a full block's time, minutes where the reads are repetitive, and came out
+/// 1.2 to 2.1 times the match model's size on every such block measured (#339). It can
+/// still win by a few hundred bytes where a block is too small for that model to adapt.
+const LZMA_MAX_BASES: usize = 4 << 20;
+
 /// Whether to code the multi-reference tiling candidate (see [`SEQ_METHOD_TILE`]).
 ///
 /// Tiling codes each read against earlier *raw* reads. On Nanopore (~10% error)
@@ -618,13 +624,15 @@ pub(crate) enum Consensus {
     Skip,
 }
 
-/// How many times larger than block 0's smallest candidate both consensus streams
-/// must be before they are dropped for the rest of the file.
+/// How much larger than block 0's smallest candidate, in percent of it, both consensus
+/// streams must be before they are dropped for the rest of the file.
 ///
-/// Of 16 PacBio runs measured for #301 this drops them on six, none of them ending up a
-/// byte larger: the closest a consensus stream came on a later full block was 1.5x. Files
-/// where one wins, or nearly does, sit at 1.6x and below on block 0.
-const HOPELESS_FACTOR: usize = 2;
+/// Later blocks stay within about a tenth of block 0's ratio (#339): on an amplicon
+/// run the shared reference is 1.32x the match model on block 0 and 1.28x to 1.33x
+/// after it, and on a human run the two codecs are 1.4x and 1.2x. Coding them there
+/// takes longer than everything else together. Files the shared reference wins are at
+/// 0.8x and below.
+const HOPELESS_PERCENT: usize = 115;
 
 /// Judge the consensus codecs by the whole of block 0, given the sizes of its
 /// shared-reference stream (`against`, not counting the reference frame), its
@@ -637,7 +645,7 @@ const HOPELESS_FACTOR: usize = 2;
 /// shared one 0.6x. The frame is left out because it is paid for once, however many
 /// blocks follow.
 pub(crate) fn consensus_verdict(against: usize, overlap: Option<usize>, best: usize) -> Consensus {
-    let hopeless = |n: usize| n >= HOPELESS_FACTOR.saturating_mul(best);
+    let hopeless = |n: usize| n.saturating_mul(100) >= best.saturating_mul(HOPELESS_PERCENT);
     if hopeless(against) && overlap.is_none_or(hopeless) {
         Consensus::Skip
     } else {
@@ -672,12 +680,14 @@ impl PlainCandidates {
         consensus: Consensus,
     ) -> Result<Self> {
         let want_overlap = consensus == Consensus::Try && overlap_wanted(platform);
+        let matched = match_candidate(lens, seq)?;
+        let want_lzma = lzma_wanted(platform) && (matched.is_none() || seq.len() <= LZMA_MAX_BASES);
         let c = Self {
             overlap: overlap_candidate(lens, seq, platform, want_overlap)?,
             order_k: order_k_stream(lens, seq, params)?,
-            lzma: lzma_candidate(lens, seq, lzma_wanted(platform))?,
+            lzma: lzma_candidate(lens, seq, want_lzma)?,
             tile: tile_candidate(lens, seq, platform, tile_wanted(platform), params)?,
-            matched: match_candidate(lens, seq)?,
+            matched,
         };
         if std::env::var_os("FQXV_DIAG_SEQ").is_some() {
             c.report(lens);
