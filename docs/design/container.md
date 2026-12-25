@@ -14,7 +14,8 @@ seek to any of them without scanning the file.
 [8]  required_features (LE u64) (coarse capability bits; an unknown set bit is
                                  refused rather than mis-decoded; bit0
                                  GLOBAL_REFERENCE, bit1 ENCRYPTED,
-                                 bit2 GROUPED, bit3 SHARED_REFERENCE)
+                                 bit2 GROUPED, bit3 SHARED_REFERENCE,
+                                 bit4 QUALITY_CTXMIX)
 [1]  sequence context order (k)
 [1]  quality binning tag        (0 lossless, 1 bin8, 2 bin4, 3 bin2,
                                  4 ont, 5 hifi)
@@ -158,10 +159,20 @@ its context model:
 | `5`, `6` | `3` and `4` in parallel chunks | long reads, 0.7 through 0.8 |
 | `7` | mixing coder with sequence-geometry contexts, serial or in chunks | long reads |
 
-Every mode but `0` needs the block's decoded sequence. An unrecognized mode is
-refused as `unsupported quality context mode N; this archive needs a newer fqxv`.
-Like a sequence method byte, it is an alternative coding of the same stream, so it
-takes no feature bit. The layouts are in `fqxv-fqzcomp`'s `MODE_*` docs.
+Every mode but `0` needs the block's decoded sequence. Releases since 0.7 refuse an
+unrecognized mode as `unsupported quality context mode N; this archive needs a newer
+fqxv`, but earlier ones call it a malformed stream. So an archive with a mode `7`
+block also sets the `QUALITY_CTXMIX` feature bit, which every release from 0.3 refuses
+at the header with `upgrade fqxv`. The refusal covers the whole archive, so those
+releases cannot run `info` or `verify` on it either. Readers that know the mode take it
+from the stream and do not require the bit: archives written before it existed lack it.
+The layouts are in `fqxv-fqzcomp`'s `MODE_*` docs.
+
+The header goes out before the blocks. Where the input is read as it is compressed,
+the first block decides: the bit is set if its reads average 500 bases or more, and
+otherwise long reads in later blocks are coded in modes `3` to `6`. Such input mixes
+short and long reads in one file, or is sorted by length. Where all reads are in hand,
+the bit is set if any block needs it.
 
 ## Streaming vs. seeking
 
@@ -590,7 +601,9 @@ one question: *what must an old reader do when it meets this?*
   (see [encryption.md](encryption.md)) the second — an old reader cannot
   decode even one byte of ciphertext, so it refuses at the header rather than
   attempt it. `GROUPED` is the third: an old reader would decode every block and
-  return the reads in the wrong order. (An unknown *flags* bit
+  return the reads in the wrong order. `QUALITY_CTXMIX` gates a
+  [quality mode](#quality-mode-bytes) rather than structure, so that old releases
+  ask for an upgrade instead of reporting a malformed stream. (An unknown *flags* bit
   is refused the same way, as `UnsupportedFlags` — every flag changes how the
   archive is read, so a bit a reader does not act on must not be ignored — but the
   flags byte has only two free bits, so it is not an evolution mechanism. A new flag

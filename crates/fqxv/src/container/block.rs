@@ -125,6 +125,22 @@ pub(crate) enum BlockSource<'a> {
 }
 
 impl BlockSource<'_> {
+    /// Whether any of the blocks `ranges`, which follow on from record 0, will have
+    /// its quality coded in mode 7.
+    pub(crate) fn any_takes_ctxmix(&self, ranges: &[(usize, usize)]) -> bool {
+        match self {
+            BlockSource::Parsed { chunks, .. } => {
+                let mut lens = chunks.iter().flat_map(|c| c.recs.iter().map(|r| r.seq_len));
+                ranges
+                    .iter()
+                    .any(|&(gs, ge)| takes_ctxmix(lens.by_ref().take(ge - gs)))
+            }
+            BlockSource::Buffered { all, .. } => ranges
+                .iter()
+                .any(|&(gs, ge)| takes_ctxmix(all.lens[gs..ge].iter().copied())),
+        }
+    }
+
     /// Assemble the block holding global records `[gs, ge)`.
     pub(crate) fn build(&self, gs: usize, ge: usize) -> RawBlock {
         match self {
@@ -982,6 +998,7 @@ pub(crate) fn compress_block(
     params: &Params,
     platform: Platform,
     consensus: Consensus,
+    quality_ctxmix: bool,
 ) -> Result<Vec<u8>> {
     let header_refs = b.header_refs();
     // The three streams are independent; code them concurrently so a block's
@@ -1001,13 +1018,12 @@ pub(crate) fn compress_block(
                 // (`resolve_quality_chunking`), which parallelizes this — the
                 // block's dominant — stream on both sides of the codec.
                 || {
-                    fqxv_fqzcomp::encode_seq_chunked(
-                        &b.lens,
-                        &b.qual,
-                        &b.seq,
-                        params.quality_binning,
+                    encode_quality(
+                        b,
+                        params,
                         !matches!(platform, Platform::Nanopore),
                         super::compress::resolve_quality_chunking(params, platform),
+                        quality_ctxmix,
                     )
                 },
             )
@@ -1028,6 +1044,7 @@ pub(crate) fn compress_block_with_seq(
     params: &Params,
     platform: Platform,
     precoded_seq: &[u8],
+    quality_ctxmix: bool,
 ) -> Result<Vec<u8>> {
     let header_refs = b.header_refs();
     let (names_c, qual_c) = rayon::join(
@@ -1035,14 +1052,8 @@ pub(crate) fn compress_block_with_seq(
         // The platform resolves the quality-chunking request exactly as in
         // [`compress_block`].
         || {
-            fqxv_fqzcomp::encode_seq_chunked(
-                &b.lens,
-                &b.qual,
-                &b.seq,
-                params.quality_binning,
-                true,
-                super::compress::resolve_quality_chunking(params, platform),
-            )
+            let chunking = super::compress::resolve_quality_chunking(params, platform);
+            encode_quality(b, params, true, chunking, quality_ctxmix)
         },
     );
     let (names_c, qual_c) = (names_c?, qual_c?);
@@ -1061,11 +1072,45 @@ pub(crate) fn compress_block_with_names_seq(
     params: &Params,
     names_c: &[u8],
     seq_c: &[u8],
+    quality_ctxmix: bool,
 ) -> Result<Vec<u8>> {
     // Reorder never-worse gate ⇒ short reads (reorder auto-disables above the
     // long-read length threshold), which take `MODE_POS` and never reach the trial.
-    let qual_c = fqxv_fqzcomp::encode_seq(&b.lens, &b.qual, &b.seq, params.quality_binning, true)?;
+    let qual_c = encode_quality(b, params, true, None, quality_ctxmix)?;
     assemble_block_payload(b, names_c, seq_c, &qual_c, params)
+}
+
+/// Code a block's quality stream, by sequence where the reads are long.
+/// `quality_ctxmix` is whether the header announces mode 7
+/// ([`crate::feature::QUALITY_CTXMIX`]); without it, long reads get the older modes.
+fn encode_quality(
+    b: &RawBlock,
+    params: &Params,
+    try_quantizer: bool,
+    chunking: Option<fqxv_fqzcomp::QualityChunking>,
+    quality_ctxmix: bool,
+) -> fqxv_fqzcomp::Result<Vec<u8>> {
+    let encode = if quality_ctxmix {
+        fqxv_fqzcomp::encode_seq_chunked
+    } else {
+        fqxv_fqzcomp::encode_seq_chunked_binmix
+    };
+    encode(
+        &b.lens,
+        &b.qual,
+        &b.seq,
+        params.quality_binning,
+        try_quantizer,
+        chunking,
+    )
+}
+
+/// Whether a block of these reads will have its quality coded in mode 7.
+pub(crate) fn takes_ctxmix(lens: impl IntoIterator<Item = u32>) -> bool {
+    let (reads, bases) = lens
+        .into_iter()
+        .fold((0, 0), |(n, sum), l| (n + 1, sum + l as usize));
+    fqxv_fqzcomp::selects_sequence_model(reads, bases)
 }
 
 /// Assemble a block payload from its three already-coded streams: prepend the

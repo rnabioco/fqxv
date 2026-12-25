@@ -11,6 +11,9 @@
 //!     bit outside the reader's KNOWN_FEATURES is refused (UnsupportedFeature)
 //!     rather than mis-decoded. Per-block codec choices are NOT gated here — they
 //!     ride the sequence stream's method byte (UnsupportedMethod on decode).
+//!     The exception is bit4 (QUALITY_CTXMIX): set iff a block's quality is in
+//!     mode byte 7, because releases before 0.7 call an unknown quality mode
+//!     malformed rather than new.
 //! [1] sequence context order (k)
 //! [1] quality binning tag
 //! [1] flags (bit0: '+' normalized; bit1: reordered; bit2: order preserved;

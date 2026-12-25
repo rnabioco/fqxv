@@ -596,6 +596,23 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
         },
     );
     f.emit(
+        "quality_feature",
+        Expect::Exact,
+        "context mode 7 announced by its required-features bit",
+        || {
+            let mut r = rng(24);
+            let reference = genome(&mut r, 4_000);
+            let input = longread(&mut r, 8, 600, 900, &reference);
+            run(
+                input,
+                Params {
+                    platform: Some(Platform::Nanopore),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+    f.emit(
         "quality_geometry_chunked",
         Expect::Exact,
         "chunked context mode 7 over a small alphabet (ranked symbols)",

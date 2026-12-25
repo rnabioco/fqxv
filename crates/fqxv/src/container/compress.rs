@@ -1048,7 +1048,8 @@ pub(crate) fn write_plain_layout<W: Write>(
         None => (None, None),
     };
     let mut w = CrcWriter::new(BufWriter::new(writer));
-    let header_len = write_header(&mut w, params, group_size, platform, enc_header)?;
+    let ctxmix = source.any_takes_ctxmix(ranges);
+    let header_len = write_header(&mut w, params, group_size, platform, enc_header, ctxmix)?;
     let mut stats = Stats {
         group_size,
         ..Stats::default()
@@ -1071,11 +1072,14 @@ pub(crate) fn write_plain_layout<W: Write>(
                     let blk = source.build(gs, ge);
                     let payload = match streams {
                         PlainStreams::Sequence(seqs, consensus) => match seqs.get(bi) {
-                            Some(seq) => compress_block_with_seq(&blk, params, platform, seq),
-                            None => compress_block(&blk, params, platform, consensus),
+                            Some(seq) => {
+                                compress_block_with_seq(&blk, params, platform, seq, ctxmix)
+                            }
+                            None => compress_block(&blk, params, platform, consensus, ctxmix),
                         },
                         PlainStreams::NamesSequence(ns) => {
-                            compress_block_with_names_seq(&blk, params, &ns[bi].0, &ns[bi].1)
+                            let (names, seq) = &ns[bi];
+                            compress_block_with_names_seq(&blk, params, names, seq, ctxmix)
                         }
                     };
                     (blk, payload)
@@ -1392,7 +1396,8 @@ fn compress_longread_shared_ref<W: Write>(
     };
     let mut w = CrcWriter::new(BufWriter::new(writer));
     let flags = FLAG_PLUS_NORMALIZED | FLAG_GLOBAL_REFERENCE;
-    let mut required_features = crate::feature::GLOBAL_REFERENCE;
+    let ctxmix = source.any_takes_ctxmix(&ranges);
+    let mut required_features = crate::feature::GLOBAL_REFERENCE | quality_feature(ctxmix);
     let mut ext = encode_member_labels(&params.member_labels, group_size);
     if let Some(enc) = enc_header {
         required_features |= crate::feature::ENCRYPTED;
@@ -1434,7 +1439,8 @@ fn compress_longread_shared_ref<W: Write>(
                 .map(|bi| {
                     let (gs, ge) = ranges[bi];
                     let blk = build_block(buf, &chunks, &gstart, gs, ge);
-                    let payload = compress_block_with_seq(&blk, &params, platform, &shared_seq[bi]);
+                    let seq = &shared_seq[bi];
+                    let payload = compress_block_with_seq(&blk, &params, platform, seq, ctxmix);
                     (blk, payload)
                 })
                 .unzip()
@@ -1481,8 +1487,16 @@ where
         Some((c, h)) => (Some(c), Some(h)),
         None => (None, None),
     };
+    // The header says whether blocks hold quality mode 7, and it goes out before
+    // they are read. The first block decides: if its reads are short, long reads
+    // that turn up later are coded in the older modes.
+    let mut first = RawBlock::default();
+    let first = (fill(&mut first)? != 0).then_some(first);
+    let ctxmix = first
+        .as_ref()
+        .is_some_and(|b| takes_ctxmix(b.lens.iter().copied()));
     let mut w = CrcWriter::new(BufWriter::new(writer));
-    let header_len = write_header(&mut w, &params, group_size, platform, enc_header)?;
+    let header_len = write_header(&mut w, &params, group_size, platform, enc_header, ctxmix)?;
 
     let mut stats = Stats {
         group_size,
@@ -1513,17 +1527,14 @@ where
         // Reader: serial parse, streaming each block as it is built.
         let reader = scope.spawn(move || -> Result<()> {
             let mut idx = 0usize;
-            loop {
-                let mut b = RawBlock::default();
-                match fill(&mut b)? {
-                    0 => break,
-                    _ => {
-                        if work_tx.send((idx, b)).is_err() {
-                            break; // workers gone (downstream error)
-                        }
-                        idx += 1;
-                    }
+            let mut next = first;
+            while let Some(b) = next {
+                if work_tx.send((idx, b)).is_err() {
+                    break; // workers gone (downstream error)
                 }
+                idx += 1;
+                let mut b = RawBlock::default();
+                next = (fill(&mut b)? != 0).then_some(b);
             }
             Ok(()) // dropping work_tx signals EOF to the workers
         });
@@ -1539,7 +1550,7 @@ where
                     match item {
                         Ok((idx, blk)) => {
                             let payload =
-                                compress_block(&blk, params_ref, platform, Consensus::Try);
+                                compress_block(&blk, params_ref, platform, Consensus::Try, ctxmix);
                             if done_tx.send((idx, blk, payload)).is_err() {
                                 break; // writer gone
                             }

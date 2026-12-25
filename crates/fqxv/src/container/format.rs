@@ -347,6 +347,15 @@ pub(crate) fn write_header_prefix<W: Write>(
     Ok((hdr.len() + CRC_LEN) as u64)
 }
 
+/// The [`crate::feature::QUALITY_CTXMIX`] bit, when a block will hold that mode.
+pub(crate) fn quality_feature(quality_ctxmix: bool) -> u64 {
+    if quality_ctxmix {
+        crate::feature::QUALITY_CTXMIX
+    } else {
+        0
+    }
+}
+
 /// Write the container header (plain layout). `encryption`, when present, ORs
 /// [`crate::feature::ENCRYPTED`] into `required_features` and appends its
 /// [`EXT_TAG_ENCRYPTION`] record — see [`setup_encryption`].
@@ -356,6 +365,7 @@ pub(crate) fn write_header<W: Write>(
     group_size: u8,
     platform: Platform,
     encryption: Option<&EncryptionHeader>,
+    quality_ctxmix: bool,
 ) -> Result<u64> {
     // The block layout is always non-reorder — reorder (both keep-order modes)
     // uses the whole-file path, which writes its own header.
@@ -365,7 +375,7 @@ pub(crate) fn write_header<W: Write>(
     // recorded by the sequence stream's method byte and rejected per block on
     // decode, not gated here.
     let mut ext = encode_member_labels(&params.member_labels, group_size);
-    let mut required_features = 0u64;
+    let mut required_features = quality_feature(quality_ctxmix);
     if let Some(enc) = encryption {
         required_features |= crate::feature::ENCRYPTED;
         ext.extend_from_slice(&encode_encryption_ext(enc));
@@ -751,7 +761,7 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     // Grouping is defined only for the plain single-end layout. A writer that
     // combines it with anything else is newer than this build.
     if required_features & crate::feature::GROUPED != 0
-        && (required_features != crate::feature::GROUPED
+        && (required_features & !crate::feature::QUALITY_CTXMIX != crate::feature::GROUPED
             || prefix[16] != FLAG_PLUS_NORMALIZED
             || group_size != 1)
     {

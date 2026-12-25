@@ -42,6 +42,7 @@ back to another codec and pins nothing new.
 | `match_model` | method 5 (match model), several blocks, non-ACGT runs |
 | `quality_chunked`, `quality_chunked_q` | chunked quality, modes 5 and 6 |
 | `quality_geometry`, `quality_geometry_chunked` | quality mode 7: balanced tree, serial; ranked tree, chunked |
+| `quality_feature` | mode 7 announced in `required_features` (bit 0x10); the two above were written without it |
 | `reorder` | reorder layout, regenerated names, global reference (2-bit LZ) |
 | `reorder_keep`, `reorder_paired` | reorder with a stored permutation, single-end and `G=2` |
 | `reorder_discard` | reorder, names coded in clustered order |
