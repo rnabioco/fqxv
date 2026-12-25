@@ -120,6 +120,8 @@ LZMA over the 2-bit-packed consensus — whichever comes out smaller.
   `--order any` / `--order shuffle`.
 - [Long-read support](longread.md) — what works on ONT/PacBio today, the
   measured per-stream gap to CoLoRd, and the overlap codec that closes it.
+- [Shared reference for short reads](shared-reference.md) — a proposal, not yet
+  implemented, for coding short reads against a reference assembled from the file.
 - [Testing & Robustness](testing.md) — coverage map, decoder-robustness
   guarantees, cross-release compatibility, and roadmap drawn from the upstream
   tools' issue trackers.
