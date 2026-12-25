@@ -290,6 +290,7 @@ impl<W: Write> Archive<W> {
                 platform,
                 encryption.as_ref(),
                 false,
+                None,
             )?
         };
         Ok(Archive {

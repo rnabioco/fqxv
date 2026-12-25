@@ -1,9 +1,12 @@
 # Static-table quality coding for four-value Illumina qualities
 
-> **Status: proposal, not implemented.** Nothing here is in `fqxv` yet. The sizes
-> and speeds come from a prototype that codes only the quality stream of paired
-> NovaSeq reads. [Decisions needed](#decisions-needed) lists what has to be
-> settled before code is written.
+> **Status: steps 1 to 3 of the [plan](#implementation-plan) are implemented.** The
+> coder is `fqxv-qtable`. The container reads archives that use it, and writes them
+> only with the hidden `--static-quality` (`Params::static_quality`); nothing
+> changes by default until step 4. The sizes and speeds under
+> [Evidence](#evidence) come from a prototype that codes only the quality stream of
+> paired NovaSeq reads. [In the container](#in-the-container) has what was measured
+> on the code that is here, including two things that step 4 has to deal with.
 
 ## Summary
 
@@ -157,18 +160,184 @@ makes this coder fast, because a step here is table lookups and adds.
 
 ## Format
 
-Not designed in detail. What it needs:
+An archive that may code quality this way sets `required_features` bit 5
+(`STATIC_QUALITY`) and keeps the table in two frames after the header:
 
-| item | note |
+```text
+header extension record 0x82 (critical):
+  [4] table length (LE)   [8] xxh3-64 of the table (LE)
+after the header, twice:
+  [4] "FQXT"   [4] CRC-32C of the table (LE)   [ ] the table
+a quality stream coded from the table:
+  [1] 0x40   [8] xxh3-64 of the table (LE)   [1] reads per spot (1 or 2)
+  [ ] the 16-lane stream
+footer of the plain layout, after the row groups:
+  [4] "FQXQ"   [8] offset of the first copy's table   [4] table length   [4] CRC-32C
+```
+
+The table is `Table::to_bytes`: the quality values, one bit a row saying whether it
+is stored, and the three logits of each stored row. It was 19 to 42 KB on the 48
+runs below. The same frames follow the header of the clustered layout (`--max`,
+`--order any`), which has no footer. The byte-level layout is in
+[the container format](container.md#quality-tables).
+
+What was decided, and why:
+
+| decision | why |
 | --- | --- |
-| a quality method byte | new, for blocks coded this way |
-| a table frame | the four quality values and the rows that are not zero: about 9,000 to 11,000 of 65,250 rows |
-| a rule for when it applies | four values or fewer; otherwise today's coder |
+| A feature bit, not only a new method byte | The frames sit where a reader expects the first block. With the bit, the previous release stops at the header: `fqxv archive requires unsupported features (bits 0x20); upgrade fqxv`. Bits 3 and 4 are the [shared reference](shared-reference.md)'s and quality mode 7's. |
+| The method is the quality stream's first byte | Every existing quality stream opens with `fqxv-fqzcomp`'s version byte, 2. `0x40` names this coder instead, so no byte is added to any stream that exists, and archives written without the flag are the same bytes as before. |
+| The table's length and digest are in the header | The header is checked before anything else is read. A streaming reader then knows where both copies and the first block start, whatever has happened to a frame. |
+| Two copies, back to back | A reader takes the first copy whose marker, CRC and digest all hold, so a pipe can use the second as easily as a file. The price is that damage longer than a table can take both. `verify` reports one damaged copy as damage; decoding goes on. |
+| Every block names its table | A stream coded from the table carries the table's digest, and one that names another table is refused before a quality is decoded. Behind that are the coder's own end-of-stream checks and the block's digest of its decoded quality, so a table swapped in together with every digest that names it is still an error. |
+| The stream holds no read lengths | They and the bases come from the block's sequence stream. Decoding quality alone therefore decodes that block's sequence too, as it already does for long reads. |
+| Each block keeps the smaller stream | Both coders run on every block that the table can code, and a tie keeps today's. The table is written only if it pays for itself: in the first block of the plain layout, over all blocks of the clustered one, where everything is in memory. An archive made with the flag is then never larger than one made without, which is step 4's first acceptance test, at the cost of coding quality twice. |
+| The table is fitted to the first block when streaming | A streaming compressor has to write the table before the second block is read. A buffered one (interleaved input, `--max`, `--order any`) fits it to an even sample of the whole input. See [Where the table comes from](#where-the-table-comes-from). |
+| Lossy binning comes first | `--quality-bin` is applied before the fit and before coding, so a binned file with four values or fewer qualifies. |
+| In the clustered layout, quality keeps the read's own direction | That layout stores some reads reverse-complemented and, today, their qualities reversed. A block coded from the table is coded forwards with the read's own bases, since the table knows cycles; the decoder turns the stored read back first. |
+| A footer entry as well | A reader that sees only the archive's tail (`Index::from_suffix`) finds the table there, and one from before this change refuses the footer by its size. |
 
-Every quality block of the file needs the table, so damage to the table frame
-costs all quality. It is small: storing it twice costs about 40 KB. Blocks
-stay independent of each other, so random access to quality needs only the
-table.
+Not combined with: encryption (the table would have to be sealed, which needs a
+reserved nonce in `fqxv-crypt`; the flag is ignored and the CLI refuses the pair),
+more than two reads per spot, long reads (mean length over 500), and the long-read
+layouts. A block with a fifth quality value keeps today's coder. So does a whole
+file whose first block has more than four values. Blocks of long reads can share an
+archive with the table when the input is buffered: they keep today's coder, mode 7
+included, and the header then carries both feature bits. A table's size grows with
+the longest read (67 KB for 600-base reads in the test suite), which the first
+block has to pay for like any other.
+
+Asking for the [shared reference](shared-reference.md) as well is an error, from
+the library and the CLI. That layout codes quality without the bases on purpose,
+so that quality can be read without the reference, and a stream coded from the
+table needs its block's bases. It also has its own block writer and reader. Making
+the two work together is a decision for whichever of them is turned on by default
+second, since quality is half of a shared-reference archive.
+
+## In the container
+
+Measured on this code. None of the inputs is a whole run: the FASTQ pairs are the
+first 4 million spots of SRR30762237 and the first 2 million of DRR174812 (both
+NovaSeq 6000, 2x150), and the 48 runs of #344 are 240 million qualities each,
+taken after the first million spots.
+
+### Where the table comes from
+
+`examples/qtable_sample.rs` of the `fqxv` crate cuts an input into the container's
+blocks of 2^20 reads and codes every block's quality four ways: today's coder,
+and tables fitted to an even sample of the whole input, to its first 80,000 spots,
+and to its first block. Quality bytes, before the table:
+
+| input | spots | today | even sample | first 80,000 spots | first block |
+| --- | --- | --- | --- | --- | --- |
+| SRR30762237, pair | 4.0 M | 84,639,936 | 80,516,084 (-4.87%) | +0.09% | +0.02% |
+| SRR30762237, read 1 alone | 4.0 M | 38,330,877 | 36,513,966 (-4.74%) | +0.10% | +0.00% |
+| DRR174812, pair | 2.0 M | 35,563,476 | 33,729,006 (-5.16%) | +0.07% | +0.04% |
+| DRR174812, read 1 alone | 2.0 M | 14,988,584 | 14,193,218 (-5.31%) | +0.08% | +0.01% |
+| 47 of the 48 runs | 0.5 to 2.4 M | | -3.9% to -51.8% | -0.00% to +1.80% | -0.01% to +0.18% |
+| SRR26279107 (16-base reads) | 7.5 M | 33,314,727 | 14,707,662 (-55.9%) | +19.0% | +18.0% |
+
+The last two columns are against the even sample. Today's coder in the container
+gives the same bytes as the first column (`fqxv info`: 84,639,936 and 35,563,476).
+
+- **The first 80,000 spots are not enough.** They cost more than 1% on three runs
+  of 48 (1.3%, 1.8%, 19%). They are the first tile or two.
+- **The first block is enough on 47 runs of 48,** at most 0.18% over the even
+  sample. That is what a streaming compressor uses.
+- **On one run it is not.** SRR26279107's qualities change two thirds of the way
+  through the 7.5 million spots taken. A table from the first block does as well
+  as the even sample's for seven blocks, is 2 to 5% over for the next four, and 32
+  to 105% over for the last four. It still beat today's coder in every block there
+  (2,145,876 against 2,430,725 bytes in the worst), and the keep-the-smaller rule
+  guarantees no block does worse, but most of the gain in those blocks is gone.
+- **No input here is a whole run,** so how often a run drifts like that over its
+  full length is not known. The first block of most of these inputs is also most
+  of the input. This is the open question for step 4. If it matters, the fix is in
+  the encoder and the format has room for it: blocks already name their table, so a
+  later table frame between the blocks would need one more feature bit and no
+  change to a block.
+- No block of any input held a quality value that a table from the head lacked.
+- The gain over today's coder is about 5% on the two pairs and 4.5 to 8% on most
+  of the 2x150 runs, less than the means under [Size](#size), which a few runs
+  with gains of 20 to 55% pull up.
+
+### End to end
+
+`fqxv compress` on the two pairs, 32 threads on a Xeon Gold 6240R, with the flag
+and without. Every archive was decompressed and compared with the input. "Quality"
+includes the table's two copies (about 70 KB).
+
+| input, mode | | archive | quality | compress | decompress | peak RSS, compress / decompress |
+| --- | --- | --- | --- | --- | --- | --- |
+| SRR30762237, default | off | 324,080,782 | 84,639,936 | 13.7 s | 9.4 s | 3.8 / 4.4 GB |
+| | on | 320,040,005 (-1.25%) | 80,599,124 (-4.77%) | 13.5 s | 10.3 s | 3.8 / 4.1 GB |
+| SRR30762237, `--max` | off | 148,149,656 | 84,659,493 | 24.5 s | 14.0 s | 8.3 / 4.9 GB |
+| | on | 144,078,710 (-2.75%) | 80,588,532 (-4.81%) | 26.6 s | 13.9 s | 8.3 / 5.7 GB |
+| DRR174812, default | off | 157,931,297 | 35,563,476 | 7.9 s | 7.4 s | 1.9 / 2.2 GB |
+| | on | 156,186,668 (-1.10%) | 33,818,812 (-4.91%) | 9.2 s | 8.5 s | 2.1 / 2.3 GB |
+| DRR174812, `--max` | off | 79,341,969 | 35,572,966 | 21.3 s | 8.5 s | 8.4 / 2.5 GB |
+| | on | 77,571,932 (-2.23%) | 33,802,914 (-4.98%) | 22.9 s | 8.5 s | 8.6 / 3.0 GB |
+
+Times are the better of two runs, memory the larger. Every block of every flagged
+archive was coded from the table: 8 and 4 blocks in default mode, 31 and 16 in the
+clustered layout that `--max` chose.
+
+- The whole gain of the quality stream arrives in the archive: 1.1 to 1.3% of a
+  default archive and 2.2 to 2.8% of a `--max` one, where sequence is smaller.
+- **Compression costs CPU.** On SRR30762237 in default mode, user time goes from
+  50 to 77 s: about 11 s is the table's coder, which runs on every block beside
+  today's (18 s, as before, for a stream that is then dropped), and about 12 s is
+  fitting the table, once a file. With the comparison turned off (the
+  `FQXV_STATIC_NO_COMPARE` environment variable, for measurement only, since it
+  gives up the never-larger guarantee) it is 58 s.
+- **In wall time it costs 0 to 2 s.** A streaming compressor fits the table (1.7 s
+  on 32 threads) and codes its first block both ways while the reader parses on,
+  so SRR30762237 takes the same time with the flag as without (12.8 to 13.8 s
+  against 13.5 to 13.7 s over six runs each; it was 17.2 s before the two were
+  overlapped). DRR174812 has four blocks and less reading to hide that behind,
+  and takes 1.3 s more. Under `--max` the fit and the both-ways coding are not
+  overlapped with anything, and cost 1.6 to 2.1 s.
+- **Decompression is not faster in wall time when there are more threads than
+  blocks, and can be slower** (SRR30762237, 8 blocks, to `/dev/null` at 32
+  threads: 9.3 s without the table, 10.2 s with it). A block's adaptive quality
+  used to decode beside its sequence; quality coded from the table waits for the
+  sequence. Total CPU does fall: 95 to 72 s of user time in that run, and with
+  fewer threads the wall time follows, 13.2 to 12.9 s at 8 threads and 70.5 to
+  54.4 s at one.
+- **The clustered layout's reader holds more.** Decompressing a `--max` archive
+  with a table peaked 0.5 to 0.8 GB higher, since the quality blocks need the
+  decoded reads beside them.
+
+### What was and was not checked
+
+Checked, in the test suite unless a command is named:
+
+- round trips with the flag for single-end, paired files, interleaved input, blocks
+  that mix the two coders, a table beside long-read blocks in mode 7, empty and
+  tiny input, variable and zero-length reads, lossy binning, and the clustered
+  layout in original and clustered order;
+- the flag with `--shared-reference` is refused, by the library and by the CLI;
+- every reader: streaming, split, record and parallel-record readers, quality-only
+  selection, recovery, `verify`, `inspect`, the projection API and the Python
+  bindings, local and over HTTP ranges;
+- one damaged copy of the table decodes; both damaged is an error; another file's
+  table is an error, with and without the header rewritten to name it, and so is a
+  block relabelled to name it;
+- with both copies damaged, `--recover` returns the blocks that do not need the
+  table and no read from one that does;
+- archives written without the flag are the same bytes as those of `main` at
+  f082e3a, the commit this was built on: a generated corpus under nine option
+  sets (`--shared-reference` among them), single-end, paired, interleaved,
+  Nanopore and HiFi inputs, in default mode and `--max`, and standard input (37
+  cases, `fqxv` binaries compared);
+- the same bytes at 1, 8 and 32 threads with the flag, plain and clustered layouts;
+- v0.8.1's binary refuses a flagged archive of either layout with the message
+  above, and still reads archives written without the flag;
+- the container fuzz target, seeded with two fixtures that have a table, for
+  8 x 300 s.
+
+Not checked: a whole run; NovaSeq X as a whole file (the 48 runs include it, as
+slices); ARM; `--estimate`, which does not model the table.
 
 ## Costs and limits
 
@@ -180,7 +349,13 @@ table.
   fix for the Downfall flaw (Gold 6240R, Gold 6326), and no faster on the
   Gold 6526Y, which does not.
 - **One table per file.** Coding a run with another run's table was 15% larger
-  than the shipped coder on the one pair tried.
+  than the shipped coder on the one pair tried. Within a file, a table from the
+  first block gave 18% more quality bytes than one from an even sample on one
+  run of 48 ([Where the table comes from](#where-the-table-comes-from)).
+- **Quality waits for sequence.** A block's quality can no longer be decoded
+  beside its sequence, so with idle cores decompression gains nothing in wall
+  time, and a quality-only read of such an archive decodes sequence too.
+- **Compression codes quality twice** while each block keeps the smaller stream.
 - **The fitter uses `exp`.** Its output could differ between platforms. A
   shippable fitter needs a fixed-point sigmoid so the same file gives the same
   archive anywhere.
@@ -204,15 +379,16 @@ Each step is a pull request that can be reviewed alone. No user-visible change
 until step 4.
 
 1. **Codec crate:** the scalar coder and the fitter with a fixed-point
-   sigmoid.
+   sigmoid. Done.
    *Accept:* round trips under proptest for one and two reads per spot,
    variable lengths and empty input; a fuzz target finds no panic or oversized
    allocation; no floating point in decode; the same table at any thread
    count.
-2. **SIMD paths:** AVX2 and AVX-512 behind runtime detection.
+2. **SIMD paths:** AVX2 and AVX-512 behind runtime detection. Done.
    *Accept:* byte-identical to the scalar coder in both directions; within 10%
    of the speeds above.
-3. **Container:** method byte and table frame, behind a hidden flag.
+3. **Container:** method byte and table frame, behind a hidden flag. Done:
+   [Format](#format), [In the container](#in-the-container).
    *Accept:* the previous release refuses the archive cleanly; existing modes
    give the same bytes; a damaged table frame is an error, never wrong
    qualities.
@@ -220,9 +396,15 @@ until step 4.
    whole files.
    *Accept:* never larger than today's quality stream on the 48-run corpus;
    decode no slower than today on a CPU without AVX2, or the method is not
-   chosen there.
+   chosen there. Step 3 leaves it three things to settle: whole runs whose
+   qualities drift away from the first block's table, whether to keep coding
+   every block twice, and decompression that is no faster in wall time when
+   cores are idle.
 
 ## Decisions needed
+
+Settled before step 3: build it; sixteen lanes; the table frame twice; not chosen by
+default; single-end and paired input both. As they were put:
 
 1. **Is it worth building?** Recommend yes: 7 to 11% of quality and roughly
    two to three times the decode speed on x86, for a method that needs no GPU and no
@@ -238,11 +420,16 @@ until step 4.
 
 ## Not measured
 
-Whole files; single-end and variable-length input; ARM; any binned alphabet
-other than four values; the cost of fitting with a fixed-point sigmoid; the
-interaction with `--max` and reordering, where reads are not in file order.
+A whole run (the largest input so far is the first 4 million spots of one); ARM;
+any binned alphabet other than four values; the cost of fitting with a fixed-point
+sigmoid. Single-end and variable-length input and the interaction with `--max` are
+now covered by tests, and `--max` by the measurements above.
 
 ## Reproducing
+
+The container's numbers: `cargo run --release -p fqxv --example qtable_sample --
+fastq R1.fastq R2.fastq` for the table's placement, and `fqxv compress
+--static-quality` with `fqxv info --json` for the rest.
 
 The prototype is throwaway and is not in the repository. It needs a FASTQ
 pair split into quality, base and length arrays. It has a fitter that writes a

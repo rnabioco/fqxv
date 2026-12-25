@@ -152,7 +152,7 @@ impl<W: Write> Salvage<'_, W> {
                     let view = BlockView::parse(&p.payload)?;
                     decode_block_against(&view, reference, literals, group)?
                 }
-                None => decode_block_parts(&p.payload, None)?,
+                None => decode_block_parts(&p.payload, Shared::default())?,
             };
             fastq_of(parts)
         };

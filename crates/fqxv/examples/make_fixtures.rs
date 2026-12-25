@@ -324,6 +324,43 @@ fn both_strands(input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Reads over a reference whose four quality values follow the bases. Only the
+/// table-driven quality coder can use that, so a table pays for itself within a few
+/// thousand reads. Reads `wide` take a fifth value, which that coder cannot code.
+fn tabled_reads(
+    rng: &mut Rng,
+    n: usize,
+    reference: &[u8],
+    wide: std::ops::Range<usize>,
+    name: impl Fn(usize) -> String,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..n {
+        let p = rng.below(reference.len() - 100);
+        let s = &reference[p..p + 100];
+        let mut q: Vec<u8> = s
+            .iter()
+            .map(|&b| match b {
+                b'C' => b':',
+                b'G' => b',',
+                _ => b'F',
+            })
+            .collect();
+        if wide.contains(&i) {
+            q.fill(b'F');
+            q[..4].copy_from_slice(b"I5:,");
+        } else {
+            for v in &mut q {
+                if rng.below(25) == 0 {
+                    *v = b'#';
+                }
+            }
+        }
+        record(&mut out, &name(i), s, &q);
+    }
+    out
+}
+
 fn long_name(i: usize) -> String {
     format!("@read_{i:05} runid=fixture")
 }
@@ -945,6 +982,53 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
                     ..Params::default()
                 },
             )
+        },
+    );
+    f.emit(
+        "static_paired",
+        Expect::Exact,
+        "G=2 qualities coded from a quality table; the middle block has a fifth value",
+        || {
+            let mut r = rng(18);
+            let reference = genome(&mut r, 20_000);
+            let name = |m: u8| move |i: usize| format!("{} {m}:N:0:ATCACG", illumina_name(i));
+            let r1 = tabled_reads(&mut r, 9_000, &reference, 4_000..8_000, name(1));
+            let r2 = tabled_reads(&mut r, 9_000, &reference, 4_000..8_000, name(2));
+            let mut out = Vec::new();
+            compress_multi(
+                vec![Box::new(&r1[..]), Box::new(&r2[..])],
+                &mut out,
+                Params {
+                    block_reads: 8_000,
+                    static_quality: true,
+                    ..Params::default()
+                },
+            )
+            .expect("static_paired");
+            (out, interleave(&r1, &r2))
+        },
+    );
+    f.emit(
+        "static_reorder",
+        Expect::Exact,
+        "G=2 reorder layout with qualities coded from a quality table",
+        || {
+            let mut r = rng(19);
+            let reference = genome(&mut r, 20_000);
+            let name = |m: u8| move |i: usize| format!("{} {m}:N:0:ATCACG", illumina_name(i));
+            let r1 = tabled_reads(&mut r, 6_000, &reference, 0..0, name(1));
+            let r2 = tabled_reads(&mut r, 6_000, &reference, 0..0, name(2));
+            let mut out = Vec::new();
+            compress_multi(
+                vec![Box::new(&r1[..]), Box::new(&r2[..])],
+                &mut out,
+                Params {
+                    static_quality: true,
+                    ..reorder()
+                },
+            )
+            .expect("static_reorder");
+            (out, interleave(&r1, &r2))
         },
     );
     f.emit(

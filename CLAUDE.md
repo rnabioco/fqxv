@@ -121,7 +121,9 @@ ones. Build understanding bottom-up:
   run one backend by name for tests and `examples/qtable_probe.rs`; the cross-path
   tests skip a path the CPU lacks, so run them with `FQXV_QTABLE_REQUIRE=avx512` on
   an AVX-512 node to know that path was exercised. A block with a read longer than
-  16,384 is coded by the scalar path. Not used by the container yet; the plan is
+  16,384 is coded by the scalar path. The container uses it only when
+  `Params::static_quality` is set (hidden `--static-quality`), and reads what that
+  wrote (`container/static_quality.rs`, `feature::STATIC_QUALITY`); the plan is
   `docs/design/static-quality.md`. No floating point in the fit, the scalar coder or
   any decoder; the vector encoders divide in `f64` where the quotient is provably
   exact (`div` in `avx2.rs`/`avx512.rs`).
@@ -152,7 +154,9 @@ per-member slot labels), and a 4-byte CRC, so anything positioned after it must 
 the header's actual length, never a hardcoded 25. Each block splits FASTQ into three
 streams handled by three codecs: **names** (tokenizer), **sequence** (order-k seq,
 reorder, or the long-read overlap codec — a leading method byte per block picks
-one), **quality** (fqzcomp). The exact byte layout is documented in the module doc
+one), **quality** (fqzcomp, or qtable from a table stored twice after the header in
+an archive with `feature::STATIC_QUALITY`; such a stream needs the block's read
+lengths and bases to decode). The exact byte layout is documented in the module doc
 comment at the top of `container/mod.rs` — read it before touching the format; the
 evolution policy (what warrants a minor bump vs a feature bit vs a major bump) is in
 `docs/design/container.md`. Under `--max`, long reads that overlap share a block

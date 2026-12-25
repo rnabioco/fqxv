@@ -999,7 +999,7 @@ pub(crate) fn compress_block(
     params: &Params,
     platform: Platform,
     consensus: Consensus,
-    quality_ctxmix: bool,
+    quality: QualityPlan<'_>,
 ) -> Result<Vec<u8>> {
     let header_refs = b.header_refs();
     // The three streams are independent; code them concurrently so a block's
@@ -1019,13 +1019,9 @@ pub(crate) fn compress_block(
                 // (`resolve_quality_chunking`), which parallelizes this — the
                 // block's dominant — stream on both sides of the codec.
                 || {
-                    encode_quality(
-                        b,
-                        params,
-                        !matches!(platform, Platform::Nanopore),
-                        super::compress::resolve_quality_chunking(params, platform),
-                        quality_ctxmix,
-                    )
+                    quality.code(b, params.quality_binning, || {
+                        fqz_quality(b, params, platform, quality.ctxmix)
+                    })
                 },
             )
         },
@@ -1045,7 +1041,7 @@ pub(crate) fn compress_block_with_seq(
     params: &Params,
     platform: Platform,
     precoded_seq: &[u8],
-    quality_ctxmix: bool,
+    quality: QualityPlan<'_>,
 ) -> Result<Vec<u8>> {
     let header_refs = b.header_refs();
     let (names_c, qual_c) = rayon::join(
@@ -1053,8 +1049,9 @@ pub(crate) fn compress_block_with_seq(
         // The platform resolves the quality-chunking request exactly as in
         // [`compress_block`].
         || {
-            let chunking = super::compress::resolve_quality_chunking(params, platform);
-            encode_quality(b, params, true, chunking, quality_ctxmix)
+            quality.code(b, params.quality_binning, || {
+                fqz_quality_with_seq(b, params, platform, quality.ctxmix)
+            })
         },
     );
     let (names_c, qual_c) = (names_c?, qual_c?);
@@ -1073,12 +1070,51 @@ pub(crate) fn compress_block_with_names_seq(
     params: &Params,
     names_c: &[u8],
     seq_c: &[u8],
-    quality_ctxmix: bool,
+    quality: QualityPlan<'_>,
 ) -> Result<Vec<u8>> {
+    let qual_c = quality.code(b, params.quality_binning, || {
+        fqz_quality_with_names_seq(b, params, quality.ctxmix)
+    })?;
+    assemble_block_payload(b, names_c, seq_c, &qual_c, params)
+}
+
+/// Today's quality stream of a block, as [`compress_block`] codes it. `ctxmix` is
+/// whether the header announces mode 7 ([`encode_quality`]).
+pub(crate) fn fqz_quality(
+    b: &RawBlock,
+    params: &Params,
+    platform: Platform,
+    ctxmix: bool,
+) -> fqxv_fqzcomp::Result<Vec<u8>> {
+    encode_quality(
+        b,
+        params,
+        !matches!(platform, Platform::Nanopore),
+        super::compress::resolve_quality_chunking(params, platform),
+        ctxmix,
+    )
+}
+
+/// Today's quality stream of a block, as [`compress_block_with_seq`] codes it.
+pub(crate) fn fqz_quality_with_seq(
+    b: &RawBlock,
+    params: &Params,
+    platform: Platform,
+    ctxmix: bool,
+) -> fqxv_fqzcomp::Result<Vec<u8>> {
+    let chunking = super::compress::resolve_quality_chunking(params, platform);
+    encode_quality(b, params, true, chunking, ctxmix)
+}
+
+/// Today's quality stream of a block, as [`compress_block_with_names_seq`] codes it.
+pub(crate) fn fqz_quality_with_names_seq(
+    b: &RawBlock,
+    params: &Params,
+    ctxmix: bool,
+) -> fqxv_fqzcomp::Result<Vec<u8>> {
     // Reorder never-worse gate ⇒ short reads (reorder auto-disables above the
     // long-read length threshold), which take `MODE_POS` and never reach the trial.
-    let qual_c = encode_quality(b, params, true, None, quality_ctxmix)?;
-    assemble_block_payload(b, names_c, seq_c, &qual_c, params)
+    encode_quality(b, params, true, None, ctxmix)
 }
 
 /// Code a block's quality stream, by sequence where the reads are long.
@@ -1331,16 +1367,34 @@ pub(crate) fn payload_stream_locs(payload: &[u8], block_offset: u64) -> Result<[
 /// Decoded block streams: (n_reads, names, per-read lengths, sequence, quality).
 pub(crate) type BlockParts = (usize, Vec<Vec<u8>>, Vec<u32>, Vec<u8>, Vec<u8>);
 
+/// What an archive keeps outside its blocks for them to be decoded against. Read
+/// once, after the header, and handed to every block's decode.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shared<'a> {
+    /// The whole-file reference frame, for [`SEQ_METHOD_OVERLAP_REF`] blocks (issue
+    /// #168); `None` for archives without one, which never contain such blocks.
+    pub(crate) reference: Option<&'a fqxv_lroverlap::Reference>,
+    /// The quality table, for quality streams coded from it
+    /// ([`crate::feature::STATIC_QUALITY`]); `None` for archives without one.
+    pub(crate) quality: Option<&'a QualityTable>,
+}
+
+impl<'a> Shared<'a> {
+    /// What the frames just read hold.
+    pub(crate) fn new(
+        reference: Option<&'a fqxv_lroverlap::Reference>,
+        quality: Option<&'a QualityTable>,
+    ) -> Self {
+        Shared { reference, quality }
+    }
+}
+
 /// Decode a block's streams and slice out each read's (name, seq, qual).
 ///
-/// `shared_ref` is the archive's whole-file reference frame, threaded through to
-/// the sequence decoder for [`SEQ_METHOD_OVERLAP_REF`] blocks (issue #168); `None`
-/// for archives without a reference frame, which never contain such blocks.
-pub(crate) fn decode_block_parts(
-    buf: &[u8],
-    shared_ref: Option<&fqxv_lroverlap::Reference>,
-) -> Result<BlockParts> {
-    decode_block_parts_select(buf, shared_ref, StreamSelection::ALL)
+/// `shared` is what the archive keeps outside its blocks: the whole-file reference
+/// frame, threaded through to the sequence decoder, and the quality table.
+pub(crate) fn decode_block_parts(buf: &[u8], shared: Shared<'_>) -> Result<BlockParts> {
+    decode_block_parts_select(buf, shared, StreamSelection::ALL)
 }
 
 /// Selection-aware core of [`decode_block_parts`]: decode only the streams
@@ -1350,9 +1404,11 @@ pub(crate) fn decode_block_parts(
 /// decode cost (see the `stream_select` module docs for measured numbers).
 ///
 /// The one cross-stream dependency: a sequence-conditioned quality stream (long
-/// reads, [`fqxv_fqzcomp::needs_sequence`]) cannot decode without the bases, so
-/// selecting quality there also decodes the sequence stream internally (the
-/// minimum extra work; it is still returned empty unless selected).
+/// reads, [`fqxv_fqzcomp::needs_sequence`]) cannot decode without the bases, and
+/// neither can one coded from the archive's quality table ([`is_static`]), which
+/// needs the read lengths as well. Selecting quality there also decodes the
+/// sequence stream internally (the minimum extra work; it is still returned empty
+/// unless selected).
 ///
 /// Integrity: each *decoded* stream is verified against its stored content
 /// digest exactly as in a full decode; a skipped stream's digest cannot be
@@ -1364,9 +1420,10 @@ pub(crate) fn decode_block_parts(
 /// and empty otherwise.
 pub(crate) fn decode_block_parts_select(
     buf: &[u8],
-    shared_ref: Option<&fqxv_lroverlap::Reference>,
+    shared: Shared<'_>,
     sel: StreamSelection,
 ) -> Result<BlockParts> {
+    let shared_ref = shared.reference;
     // Slice out the three compressed streams (cheap, sequential), then decode
     // them concurrently — same rationale as the encode side.
     let view = BlockView::parse(buf)?;
@@ -1375,7 +1432,10 @@ pub(crate) fn decode_block_parts_select(
     // bases, so decode the sequence first and feed it in. Short-read quality is
     // sequence-blind, so keep decoding the two streams in parallel — the common
     // case pays nothing for this. Peek the quality header to tell them apart.
-    let seq_first = fqxv_fqzcomp::needs_sequence(qual_s);
+    // A stream coded from the quality table takes the lengths from the sequence
+    // stream too: it stores none of its own.
+    let from_table = is_static(qual_s);
+    let seq_first = from_table || fqxv_fqzcomp::needs_sequence(qual_s);
     let want_qual = sel.quality;
     let want_seq = sel.sequence || (want_qual && seq_first);
     let decode_seq = || {
@@ -1397,16 +1457,19 @@ pub(crate) fn decode_block_parts_select(
             if want_qual && seq_first {
                 let seq_r = decode_seq();
                 let qual_r = match &seq_r {
-                    Ok((_, seq)) => fqxv_fqzcomp::decode_seq(qual_s, seq),
-                    // Sequence decode failed; the block errors on `seq_r?` below.
-                    // Decode quality with no sequence so the type lines up.
-                    Err(_) => fqxv_fqzcomp::decode_seq(qual_s, &[]),
+                    Ok((lens, seq)) if from_table => {
+                        decode_static(qual_s, shared.quality, lens, seq).map(|q| (lens.clone(), q))
+                    }
+                    Ok((_, seq)) => fqxv_fqzcomp::decode_seq(qual_s, seq).map_err(Error::from),
+                    // Sequence decode failed; the block errors on `seq_r?` below,
+                    // before this is looked at.
+                    Err(_) => Ok((Vec::new(), Vec::new())),
                 };
                 (seq_r, qual_r)
             } else {
                 rayon::join(decode_seq, || {
                     if want_qual {
-                        fqxv_fqzcomp::decode_seq(qual_s, &[])
+                        fqxv_fqzcomp::decode_seq(qual_s, &[]).map_err(Error::from)
                     } else {
                         Ok((Vec::new(), Vec::new()))
                     }
@@ -1510,11 +1573,8 @@ pub(crate) fn write_record(out: &mut Vec<u8>, name: &[u8], seq: &[u8], qual: &[u
     out.push(b'\n');
 }
 
-pub(crate) fn decode_block(
-    buf: &[u8],
-    shared_ref: Option<&fqxv_lroverlap::Reference>,
-) -> Result<(u64, Vec<u8>)> {
-    fastq_of(decode_block_parts(buf, shared_ref)?)
+pub(crate) fn decode_block(buf: &[u8], shared: Shared<'_>) -> Result<(u64, Vec<u8>)> {
+    fastq_of(decode_block_parts(buf, shared)?)
 }
 
 /// A decoded block as FASTQ text, and its read count.
@@ -1564,9 +1624,9 @@ pub(crate) fn read_slices<'a>(
 pub(crate) fn decode_block_group(
     buf: &[u8],
     g: usize,
-    shared_ref: Option<&fqxv_lroverlap::Reference>,
+    shared: Shared<'_>,
 ) -> Result<(u64, Vec<Vec<u8>>)> {
-    split_fastq_of(decode_block_parts(buf, shared_ref)?, g)
+    split_fastq_of(decode_block_parts(buf, shared)?, g)
 }
 
 /// [`decode_block_group`] for a block already decoded.

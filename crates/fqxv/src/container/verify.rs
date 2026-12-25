@@ -28,6 +28,15 @@ pub fn verify<R: Read + Seek>(reader: R, opts: impl Into<DecodeOptions>) -> Resu
         // No footer/whole-file digest here; decoding drives every frame CRC.
         let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
         let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
+        // Either copy of the quality table decodes the archive; both must be whole
+        // for it to be intact.
+        if intact_table_copies(&mut r, &header)?.is_some_and(|n| n < TABLE_COPIES) {
+            return Err(Error::Corrupt {
+                what: "quality table".to_string(),
+            });
+        }
+        r.seek(SeekFrom::Start(header.header_len))?;
+        let qtable = read_quality_table(&mut r, &header)?;
         decode_reordered_whole(
             r,
             io::sink(),
@@ -35,6 +44,7 @@ pub fn verify<R: Read + Seek>(reader: R, opts: impl Into<DecodeOptions>) -> Resu
             keep_order,
             header.group_size,
             has_reference,
+            qtable.as_ref(),
         )?;
         return Ok(());
     }
@@ -206,6 +216,11 @@ pub fn verify_quick(file: &File, threads: usize) -> Result<()> {
     if let Some((frame, _)) = damaged.first() {
         return Err(Error::Corrupt {
             what: format!("reference frame {frame}"),
+        });
+    }
+    if intact_table_copies(&mut r, &header)?.is_some_and(|n| n < TABLE_COPIES) {
+        return Err(Error::Corrupt {
+            what: "quality table".to_string(),
         });
     }
     quick_check_blocks(file, &footer, threads)
@@ -407,6 +422,20 @@ pub fn verify_report(
             }
         }
         report.push("reference frames", failed.is_empty(), detail);
+    }
+
+    match intact_table_copies(&mut r, &header) {
+        Ok(None) => {}
+        Ok(Some(n)) => {
+            let note = match n {
+                TABLE_COPIES => "",
+                0 => "; qualities coded from it cannot be decoded",
+                _ => "; the archive still decodes",
+            };
+            let detail = format!("{n}/{TABLE_COPIES} copies intact{note}");
+            report.push("quality table", n == TABLE_COPIES, detail);
+        }
+        Err(e) => report.push("quality table", false, e.to_string()),
     }
 
     if let Some(enc) = &header.encryption {

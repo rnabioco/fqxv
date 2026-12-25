@@ -75,7 +75,12 @@ pub(crate) fn decode_grouped<R: Read>(
         pool,
         pool.current_num_threads(),
         |_, raw| Ok(raw),
-        |raw| frame_records(decode_block_parts_select(&raw, None, sel)?, sel),
+        |raw| {
+            frame_records(
+                decode_block_parts_select(&raw, Shared::default(), sel)?,
+                sel,
+            )
+        },
         |(reads, framed)| {
             order.check_block(stats.blocks, reads)?;
             restorer.push(&framed)?;
@@ -129,6 +134,7 @@ pub fn decompress<R: Read, W: Write>(
     if header.flags & FLAG_GLOBAL_REORDER != 0 {
         let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
         let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
+        let qtable = read_quality_table(&mut r, &header)?;
         return decode_reordered_whole(
             r,
             writer,
@@ -136,13 +142,15 @@ pub fn decompress<R: Read, W: Write>(
             keep_order,
             header.group_size,
             has_reference,
+            qtable.as_ref(),
         );
     }
     let cipher = cipher_for_header(&header, &opts)?;
     // Whole-file shared reference frame (plain layout, issue #168): read it once,
     // right after the header, and thread it into every block's sequence decode.
+    let qtable = read_quality_table(&mut r, &header)?;
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
-    let reference = reference.as_ref();
+    let shared = Shared::new(reference.as_ref(), qtable.as_ref());
     let order = read_order_frame(&mut r, &header)?;
     let mut w = BufWriter::new(writer);
 
@@ -203,7 +211,7 @@ pub fn decompress<R: Read, W: Write>(
             |i, raw| Ok((i, raw)),
             |(i, raw)| {
                 let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
-                decode_block(&buf, reference)
+                decode_block(&buf, shared)
             },
             sink,
         )?;
@@ -347,7 +355,15 @@ pub fn decompress_split<R: Read, W: Write>(
         let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
         if global && keep_order {
             let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-            return decode_reordered_split(r, writers, opts.threads, g, has_reference);
+            let qtable = read_quality_table(&mut r, &header)?;
+            return decode_reordered_split(
+                r,
+                writers,
+                opts.threads,
+                g,
+                has_reference,
+                qtable.as_ref(),
+            );
         }
         return Err(Error::Malformed(
             "reordered archive without preserved order: use decompress, not split",
@@ -355,8 +371,9 @@ pub fn decompress_split<R: Read, W: Write>(
     }
 
     let cipher = cipher_for_header(&header, &opts)?;
+    let qtable = read_quality_table(&mut r, &header)?;
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
-    let reference = reference.as_ref();
+    let shared = Shared::new(reference.as_ref(), qtable.as_ref());
     // A grouped archive is single-end (`read_header`), so there is nothing to split.
     if let Some(order) = read_order_frame(&mut r, &header)?.filter(|_| !opts.stored_order) {
         let mut w = BufWriter::new(&mut writers[0]);
@@ -415,7 +432,7 @@ pub fn decompress_split<R: Read, W: Write>(
             |i, raw| Ok((i, raw)),
             |(i, raw)| {
                 let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
-                decode_block_group(&buf, g, reference)
+                decode_block_group(&buf, g, shared)
             },
             sink,
         )?;
@@ -492,8 +509,15 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     // Read the whole-file shared reference frame (if any) before seeking around, so
     // reference-coded blocks can be recovered. A corrupt frame fails closed here —
     // its blocks then simply won't decode and are skipped like any other bad block.
+    // Without either copy of the quality table, the blocks coded from it will not
+    // decode and are skipped like any other bad block; the rest are still recovered.
+    let qtable = read_quality_table(&mut r, &header).unwrap_or_else(|e| {
+        warn!(error = %e, "quality table is damaged; blocks coded from it are lost");
+        None
+    });
+    r.seek(SeekFrom::Start(header.frames_end()))?;
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
-    let reference = reference.as_ref();
+    let shared = Shared::new(reference.as_ref(), qtable.as_ref());
     let order = read_order_frame(&mut r, &header).unwrap_or_else(|e| {
         warn!(error = %e, "read order is damaged; recovering reads in stored order");
         None
@@ -536,7 +560,7 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
             let mut rec = match restore {
                 Some(o) => recover_grouped(&mut r, &pool, &footer, writer, o, &opts.spool)?,
                 None => {
-                    recover_via_footer(&mut r, &pool, &footer, writer, reference, cipher.as_ref())?
+                    recover_via_footer(&mut r, &pool, &footer, writer, shared, cipher.as_ref())?
                 }
             };
             rec.order_lost = header.is_grouped() && restore.is_none();
@@ -552,7 +576,7 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
                 ));
             }
             debug!(error = %footer_err, "footer unreadable; scanning for block markers");
-            let mut rec = recover_via_scan(&mut r, &pool, writer, reference, header.header_len)?;
+            let mut rec = recover_via_scan(&mut r, &pool, writer, shared, header.header_len)?;
             // The scan cannot tell which block a frame was, so it cannot place reads.
             rec.order_lost = header.is_grouped();
             rec
@@ -590,7 +614,7 @@ fn recover_grouped<R: Read + Seek, W: Write>(
                 "row-group offset points at the terminator",
             ))?;
             let framed = pool.install(|| {
-                let parts = decode_block_parts(&payload, None)?;
+                let parts = decode_block_parts(&payload, Shared::default())?;
                 frame_records(parts, StreamSelection::ALL)
             })?;
             order.check_block(i, framed.0)?;
@@ -627,7 +651,7 @@ fn recover_via_footer<R: Read + Seek, W: Write>(
     pool: &rayon::ThreadPool,
     footer: &Footer,
     writer: W,
-    reference: Option<&fqxv_lroverlap::Reference>,
+    shared: Shared<'_>,
     cipher: Option<&fqxv_crypt::ArchiveCipher>,
 ) -> Result<Recovery> {
     let mut rec = Recovery::default();
@@ -639,7 +663,7 @@ fn recover_via_footer<R: Read + Seek, W: Write>(
         // decode error — drops just this group.
         let outcome = match read_block(r, i as u64) {
             Ok(Some(payload)) => open_block_payload(&payload, cipher.map(|c| (c, i as u64)))
-                .and_then(|buf| pool.install(|| decode_block(&buf, reference))),
+                .and_then(|buf| pool.install(|| decode_block(&buf, shared))),
             Ok(None) => Err(Error::Malformed(
                 "row-group offset points at the terminator",
             )),
@@ -678,7 +702,7 @@ fn recover_via_scan<R: Read + Seek, W: Write>(
     r: &mut BufReader<R>,
     pool: &rayon::ThreadPool,
     writer: W,
-    reference: Option<&fqxv_lroverlap::Reference>,
+    shared: Shared<'_>,
     header_len: u64,
 ) -> Result<Recovery> {
     // The archive's own header length, not the ext-empty constant: a header that
@@ -699,7 +723,7 @@ fn recover_via_scan<R: Read + Seek, W: Write>(
         let m = pos + rel;
         match read_frame_at(&region, m) {
             Some((len, payload)) => {
-                match pool.install(|| decode_block(payload, reference)) {
+                match pool.install(|| decode_block(payload, shared)) {
                     Ok((reads, fastq)) => {
                         w.write_all(&fastq)?;
                         rec.stats.reads += reads;

@@ -51,6 +51,8 @@ back to another codec and pins nothing new.
 | `shared_paired` | method 6, `G=2`: extend, rewrite and literals frames, a block without the reference |
 | `shared_single` | method 6, single-end 50-base reads |
 | `shared_parity` | the reads of `shared_paired`, with parity on the frames; the two above were written without it |
+| `static_paired` | quality table (`required_features` bit 0x20, extension tag `0x82`, two table frames), quality coded from it and, in one block, by the adaptive coder |
+| `static_reorder` | the same table in the reorder layout, `G=2` |
 | `encrypted`, `encrypted_longread` | encryption envelope; sealed reference frame |
 | `encrypted_shared` | sealed frames of a short-read reference; feature bits 0xA |
 

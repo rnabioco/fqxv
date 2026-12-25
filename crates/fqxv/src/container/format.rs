@@ -77,6 +77,20 @@ pub(crate) const MAX_MEMBER_LABEL_LEN: usize = 15;
 /// worked example of `docs/design/container.md`'s evolution policy, alongside
 /// `GLOBAL_REFERENCE`).
 pub(crate) const EXT_TAG_ENCRYPTION: u8 = EXT_CRITICAL_BIT | 0x01;
+/// Where the archive's quality table is and which table it is
+/// ([`crate::feature::STATIC_QUALITY`]). Payload is 12 bytes: `[4 table length LE]
+/// [8 xxh3-64 of the table bytes LE]`. The two table frames follow the header, each
+/// `[4 "FQXT"][4 CRC-32C][table bytes]`.
+///
+/// Critical, and in the header, for one reason each. A reader that does not know the
+/// frames are there would take them for the first block. And the header is checked
+/// before anything else is read, so with the length here a damaged frame cannot
+/// mislead a streaming reader about where the other copy, or the first block, starts.
+pub(crate) const EXT_TAG_QUALITY_TABLE: u8 = EXT_CRITICAL_BIT | 0x02;
+/// On-disk length of the [`EXT_TAG_QUALITY_TABLE`] payload.
+pub(crate) const QUALITY_TABLE_EXT_LEN: usize = 4 + DIGEST_LEN;
+/// The whole [`EXT_TAG_QUALITY_TABLE`] record, with its `[tag][len]` prefix.
+pub(crate) const QUALITY_TABLE_EXT_BYTES: usize = 3 + QUALITY_TABLE_EXT_LEN;
 /// The only `crypt_version` this build writes or reads: ChaCha20-Poly1305 +
 /// Argon2id (see `fqxv_crypt::ArchiveCipher`). A future scheme change adds a new
 /// value here rather than reusing this one, so an old build refuses cleanly
@@ -307,6 +321,33 @@ pub(crate) fn open_encryption(
     Ok(fqxv_crypt::ArchiveCipher::new(key, enc.nonce_id))
 }
 
+/// Encode the [`EXT_TAG_QUALITY_TABLE`] extension record, as a whole TLV.
+pub(crate) fn encode_quality_table_ext(table: &QualityTable) -> Vec<u8> {
+    let mut out = Vec::with_capacity(QUALITY_TABLE_EXT_BYTES);
+    out.push(EXT_TAG_QUALITY_TABLE);
+    out.extend_from_slice(&(QUALITY_TABLE_EXT_LEN as u16).to_le_bytes());
+    out.extend_from_slice(&(table.bytes().len() as u32).to_le_bytes());
+    out.extend_from_slice(&table.digest().to_le_bytes());
+    out
+}
+
+/// Decode an [`EXT_TAG_QUALITY_TABLE`] payload. Like the encryption record, a
+/// malformed one is fatal: without it the frames after the header cannot be told
+/// from blocks.
+fn decode_quality_table_ext(payload: &[u8]) -> Result<QualityTableHeader> {
+    let mut c = Cursor::new(payload);
+    let h = QualityTableHeader {
+        len: c.u32()?,
+        digest: c.u64()?,
+    };
+    if !c.rest().is_empty() || h.len as usize > MAX_TABLE_BYTES {
+        return Err(Error::Malformed(
+            "quality table header extension has the wrong length",
+        ));
+    }
+    Ok(h)
+}
+
 /// The header prefix's variable fields, gathered so the writer takes a record
 /// rather than six positional `u8`s that are trivial to transpose at a call site.
 pub(crate) struct HeaderPrefix {
@@ -358,7 +399,9 @@ pub(crate) fn quality_feature(quality_ctxmix: bool) -> u64 {
 
 /// Write the container header (plain layout). `encryption`, when present, ORs
 /// [`crate::feature::ENCRYPTED`] into `required_features` and appends its
-/// [`EXT_TAG_ENCRYPTION`] record — see [`setup_encryption`].
+/// [`EXT_TAG_ENCRYPTION`] record — see [`setup_encryption`]. `table`, when present,
+/// ORs [`crate::feature::STATIC_QUALITY`] in and appends its
+/// [`EXT_TAG_QUALITY_TABLE`] record; the caller writes the table's frames next.
 pub(crate) fn write_header<W: Write>(
     w: &mut W,
     params: &Params,
@@ -366,6 +409,7 @@ pub(crate) fn write_header<W: Write>(
     platform: Platform,
     encryption: Option<&EncryptionHeader>,
     quality_ctxmix: bool,
+    table: Option<&QualityTable>,
 ) -> Result<u64> {
     // The block layout is always non-reorder — reorder (both keep-order modes)
     // uses the whole-file path, which writes its own header.
@@ -379,6 +423,10 @@ pub(crate) fn write_header<W: Write>(
     if let Some(enc) = encryption {
         required_features |= crate::feature::ENCRYPTED;
         ext.extend_from_slice(&encode_encryption_ext(enc));
+    }
+    if let Some(table) = table {
+        required_features |= crate::feature::STATIC_QUALITY;
+        ext.extend_from_slice(&encode_quality_table_ext(table));
     }
     write_header_prefix(
         w,
@@ -439,6 +487,12 @@ pub(crate) struct FrameLoc {
     pub(crate) kind: u8,
 }
 
+/// Bytes an archive with a quality table adds to the footer, in the same place and
+/// for the same two reasons: `[4 "FQXQ"][8 off][4 len][4 crc]`, locating the table
+/// bytes of the first frame. The second copy's are `len + 8` bytes further on.
+pub(crate) const FOOTER_TABLE_BYTES: usize = 20;
+const FOOTER_TABLE_MAGIC: [u8; 4] = *b"FQXQ";
+
 /// Per-group footer bytes: `[8 off][4 read_count]` plus a `[8 off][4 len][4 crc]`
 /// triple for each of the three streams (names, sequence, quality).
 pub(crate) const FOOTER_GROUP_BYTES: usize = 12 + 3 * 16;
@@ -455,6 +509,8 @@ pub(crate) struct FooterIndex {
     pub(crate) order: Option<StreamLoc>,
     /// The reference frames, for the shared-reference layout.
     pub(crate) frames: Option<Vec<FrameLoc>>,
+    /// The first table frame's contents, for an archive with a quality table.
+    pub(crate) quality_table: Option<StreamLoc>,
 }
 
 impl FooterIndex {
@@ -469,6 +525,7 @@ impl FooterIndex {
             offset,
             order: None,
             frames: None,
+            quality_table: None,
         }
     }
 }
@@ -525,7 +582,12 @@ pub(crate) fn write_footer<W: Write>(
     {
         return Err(Error::Malformed("too many reference frames"));
     }
-    push_extra_locs(&mut body, index.order, index.frames.as_deref());
+    push_extra_locs(
+        &mut body,
+        index.order,
+        index.frames.as_deref(),
+        index.quality_table,
+    );
     body.extend_from_slice(&total_reads.to_le_bytes());
     // Feed the body-so-far through the tee; the tee's CRC is now the digest of
     // everything preceding the whole_file_crc field — exactly what it records.
@@ -551,8 +613,20 @@ pub(crate) fn write_footer<W: Write>(
     Ok((BLOCK_MAGIC.len() + 8) as u64 + body.len() as u64 + CRC_LEN as u64 + TRAILER_LEN as u64)
 }
 
-/// The part of the footer that only the grouped and the shared-reference layout have.
-fn push_extra_locs(body: &mut Vec<u8>, order: Option<StreamLoc>, frames: Option<&[FrameLoc]>) {
+/// The part of the footer that only the grouped layout, the shared-reference layout
+/// and an archive with a quality table have. An archive has at most one of the three.
+fn push_extra_locs(
+    body: &mut Vec<u8>,
+    order: Option<StreamLoc>,
+    frames: Option<&[FrameLoc]>,
+    quality_table: Option<StreamLoc>,
+) {
+    if let Some(t) = quality_table {
+        body.extend_from_slice(&FOOTER_TABLE_MAGIC);
+        body.extend_from_slice(&t.offset.to_le_bytes());
+        body.extend_from_slice(&t.len.to_le_bytes());
+        body.extend_from_slice(&t.crc.to_le_bytes());
+    }
     if let Some(o) = order {
         body.extend_from_slice(&FOOTER_ORDER_MAGIC);
         body.extend_from_slice(&o.offset.to_le_bytes());
@@ -676,6 +750,10 @@ pub(crate) struct Header {
     /// present iff [`crate::feature::ENCRYPTED`] is set (`read_header` refuses any
     /// archive where the two disagree).
     pub(crate) encryption: Option<EncryptionHeader>,
+    /// The quality table's length and digest from the [`EXT_TAG_QUALITY_TABLE`]
+    /// record, present iff [`crate::feature::STATIC_QUALITY`] is set (`read_header`
+    /// refuses any archive where the two disagree). Its two frames follow the header.
+    pub(crate) quality_table: Option<QualityTableHeader>,
 }
 
 impl Header {
@@ -688,6 +766,12 @@ impl Header {
     /// ([`crate::feature::SHARED_REFERENCE`]).
     pub(crate) fn is_shared(&self) -> bool {
         self.required_features & crate::feature::SHARED_REFERENCE != 0
+    }
+
+    /// Where the frames that follow the header end: the header's own length, plus
+    /// the quality table's two frames if the archive has them.
+    pub(crate) fn frames_end(&self) -> u64 {
+        self.header_len + self.quality_table.map_or(0, |t| t.frames_len())
     }
 }
 
@@ -786,6 +870,30 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         return Err(Error::UnsupportedFeature(required_features));
     }
 
+    // As for encryption: the bit is the gate and the record is what it needs.
+    let has_table = required_features & crate::feature::STATIC_QUALITY != 0;
+    if has_table != extensions.quality_table.is_some() {
+        return Err(Error::Malformed(
+            "static-quality feature bit and header extension disagree",
+        ));
+    }
+    // A quality table is defined for one or two reads per spot, without encryption,
+    // grouping, a long-read reference or the short-read shared reference. The
+    // clustered layout may have its own reference beside it, and the plain one
+    // blocks of long reads in quality mode 7. A writer that combines the table with
+    // anything else is newer than this build.
+    if has_table {
+        let others = required_features & !crate::feature::STATIC_QUALITY;
+        let layout_ok = if prefix[16] & FLAG_GLOBAL_REORDER != 0 {
+            others & !crate::feature::GLOBAL_REFERENCE == 0
+        } else {
+            others & !crate::feature::QUALITY_CTXMIX == 0 && prefix[16] == FLAG_PLUS_NORMALIZED
+        };
+        if !layout_ok || usize::from(group_size) > MAX_STATIC_GROUP {
+            return Err(Error::UnsupportedFeature(required_features));
+        }
+    }
+
     Ok(Header {
         major,
         minor,
@@ -798,6 +906,7 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         header_len: (HEADER_PREFIX_LEN + ext_len + CRC_LEN) as u64,
         member_labels: extensions.member_labels,
         encryption: extensions.encryption,
+        quality_table: extensions.quality_table,
     })
 }
 
@@ -839,6 +948,7 @@ fn decode_member_labels(payload: &[u8], group_size: u8) -> Vec<String> {
 pub(crate) struct HeaderExtensions {
     pub(crate) member_labels: Vec<String>,
     pub(crate) encryption: Option<EncryptionHeader>,
+    pub(crate) quality_table: Option<QualityTableHeader>,
 }
 
 /// Walk the header extension region's `[1 tag][2 len][len bytes]` records,
@@ -848,6 +958,7 @@ pub(crate) struct HeaderExtensions {
 fn check_header_extensions(mut ext: &[u8], group_size: u8) -> Result<HeaderExtensions> {
     let mut member_labels = Vec::new();
     let mut encryption = None;
+    let mut quality_table = None;
     while !ext.is_empty() {
         if ext.len() < 3 {
             return Err(Error::Malformed("truncated header extension record"));
@@ -862,6 +973,8 @@ fn check_header_extensions(mut ext: &[u8], group_size: u8) -> Result<HeaderExten
             member_labels = decode_member_labels(&ext[3..end], group_size);
         } else if tag == EXT_TAG_ENCRYPTION {
             encryption = Some(decode_encryption_ext(&ext[3..end])?);
+        } else if tag == EXT_TAG_QUALITY_TABLE {
+            quality_table = Some(decode_quality_table_ext(&ext[3..end])?);
         } else if tag & EXT_CRITICAL_BIT != 0 {
             return Err(Error::UnsupportedExtension(tag));
         }
@@ -870,6 +983,7 @@ fn check_header_extensions(mut ext: &[u8], group_size: u8) -> Result<HeaderExten
     Ok(HeaderExtensions {
         member_labels,
         encryption,
+        quality_table,
     })
 }
 
@@ -899,6 +1013,8 @@ pub(crate) struct Footer {
     pub(crate) order: Option<StreamLoc>,
     /// The reference frames in file order; present iff the layout has them.
     pub(crate) frames: Option<Vec<FrameLoc>>,
+    /// The first table frame's contents; present iff the archive has a quality table.
+    pub(crate) quality_table: Option<StreamLoc>,
     pub(crate) total_reads: u64,
     /// CRC-32C of the archive from byte 0 through the `total_reads` field.
     pub(crate) whole_file_crc: u32,
@@ -935,7 +1051,12 @@ impl Footer {
                 body.extend_from_slice(&s.crc.to_le_bytes());
             }
         }
-        push_extra_locs(&mut body, self.order, self.frames.as_deref());
+        push_extra_locs(
+            &mut body,
+            self.order,
+            self.frames.as_deref(),
+            self.quality_table,
+        );
         body.extend_from_slice(&self.total_reads.to_le_bytes());
         body.extend_from_slice(&self.whole_file_crc.to_le_bytes());
         body
@@ -997,6 +1118,15 @@ pub(crate) fn read_footer<R: Read + Seek>(r: &mut R, header: &Header) -> Result<
             "footer and header disagree about the shared reference",
         ));
     }
+    // The header says where the table frames are; the footer must say the same.
+    let table_at = |t: &QualityTableHeader| (header.header_len + TABLE_FRAME_HEAD as u64, t.len);
+    if footer.quality_table.map(|t| (t.offset, t.len))
+        != header.quality_table.as_ref().map(table_at)
+    {
+        return Err(Error::Malformed(
+            "footer and header disagree about the quality table",
+        ));
+    }
     Ok(footer)
 }
 
@@ -1047,7 +1177,8 @@ pub(crate) fn parse_footer_body(
     // Consequence, and it is deliberate: the footer cannot grow within format
     // major 1. Any change to its shape must set a `required_features` bit so an
     // older reader refuses at the header, long before it seeks here.
-    // The other two shapes, of the grouped and the shared-reference layout, have one.
+    // The other three shapes, of the grouped layout, of the shared-reference layout
+    // and of an archive with a quality table, each have one.
     let expected = 4 + FOOTER_GROUP_BYTES * n_groups + 8 + CRC_LEN;
     let at_order = 4 + FOOTER_GROUP_BYTES * n_groups;
     let grouped = covered.len() == expected + FOOTER_ORDER_BYTES
@@ -1058,7 +1189,9 @@ pub(crate) fn parse_footer_body(
         .and_then(|b| b.strip_prefix(&FOOTER_FRAMES_MAGIC)?.first_chunk())
         .map(|&n| FOOTER_FRAMES_HEAD + FOOTER_FRAME_BYTES * u32::from_le_bytes(n) as usize);
     let shared = frames_len.is_some_and(|n| covered.len() == expected + n);
-    if covered.len() != expected && !grouped && !shared {
+    let tabled = covered.len() == expected + FOOTER_TABLE_BYTES
+        && covered[at_order..].starts_with(&FOOTER_TABLE_MAGIC);
+    if covered.len() != expected && !grouped && !shared && !tabled {
         return Err(Error::Malformed(
             "footer size does not match its row-group count",
         ));
@@ -1135,6 +1268,27 @@ pub(crate) fn parse_footer_body(
     } else {
         None
     };
+    let quality_table = if tabled {
+        c.take(FOOTER_TABLE_MAGIC.len())?;
+        let loc = StreamLoc {
+            offset: c.u64()?,
+            len: c.u32()?,
+            crc: c.u32()?,
+        };
+        // Both copies lie between the header and the footer.
+        let end = (u64::from(loc.len) * 2 + TABLE_FRAME_HEAD as u64).checked_add(loc.offset);
+        if loc.offset < (HEADER_LEN + TABLE_FRAME_HEAD) as u64
+            || loc.len as usize > MAX_TABLE_BYTES
+            || end.is_none_or(|e| e > footer_offset)
+        {
+            return Err(Error::Malformed(
+                "footer quality-table location out of range",
+            ));
+        }
+        Some(loc)
+    } else {
+        None
+    };
     let total_reads = u64::from_le_bytes(c.take(8)?.try_into().unwrap());
     let whole_file_crc = c.u32()?;
     // whole_file_crc covers everything up to its own field: the archive prefix
@@ -1147,6 +1301,7 @@ pub(crate) fn parse_footer_body(
         stream_locs,
         order,
         frames,
+        quality_table,
         total_reads,
         whole_file_crc,
         covered_len,
@@ -1338,13 +1493,14 @@ mod header_tests {
 
     #[test]
     fn refuses_unknown_critical_extension() {
-        // 0x82: critical bit set, but not a tag this build defines (0x81 is
-        // EXT_TAG_ENCRYPTION) — stands in for a later minor's critical field.
-        let ext = [EXT_CRITICAL_BIT | 0x02, 0x00, 0x00];
+        // 0xff: critical bit set, but not a tag this build defines (0x81 is
+        // EXT_TAG_ENCRYPTION, 0x82 EXT_TAG_QUALITY_TABLE) — stands in for a later
+        // minor's critical field.
+        let ext = [EXT_CRITICAL_BIT | 0x7f, 0x00, 0x00];
         let buf = forge(FORMAT_MAJOR, FORMAT_MINOR, 0, &ext);
         assert!(matches!(
             read_header(&mut Cursor::new(&buf)),
-            Err(Error::UnsupportedExtension(tag)) if tag == EXT_CRITICAL_BIT | 0x02
+            Err(Error::UnsupportedExtension(tag)) if tag == EXT_CRITICAL_BIT | 0x7f
         ));
     }
 

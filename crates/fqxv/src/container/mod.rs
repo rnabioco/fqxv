@@ -13,7 +13,8 @@
 //!     ride the sequence stream's method byte (UnsupportedMethod on decode).
 //!     The exception is bit4 (QUALITY_CTXMIX): set iff a block's quality is in
 //!     mode byte 7, because releases before 0.7 call an unknown quality mode
-//!     malformed rather than new.
+//!     malformed rather than new. Bit5 (STATIC_QUALITY) is set iff the quality
+//!     table frames below are there.
 //! [1] sequence context order (k)
 //! [1] quality binning tag
 //! [1] flags (bit0: '+' normalized; bit1: reordered; bit2: order preserved;
@@ -43,6 +44,17 @@
 //!     HEADER_LEN constant -- an archive carrying member labels has a longer
 //!     header, and the minor version does not tell you which, so the extension
 //!     region is parsed unconditionally.
+//! quality table frames (either layout, present iff the STATIC_QUALITY feature bit
+//!   is set, never together with encryption, grouping, the frame below, the
+//!   shared reference or G > 2):
+//!   two copies, back to back, of
+//!   [4] "FQXT"  [4] CRC-32C of the table (LE)  [ ] table bytes (`fqxv_qtable::Table`)
+//!       The header's critical extension record 0x82 gives the table's length and
+//!       its xxh3-64: `[4] len (LE)  [8] digest (LE)`. A reader uses the first copy
+//!       whose marker, CRC and digest hold. A quality stream coded from the table
+//!       opens `[1] 0x40  [8] digest (LE)  [1] reads per spot` where any other
+//!       opens with fqxv-fqzcomp's version byte, 2; it is decoded with the block's
+//!       read lengths and bases. See `docs/design/static-quality.md`.
 //! optional whole-file reference frame (plain layout only, present iff the flags
 //!   bit5 FLAG_GLOBAL_REFERENCE and the GLOBAL_REFERENCE feature bit are set):
 //!   [4] len (LE)  [4] CRC-32C  [len] reference bytes -- a single framed
@@ -103,6 +115,9 @@
 //!     [4] magic "FQXS"  [4] frame count (LE)
 //!     per reference frame: [8] offset of its marker  [8] payload length
 //!                          [4] CRC-32C  [1] kind
+//!   only with the STATIC_QUALITY feature bit:
+//!     [4] magic "FQXQ"  [8] offset  [4] len  [4] CRC-32C of the first copy's
+//!         table bytes; the second copy's start `len + 8` bytes further on
 //!   [8] total_reads (LE)
 //!   [4] whole_file_crc (LE)  -- CRC-32C of the archive from byte 0 through the
 //!       total_reads field; a one-pass end-to-end integrity check (`verify`)
@@ -124,7 +139,8 @@
 //!   [4] n_reads (LE)
 //!   [4] names_len (LE)  [ ] names   (fqxv-tokenizer)
 //!   [4] seq_len   (LE)  [ ] seq     (fqxv-seq)
-//!   [4] qual_len  (LE)  [ ] qual    (fqxv-fqzcomp)
+//!   [4] qual_len  (LE)  [ ] qual    (fqxv-fqzcomp, or fqxv-qtable from the
+//!                                    archive's quality table)
 //!
 //! Read reordering (`--order any` / `--order shuffle` / `--max` on the CLI) uses a
 //! distinct whole-file, globally-clustered layout (flag bit3),
@@ -139,7 +155,7 @@
 //! input reorders too: the reads are clustered ignoring mate structure, but the
 //! permutation reconstructs the original spot interleaving, so `keep_order` is
 //! forced on and the archive de-interleaves cleanly on `decompress_split`.
-//! Layout after the header:
+//! Layout after the header (and the quality table frames, if any):
 //! `[8] n  [ ] flip  [ ] perm  [ ] template  [ ] reference?  [4] n_blocks
 //!  [seq block]*n  [ [names][qual] ]*n  [ ] output_digest`
 //! (each `[ ]` is a `[u32 len][u32 crc32c][bytes]` frame, CRC-verified on decode;
@@ -195,6 +211,7 @@ mod shared_read;
 mod shared_recover;
 mod shared_write;
 mod spool;
+mod static_quality;
 mod stream_select;
 mod verify;
 
@@ -214,6 +231,7 @@ pub(crate) use shared_read::*;
 pub(crate) use shared_recover::*;
 pub(crate) use shared_write::*;
 pub(crate) use spool::*;
+pub(crate) use static_quality::*;
 pub(crate) use stream_select::*;
 // `decompress` and `verify` expose only their public surface (below) to the rest
 // of the crate; their internals stay module-private, so no `*` glob here.
@@ -235,14 +253,17 @@ pub use estimate::{Estimate, estimate};
 pub use grouped::decode_read_order;
 pub use inspect::{ContentStats, Info, Platform, QUAL_MAX, inspect, peek};
 pub use random_access::{
-    BlockContents, GroupLoc, Index, Stream, SuffixParse, decode_block_contents, decode_names,
-    decode_quality, decode_quality_with_seq, decode_sequence, quality_needs_sequence,
+    BlockContents, GroupLoc, Index, Stream, SuffixParse, decode_block_contents,
+    decode_block_contents_with_table, decode_names, decode_quality, decode_quality_table,
+    decode_quality_with_seq, decode_quality_with_table, decode_sequence, quality_needs_sequence,
+    quality_needs_table,
 };
 pub use records::{Record, RecordReader, decompress_records};
 pub use records_par::{RecordRef, decompress_records_par, decompress_records_par_select};
 pub use shared_access::SequenceReader;
 pub use shared_write::SharedReference;
 pub use spool::SpoolOptions;
+pub use static_quality::QualityTable;
 pub use stream_select::{StreamSelection, decompress_fasta, decompress_records_select};
 pub use verify::{
     VerifyCheck, VerifyReport, expected_reads, verify, verify_quick, verify_report,
@@ -253,5 +274,7 @@ pub use verify::{
 mod shared_damage_tests;
 #[cfg(test)]
 mod shared_tests;
+#[cfg(test)]
+mod static_tests;
 #[cfg(test)]
 mod tests;

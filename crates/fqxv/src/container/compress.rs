@@ -214,6 +214,15 @@ pub struct Params {
     /// [`Params::reorder`]. Experimental: takes about 25 GB of
     /// memory for a human genome, and the reader about 4 GB.
     pub shared_reference: Option<SharedReference>,
+    /// Fit a table to the file's qualities and code from it every block whose quality
+    /// stream comes out smaller that way ([`crate::feature::STATIC_QUALITY`]). It
+    /// applies to short reads whose qualities take at most four values after binning,
+    /// one or two to a spot; anything else is coded as before, and the archive is
+    /// never larger than without this. Ignored together with [`Params::encrypt`],
+    /// and an error together with [`Params::shared_reference`], whose layout keeps
+    /// quality readable without the bases. Experimental: see
+    /// `docs/design/static-quality.md`.
+    pub static_quality: bool,
 }
 
 /// [`Params::encrypt`]'s payload: the passphrase (raw bytes — the caller decides
@@ -263,6 +272,7 @@ impl Default for Params {
             member_labels: Vec::new(),
             encrypt: None,
             shared_reference: None,
+            static_quality: false,
         }
     }
 }
@@ -294,6 +304,7 @@ pub fn compress<'a, R: Read + Send + 'a, W: Write>(
     writer: W,
     params: Params,
 ) -> Result<Stats> {
+    check_static_alone(&params)?;
     if params.reorder {
         return compress_reordered_whole(reader, writer, params, 1);
     }
@@ -452,6 +463,7 @@ pub fn compress_auto<'a, R: Read + Send + 'a, W: Write>(
     writer: W,
     mut params: Params,
 ) -> Result<Stats> {
+    check_static_alone(&params)?;
     // Read only enough to peek the leading records for layout detection. FASTQ is
     // strictly four lines per record, so `AUTODETECT_PEEK` records is exactly
     // `4 * AUTODETECT_PEEK` complete lines — no whole-file buffer just to decide.
@@ -672,6 +684,7 @@ pub fn compress_interleaved<R: Read + Send, W: Write>(
     params: Params,
     group_size: u8,
 ) -> Result<Stats> {
+    check_static_alone(&params)?;
     let g = group_size.max(1);
     if g == 1 {
         return compress(reader, writer, params);
@@ -717,6 +730,7 @@ pub fn compress_multi<'a, W: Write>(
     writer: W,
     params: Params,
 ) -> Result<Stats> {
+    check_static_alone(&params)?;
     let g = readers.len();
     if g == 0 {
         return Err(Error::Malformed("no input readers"));
@@ -1047,13 +1061,48 @@ pub(crate) fn write_plain_layout<W: Write>(
         Some((c, h)) => (Some(c), Some(h)),
         None => (None, None),
     };
-    let mut w = CrcWriter::new(BufWriter::new(writer));
     let ctxmix = source.any_takes_ctxmix(ranges);
-    let header_len = write_header(&mut w, params, group_size, platform, enc_header, ctxmix)?;
+    // The quality table, fitted to an even sample of the whole input, and the first
+    // block's quality coded from it: only if that block pays for the table.
+    let g = usize::from(group_size.max(1));
+    let statics = match ranges.first() {
+        Some(&(gs, ge)) if static_wanted(params, g) => pool.install(|| {
+            let n_reads = ranges.last().map_or(0, |r| r.1);
+            let first = source.build(gs, ge);
+            // A sample with more than four quality values gives no table. The first
+            // block may still have four, as a streamed input's would.
+            let table = match fit_buffered(source, n_reads, g, params.quality_binning)? {
+                Some(table) => Some(table),
+                None => fit_block(&first, g, params.quality_binning)?,
+            };
+            adopt_table(table, &first, g, params.quality_binning, || match streams {
+                PlainStreams::Sequence([], _) => fqz_quality(&first, params, platform, ctxmix),
+                PlainStreams::Sequence(..) => {
+                    fqz_quality_with_seq(&first, params, platform, ctxmix)
+                }
+                PlainStreams::NamesSequence(_) => {
+                    fqz_quality_with_names_seq(&first, params, ctxmix)
+                }
+            })
+        })?,
+        _ => None,
+    };
+    let table = statics.as_ref().map(|s| &s.0);
+    let mut w = CrcWriter::new(BufWriter::new(writer));
+    let header_len = write_header(
+        &mut w, params, group_size, platform, enc_header, ctxmix, table,
+    )?;
     let mut stats = Stats {
         group_size,
         ..Stats::default()
     };
+    let mut index = FooterIndex::new_at(header_len);
+    if let Some(t) = table {
+        t.write_frames(&mut w)?;
+        index.quality_table = Some(t.loc(header_len));
+        index.offset += t.frames_len() as u64;
+        stats.out_bytes += t.frames_len() as u64;
+    }
     // Materialize and compress blocks one batch at a time so at most `batch`
     // `RawBlock`s (and their compressed payloads) are ever resident — building
     // every block up front would hold a second full copy of the input alongside
@@ -1061,7 +1110,6 @@ pub(crate) fn write_plain_layout<W: Write>(
     // per-batch building is byte-identical to building them all at once.
     let num_blocks = ranges.len();
     let batch = pool.current_num_threads().max(1);
-    let mut index = FooterIndex::new_at(header_len);
     for batch_start in (0..num_blocks).step_by(batch) {
         let batch_end = (batch_start + batch).min(num_blocks);
         let (blocks, compressed): (Vec<RawBlock>, Vec<Result<Vec<u8>>>) = pool.install(|| {
@@ -1070,17 +1118,21 @@ pub(crate) fn write_plain_layout<W: Write>(
                 .map(|bi| {
                     let (gs, ge) = ranges[bi];
                     let blk = source.build(gs, ge);
+                    let quality = QualityPlan {
+                        table: table.map(|t| (t, g)),
+                        precoded: statics.as_ref().filter(|_| bi == 0).map(|s| &s.1[..]),
+                        ctxmix,
+                    };
                     let payload = match streams {
                         PlainStreams::Sequence(seqs, consensus) => match seqs.get(bi) {
                             Some(seq) => {
-                                compress_block_with_seq(&blk, params, platform, seq, ctxmix)
+                                compress_block_with_seq(&blk, params, platform, seq, quality)
                             }
-                            None => compress_block(&blk, params, platform, consensus, ctxmix),
+                            None => compress_block(&blk, params, platform, consensus, quality),
                         },
-                        PlainStreams::NamesSequence(ns) => {
-                            let (names, seq) = &ns[bi];
-                            compress_block_with_names_seq(&blk, params, names, seq, ctxmix)
-                        }
+                        PlainStreams::NamesSequence(ns) => compress_block_with_names_seq(
+                            &blk, params, &ns[bi].0, &ns[bi].1, quality,
+                        ),
                     };
                     (blk, payload)
                 })
@@ -1088,6 +1140,7 @@ pub(crate) fn write_plain_layout<W: Write>(
         });
         write_blocks(&mut w, &blocks, compressed, &mut stats, &mut index, cipher)?;
     }
+    log_quality_coders();
     let footer_bytes = write_footer(&mut w, &index, stats.reads, cipher)?;
     w.flush()?;
     stats.out_bytes += header_len + footer_bytes;
@@ -1440,7 +1493,8 @@ fn compress_longread_shared_ref<W: Write>(
                     let (gs, ge) = ranges[bi];
                     let blk = build_block(buf, &chunks, &gstart, gs, ge);
                     let seq = &shared_seq[bi];
-                    let payload = compress_block_with_seq(&blk, &params, platform, seq, ctxmix);
+                    let quality = QualityPlan::adaptive(ctxmix);
+                    let payload = compress_block_with_seq(&blk, &params, platform, seq, quality);
                     (blk, payload)
                 })
                 .unzip()
@@ -1491,18 +1545,24 @@ where
     // they are read. The first block decides: if its reads are short, long reads
     // that turn up later are coded in the older modes.
     let mut first = RawBlock::default();
-    let first = (fill(&mut first)? != 0).then_some(first);
+    let mut first = (fill(&mut first)? != 0).then_some(first);
     let ctxmix = first
         .as_ref()
         .is_some_and(|b| takes_ctxmix(b.lens.iter().copied()));
+    // A quality table has to be in the archive before the first block too. With
+    // `static_quality` it is fitted to that block below, while the reader goes on
+    // parsing, and kept only if the block's own saving pays for it.
+    let g = usize::from(group_size.max(1));
+    // The table and the first block's quality coded from it, once decided.
+    let statics: std::sync::OnceLock<Option<(QualityTable, Vec<u8>)>> = std::sync::OnceLock::new();
     let mut w = CrcWriter::new(BufWriter::new(writer));
-    let header_len = write_header(&mut w, &params, group_size, platform, enc_header, ctxmix)?;
+    let mut header_len = 0u64;
 
     let mut stats = Stats {
         group_size,
         ..Stats::default()
     };
-    let mut index = FooterIndex::new_at(header_len);
+    let mut index = FooterIndex::new_at(0);
 
     // A true block-level pipeline, not a batch barrier. The reader parses blocks
     // one at a time (the FASTQ stream is sequential) and streams them to a pool of
@@ -1523,24 +1583,77 @@ where
     let (done_tx, done_rx) =
         std::sync::mpsc::sync_channel::<(usize, RawBlock, Result<Vec<u8>>)>(nworkers);
 
+    // Set if the header cannot be written, so that the reader stops parsing.
+    let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| -> Result<()> {
-        // Reader: serial parse, streaming each block as it is built.
+        // Reader: serial parse, streaming each block as it is built. A first block
+        // read ahead of the header is sent below, as block 0.
+        let reader_tx = work_tx.clone();
+        let (more, stop_ref) = (first.is_some(), &stop);
         let reader = scope.spawn(move || -> Result<()> {
-            let mut idx = 0usize;
-            let mut next = first;
-            while let Some(b) = next {
-                if work_tx.send((idx, b)).is_err() {
+            let mut idx = 1usize;
+            // An input with no first block has no second either.
+            while more && !stop_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut b = RawBlock::default();
+                if fill(&mut b)? == 0 {
+                    break;
+                }
+                if reader_tx.send((idx, b)).is_err() {
                     break; // workers gone (downstream error)
                 }
                 idx += 1;
-                let mut b = RawBlock::default();
-                next = (fill(&mut b)? != 0).then_some(b);
             }
-            Ok(()) // dropping work_tx signals EOF to the workers
+            Ok(()) // dropping reader_tx signals EOF to the workers
         });
+
+        // The table decision and the header, on this thread, beside the parse.
+        let header = (|| -> Result<()> {
+            let decided = match &first {
+                Some(b) if static_wanted(&params, g) => {
+                    build_pool(params.threads)?.install(|| {
+                        let started = std::time::Instant::now();
+                        let table = fit_block(b, g, params.quality_binning)?;
+                        debug!(
+                            ms = started.elapsed().as_millis() as u64,
+                            fitted = table.is_some(),
+                            "quality table fitted to the first block"
+                        );
+                        adopt_table(table, b, g, params.quality_binning, || {
+                            fqz_quality(b, &params, platform, ctxmix)
+                        })
+                    })?
+                }
+                _ => None,
+            };
+            let table = statics.get_or_init(|| decided).as_ref().map(|s| &s.0);
+            header_len = write_header(
+                &mut w, &params, group_size, platform, enc_header, ctxmix, table,
+            )?;
+            index = FooterIndex::new_at(header_len);
+            if let Some(t) = table {
+                t.write_frames(&mut w)?;
+                index.quality_table = Some(t.loc(header_len));
+                index.offset += t.frames_len() as u64;
+                stats.out_bytes += t.frames_len() as u64;
+            }
+            Ok(())
+        })();
+        if let Err(e) = header {
+            // Nothing will take the reader's blocks: stop it, and let a send that is
+            // waiting for room return.
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            drop(work_tx);
+            while work_rx.lock().expect("work lock").recv().is_ok() {}
+            return match reader.join().expect("reader thread panicked") {
+                Err(parse) => Err(parse),
+                Ok(()) => Err(e),
+            };
+        }
 
         // Workers: pull the next block under a short lock, compress, hand on.
         let params_ref = &params;
+        let table = statics.get().and_then(Option::as_ref).map(|s| &s.0);
+        let first_qual = statics.get().and_then(Option::as_ref).map(|s| &s.1[..]);
         for _ in 0..nworkers {
             let work_rx = std::sync::Arc::clone(&work_rx);
             let done_tx = done_tx.clone();
@@ -1549,8 +1662,13 @@ where
                     let item = work_rx.lock().expect("work lock").recv();
                     match item {
                         Ok((idx, blk)) => {
+                            let quality = QualityPlan {
+                                table: table.map(|t| (t, g)),
+                                precoded: first_qual.filter(|_| idx == 0),
+                                ctxmix,
+                            };
                             let payload =
-                                compress_block(&blk, params_ref, platform, Consensus::Try, ctxmix);
+                                compress_block(&blk, params_ref, platform, Consensus::Try, quality);
                             if done_tx.send((idx, blk, payload)).is_err() {
                                 break; // writer gone
                             }
@@ -1561,6 +1679,12 @@ where
             });
         }
         drop(done_tx); // so `done_rx` ends once every worker has finished
+        // The block read ahead of the header goes in as block 0. The workers are
+        // taking blocks by now, so there is room for it.
+        if let Some(b) = first.take() {
+            let _ = work_tx.send((0, b));
+        }
+        drop(work_tx);
 
         // Writer: reorder completed blocks by index and emit contiguously.
         let mut result = Ok(());
@@ -1598,6 +1722,7 @@ where
         }
     })?;
 
+    log_quality_coders();
     let footer_bytes = write_footer(&mut w, &index, stats.reads, cipher)?;
     w.flush()?;
     stats.out_bytes += header_len + footer_bytes;

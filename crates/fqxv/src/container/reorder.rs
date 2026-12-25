@@ -764,16 +764,48 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
     // Quality in the chosen order: original for keep_order; otherwise clustered,
     // reversed for flipped reads so bytes line up with the reverse-complemented
     // sequence.
-    let qual_blocks: Vec<Vec<u8>> = pool.install(|| {
+    //
+    // With `static_quality` each block is also coded from a table fitted to an even
+    // sample of the reads, always in the reads' own orientation and with their own
+    // bases, and the smaller stream is kept. Everything is in hand here, so the
+    // table is written only if the blocks together save more than it costs.
+    let group = usize::from(g.max(1));
+    let table = if static_wanted(&params, group) {
+        pool.install(|| fit_all(&all, &offs, group, params.quality_binning))?
+    } else {
+        None
+    };
+    let table_ref = table.as_ref();
+    let coded: Vec<(Vec<u8>, Option<Vec<u8>>)> = pool.install(|| {
         ranges
             .par_iter()
-            .map(|&(s, e)| -> Result<Vec<u8>> {
-                if keep_order {
-                    Ok(fqxv_fqzcomp::encode(
+            .map(|&(s, e)| -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+                let from_table = match table_ref {
+                    Some(t) if keep_order => t.encode(
+                        &all.lens[s..e],
+                        &all.seq[offs[s]..offs[e]],
+                        &apply_binning(&all.qual[offs[s]..offs[e]], params.quality_binning),
+                        group,
+                    )?,
+                    Some(t) => {
+                        let mut b = RawBlock::default();
+                        for &oi in &plan.order[s..e] {
+                            let oi = oi as usize;
+                            b.lens.push(all.lens[oi]);
+                            b.seq.extend_from_slice(&all.seq[offs[oi]..offs[oi + 1]]);
+                            b.qual.extend_from_slice(&all.qual[offs[oi]..offs[oi + 1]]);
+                        }
+                        let quals = apply_binning(&b.qual, params.quality_binning);
+                        t.encode(&b.lens, &b.seq, &quals, group)?
+                    }
+                    None => None,
+                };
+                let fqz = if keep_order {
+                    fqxv_fqzcomp::encode(
                         &all.lens[s..e],
                         &all.qual[offs[s]..offs[e]],
                         params.quality_binning,
-                    )?)
+                    )?
                 } else {
                     let mut cl_lens: Vec<u32> = Vec::with_capacity(e - s);
                     let mut cl_qual: Vec<u8> = Vec::new();
@@ -787,15 +819,22 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
                             cl_qual.extend_from_slice(q);
                         }
                     }
-                    Ok(fqxv_fqzcomp::encode(
-                        &cl_lens,
-                        &cl_qual,
-                        params.quality_binning,
-                    )?)
-                }
+                    fqxv_fqzcomp::encode(&cl_lens, &cl_qual, params.quality_binning)?
+                };
+                let from_table = from_table.filter(|t| t.len() < fqz.len());
+                Ok((fqz, from_table))
             })
             .collect::<Result<_>>()
     })?;
+    let saved: usize = coded
+        .iter()
+        .map(|(fqz, t)| t.as_ref().map_or(0, |t| fqz.len() - t.len()))
+        .sum();
+    let table = table.filter(|t| saved > t.overhead_clustered());
+    let qual_blocks: Vec<Vec<u8>> = coded
+        .into_iter()
+        .map(|(fqz, t)| t.filter(|_| table.is_some()).unwrap_or(fqz))
+        .collect();
 
     let nq_blocks: Vec<(Vec<u8>, Vec<u8>)> = name_blocks.into_iter().zip(qual_blocks).collect();
 
@@ -815,12 +854,17 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
     // reconstruct the referenced blocks, and it's known here before any block is
     // written — so advertise it in the coarse feature word too (the flag bit stays
     // for in-layout dispatch; the feature word is what an older reader checks).
-    let required_features = if use_reference {
+    let mut required_features = if use_reference {
         crate::feature::GLOBAL_REFERENCE
     } else {
         0
     };
-    let header_len = write_header_prefix(
+    let mut ext = encode_member_labels(&params.member_labels, g);
+    if let Some(t) = &table {
+        required_features |= crate::feature::STATIC_QUALITY;
+        ext.extend_from_slice(&encode_quality_table_ext(t));
+    }
+    let mut header_len = write_header_prefix(
         &mut w,
         &HeaderPrefix {
             seq_order: params.seq_order,
@@ -830,8 +874,13 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
             platform,
             required_features,
         },
-        &encode_member_labels(&params.member_labels, g),
+        &ext,
     )?;
+    // The table's frames follow the header in this layout as in the plain one.
+    if let Some(t) = &table {
+        t.write_frames(&mut w)?;
+        header_len += t.frames_len() as u64;
+    }
     w.write_all(&(n as u64).to_le_bytes())?;
     write_framed(&mut w, &flip_bits)?;
     write_framed(&mut w, &perm_c)?;
@@ -1023,6 +1072,8 @@ pub(crate) fn read_reordered_streams<R: Read>(
     mut r: R,
     pool: &rayon::ThreadPool,
     has_reference: bool,
+    keep_order: bool,
+    qtable: Option<&QualityTable>,
 ) -> Result<ReorderStreams> {
     let mut n_buf = [0u8; 8];
     r.read_exact(&mut n_buf)?;
@@ -1079,20 +1130,19 @@ pub(crate) fn read_reordered_streams<R: Read>(
             })
             .collect::<Result<_>>()
     })?;
-    // Per name+quality block: (decoded names, (per-read lengths, quality bytes)).
-    type NqBlock = (Vec<Vec<u8>>, (Vec<u32>, Vec<u8>));
-    let nq_dec: Vec<NqBlock> = pool.install(|| {
-        nq_payloads
+    let (name_payloads, qual_payloads): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+        nq_payloads.into_iter().unzip();
+    let name_dec: Vec<Vec<Vec<u8>>> = pool.install(|| {
+        name_payloads
             .par_iter()
-            .map(|(nm, q)| -> Result<_> {
+            .map(|nm| -> Result<_> {
                 // Discard-order archives carry empty name blocks; names are
                 // regenerated from the template, so skip name decoding.
-                let names = if regen {
-                    Vec::new()
+                if regen {
+                    Ok(Vec::new())
                 } else {
-                    fqxv_tokenizer::decode(nm)?
-                };
-                Ok((names, fqxv_fqzcomp::decode(q)?))
+                    Ok(fqxv_tokenizer::decode(nm)?)
+                }
             })
             .collect::<Result<_>>()
     })?;
@@ -1100,14 +1150,27 @@ pub(crate) fn read_reordered_streams<R: Read>(
     // Flatten the per-block vectors into whole-file streams. `n` is untrusted
     // (read straight from the stream), so size these hints fallibly — a corrupt
     // count must error, not abort the process on a multi-terabyte allocation.
+    let block_reads: Vec<usize> = seq_dec.iter().map(Vec::len).collect();
     let mut cl_reads: Vec<Vec<u8>> = reserve_checked(n)?;
     for blk in seq_dec {
         cl_reads.extend(blk);
     }
+    // Per quality block: (per-read lengths, quality bytes). A block coded from the
+    // quality table takes both from the sequence just decoded.
+    let qual_dec = decode_clustered_quality(
+        pool,
+        &qual_payloads,
+        qtable,
+        &cl_reads,
+        &block_reads,
+        &flip,
+        &perm_c,
+        keep_order,
+    )?;
     let mut names: Vec<Vec<u8>> = reserve_checked(if regen { 0 } else { n })?;
     let mut lens: Vec<u32> = reserve_checked(n)?;
     let mut quals: Vec<u8> = Vec::new();
-    for (nm, (ls, qs)) in nq_dec {
+    for (nm, (ls, qs)) in name_dec.into_iter().zip(qual_dec) {
         names.extend(nm);
         lens.extend(ls);
         quals.extend(qs);
@@ -1206,9 +1269,10 @@ pub(crate) fn decode_reordered_whole<R: Read, W: Write>(
     keep_order: bool,
     group_size: u8,
     has_reference: bool,
+    qtable: Option<&QualityTable>,
 ) -> Result<Stats> {
     let pool = build_pool(threads)?;
-    let mut s = read_reordered_streams(r, &pool, has_reference)?;
+    let mut s = read_reordered_streams(r, &pool, has_reference, keep_order, qtable)?;
     let n = s.n;
     let n_blocks = s.n_blocks;
     let expected_digest = s.output_digest;
@@ -1297,9 +1361,10 @@ pub(crate) fn decode_reordered_split<R: Read, W: Write>(
     threads: usize,
     g: usize,
     has_reference: bool,
+    qtable: Option<&QualityTable>,
 ) -> Result<Stats> {
     let pool = build_pool(threads)?;
-    let mut s = read_reordered_streams(r, &pool, has_reference)?;
+    let mut s = read_reordered_streams(r, &pool, has_reference, true, qtable)?;
     let n = s.n;
     let n_blocks = s.n_blocks;
     let expected_digest = s.output_digest;
@@ -1388,8 +1453,9 @@ pub(crate) fn decode_reordered_records<R: Read>(
     pool: &rayon::ThreadPool,
     keep_order: bool,
     has_reference: bool,
+    qtable: Option<&QualityTable>,
 ) -> Result<ReorderedRecords> {
-    let mut s = read_reordered_streams(r, pool, has_reference)?;
+    let mut s = read_reordered_streams(r, pool, has_reference, keep_order, qtable)?;
     let n = s.n;
     let n_blocks = s.n_blocks;
     let expected_digest = s.output_digest;
@@ -1521,12 +1587,13 @@ pub(crate) fn decode_reordered_records_select<R: Read>(
     pool: &rayon::ThreadPool,
     keep_order: bool,
     has_reference: bool,
+    qtable: Option<&QualityTable>,
     sel: StreamSelection,
 ) -> Result<ReorderedRecords> {
     if sel == StreamSelection::ALL {
-        return decode_reordered_records(r, pool, keep_order, has_reference);
+        return decode_reordered_records(r, pool, keep_order, has_reference, qtable);
     }
-    let mut s = read_reordered_streams_select(r, pool, keep_order, has_reference, sel)?;
+    let mut s = read_reordered_streams_select(r, pool, keep_order, has_reference, qtable, sel)?;
     let n = s.n;
     let n_blocks = s.n_blocks;
     let regen = s.template.is_some();

@@ -363,6 +363,7 @@ where
     I: Fn() -> S + Sync,
     V: Fn(&mut S, u64, RecordRef<'_>) -> Result<()> + Sync,
 {
+    let qtable = read_quality_table(&mut r, header)?;
     // The whole-file shared reference frame feeds only the sequence decoder
     // (and, transitively, sequence-conditioned long-read quality), so a
     // names-only or empty selection skips its decode too.
@@ -372,7 +373,7 @@ where
     } else {
         read_reference_frame(&mut r, header.flags, cipher)?
     };
-    let reference = reference.as_ref();
+    let shared = Shared::new(reference.as_ref(), qtable.as_ref());
     // A grouped archive's reads are visited block by block like any other's, under
     // the index they had in the original file.
     let order = read_order_frame(&mut r, header)?;
@@ -419,7 +420,7 @@ where
             Ok((opened, at))
         },
         |(opened, at)| {
-            let parts = decode_block_parts_select(&opened, reference, sel)?;
+            let parts = decode_block_parts_select(&opened, shared, sel)?;
             visit_parts(parts, &at, sel, states, visit)
         },
         sink,
@@ -513,7 +514,7 @@ where
 /// is unverifiable and skipped), then visit contiguous index ranges in
 /// parallel. `r` is positioned just past the header.
 fn par_visit_reordered<R, S, I, V>(
-    r: BufReader<R>,
+    mut r: BufReader<R>,
     pool: &rayon::ThreadPool,
     header: &Header,
     sel: StreamSelection,
@@ -528,7 +529,9 @@ where
 {
     let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
     let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-    let rr = decode_reordered_records_select(r, pool, keep_order, has_reference, sel)?;
+    let qtable = read_quality_table(&mut r, header)?;
+    let rr =
+        decode_reordered_records_select(r, pool, keep_order, has_reference, qtable.as_ref(), sel)?;
     let n = rr.n;
     let chunk = n
         .div_ceil(pool.current_num_threads().max(1) * 8)
