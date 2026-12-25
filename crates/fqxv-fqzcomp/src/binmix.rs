@@ -340,8 +340,8 @@ fn bcode(b: u8) -> usize {
 /// `qtab` idea (`MODE_SEQ_BINMIX_Q`). Because encode trials both and keeps the
 /// smaller, the table can only match or shrink a block.
 pub(crate) struct QCtx {
-    g1: [u8; 256],
-    g2: [u8; 256],
+    pub(crate) g1: [u8; 256],
+    pub(crate) g2: [u8; 256],
     g3: [u8; 256],
 }
 

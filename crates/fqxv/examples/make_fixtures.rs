@@ -578,6 +578,44 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
         },
     );
 
+    f.emit(
+        "quality_geometry",
+        Expect::Exact,
+        "long-read quality with sequence-geometry contexts, context mode 7",
+        || {
+            let mut r = rng(22);
+            let reference = genome(&mut r, 6_000);
+            let input = longread(&mut r, 30, 800, 1_500, &reference);
+            run(
+                input,
+                Params {
+                    platform: Some(Platform::Nanopore),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+    f.emit(
+        "quality_geometry_chunked",
+        Expect::Exact,
+        "chunked context mode 7 over a small alphabet (ranked symbols)",
+        || {
+            let mut r = rng(23);
+            let input = chunk_sized(&mut r, |r, _| match r.below(4_000) {
+                0 => b'5',
+                1 => b'+',
+                _ => b'I',
+            });
+            run(
+                input,
+                Params {
+                    platform: Some(Platform::PacBio),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+
     let deep = |seed: u64, n: usize| {
         let mut r = rng(seed);
         let reference = genome(&mut r, 30_000);
