@@ -751,6 +751,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fqxv-shortref"
+version = "0.8.1"
+dependencies = [
+ "fqxv-bytes",
+ "fqxv-dna",
+ "fqxv-range",
+ "proptest",
+ "rayon",
+ "thiserror",
+]
+
+[[package]]
 name = "fqxv-tokenizer"
 version = "0.8.1"
 dependencies = [

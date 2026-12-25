@@ -3,7 +3,8 @@
 //! This is the serial entropy backend for the fqzcomp quality model
 //! ([`fqxv-fqzcomp`](https://docs.rs/fqxv-fqzcomp)). The range coder is the
 //! classic Subbotin carryless design (public domain) used by the CRAM codecs;
-//! [`SimpleModel`] is an adaptive frequency table over a small alphabet.
+//! [`SimpleModel`] is an adaptive frequency table over a small alphabet. A second,
+//! 64-bit coder in [`wide`] serves streams of very skewed flags.
 //!
 //! ```
 //! use fqxv_range::{Encoder, Decoder, SimpleModel};
@@ -20,6 +21,8 @@
 //! ```
 
 use thiserror::Error;
+
+pub mod wide;
 
 /// Errors returned by the range coder.
 #[derive(Debug, Error)]
