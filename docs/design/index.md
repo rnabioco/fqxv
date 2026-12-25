@@ -125,6 +125,9 @@ LZMA over the 2-bit-packed consensus — whichever comes out smaller.
   measured per-stream gap to CoLoRd, and the overlap codec that closes it.
 - [Shared reference for short reads](shared-reference.md) — coding short reads
   against a reference assembled from the file. Partly implemented, behind a hidden flag.
+- [Static-table quality coding](static-quality.md) — a proposal, not yet
+  implemented, for coding four-value Illumina qualities from a table fitted to
+  the file, sixteen reads at a time.
 - [Testing & Robustness](testing.md) — coverage map, decoder-robustness
   guarantees, cross-release compatibility, and roadmap drawn from the upstream
   tools' issue trackers.
