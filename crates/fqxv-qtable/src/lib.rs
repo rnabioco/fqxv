@@ -7,15 +7,21 @@
 //! laid out in sixteen lanes so that a vector implementation can code one
 //! position of sixteen reads in a single step.
 //!
-//! This crate is the scalar reference for that stream: plain code, one lane at
-//! a time, that every faster implementation has to match byte for byte. The
-//! design, and the measurements behind it, are in `docs/design/static-quality.md`.
-//! Nothing in `fqxv` uses this crate yet.
+//! [`encode`] and [`decode`] run the fastest of three coders the CPU has, chosen
+//! at run time: AVX-512 (one vector per step), AVX2 (two eight-lane halves per
+//! step), or plain scalar code, one lane at a time. The scalar coder is the
+//! specification of the stream, and the only coder off x86-64; the vector coders
+//! write and read the same bytes, for damaged streams too, and are tested
+//! against it. The design, and the measurements behind it, are in
+//! `docs/design/static-quality.md`. Nothing in `fqxv` uses this crate yet.
 //!
-//! No floating point is used anywhere, so that neither the table nor the coded
-//! bytes can differ between platforms, and decoding treats its input as hostile:
-//! it returns an error rather than panicking, and allocates only what the
-//! caller's read lengths ask for.
+//! The table fit, the scalar coder and every decoder use no floating point, so
+//! that neither the table nor the coded bytes can differ between platforms. The
+//! one exception is a division in the vector *encoders*, done in doubles where
+//! the quotient is exact whatever the CPU or rounding mode (the proof is on
+//! `div` in `avx2.rs` and `avx512.rs`). Decoding treats its input as hostile: it
+//! returns an error rather than panicking, and its memory is bounded by the
+//! caller's read lengths and the stream it is given.
 //!
 //! ```
 //! use fqxv_qtable::*;
@@ -37,10 +43,16 @@
 
 use thiserror::Error;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 mod coder;
+#[cfg(target_arch = "x86_64")]
+mod lanes;
 mod table;
 
-pub use coder::{decode, encode};
+pub use coder::{Path, decode, decode_with, encode, encode_with};
 pub use table::Table;
 
 /// Spots coded side by side. Part of the stream format.
@@ -85,6 +97,9 @@ pub enum Error {
     /// The coded stream or table is damaged.
     #[error("malformed static-table quality data: {0}")]
     Malformed(&'static str),
+    /// A coder was asked for by name that this CPU cannot run.
+    #[error("unsupported: {0}")]
+    Unsupported(&'static str),
 }
 
 /// A specialized `Result` for this crate.

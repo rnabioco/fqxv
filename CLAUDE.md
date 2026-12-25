@@ -111,9 +111,20 @@ ones. Build understanding bottom-up:
   `docs/design/shared-reference.md` (#342). Its decoders use no floating point,
   which the crate enforces with a clippy lint.
 - **`fqxv-qtable`** (→ rayon only) — static-table coding of qualities with at most four
-  values: the table fit (integer Newton steps), the table's byte form, and the scalar
-  reference coder for the 16-lane stream. Not used by the container yet; the plan is
-  `docs/design/static-quality.md`. No floating point anywhere in the crate.
+  values: the table fit (integer Newton steps), the table's byte form, and the coder
+  for the 16-lane stream. `encode`/`decode` pick a backend at runtime via
+  `is_x86_feature_detected!`: **scalar** (`coder.rs`: the specification, and the only
+  path off x86-64), **AVX2** (`avx2.rs`, two 8-lane halves per step) and **AVX-512**
+  (`avx512.rs`, needs F+BW+DQ+VL); `lanes.rs` holds what the two vector backends
+  share. All three write and read the same bytes and agree on damaged input (same
+  output, or an error from each). The hidden `Path` / `encode_with` / `decode_with`
+  run one backend by name for tests and `examples/qtable_probe.rs`; the cross-path
+  tests skip a path the CPU lacks, so run them with `FQXV_QTABLE_REQUIRE=avx512` on
+  an AVX-512 node to know that path was exercised. A block with a read longer than
+  16,384 is coded by the scalar path. Not used by the container yet; the plan is
+  `docs/design/static-quality.md`. No floating point in the fit, the scalar coder or
+  any decoder; the vector encoders divide in `f64` where the quotient is provably
+  exact (`div` in `avx2.rs`/`avx512.rs`).
 - **`fqxv-crypt`** — leaf crate wrapping the container's optional encryption
   envelope: Argon2id key derivation and per-block ChaCha20-Poly1305 AEAD
   seal/open. Unlike every other leaf crate in this DAG, it is **not**

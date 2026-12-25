@@ -13,12 +13,15 @@
 //!   `[bytes cut from its end][changes: low two bits]` and that many `[offset: u16][xor]`
 //!   changes damage before it is read back.
 //!
+//! Every decoder the CPU can run is tried (`decode` picks the fastest; the scalar one
+//! is the specification), and they must agree: the same bytes, or an error from each.
+//!
 //! A table's byte form is 8 KB or more, above the fuzzer's default input length: built
 //! from this short form, the table reader and tables of every size are within reach.
 
 use std::sync::LazyLock;
 
-use fqxv_qtable::{ROWS, Table, decode};
+use fqxv_qtable::{Path, ROWS, Table, decode, decode_with};
 use libfuzzer_sys::fuzz_target;
 
 /// Every row set, from a seed.
@@ -107,5 +110,15 @@ fuzz_target!(|data: &[u8]| {
     };
     let total: usize = lens.iter().map(|&l| l as usize).sum();
     let bases: Vec<u8> = (0..total).map(|i| b"ACGTN"[i % 5]).collect();
-    let _ = decode(table, src.0, &bases, &lens, group);
+    let scalar = decode_with(Path::Scalar, table, src.0, &bases, &lens, group).ok();
+    assert!(
+        decode(table, src.0, &bases, &lens, group).ok() == scalar,
+        "decode and the scalar decoder disagree"
+    );
+    for path in [Path::Avx2, Path::Avx512] {
+        if path.available() {
+            let fast = decode_with(path, table, src.0, &bases, &lens, group).ok();
+            assert!(fast == scalar, "{path:?} and the scalar decoder disagree");
+        }
+    }
 });
