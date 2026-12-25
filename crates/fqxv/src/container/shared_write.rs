@@ -271,7 +271,8 @@ impl<W: Write> Archive<W> {
             let ext = encode_member_labels(&params.member_labels, group_size);
             write_header_prefix(&mut out, &prefix, &ext)?
         } else {
-            write_header(&mut out, params, group_size, platform, None)?
+            // Quality here is never coded by sequence, so never in mode 7.
+            write_header(&mut out, params, group_size, platform, None, false)?
         };
         Ok(Archive {
             out,

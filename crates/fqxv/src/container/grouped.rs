@@ -530,6 +530,9 @@ fn write_grouped<W: Write>(
     platform: Platform,
     pool: &rayon::ThreadPool,
 ) -> Result<Stats> {
+    let ctxmix = blocks
+        .iter()
+        .any(|reads| takes_ctxmix(reads.iter().map(|&i| input.records[i as usize].seq)));
     let mut w = CrcWriter::new(BufWriter::new(writer));
     let header_len = write_header_prefix(
         &mut w,
@@ -539,10 +542,11 @@ fn write_grouped<W: Write>(
             flags: FLAG_PLUS_NORMALIZED,
             group_size: 1,
             platform,
-            required_features: match order {
-                Some(_) => crate::feature::GROUPED,
-                None => 0,
-            },
+            required_features: quality_feature(ctxmix)
+                | match order {
+                    Some(_) => crate::feature::GROUPED,
+                    None => 0,
+                },
         },
         &encode_member_labels(&params.member_labels, 1),
     )?;
@@ -566,7 +570,7 @@ fn write_grouped<W: Write>(
     let first = input.block(&blocks[0])?;
     let (seq, consensus) =
         pool.install(|| encode_sequence_stream_probe(&first.lens, &first.seq, params, platform))?;
-    let payload = pool.install(|| compress_block_with_seq(&first, params, platform, &seq));
+    let payload = pool.install(|| compress_block_with_seq(&first, params, platform, &seq, ctxmix));
     write_blocks(
         &mut w,
         &[first],
@@ -584,7 +588,7 @@ fn write_grouped<W: Write>(
         || Ok(rest.next()),
         |reads| {
             let blk = input.block(reads)?;
-            let payload = compress_block(&blk, params, platform, consensus)?;
+            let payload = compress_block(&blk, params, platform, consensus, ctxmix)?;
             // Only the read count is needed from here on.
             let counted = RawBlock {
                 header_ends: blk.header_ends,

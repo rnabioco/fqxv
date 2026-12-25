@@ -45,6 +45,8 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
         "quality_geometry_chunked",
         &["qual:7", "tree:1", "chunk:1", "segments:8"],
     ),
+    // The header bit announcing mode 7; the two above predate it and lack it.
+    ("quality_feature", &["qual:7", "quality_feature"]),
     // Overlapping long reads grouped into blocks.
     ("grouped", &["grouped", "multiblock", "platform:3"]),
     // Short reads against a reference stored between the blocks.
@@ -190,6 +192,9 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
         if flags & bit != 0 {
             out.insert(name.to_string());
         }
+    }
+    if features & 16 != 0 {
+        out.insert("quality_feature".to_string());
     }
     if features & 2 != 0 {
         out.insert("encrypted".to_string());

@@ -4658,3 +4658,109 @@ fn grouping_refuses_encryption_and_ignores_other_layouts() {
     };
     assert!(run(true) == run(false));
 }
+
+/// The `required_features` word of an archive.
+fn features_of(archive: &[u8]) -> u64 {
+    u64::from_le_bytes(archive[6..14].try_into().unwrap())
+}
+
+/// The quality mode byte of each block.
+fn quality_modes(archive: &[u8]) -> Vec<u8> {
+    let index = Index::read(io::Cursor::new(archive)).expect("index");
+    let groups: Vec<usize> = (0..index.groups().len()).collect();
+    index
+        .byte_ranges(&groups, Stream::Quality)
+        .expect("ranges")
+        .iter()
+        .map(|r| archive[r.start as usize + 2])
+        .collect()
+}
+
+#[test]
+fn quality_feature_bit_marks_mode_7_and_nothing_else() {
+    let long = make_long_reads(24, 1024);
+    let short = synth_reads(200, 100, b'I');
+    let params = || Params {
+        platform: Some(Platform::Nanopore),
+        ..Params::default()
+    };
+    let check = |archive: &[u8], input: &[u8], bit: bool| {
+        assert_eq!(
+            features_of(archive) & crate::feature::QUALITY_CTXMIX != 0,
+            bit
+        );
+        let mut out = Vec::new();
+        decompress(archive, &mut out, 2).expect("decompress");
+        assert_eq!(out, input);
+    };
+    for (input, bit) in [(&long, true), (&short, false)] {
+        check(&compress_bytes(input, params()), input, bit);
+        let mut buffered = Vec::new();
+        compress_buffered(input, &mut buffered, params(), 1).unwrap();
+        check(&buffered, input, bit);
+    }
+}
+
+#[test]
+fn quality_feature_bit_is_decided_by_the_first_block_of_a_stream() {
+    let long = make_long_reads(4, 1024);
+    let short = synth_reads(4, 100, b'I');
+    let params = || Params {
+        platform: Some(Platform::Nanopore),
+        block_reads: 4,
+        ..Params::default()
+    };
+    let round_trip = |archive: &[u8], input: &[u8]| {
+        let mut out = Vec::new();
+        decompress(archive, &mut out, 2).expect("decompress");
+        assert_eq!(out, input);
+    };
+
+    // Long reads after a short first block: the header has gone out without the
+    // bit, so they must not take mode 7.
+    let input = [short.clone(), long.clone()].concat();
+    let archive = compress_bytes(&input, params());
+    assert_eq!(features_of(&archive), 0);
+    assert_eq!(quality_modes(&archive), [0, 3]);
+    round_trip(&archive, &input);
+
+    // With every read in hand, the bit is set and they do.
+    let mut archive = Vec::new();
+    compress_buffered_plain(&input, &mut archive, params(), 1).unwrap();
+    assert_eq!(features_of(&archive), crate::feature::QUALITY_CTXMIX);
+    assert_eq!(quality_modes(&archive), [0, 7]);
+    round_trip(&archive, &input);
+
+    let input = [long, short].concat();
+    let archive = compress_bytes(&input, params());
+    assert_eq!(features_of(&archive), crate::feature::QUALITY_CTXMIX);
+    assert_eq!(quality_modes(&archive), [7, 0]);
+    round_trip(&archive, &input);
+}
+
+#[test]
+fn quality_feature_bit_combines_with_grouping_and_encryption() {
+    let input = dealt_longreads(40);
+    let mut grouped = Vec::new();
+    compress_auto(input.as_slice(), &mut grouped, grouped_params(2)).unwrap();
+    assert_eq!(
+        features_of(&grouped),
+        crate::feature::GROUPED | crate::feature::QUALITY_CTXMIX
+    );
+    let mut out = Vec::new();
+    decompress(grouped.as_slice(), &mut out, 2).expect("decompress grouped");
+    assert_eq!(out, input);
+
+    let sealed = compress_bytes(
+        &make_long_reads(8, 1024),
+        Params {
+            platform: Some(Platform::Nanopore),
+            encrypt: Some(encrypt_params(b"passphrase")),
+            ..Params::default()
+        },
+    );
+    assert_eq!(
+        features_of(&sealed),
+        crate::feature::ENCRYPTED | crate::feature::QUALITY_CTXMIX
+    );
+}

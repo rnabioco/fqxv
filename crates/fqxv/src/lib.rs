@@ -131,13 +131,22 @@ pub mod feature {
     /// know those pieces, and could not rebuild the sequence. See
     /// `docs/design/shared-reference.md`.
     pub const SHARED_REFERENCE: u64 = 1 << 3;
+    /// Some block's quality stream is in mode byte 7, the long-read context-mixing
+    /// model. The stream says so itself; the bit is there so that releases without
+    /// the mode refuse the archive at the header, asking for an upgrade. Those
+    /// before 0.7 otherwise call such a stream malformed. Archives written before
+    /// the bit existed lack it and decode the same.
+    pub const QUALITY_CTXMIX: u64 = 1 << 4;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
 /// word with any bit outside this mask is rejected by
 /// `read_header`.
-pub const KNOWN_FEATURES: u64 =
-    feature::GLOBAL_REFERENCE | feature::ENCRYPTED | feature::GROUPED | feature::SHARED_REFERENCE;
+pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE
+    | feature::ENCRYPTED
+    | feature::GROUPED
+    | feature::SHARED_REFERENCE
+    | feature::QUALITY_CTXMIX;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]

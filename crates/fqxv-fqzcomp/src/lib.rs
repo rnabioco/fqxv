@@ -422,6 +422,13 @@ const MIN_CHUNKED_BASES: usize = 16 << 20;
 /// never does, so short-read archives keep the position context and the parallel
 /// decode. A middle ground here would only ever misclassify synthetic data.
 const SEQ_MODE_MIN_MEAN_LEN: usize = 500;
+
+/// Whether `reads` reads holding `bases` quality bytes are long enough for
+/// [`encode_seq`] to code them with the sequence (quality mode byte 7, given their
+/// bases). A container that announces that mode ahead of its blocks asks this.
+pub fn selects_sequence_model(reads: usize, bases: usize) -> bool {
+    reads != 0 && bases / reads >= SEQ_MODE_MIN_MEAN_LEN
+}
 /// Absolute ceiling on a single decode's total quality bytes, guarding the
 /// [`decode`] allocation/loop against a corrupt length header on memory-overcommit
 /// systems (where `try_reserve` can't). Sized far above any real decode — quality
@@ -839,6 +846,41 @@ pub fn encode_seq_chunked(
     try_quantizer: bool,
     chunking: Option<QualityChunking>,
 ) -> Result<Vec<u8>> {
+    let coder = LongReadCoder::CtxMix;
+    encode_stream(lens, quals, seq, binning, try_quantizer, chunking, coder)
+}
+
+/// [`encode_seq_chunked`] as it was before quality mode 7: long reads take the
+/// binary-mixing modes 3 to 6. For a container that has already told its readers
+/// that no block holds mode 7, and then meets long reads.
+pub fn encode_seq_chunked_binmix(
+    lens: &[u32],
+    quals: &[u8],
+    seq: &[u8],
+    binning: QualityBinning,
+    try_quantizer: bool,
+    chunking: Option<QualityChunking>,
+) -> Result<Vec<u8>> {
+    let coder = LongReadCoder::BinMix;
+    encode_stream(lens, quals, seq, binning, try_quantizer, chunking, coder)
+}
+
+/// Which coder [`encode_stream`] gives long reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LongReadCoder {
+    CtxMix,
+    BinMix,
+}
+
+fn encode_stream(
+    lens: &[u32],
+    quals: &[u8],
+    seq: &[u8],
+    binning: QualityBinning,
+    try_quantizer: bool,
+    chunking: Option<QualityChunking>,
+    coder: LongReadCoder,
+) -> Result<Vec<u8>> {
     let total: usize = lens.iter().map(|&l| l as usize).sum();
     if total != quals.len() {
         return Err(Error::LengthMismatch {
@@ -850,10 +892,8 @@ pub fn encode_seq_chunked(
     // Sequence context needs the bases to run in exact lockstep with the
     // qualities, and only pays off on long reads. If either fails, code
     // sequence-blind — never a correctness risk, just the old behaviour.
-    let seq_mode = !seq.is_empty()
-        && seq.len() == total
-        && !lens.is_empty()
-        && total / lens.len() >= SEQ_MODE_MIN_MEAN_LEN;
+    let seq_mode =
+        !seq.is_empty() && seq.len() == total && selects_sequence_model(lens.len(), total);
 
     // Apply (optional) lossy binning, then map to a dense 0-based alphabet. On
     // the lossless default `apply` is the identity, so borrow `quals` directly
@@ -889,7 +929,9 @@ pub fn encode_seq_chunked(
             encode_binmix(&reads, try_quantizer, None)?;
         }
         // The read-only snapshot variant exists for the binmix coder alone.
-        if chunking.is_some_and(|c| c.variant == ChunkVariant::WarmFrozen) {
+        if coder == LongReadCoder::BinMix
+            || chunking.is_some_and(|c| c.variant == ChunkVariant::WarmFrozen)
+        {
             return encode_binmix(&reads, try_quantizer, chunking);
         }
         Ok(encode_ctxmix(&reads, chunking))
