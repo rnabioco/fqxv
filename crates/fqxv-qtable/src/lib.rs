@@ -21,7 +21,8 @@
 //! the quotient is exact whatever the CPU or rounding mode (the proof is on
 //! `div` in `avx2.rs` and `avx512.rs`). Decoding treats its input as hostile: it
 //! returns an error rather than panicking, and its memory is bounded by the
-//! caller's read lengths and the stream it is given.
+//! caller's read lengths (a stream longer than those lengths can use is refused
+//! before anything is copied).
 //!
 //! ```
 //! use fqxv_qtable::*;

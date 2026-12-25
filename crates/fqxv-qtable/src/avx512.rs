@@ -177,8 +177,9 @@ struct Level {
 }
 
 impl Bufs {
-    /// The view for level `lv`. Only forms addresses, all of them inside the
-    /// first `2 * PAD` positions of a buffer.
+    /// The view for level `lv`. Only forms addresses, with `wrapping_add`: at
+    /// level 0 the right-hand ones can lie past a short buffer's end, and `idx6`
+    /// never loads through them at that level.
     fn level(&self, lv: usize) -> Level {
         let q = |pos: usize| self.q.wrapping_add(pos * LANES);
         let s = if lv == 0 { 16 } else { LEVELS[lv].0 };

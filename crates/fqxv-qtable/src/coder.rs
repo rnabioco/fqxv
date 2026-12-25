@@ -169,11 +169,12 @@ impl Path {
 }
 
 /// The block for a vector coder, or `None` when the scalar coder has to take
-/// it: a read longer than the vector coders' buffers allow.
+/// it: a read longer than the vector coders' buffers allow, or no qualities at all.
 #[cfg(target_arch = "x86_64")]
 fn vector_block<'a>(lens: &'a [u32], st: &'a [usize], group: usize) -> Option<Block<'a>> {
     let maxlen = lens.iter().copied().max().unwrap_or(0) as usize;
-    (maxlen <= MAX_LEN).then_some(Block {
+    // A block without qualities is not worth the vector coders' table.
+    (maxlen > 0 && maxlen <= MAX_LEN).then_some(Block {
         lens,
         st,
         group,
@@ -444,6 +445,12 @@ pub fn decode_with(
         return Err(Error::Unsupported("the CPU cannot run this path"));
     }
     let st = starts(lens, group, bases.len(), None)?;
+    // A quality is at most three decisions and a decision reads at most one word, so
+    // a longer stream could never be used up. Refused here, before a vector decoder
+    // copies it, so that memory follows the read lengths and not the stream's.
+    if src.len().saturating_sub(HEADER) / 6 > st[lens.len()] {
+        return Err(Error::Malformed("stream longer than its qualities can use"));
+    }
     #[cfg(target_arch = "x86_64")]
     if path != Path::Scalar
         && let Some(blk) = vector_block(lens, &st, group)
@@ -933,6 +940,33 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// A stream with more words than its qualities could ever read is refused on
+    /// every path, whatever its length fields say.
+    #[test]
+    fn a_stream_longer_than_its_qualities_is_refused() {
+        for (spots, group) in [(0, 1), (1, 1), (17, 2)] {
+            let b = structured(spots, group, |_| 5, VALUES);
+            let total: usize = b.lens.iter().map(|&l| l as usize).sum();
+            let good = encode(&NOISE4, &b.reads()).unwrap();
+            // Grow set 1's stream to one word more than six bytes for each quality.
+            let have = good.len() - HEADER;
+            let words = (total * 6 - have) / 2 + 3;
+            let mut bad = good.clone();
+            bad.resize(good.len() + 2 * words, 0);
+            let field = SETS * LANES * 4 + 4;
+            let count = u32::from_le_bytes(bad[field..field + 4].try_into().unwrap());
+            bad[field..field + 4].copy_from_slice(&(count + words as u32).to_le_bytes());
+            for path in Path::ALL.into_iter().filter(|p| p.available()) {
+                assert_eq!(
+                    decode_with(path, &NOISE4, &good, &b.bases, &b.lens, group).unwrap(),
+                    b.quals
+                );
+                let got = decode_with(path, &NOISE4, &bad, &b.bases, &b.lens, group);
+                assert!(matches!(got, Err(Error::Malformed(_))), "{path:?}: {got:?}");
             }
         }
     }
