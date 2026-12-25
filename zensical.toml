@@ -27,6 +27,7 @@ nav = [
     { "Read Reordering" = "design/reordering.md" },
     { "Long-read Support" = "design/longread.md" },
     { "Shared Reference (proposal)" = "design/shared-reference.md" },
+    { "Static-table Quality (proposal)" = "design/static-quality.md" },
     { "Testing & Robustness" = "design/testing.md" },
   ] },
   { "Benchmarks" = "benchmarks.md" },
