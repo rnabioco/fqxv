@@ -110,6 +110,10 @@ ones. Build understanding bottom-up:
   `Params::shared_reference` is set (hidden `--shared-reference`); the plan is
   `docs/design/shared-reference.md` (#342). Its decoders use no floating point,
   which the crate enforces with a clippy lint.
+- **`fqxv-qtable`** (→ rayon only) — static-table coding of qualities with at most four
+  values: the table fit (integer Newton steps), the table's byte form, and the scalar
+  reference coder for the 16-lane stream. Not used by the container yet; the plan is
+  `docs/design/static-quality.md`. No floating point anywhere in the crate.
 - **`fqxv-crypt`** — leaf crate wrapping the container's optional encryption
   envelope: Argon2id key derivation and per-block ChaCha20-Poly1305 AEAD
   seal/open. Unlike every other leaf crate in this DAG, it is **not**

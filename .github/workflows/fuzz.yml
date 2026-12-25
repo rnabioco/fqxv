@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [container, rans, tokenizer, seq, matchcm, fqzcomp, reorder, shortref, shortref_reference]
+        target: [container, rans, tokenizer, seq, matchcm, fqzcomp, reorder, shortref, shortref_reference, qtable]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly

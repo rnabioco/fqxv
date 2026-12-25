@@ -708,6 +708,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fqxv-qtable"
+version = "0.8.1"
+dependencies = [
+ "proptest",
+ "rayon",
+ "thiserror",
+]
+
+[[package]]
 name = "fqxv-range"
 version = "0.8.1"
 dependencies = [

@@ -191,6 +191,7 @@ fqxv-tokenizer= { git = "https://github.com/rnabioco/fqxv.git" }  # read-name to
 fqxv-reorder  = { git = "https://github.com/rnabioco/fqxv.git" }  # read clustering
 fqxv-lroverlap= { git = "https://github.com/rnabioco/fqxv.git" }  # long-read overlap codec
 fqxv-shortref = { git = "https://github.com/rnabioco/fqxv.git" }  # short reads against a shared reference
+fqxv-qtable   = { git = "https://github.com/rnabioco/fqxv.git" }  # static-table coding of four-value qualities
 fqxv-align    = { git = "https://github.com/rnabioco/fqxv.git" }  # banded alignment / WFA
 fqxv-bytes    = { git = "https://github.com/rnabioco/fqxv.git" }  # shared byte primitives
 fqxv-dna      = { git = "https://github.com/rnabioco/fqxv.git" }  # shared nucleotide primitives

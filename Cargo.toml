@@ -28,6 +28,7 @@ fqxv-seq = { path = "crates/fqxv-seq", version = "0.8.1" }
 fqxv-reorder = { path = "crates/fqxv-reorder", version = "0.8.1" }
 fqxv-lroverlap = { path = "crates/fqxv-lroverlap", version = "0.8.1" }
 fqxv-shortref = { path = "crates/fqxv-shortref", version = "0.8.1" }
+fqxv-qtable = { path = "crates/fqxv-qtable", version = "0.8.1" }
 fqxv-crypt = { path = "crates/fqxv-crypt", version = "0.8.1" }
 fqxv = { path = "crates/fqxv", version = "0.8.1" }
 
