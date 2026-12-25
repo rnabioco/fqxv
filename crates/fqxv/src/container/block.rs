@@ -997,8 +997,6 @@ pub(crate) fn compress_block(
                 // Hand the bases to the quality coder: on long reads it conditions
                 // quality on sequence (base + next + homopolymer run); on short
                 // reads it ignores them and codes the position context as before.
-                // The per-block quantizer trial only pays on PacBio (skewed quality);
-                // gate it off on Nanopore so ONT doesn't pay the probe for 0 gain.
                 // Long-read platforms also request chunked quality coding
                 // (`resolve_quality_chunking`), which parallelizes this — the
                 // block's dominant — stream on both sides of the codec.
@@ -1034,9 +1032,7 @@ pub(crate) fn compress_block_with_seq(
     let header_refs = b.header_refs();
     let (names_c, qual_c) = rayon::join(
         || fqxv_tokenizer::encode(&header_refs),
-        // The shared-reference path is non-Nanopore (issue #211), so the quantizer
-        // trial is worth running here; the platform (typically PacBio on this
-        // path) resolves the quality-chunking request exactly as in
+        // The platform resolves the quality-chunking request exactly as in
         // [`compress_block`].
         || {
             fqxv_fqzcomp::encode_seq_chunked(

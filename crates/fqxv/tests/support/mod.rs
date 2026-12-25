@@ -39,6 +39,12 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
     // Chunked long-read quality.
     ("quality_chunked", &["qual:5", "chunk:1"]),
     ("quality_chunked_q", &["qual:6", "chunk:1"]),
+    // Sequence-geometry quality contexts: both symbol trees, serial and chunked.
+    ("quality_geometry", &["qual:7", "tree:0", "segments:1"]),
+    (
+        "quality_geometry_chunked",
+        &["qual:7", "tree:1", "chunk:1", "segments:8"],
+    ),
     // Overlapping long reads grouped into blocks.
     ("grouped", &["grouped", "multiblock", "platform:3"]),
     // Short reads against a reference stored between the blocks.
@@ -133,7 +139,8 @@ impl<'a> Cur<'a> {
 }
 
 /// Quality stream: `[version][binning][mode][k][syms; k]`, then for the chunked
-/// modes a qtable (mode 6 only) and the chunk variant.
+/// modes a qtable (mode 6 only) and the chunk variant. Mode 7 has a tree tag, the
+/// context buckets, then the chunk variant and segment count.
 fn quality_traits(q: &[u8], out: &mut BTreeSet<String>) {
     let (mode, k) = (q[2], usize::from(q[3]));
     out.insert(format!("qbin:{}", q[1]));
@@ -141,6 +148,11 @@ fn quality_traits(q: &[u8], out: &mut BTreeSet<String>) {
     match mode {
         5 => out.insert(format!("chunk:{}", q[4 + k])),
         6 => out.insert(format!("chunk:{}", q[4 + 3 * k])),
+        7 => {
+            out.insert(format!("tree:{}", q[4 + k]));
+            out.insert(format!("chunk:{}", q[5 + 3 * k]));
+            out.insert(format!("segments:{}", q[6 + 3 * k]))
+        }
         _ => false,
     };
 }

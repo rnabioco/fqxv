@@ -41,6 +41,7 @@ back to another codec and pins nothing new.
 | `lzma` | method 3 (raw-sequence LZMA) |
 | `match_model` | method 5 (match model), several blocks, non-ACGT runs |
 | `quality_chunked`, `quality_chunked_q` | chunked quality, modes 5 and 6 |
+| `quality_geometry`, `quality_geometry_chunked` | quality mode 7: balanced tree, serial; ranked tree, chunked |
 | `reorder` | reorder layout, regenerated names, global reference (2-bit LZ) |
 | `reorder_keep`, `reorder_paired` | reorder with a stored permutation, single-end and `G=2` |
 | `reorder_discard` | reorder, names coded in clustered order |
@@ -65,7 +66,8 @@ cargo run --release -p fqxv --example make_fixtures -- crates/fqxv/tests/fixture
 ```
 
 Only missing fixtures are written; an existing archive and its manifest row are
-left alone.
+left alone. Fixtures of quality modes 3-6 cannot be written again: the encoder now
+uses mode 7, and `make_fixtures` stops when an archive misses its path.
 
 **Regenerating is almost always the wrong response to a failing golden test.** A
 failure means this build no longer reproduces what an earlier one wrote, which is
