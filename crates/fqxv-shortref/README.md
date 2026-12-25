@@ -1,7 +1,7 @@
 # fqxv-shortref
 
-Shared-reference coding of short-read sequence. Each read is coded as a position on
-a reference plus its differences. Reads stay in file order, and slices of them code
+Shared-reference coding of short-read sequence. A reference is assembled from the
+reads as they come, and each read is coded as a position on it plus its differences. Reads stay in file order, and slices of them code
 and decode in parallel.
 
 The design and the measurements behind it are in

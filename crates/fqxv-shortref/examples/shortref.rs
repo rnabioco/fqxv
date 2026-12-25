@@ -1,4 +1,4 @@
-//! Code simulated read pairs against a known reference and report the size.
+//! Assemble a reference from simulated read pairs and code them against it.
 //!
 //! ```bash
 //! cargo run --release -p fqxv-shortref --example shortref
@@ -6,8 +6,7 @@
 
 use fqxv_dna::revcomp;
 use fqxv_shortref::{
-    Histogram, Index, Literals, PackedSeq, Reads, Reference, decode_slice, encode_slice,
-    literal_bases, map_reads,
+    ChunkLiterals, Encoder, MAX_REFERENCE, Params, Reads, ReferenceDecoder, decode_slice,
 };
 
 fn main() -> fqxv_shortref::Result<()> {
@@ -32,23 +31,30 @@ fn main() -> fqxv_shortref::Result<()> {
     }
     let reads = Reads::new(seq.clone(), &vec![150; 2 * spots], 2)?;
 
-    let rf = Reference::from_bases(&genome)?;
-    let alignments = map_reads(&rf, &Index::build(&rf, 4), &reads)?;
-    let hist = Histogram::of(&rf, &reads, &alignments);
-    let slice = encode_slice(&rf, &hist, &reads, &alignments, 0..spots)?;
-    let mut literals = Vec::new();
-    literal_bases(&reads, &alignments, 0..spots, &mut literals);
+    // One chunk of one block. Real chunks are larger, and follow one another.
+    let mut encoder = Encoder::new(Params::default())?;
+    let chunk = encoder.encode_chunk(&reads, &[], &[spots])?;
+    let slices = &chunk.blocks[0];
     println!(
-        "{} bases: {} bytes, {} literal bases, histogram {} bytes",
+        "{} bases: reference {} bytes, literals {}, slices {}",
         seq.len(),
-        slice.len(),
-        literals.len(),
-        hist.encode().len(),
+        chunk.extend.len(),
+        chunk.literals.len(),
+        slices.iter().map(Vec::len).sum::<usize>(),
     );
 
-    let literals = PackedSeq::from_bases(&literals);
-    let own = Literals::new(&literals, 0..literals.len())?;
-    let (_, back) = decode_slice(&rf, &hist, own, &slice, 2, spots, seq.len())?;
+    let mut decoder = ReferenceDecoder::new(MAX_REFERENCE);
+    let hist = decoder.extend(&chunk.extend)?;
+    let literals = ChunkLiterals::decode(&chunk.literals, seq.len())?;
+    let (_, back) = decode_slice(
+        decoder.reference(),
+        &hist,
+        literals.slice(0)?,
+        &slices[0],
+        2,
+        spots,
+        seq.len(),
+    )?;
     assert_eq!(back, seq);
     println!("round trip ok");
     Ok(())

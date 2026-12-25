@@ -17,13 +17,13 @@ use crate::reference::Reference;
 use crate::{Error, MAX_GROUP, Result};
 
 /// Cost of a mismatch.
-const MISMATCH: u32 = 9;
+pub(crate) const MISMATCH: u32 = 9;
 /// Cost of a position given nothing to predict it from.
-const FREE: u32 = 31;
+pub(crate) const FREE: u32 = 31;
 /// Cost of a position given a mate nearby.
 const NEAR: u32 = 9;
 /// Above this cost a read is stored as a literal.
-const LITERAL: u32 = 480;
+pub(crate) const LITERAL: u32 = 480;
 
 /// K-mers looked up before deciding whether a spot needs the rest.
 const QUICK_SEEDS: usize = 4;

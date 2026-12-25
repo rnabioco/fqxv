@@ -91,3 +91,10 @@ path = "fuzz_targets/shortref.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "shortref_reference"
+path = "fuzz_targets/shortref_reference.rs"
+test = false
+doc = false
+bench = false

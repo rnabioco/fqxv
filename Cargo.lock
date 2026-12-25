@@ -757,6 +757,7 @@ dependencies = [
  "fqxv-bytes",
  "fqxv-dna",
  "fqxv-range",
+ "fqxv-seq",
  "proptest",
  "rayon",
  "thiserror",

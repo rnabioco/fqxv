@@ -18,6 +18,7 @@ workspace = true
 fqxv-bytes.workspace = true
 fqxv-dna.workspace = true
 fqxv-range.workspace = true
+fqxv-seq.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 

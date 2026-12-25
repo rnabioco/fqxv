@@ -445,6 +445,17 @@ fn encode_impl(
 
 /// Decode a stream produced by [`encode`], returning `(lengths, sequence)`.
 pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
+    decode_bounded(src, usize::MAX, usize::MAX)
+}
+
+/// [`decode`], refusing a stream that states more than `max_reads` reads or
+/// `max_bases` bases before allocating for them. For callers that know what the
+/// stream should hold.
+pub fn decode_bounded(
+    src: &[u8],
+    max_reads: usize,
+    max_bases: usize,
+) -> Result<(Vec<u32>, Vec<u8>)> {
     let mut r = ByteReader::new(src);
     if r.u8()? != FORMAT_VERSION {
         return Err(Error::Malformed("unsupported version"));
@@ -470,6 +481,10 @@ pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     } else {
         ctx_mask
     };
+    let stated = ByteReader::new(r.rest()).varint()?;
+    if stated > max_reads as u64 {
+        return Err(Error::Malformed("more reads than expected"));
+    }
     let lens = read_lens(&mut r)?;
     let exceptions = read_exceptions(&mut r)?;
 
@@ -480,6 +495,9 @@ pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
         .iter()
         .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))
         .ok_or(Error::Malformed("total length overflows usize"))?;
+    if total > max_bases {
+        return Err(Error::Malformed("more bases than expected"));
+    }
     // Decompression-bomb guard. The range model caps its total frequency at
     // `1<<13`, so with 4 nucleotide symbols the coder emits at most ~15k bases
     // per compressed byte. A header that declares far more output than the
@@ -931,6 +949,14 @@ mod tests {
         buf.push(1); // fixed = true
         push_varint(&mut buf, u32::MAX as u64); // each read u32::MAX long
         assert!(matches!(decode(&buf), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn decode_bounded_enforces_both_limits() {
+        let buf = encode(&[8, 4], b"ACGTACGTACGT", 2).unwrap();
+        assert!(decode_bounded(&buf, 2, 12).is_ok());
+        assert!(decode_bounded(&buf, 1, 12).is_err());
+        assert!(decode_bounded(&buf, 2, 11).is_err());
     }
 
     // #142: the model tables must be refit to the declared length on decode. A

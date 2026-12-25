@@ -1,8 +1,8 @@
 //! Shared-reference coding of short-read sequence.
 //!
 //! Short reads at any useful coverage repeat each other, but a repeat may be
-//! anywhere in the file. This crate codes each read as a position on a reference
-//! plus its differences. Reads stay in file order, so no permutation is stored, and
+//! anywhere in the file. This crate assembles a reference from the reads, and codes
+//! each read as a position on it plus its differences. Reads stay in file order, so no permutation is stored, and
 //! slices of them code and decode in parallel once the reference is known.
 //!
 //! The pieces, bottom up:
@@ -12,6 +12,8 @@
 //! - [`map_reads`]: how best to describe each read, as an [`Alignment`].
 //! - [`Histogram`]: coverage of the reference by one batch of reads.
 //! - [`encode_slice`] and [`decode_slice`]: the spots themselves.
+//! - [`Encoder`]: assembles the reference from the reads as they come, and codes both.
+//! - [`ReferenceDecoder`] and [`ChunkLiterals`]: follow it.
 //!
 //! The design, and the measurements behind it, are in
 //! `docs/design/shared-reference.md`. Nothing in `fqxv` uses this crate yet.
@@ -23,7 +25,7 @@
 //! ```
 //! use fqxv_shortref::*;
 //!
-//! // A reference, here given. 24-mers are needed to place a read on it.
+//! // A reference, here given rather than assembled.
 //! let genome: Vec<u8> = (0..4000u32)
 //!     .map(|i| b"ACGT"[(i.wrapping_mul(2_654_435_761) >> 13) as usize & 3])
 //!     .collect();
@@ -54,12 +56,19 @@
 use thiserror::Error;
 
 mod align;
+mod assemble;
+mod bases;
+mod copies;
+mod decoder;
+mod encoder;
 mod histogram;
 mod index;
 mod kmer;
 mod map;
 mod model;
 mod packed;
+mod patch;
+mod quality;
 mod reads;
 mod reference;
 mod slice;
@@ -67,10 +76,13 @@ mod slice;
 mod testutil;
 
 pub use align::{Alignment, MAX_PLACED, Placement};
+pub use decoder::{ChunkLiterals, ReferenceDecoder};
+pub use encoder::{CHUNK_SPOTS, EncodedChunk, Encoder, FIRST_CHUNK_SPOTS, Params};
 pub use histogram::Histogram;
 pub use index::Index;
 pub use map::map_reads;
 pub use packed::PackedSeq;
+pub use quality::{ERROR_UNIT, expected_errors};
 pub use reads::Reads;
 pub use reference::{MAX_REFERENCE, PAD, Reference};
 pub use slice::{Literals, SLICE_SPOTS, decode_slice, encode_slice, literal_bases};
@@ -92,6 +104,30 @@ pub enum Error {
     /// The reference would exceed [`MAX_REFERENCE`].
     #[error("reference longer than 2^32 bases")]
     ReferenceTooLong,
+    /// Decoding needs a longer reference than the caller allows. It takes a quarter of
+    /// a byte for each base, and up to twice that while it is rewritten.
+    #[error("needs a reference of {needed} bases, over the limit of {limit}")]
+    ReferenceLimit {
+        /// Reference length the stream calls for.
+        needed: u64,
+        /// The caller's limit.
+        limit: u64,
+    },
+}
+
+/// Bounds-checked cursor that fails with this crate's [`Error`].
+type ByteReader<'a> = fqxv_bytes::Reader<'a, Error>;
+
+impl fqxv_bytes::ReaderError for Error {
+    fn truncated() -> Self {
+        Error::Malformed("truncated")
+    }
+    fn bad_varint() -> Self {
+        Error::Malformed("varint too long")
+    }
+    fn oversized() -> Self {
+        Error::Malformed("length too large to allocate")
+    }
 }
 
 /// The result type for this crate.

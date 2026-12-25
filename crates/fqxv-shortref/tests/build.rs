@@ -1,0 +1,324 @@
+//! Building the reference from reads: encode chunks, then decode with nothing but the
+//! bytes.
+
+use fqxv_dna::revcomp;
+use fqxv_shortref::{
+    ChunkLiterals, EncodedChunk, Encoder, Error, Params, Reads, ReferenceDecoder, decode_slice,
+    expected_errors,
+};
+use proptest::prelude::*;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as usize % n.max(1)
+    }
+
+    fn bases(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| b"ACGT"[self.below(4)]).collect()
+    }
+}
+
+/// How to sequence a genome.
+#[derive(Debug, Clone)]
+struct Run {
+    seed: u64,
+    group: usize,
+    spots: usize,
+    /// Read lengths are drawn from this range.
+    len: (usize, usize),
+    /// One base in this many is wrong.
+    error_every: usize,
+}
+
+/// Reads from the ends of 400-base fragments, with qualities over the full range.
+fn sequence(genome: &[u8], run: &Run) -> (Vec<u8>, Vec<u32>, Vec<u32>) {
+    let mut r = Rng(run.seed | 1);
+    let (mut seq, mut lens, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..run.spots {
+        let at = r.below(genome.len() - 400 + 1);
+        let fragment = &genome[at..at + 400];
+        let ends = [fragment.to_vec(), revcomp(fragment)];
+        let flip = r.below(2);
+        for j in 0..run.group {
+            let n = run.len.0 + r.below(run.len.1 - run.len.0 + 1);
+            let mut s = ends[(j + flip) & 1][..n].to_vec();
+            let mut q: Vec<u8> = (0..n).map(|_| b'!' + 30 + r.below(64) as u8).collect();
+            for _ in 0..n {
+                if r.below(run.error_every) == 0 {
+                    let i = r.below(n);
+                    s[i] = b"ACGTN"[r.below(5)];
+                    q[i] = b'!' + r.below(20) as u8;
+                }
+            }
+            errors.push(expected_errors(&q));
+            seq.extend(s);
+            lens.push(n as u32);
+        }
+    }
+    (seq, lens, errors)
+}
+
+/// What the encoder produced, in order.
+enum Piece {
+    Chunk(EncodedChunk, Vec<usize>),
+    Rewrite(Vec<u8>),
+}
+
+/// Encode in chunks of `chunk` spots and blocks of `block`.
+fn encode(
+    (seq, lens, errors): &(Vec<u8>, Vec<u32>, Vec<u32>),
+    group: usize,
+    params: &Params,
+    (chunk, block): (usize, usize),
+) -> (Vec<Piece>, usize) {
+    let mut enc = Encoder::new(params.clone()).unwrap();
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (lens, errors) in lens.chunks(chunk * group).zip(errors.chunks(chunk * group)) {
+        let bases = lens.iter().map(|&l| l as usize).sum::<usize>();
+        let reads = Reads::new(seq[at..at + bases].to_vec(), lens, group).unwrap();
+        at += bases;
+        let blocks: Vec<usize> = (0..reads.spots())
+            .step_by(block)
+            .map(|a| block.min(reads.spots() - a))
+            .collect();
+        let c = enc.encode_chunk(&reads, errors, &blocks).unwrap();
+        out.push(Piece::Chunk(c, blocks));
+        out.extend(enc.rewrite().unwrap().map(Piece::Rewrite));
+    }
+    (out, enc.reference().len())
+}
+
+fn decode(pieces: &[Piece], group: usize, limit: usize) -> Result<(Vec<u8>, Vec<u32>), Error> {
+    const MAX: usize = 1 << 26;
+    let mut dec = ReferenceDecoder::new(limit);
+    let (mut seq, mut lens) = (Vec::new(), Vec::new());
+    for p in pieces {
+        match p {
+            Piece::Rewrite(r) => dec.rewrite(r)?,
+            Piece::Chunk(c, blocks) => {
+                let hist = dec.extend(&c.extend)?;
+                let literals = ChunkLiterals::decode(&c.literals, MAX)?;
+                let mut k = 0;
+                for (b, &n) in c.blocks.iter().zip(blocks) {
+                    // Every slice but a block's last is full, and these blocks have one.
+                    assert_eq!(b.len(), 1);
+                    let l = literals.slice(k)?;
+                    let (n, s) = decode_slice(dec.reference(), &hist, l, &b[0], group, n, MAX)?;
+                    lens.extend(n);
+                    seq.extend(s);
+                    k += 1;
+                }
+                assert_eq!(k, literals.slices());
+            }
+        }
+    }
+    Ok((seq, lens))
+}
+
+fn bytes(pieces: &[Piece]) -> Vec<&[u8]> {
+    let mut v: Vec<&[u8]> = Vec::new();
+    for p in pieces {
+        match p {
+            Piece::Rewrite(r) => v.push(r),
+            Piece::Chunk(c, _) => {
+                v.extend([&c.extend[..], &c.literals]);
+                v.extend(c.blocks.iter().flatten().map(Vec::as_slice));
+            }
+        }
+    }
+    v
+}
+
+fn size(pieces: &[Piece]) -> usize {
+    bytes(pieces).iter().map(|b| b.len()).sum()
+}
+
+/// Settings scaled down to match small tests.
+fn small() -> Params {
+    Params {
+        index_sample_bits: 2,
+        single_read_spots: 3000,
+        rewrite_after: vec![1500, 4000],
+        ..Params::default()
+    }
+}
+
+fn paired(seed: u64, spots: usize) -> Run {
+    Run {
+        seed,
+        group: 2,
+        spots,
+        len: (150, 150),
+        error_every: 300,
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 40, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn round_trips(
+        seed: u64,
+        group in 1usize..=4,
+        sample in 0u32..=4,
+        spots in 0usize..1500,
+        min in 0usize..200,
+        spread in 0usize..200,
+        error_every in 20usize..1000,
+        genome in 400usize..40_000,
+        chunk in 1usize..900,
+        block in 50usize..500,
+        limit in prop_oneof![Just(1usize << 30), 2048usize..30_000],
+        memory in prop_oneof![Just(1usize << 30), 1usize..100_000],
+        rewrite_after in proptest::collection::vec(1u64..1500, 0..3),
+    ) {
+        let run = Run { seed, group, spots, len: (min, min + spread), error_every };
+        let reads = sequence(&Rng(seed | 1).bases(genome), &run);
+        let mut rewrite_after = rewrite_after;
+        rewrite_after.sort_unstable();
+        let params = Params {
+            index_sample_bits: 1,
+            assembly_sample_bits: sample,
+            max_reference: limit,
+            assembly_memory: memory,
+            rewrite_after,
+            ..Params::default()
+        };
+        // Many chunks of few spots are slow and no harder.
+        let chunk = chunk.max(spots / 8 + 1);
+        let (pieces, reference) = encode(&reads, group, &params, (chunk, block));
+        prop_assert!(reference <= limit);
+        let (seq, lens) = decode(&pieces, group, limit).unwrap();
+        prop_assert!(seq == reads.0 && lens == reads.1);
+    }
+}
+
+#[test]
+fn a_small_genome_is_assembled_and_rewritten() {
+    let genome = Rng(77).bases(60_000);
+    let reads = sequence(&genome, &paired(3, 6000));
+    let (pieces, reference) = encode(&reads, 2, &small(), (1000, 1000));
+    let rewrites = pieces
+        .iter()
+        .filter(|p| matches!(p, Piece::Rewrite(_)))
+        .count();
+    assert!(rewrites > 0);
+    assert!(reference < 90_000, "{reference}");
+    // Coverage is 30, so nearly everything but the first reads is predicted. Packed
+    // to 2 bits it is 450,000 bytes.
+    let n = size(&pieces);
+    assert!(n < 75_000, "{n} bytes");
+    let (seq, lens) = decode(&pieces, 2, reference * 2).unwrap();
+    assert!(seq == reads.0 && lens == reads.1);
+}
+
+#[test]
+fn output_does_not_depend_on_thread_count() {
+    let genome = Rng(78).bases(40_000);
+    let reads = sequence(&genome, &paired(4, 4500));
+    let run = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+        pool.unwrap()
+            .install(|| encode(&reads, 2, &small(), (1500, 500)).0)
+    };
+    let one = run(1);
+    assert!(bytes(&one) == bytes(&run(8)));
+    assert!(bytes(&one) == bytes(&run(32)));
+}
+
+#[test]
+fn a_full_reference_still_decodes() {
+    let genome = Rng(79).bases(200_000);
+    let reads = sequence(&genome, &paired(5, 6000));
+    for limit in [2048, 30_000, 100_000] {
+        let params = Params {
+            max_reference: limit,
+            ..small()
+        };
+        let (pieces, reference) = encode(&reads, 2, &params, (1000, 1000));
+        assert!(reference <= limit);
+        assert!(reference * 10 >= limit * 8, "{reference} of {limit}");
+        let (seq, _) = decode(&pieces, 2, limit).unwrap();
+        assert!(seq == reads.0);
+    }
+}
+
+#[test]
+fn the_decoder_refuses_a_reference_over_its_limit() {
+    let genome = Rng(80).bases(50_000);
+    let reads = sequence(&genome, &paired(6, 3000));
+    let (pieces, _) = encode(&reads, 2, &small(), (3000, 3000));
+    let e = decode(&pieces, 2, 10_000).unwrap_err();
+    assert!(
+        matches!(e, Error::ReferenceLimit { limit: 10_000, .. }),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_failed_piece_ends_decoding() {
+    let mut dec = ReferenceDecoder::new(1 << 20);
+    assert!(dec.extend(&[9, 9, 9]).is_err());
+    let genome = Rng(81).bases(1000);
+    let reads = sequence(&genome, &paired(7, 100));
+    let (pieces, _) = encode(&reads, 2, &small(), (100, 100));
+    let Piece::Chunk(c, _) = &pieces[0] else {
+        panic!("chunk comes first")
+    };
+    assert!(dec.extend(&c.extend).is_err());
+    assert!(ReferenceDecoder::new(1 << 20).extend(&c.extend).is_ok());
+}
+
+#[test]
+fn mismatched_arguments_are_refused() {
+    let mut enc = Encoder::new(Params::default()).unwrap();
+    let reads = Reads::new(b"ACGT".to_vec(), &[2, 2], 1).unwrap();
+    assert!(enc.encode_chunk(&reads, &[1], &[2]).is_err());
+    assert!(enc.encode_chunk(&reads, &[], &[1]).is_err());
+    assert!(enc.encode_chunk(&reads, &[], &[1, 1]).is_ok());
+    let max_reference = usize::MAX;
+    let bad = Params {
+        max_reference,
+        ..Params::default()
+    };
+    assert!(Encoder::new(bad).is_err());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 60, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn damage_never_panics(hits in proptest::collection::vec((any::<usize>(), any::<usize>(), any::<u8>()), 1..5)) {
+        use std::sync::LazyLock;
+        type Input = (Vec<u8>, Vec<u32>, Vec<u32>);
+        static READS: LazyLock<Input> =
+            LazyLock::new(|| sequence(&Rng(82).bases(20_000), &paired(8, 2000)));
+        static CLEAN: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+            bytes(&encode(&READS, 2, &small(), (500, 500)).0).iter().map(|b| b.to_vec()).collect()
+        });
+        let mut pieces = CLEAN.clone();
+        for (p, i, b) in hits {
+            let p = p % pieces.len();
+            let n = pieces[p].len().max(1);
+            if let Some(x) = pieces[p].get_mut(i % n) {
+                *x = b;
+            }
+        }
+        // Whatever a piece is, both of these must survive it.
+        for p in &pieces {
+            let mut dec = ReferenceDecoder::new(1 << 20);
+            let _ = dec.extend(&pieces[0]);
+            let _ = dec.extend(p);
+            let mut dec = ReferenceDecoder::new(1 << 20);
+            let _ = dec.extend(&pieces[0]);
+            let _ = dec.rewrite(p);
+            let _ = ChunkLiterals::decode(p, 1 << 22);
+        }
+    }
+}

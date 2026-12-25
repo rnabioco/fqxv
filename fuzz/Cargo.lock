@@ -351,6 +351,7 @@ dependencies = [
  "fqxv-bytes",
  "fqxv-dna",
  "fqxv-range",
+ "fqxv-seq",
  "rayon",
  "thiserror",
 ]
