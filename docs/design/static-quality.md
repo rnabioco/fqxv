@@ -139,7 +139,8 @@ renormalisation. There are two sets of sixteen states, each with its own word
 stream, and step `t` of a batch uses set `t mod 2`. Within a round the lanes
 that renormalise take the stream's next words in lane order. The encoder runs
 the batches in reverse and writes each stream backwards; it needs no list of
-decisions.
+decisions. Every state starts at 2^16 in the encoder, so a decoder ends there
+too, and refuses a stream that leaves a state anywhere else or a word unread.
 
 **7. Fitting.** Take 80,000 spots evenly spaced through the file. For each of
 the three decisions, cycle three times over the six tables; for one table at a

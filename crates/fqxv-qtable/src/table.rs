@@ -350,22 +350,47 @@ mod tests {
             prop_assert_eq!(decode(&table, &coded, &bases, &lens, group).unwrap(), quals);
         }
 
-        /// Damaged streams and tables are errors, never panics.
+        /// Damaged streams and tables are errors, never panics, and a damaged table that
+        /// still reads is the only spelling of the table it gives.
         #[test]
-        fn hostile_bytes_do_not_panic(src in prop::collection::vec(any::<u8>(), 0..400), lens in prop::collection::vec(0..60u32, 0..12), flip in any::<prop::sample::Index>()) {
+        fn hostile_bytes_do_not_panic((group, spec) in reads_strategy(), src in prop::collection::vec(any::<u8>(), 0..400), at in any::<prop::sample::Index>(), xor in 1..=255u8) {
             let _ = Table::from_bytes(&src);
-            let total: usize = lens.iter().map(|&l| l as usize).sum();
-            let bases = vec![b'A'; total];
-            let quals = vec![b'F'; total];
-            let group = 1;
+            let (quals, bases, lens) = block(&spec);
             let reads = Reads { quals: &quals, bases: &bases, lens: &lens, group };
             let table = Table::fit(&reads).unwrap();
             let _ = decode(&table, &src, &bases, &lens, group);
-            let mut coded = encode(&table, &reads).unwrap();
-            let i = flip.index(coded.len());
-            coded[i] ^= 0x5A;
-            let _ = decode(&table, &coded, &bases, &lens, group);
+            let coded = encode(&table, &reads).unwrap();
+            let mut damaged = coded.clone();
+            damaged[at.index(coded.len())] ^= xor;
+            let _ = decode(&table, &damaged, &bases, &lens, group);
+            let mut bytes = table.to_bytes();
+            let i = at.index(bytes.len());
+            let _ = Table::from_bytes(&bytes[..i]);
+            bytes[i] ^= xor;
+            if let Ok(other) = Table::from_bytes(&bytes) {
+                prop_assert_eq!(other.to_bytes(), bytes);
+                let _ = decode(&other, &coded, &bases, &lens, group);
+            }
         }
+    }
+
+    /// With nothing to decode, a state that is not the encoder's starting one is damage.
+    #[test]
+    fn states_must_return_to_their_start() {
+        let reads = Reads {
+            quals: b"",
+            bases: b"",
+            lens: &[],
+            group: 1,
+        };
+        let table = Table::fit(&reads).unwrap();
+        let mut coded = encode(&table, &reads).unwrap();
+        assert!(decode(&table, &coded, b"", &[], 1).is_ok());
+        coded[0] ^= 1;
+        assert!(matches!(
+            decode(&table, &coded, b"", &[], 1),
+            Err(Error::Malformed(_))
+        ));
     }
 
     #[test]

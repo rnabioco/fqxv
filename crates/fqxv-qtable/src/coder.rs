@@ -372,5 +372,9 @@ pub fn decode(
     if streams.iter().any(|w| w.at != w.end) {
         return Err(Error::Malformed("stream not used up"));
     }
+    // Decoding undoes the encoder step for step, so it ends where the encoder began.
+    if x.iter().flatten().any(|&state| state != 1 << 16) {
+        return Err(Error::Malformed("states did not return to their start"));
+    }
     Ok(out)
 }
