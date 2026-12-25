@@ -125,6 +125,27 @@ impl Reads {
         &self.seq[self.span(i..i + 1)]
     }
 
+    /// The bases of the given spots as they were passed in.
+    ///
+    /// # Panics
+    /// If the range is out of bounds.
+    #[must_use]
+    pub fn original(&self, spots: Range<usize>) -> Vec<u8> {
+        let span = self.span(spots.start * self.group..spots.end * self.group);
+        let mut seq = self.seq[span.clone()].to_vec();
+        let (lo, hi) = (span.start as u64, span.end as u64);
+        let a = self.odd.other.partition_point(|&x| x >> 8 < lo);
+        for &x in self.odd.other[a..].iter().take_while(|&&x| x >> 8 < hi) {
+            seq[((x >> 8) - lo) as usize] = x as u8;
+        }
+        let a = self.odd.lower.partition_point(|&(s, n)| s + n <= lo);
+        for &(s, n) in self.odd.lower[a..].iter().take_while(|&&(s, _)| s < hi) {
+            let run = (s.max(lo) - lo) as usize..((s + n).min(hi) - lo) as usize;
+            seq[run].make_ascii_lowercase();
+        }
+        seq
+    }
+
     /// Serialize the odd bytes of the given spots, relative to their first base.
     /// Empty when there are none.
     pub(crate) fn write_odd(&self, spots: Range<usize>, out: &mut Vec<u8>) {
@@ -258,6 +279,8 @@ mod tests {
             let cut = cut.min(seq.len());
             let r = Reads::new(seq.clone(), &[cut as u32, (seq.len() - cut) as u32], 1).unwrap();
             let mut back = Vec::new();
+            prop_assert_eq!(&[r.original(0..1), r.original(1..2)].concat(), &seq);
+            prop_assert_eq!(&r.original(0..2), &seq);
             for i in 0..2 {
                 let mut s = r.read(i).to_vec();
                 prop_assert!(s.iter().all(|b| b"ACGTN".contains(b)));

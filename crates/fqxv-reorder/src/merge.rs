@@ -158,23 +158,10 @@ pub(crate) const MERGE_INDEX_CHUNKS: usize = 64;
 pub(crate) const MERGE_SHARD_BITS: u32 = 6;
 pub(crate) const MERGE_SHARDS: usize = 1 << MERGE_SHARD_BITS;
 
-/// A prefix-k-mer index: `MERGE_SHARDS` shards, each a map from k-mer to a run of up to `fanout`
-/// `(contig, pos)` entries in ONE flat array. (The previous shape, a `Vec` per k-mer, cost one heap
-/// allocation and one free per distinct k-mer -- tens of millions of them -- which was most of the
-/// index build and nearly all of its teardown.) Look up with `index[merge_shard(kmer)].get(kmer)`.
-pub(crate) struct MergeShardIndex {
-    map: IntMap<u64, (u32, u32)>,
-    entries: Vec<(u32, u32)>,
-}
-impl MergeShardIndex {
-    #[inline]
-    pub(crate) fn get(&self, kmer: u64) -> Option<&[(u32, u32)]> {
-        self.map
-            .get(&kmer)
-            .map(|&(start, len)| &self.entries[start as usize..(start + len) as usize])
-    }
-}
-pub(crate) type MergeIndex = Vec<MergeShardIndex>;
+/// A prefix-k-mer index: `MERGE_SHARDS` maps, keyed by k-mer, each holding up to
+/// `fanout` `(contig, pos)` entries. Look up a k-mer with
+/// `index[merge_shard(kmer)].get(&kmer)`.
+pub(crate) type MergeIndex = Vec<IntMap<u64, Vec<(u32, u32)>>>;
 
 /// Route a k-mer to its shard via the top bits of a multiplicative mix — the low
 /// bits of a 2-bit-packed k-mer are just its last base, so hash for a uniform split.
@@ -192,22 +179,20 @@ pub(crate) fn merge_shard(kmer: u64) -> usize {
 pub(crate) fn build_merge_index(contigs: &[&[u8]], prefix: usize, fanout: usize) -> MergeIndex {
     let nc = contigs.len();
     let chunk = nc.div_ceil(MERGE_INDEX_CHUNKS.clamp(1, nc.max(1))).max(1);
-    // Pass 1 (parallel over contig chunks): every prefix k-mer as a flat `(kmer, contig, pos)`
-    // record, bucketed by shard. Records are produced in (contig, pos) order within a chunk.
-    let partials: Vec<Vec<Vec<(u64, u32, u32)>>> = (0..nc)
+    let partials: Vec<MergeIndex> = (0..nc)
         .step_by(chunk)
         .collect::<Vec<_>>()
         .par_iter()
         .map(|&start| {
             let end = (start + chunk).min(nc);
             const MASK: u64 = (1u64 << (2 * MERGE_K)) - 1;
-            let mut shards: Vec<Vec<(u64, u32, u32)>> =
-                (0..MERGE_SHARDS).map(|_| Vec::new()).collect();
+            let mut shards: MergeIndex = (0..MERGE_SHARDS).map(|_| IntMap::default()).collect();
             for ci in start..end {
                 let c = contigs[ci];
                 let hi = c.len().min(prefix);
-                // Roll the k-mer instead of recomputing all MERGE_K bases per start; a non-ACGT
-                // base resets the run.
+                // Roll the k-mer instead of recomputing all MERGE_K bases per
+                // start (O(bases) not O(bases * k)); a non-ACGT base resets the
+                // run, so keys and insert order match the per-start recompute.
                 let (mut v, mut run) = (0u64, 0usize);
                 for s in 0..hi {
                     let cb = code_fold(c[s]);
@@ -218,53 +203,35 @@ pub(crate) fn build_merge_index(contigs: &[&[u8]], prefix: usize, fanout: usize)
                     v = ((v << 2) | u64::from(cb)) & MASK;
                     run += 1;
                     if run >= MERGE_K {
-                        shards[merge_shard(v)].push((v, ci as u32, (s + 1 - MERGE_K) as u32));
+                        let e = shards[merge_shard(v)].entry(v).or_default();
+                        if e.len() < fanout {
+                            e.push((ci as u32, (s + 1 - MERGE_K) as u32));
+                        }
                     }
                 }
             }
             shards
         })
         .collect();
-    // Pass 2 (parallel over shards): concatenate the chunks' records in chunk (= contig) order,
-    // stable-sort by k-mer, and keep each k-mer's first `fanout` records. A stable sort preserves
-    // the (contig, pos) order within a k-mer, so these are exactly the first-N entries a serial
-    // insert-in-contig-order build keeps: the index is independent of chunk, shard and thread count.
+    // Combine per shard IN PARALLEL: shard `sh` merges every chunk's shard-`sh`
+    // partial in chunk (contig) order, re-capping to `fanout`.
     (0..MERGE_SHARDS)
         .into_par_iter()
         .map(|sh| {
-            let total: usize = partials.iter().map(|p| p[sh].len()).sum();
-            let mut recs: Vec<(u64, u32, u32)> = Vec::with_capacity(total);
+            let mut m: IntMap<u64, Vec<(u32, u32)>> = IntMap::default();
             for part in &partials {
-                recs.extend_from_slice(&part[sh]);
-            }
-            recs.sort_by_key(|r| r.0);
-            let mut distinct = 0usize;
-            let mut kept = 0usize;
-            let mut i = 0;
-            while i < recs.len() {
-                let mut j = i + 1;
-                while j < recs.len() && recs[j].0 == recs[i].0 {
-                    j += 1;
+                for (&code, list) in &part[sh] {
+                    let e = m.entry(code).or_default();
+                    for &item in list {
+                        if e.len() < fanout {
+                            e.push(item);
+                        } else {
+                            break;
+                        }
+                    }
                 }
-                distinct += 1;
-                kept += (j - i).min(fanout);
-                i = j;
             }
-            let mut map: IntMap<u64, (u32, u32)> = IntMap::default();
-            map.reserve(distinct);
-            let mut entries: Vec<(u32, u32)> = Vec::with_capacity(kept);
-            let mut i = 0;
-            while i < recs.len() {
-                let mut j = i + 1;
-                while j < recs.len() && recs[j].0 == recs[i].0 {
-                    j += 1;
-                }
-                let n = (j - i).min(fanout);
-                map.insert(recs[i].0, (entries.len() as u32, n as u32));
-                entries.extend(recs[i..i + n].iter().map(|r| (r.1, r.2)));
-                i = j;
-            }
-            MergeShardIndex { map, entries }
+            m
         })
         .collect()
 }
@@ -319,7 +286,7 @@ pub fn merge_reference_with(
             let mut pos_a = lo;
             while pos_a + MERGE_K <= a.len() {
                 if let Some(code) = kmer_at(a, pos_a, MERGE_K)
-                    && let Some(list) = index[merge_shard(code)].get(code)
+                    && let Some(list) = index[merge_shard(code)].get(&code)
                 {
                     for &(bi_u, pos_b_u) in list {
                         let bi = bi_u as usize;

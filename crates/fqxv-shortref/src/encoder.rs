@@ -83,10 +83,60 @@ pub struct EncodedChunk {
     /// What the chunk adds to the reference, and its coverage histogram. Everything
     /// else in the chunk, and in later ones, needs it.
     pub extend: Vec<u8>,
-    /// The bases of the chunk's literal reads.
-    pub literals: Vec<u8>,
+    /// The bases of the chunk's literal reads, not coded yet.
+    pub literals: ChunkBases,
     /// The slices of each block, in order.
     pub blocks: Vec<Vec<Vec<u8>>>,
+}
+
+/// The bases of a chunk's literal reads, which its slices do not contain.
+#[derive(Debug, Default)]
+pub struct ChunkBases {
+    seq: Vec<u8>,
+    /// Bases of each slice of each block.
+    counts: Vec<Vec<usize>>,
+}
+
+impl ChunkBases {
+    /// Bases belonging to block `i`.
+    ///
+    /// # Panics
+    /// If there is no such block.
+    #[must_use]
+    pub fn of_block(&self, i: usize) -> usize {
+        self.counts[i].iter().sum()
+    }
+
+    /// Code them, for [`ChunkLiterals::decode`](crate::ChunkLiterals::decode).
+    /// `omit(i)` says that block `i` will be stored some other way: its slices keep
+    /// their places but get no bases.
+    ///
+    /// # Errors
+    /// If the bases could not be coded.
+    pub fn encode(mut self, omit: impl Fn(usize) -> bool) -> Result<Vec<u8>> {
+        let (mut from, mut to) = (0, 0);
+        for (i, block) in self.counts.iter_mut().enumerate() {
+            let n = block.iter().sum::<usize>();
+            if omit(i) {
+                block.fill(0);
+            } else {
+                self.seq.copy_within(from..from + n, to);
+                to += n;
+            }
+            from += n;
+        }
+        self.seq.truncate(to);
+        let mut out = Vec::new();
+        write_varint(
+            &mut out,
+            self.counts.iter().map(Vec::len).sum::<usize>() as u64,
+        );
+        for &n in self.counts.iter().flatten() {
+            write_varint(&mut out, n as u64);
+        }
+        bases::encode_parts(&self.seq, &mut out)?;
+        Ok(out)
+    }
 }
 
 /// Which novel reads may enter the reference.
@@ -230,7 +280,7 @@ impl Encoder {
         out.extend.extend_from_slice(&hist.encode());
 
         let slices = slices_of(blocks);
-        out.literals = encode_literals(reads, &alignments, slices.iter().flatten())?;
+        out.literals = literals_of(reads, &alignments, &slices);
         out.blocks = slices
             .into_par_iter()
             .map(|block| {
@@ -537,24 +587,25 @@ fn slices_of(blocks: &[usize]) -> Vec<Vec<Range<usize>>> {
         .collect()
 }
 
-/// Code the bases of the literal reads, and how many each slice has.
-fn encode_literals<'a>(
+/// The bases of the literal reads, and how many each slice has.
+fn literals_of(
     reads: &Reads,
     alignments: &[Alignment],
-    slices: impl Iterator<Item = &'a Range<usize>>,
-) -> Result<Vec<u8>> {
-    let mut all = Vec::new();
-    let mut counts = Vec::new();
-    for s in slices {
-        let before = all.len();
-        literal_bases(reads, alignments, s.clone(), &mut all);
-        counts.push(all.len() - before);
-    }
-    let mut out = Vec::new();
-    write_varint(&mut out, counts.len() as u64);
-    for n in counts {
-        write_varint(&mut out, n as u64);
-    }
-    bases::encode_parts(&all, &mut out)?;
-    Ok(out)
+    slices: &[Vec<Range<usize>>],
+) -> ChunkBases {
+    let mut seq = Vec::new();
+    let counts = slices
+        .iter()
+        .map(|block| {
+            block
+                .iter()
+                .map(|s| {
+                    let before = seq.len();
+                    literal_bases(reads, alignments, s.clone(), &mut seq);
+                    seq.len() - before
+                })
+                .collect()
+        })
+        .collect();
+    ChunkBases { seq, counts }
 }

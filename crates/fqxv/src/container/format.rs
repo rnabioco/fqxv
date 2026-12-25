@@ -410,6 +410,25 @@ pub(crate) struct StreamLoc {
 pub(crate) const FOOTER_ORDER_BYTES: usize = 20;
 const FOOTER_ORDER_MAGIC: [u8; 4] = *b"FQXO";
 
+/// What the shared-reference layout adds to the footer, in the same place and for the
+/// same two reasons: `[4 "FQXS"][4 frame count]`, then for each reference frame
+/// `[8 offset][8 length][4 crc][1 kind]`.
+const FOOTER_FRAMES_MAGIC: [u8; 4] = *b"FQXS";
+const FOOTER_FRAMES_HEAD: usize = 8;
+const FOOTER_FRAME_BYTES: usize = 21;
+
+/// Where one reference frame is ([`crate::feature::SHARED_REFERENCE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameLoc {
+    /// Absolute offset of the frame's marker.
+    pub(crate) offset: u64,
+    /// Length and CRC-32C of its payload.
+    pub(crate) len: u64,
+    pub(crate) crc: u32,
+    /// Its [`FrameKind`], as stored.
+    pub(crate) kind: u8,
+}
+
 /// Per-group footer bytes: `[8 off][4 read_count]` plus a `[8 off][4 len][4 crc]`
 /// triple for each of the three streams (names, sequence, quality).
 pub(crate) const FOOTER_GROUP_BYTES: usize = 12 + 3 * 16;
@@ -424,6 +443,8 @@ pub(crate) struct FooterIndex {
     pub(crate) offset: u64,
     /// The read-order frame's contents, for the grouped layout.
     pub(crate) order: Option<StreamLoc>,
+    /// The reference frames, for the shared-reference layout.
+    pub(crate) frames: Option<Vec<FrameLoc>>,
 }
 
 impl FooterIndex {
@@ -437,6 +458,7 @@ impl FooterIndex {
             streams: Vec::new(),
             offset,
             order: None,
+            frames: None,
         }
     }
 }
@@ -491,6 +513,18 @@ pub(crate) fn write_footer<W: Write>(
         body.extend_from_slice(&o.offset.to_le_bytes());
         body.extend_from_slice(&o.len.to_le_bytes());
         body.extend_from_slice(&o.crc.to_le_bytes());
+    }
+    if let Some(frames) = &index.frames {
+        let count = u32::try_from(frames.len())
+            .map_err(|_| Error::Malformed("too many reference frames"))?;
+        body.extend_from_slice(&FOOTER_FRAMES_MAGIC);
+        body.extend_from_slice(&count.to_le_bytes());
+        for f in frames {
+            body.extend_from_slice(&f.offset.to_le_bytes());
+            body.extend_from_slice(&f.len.to_le_bytes());
+            body.extend_from_slice(&f.crc.to_le_bytes());
+            body.push(f.kind);
+        }
     }
     body.extend_from_slice(&total_reads.to_le_bytes());
     // Feed the body-so-far through the tee; the tee's CRC is now the digest of
@@ -629,6 +663,12 @@ impl Header {
     pub(crate) fn is_grouped(&self) -> bool {
         self.required_features & crate::feature::GROUPED != 0
     }
+
+    /// Whether reference frames sit between the blocks
+    /// ([`crate::feature::SHARED_REFERENCE`]).
+    pub(crate) fn is_shared(&self) -> bool {
+        self.required_features & crate::feature::SHARED_REFERENCE != 0
+    }
 }
 
 pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
@@ -714,6 +754,14 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         && (required_features != crate::feature::GROUPED
             || prefix[16] != FLAG_PLUS_NORMALIZED
             || group_size != 1)
+    {
+        return Err(Error::UnsupportedFeature(required_features));
+    }
+    // Likewise a shared reference, for spots of up to four reads.
+    if required_features & crate::feature::SHARED_REFERENCE != 0
+        && (required_features != crate::feature::SHARED_REFERENCE
+            || prefix[16] != FLAG_PLUS_NORMALIZED
+            || usize::from(group_size) > fqxv_shortref::MAX_GROUP)
     {
         return Err(Error::UnsupportedFeature(required_features));
     }
@@ -829,6 +877,8 @@ pub(crate) struct Footer {
     pub(crate) stream_locs: Vec<[StreamLoc; 3]>,
     /// The read-order frame's contents; present iff the layout is grouped.
     pub(crate) order: Option<StreamLoc>,
+    /// The reference frames in file order; present iff the layout has them.
+    pub(crate) frames: Option<Vec<FrameLoc>>,
     pub(crate) total_reads: u64,
     /// CRC-32C of the archive from byte 0 through the `total_reads` field.
     pub(crate) whole_file_crc: u32,
@@ -921,6 +971,11 @@ pub(crate) fn read_footer<R: Read + Seek>(r: &mut R, header: &Header) -> Result<
             "footer and header disagree about read grouping",
         ));
     }
+    if footer.frames.is_some() != header.is_shared() {
+        return Err(Error::Malformed(
+            "footer and header disagree about the shared reference",
+        ));
+    }
     Ok(footer)
 }
 
@@ -971,12 +1026,18 @@ pub(crate) fn parse_footer_body(
     // Consequence, and it is deliberate: the footer cannot grow within format
     // major 1. Any change to its shape must set a `required_features` bit so an
     // older reader refuses at the header, long before it seeks here.
-    // The one other shape is the grouped layout's, which has that bit.
+    // The other two shapes, of the grouped and the shared-reference layout, have one.
     let expected = 4 + FOOTER_GROUP_BYTES * n_groups + 8 + CRC_LEN;
     let at_order = 4 + FOOTER_GROUP_BYTES * n_groups;
     let grouped = covered.len() == expected + FOOTER_ORDER_BYTES
         && covered[at_order..].starts_with(&FOOTER_ORDER_MAGIC);
-    if covered.len() != expected && !grouped {
+    // Bytes the frame list takes, if there is one.
+    let frames_len = covered
+        .get(at_order..)
+        .and_then(|b| b.strip_prefix(&FOOTER_FRAMES_MAGIC)?.first_chunk())
+        .map(|&n| FOOTER_FRAMES_HEAD + FOOTER_FRAME_BYTES * u32::from_le_bytes(n) as usize);
+    let shared = frames_len.is_some_and(|n| covered.len() == expected + n);
+    if covered.len() != expected && !grouped && !shared {
         return Err(Error::Malformed(
             "footer size does not match its row-group count",
         ));
@@ -1027,6 +1088,32 @@ pub(crate) fn parse_footer_body(
     } else {
         None
     };
+    let frames = if shared {
+        c.take(FOOTER_FRAMES_MAGIC.len())?;
+        let n = c.u32()? as usize;
+        let mut frames = Vec::with_capacity(n);
+        for _ in 0..n {
+            let f = FrameLoc {
+                offset: c.u64()?,
+                len: c.u64()?,
+                crc: c.u32()?,
+                kind: c.u8()?,
+            };
+            let end = f
+                .len
+                .checked_add(FRAME_HEAD as u64)
+                .and_then(|n| n.checked_add(f.offset));
+            if f.offset < HEADER_LEN as u64 || end.is_none_or(|e| e > footer_offset) {
+                return Err(Error::Malformed(
+                    "footer reference-frame location out of range",
+                ));
+            }
+            frames.push(f);
+        }
+        Some(frames)
+    } else {
+        None
+    };
     let total_reads = u64::from_le_bytes(c.take(8)?.try_into().unwrap());
     let whole_file_crc = c.u32()?;
     // whole_file_crc covers everything up to its own field: the archive prefix
@@ -1038,6 +1125,7 @@ pub(crate) fn parse_footer_body(
         groups,
         stream_locs,
         order,
+        frames,
         total_reads,
         whole_file_crc,
         covered_len,

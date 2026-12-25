@@ -87,9 +87,7 @@ memory parallelism, not cores, is the ceiling. `--max` keeps the
 smallest-archive contract: maximal blocks, serial quality, byte-identical to
 what v0.6.x wrote, and flat at ~11 MB/s; `--block-reads` still trades block
 granularity explicitly. A mode-5 archive needs a v0.7.0+ reader (older
-binaries refuse it loudly by name). Releases after 0.8 keep the same chunks but
-code long-read quality as mode 7, whose model is larger (about 500 MiB) and slower;
-these curves predate it.
+binaries refuse it loudly by name).
 
 ## Why the curves look like this
 

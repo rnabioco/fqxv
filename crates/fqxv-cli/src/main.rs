@@ -303,6 +303,16 @@ enum Command {
             help_heading = "Encryption"
         )]
         password_file: Option<PathBuf>,
+        /// Experimental: code short reads against a reference built from them.
+        ///
+        /// Read order is preserved, and the reference is dropped if it does not make the
+        /// archive smaller. Needs a release that reads this layout to decompress.
+        #[arg(
+            long,
+            hide = true,
+            conflicts_with_all = ["max", "order", "encrypt"]
+        )]
+        shared_reference: bool,
     },
     /// Decompress a `.fqxv` file to FASTQ.
     ///
@@ -708,6 +718,7 @@ fn main() -> anyhow::Result<()> {
             verify,
             encrypt,
             password_file,
+            shared_reference,
         } => {
             if inputs.is_empty() {
                 anyhow::bail!("at least one input FASTQ is required");
@@ -791,6 +802,7 @@ fn main() -> anyhow::Result<()> {
                 // Empty unless every input yields a distinct slot token.
                 member_labels: member_labels_for(&inputs),
                 encrypt: encrypt_spec,
+                shared_reference: shared_reference.then(fqxv::SharedReference::default),
             };
             warn_redundant_binning(&inputs, params.quality_binning);
             // `--estimate` samples the input and reports a projected ratio/size
@@ -981,6 +993,7 @@ fn main() -> anyhow::Result<()> {
                 password,
                 stored_order: any_order,
                 spool: spool_options(temp_dir),
+                ..Default::default()
             };
             // Where the decoded FASTQ is headed, for the summary line. Computed
             // from borrows before `split`/`output` are consumed below.
@@ -1674,6 +1687,10 @@ fn print_info_human(fi: &FileInfo) {
     meta_row("reordered", bool_word(info.reordered, "yes", "no"));
     if info.reordered || info.grouped {
         meta_row("read order", read_order.to_string());
+    }
+    if info.shared_reference {
+        let size = human_bytes(info.reference_bytes);
+        meta_row("shared reference", format!("{size}, part of the sequence"));
     }
     meta_row(
         "plus line",

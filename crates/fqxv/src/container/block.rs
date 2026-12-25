@@ -1,6 +1,7 @@
 //! Per-block coding: `RawBlock`, block compress/decode, and stream framing.
 
 use super::*;
+use std::sync::mpsc;
 use tracing::trace;
 
 /// One block of parsed FASTQ records. Header text is packed into a single arena
@@ -177,36 +178,44 @@ pub(crate) fn write_blocks<W: Write>(
     cipher: Option<&fqxv_crypt::ArchiveCipher>,
 ) -> Result<()> {
     for (b, payload) in blocks.iter().zip(compressed) {
-        let payload = payload?;
-        let block_index = index.entries.len() as u64;
-        let on_disk = match cipher {
-            Some(c) => c.seal_block(block_index, &payload),
-            None => payload,
-        };
-        index.entries.push((index.offset, b.n_reads() as u32));
-        // Record each coded stream's absolute (offset, len, crc) for the footer's
-        // column-projection index, before `index.offset` advances past this block.
-        let locs = match cipher {
-            Some(_) => whole_block_stream_locs(&on_disk, index.offset)?,
-            None => payload_stream_locs(&on_disk, index.offset)?,
-        };
-        index.streams.push(locs);
-        // Frame: [4 BLOCK_MAGIC][8 payload_len][4 crc32c(payload)][payload].
-        w.write_all(&BLOCK_MAGIC)?;
-        w.write_all(&(on_disk.len() as u64).to_le_bytes())?;
-        w.write_all(&crc32c(&on_disk).to_le_bytes())?;
-        w.write_all(&on_disk)?;
-        let framed = (FRAME_HEAD_LEN + on_disk.len()) as u64;
-        index.offset += framed;
-        trace!(
-            reads = b.n_reads(),
-            payload = on_disk.len(),
-            "block written"
-        );
-        stats.reads += b.n_reads() as u64;
-        stats.blocks += 1;
-        stats.out_bytes += framed;
+        write_block(w, b.n_reads(), payload?, stats, index, cipher)?;
     }
+    Ok(())
+}
+
+/// Write one block of `n_reads` reads, as [`write_blocks`] does.
+pub(crate) fn write_block<W: Write>(
+    w: &mut W,
+    n_reads: usize,
+    payload: Vec<u8>,
+    stats: &mut Stats,
+    index: &mut FooterIndex,
+    cipher: Option<&fqxv_crypt::ArchiveCipher>,
+) -> Result<()> {
+    let block_index = index.entries.len() as u64;
+    let on_disk = match cipher {
+        Some(c) => c.seal_block(block_index, &payload),
+        None => payload,
+    };
+    index.entries.push((index.offset, n_reads as u32));
+    // Record each coded stream's absolute (offset, len, crc) for the footer's
+    // column-projection index, before `index.offset` advances past this block.
+    let locs = match cipher {
+        Some(_) => whole_block_stream_locs(&on_disk, index.offset)?,
+        None => payload_stream_locs(&on_disk, index.offset)?,
+    };
+    index.streams.push(locs);
+    // Frame: [4 BLOCK_MAGIC][8 payload_len][4 crc32c(payload)][payload].
+    w.write_all(&BLOCK_MAGIC)?;
+    w.write_all(&(on_disk.len() as u64).to_le_bytes())?;
+    w.write_all(&crc32c(&on_disk).to_le_bytes())?;
+    w.write_all(&on_disk)?;
+    let framed = (FRAME_HEAD_LEN + on_disk.len()) as u64;
+    index.offset += framed;
+    trace!(reads = n_reads, payload = on_disk.len(), "block written");
+    stats.reads += n_reads as u64;
+    stats.blocks += 1;
+    stats.out_bytes += framed;
     Ok(())
 }
 
@@ -328,6 +337,10 @@ pub(crate) const SEQ_METHOD_TILE: u8 = 4;
 /// the literals a consensus leaves. Self-contained, offered on every long-read
 /// platform, and kept only when it beats the other candidates.
 pub(crate) const SEQ_METHOD_MATCH: u8 = 5;
+/// Short reads placed on the shared reference that the archive builds up between its
+/// blocks ([`crate::feature::SHARED_REFERENCE`]). Only [`decode_shared`] can decode it,
+/// because it alone follows that reference.
+pub(crate) const SEQ_METHOD_SHARED: u8 = 6;
 
 /// Which index a sketch is being built for.
 ///
@@ -951,6 +964,9 @@ pub(crate) fn decode_sequence_stream(
             ))?;
             Ok(fqxv_lroverlap::decode_against(reference, rest)?)
         }
+        SEQ_METHOD_SHARED => Err(Error::Malformed(
+            "this block's sequence needs the archive's shared reference; decode the whole archive",
+        )),
         method => Err(Error::UnsupportedMethod {
             stream: "sequence",
             method,
@@ -981,6 +997,8 @@ pub(crate) fn compress_block(
                 // Hand the bases to the quality coder: on long reads it conditions
                 // quality on sequence (base + next + homopolymer run); on short
                 // reads it ignores them and codes the position context as before.
+                // The per-block quantizer trial only pays on PacBio (skewed quality);
+                // gate it off on Nanopore so ONT doesn't pay the probe for 0 gain.
                 // Long-read platforms also request chunked quality coding
                 // (`resolve_quality_chunking`), which parallelizes this — the
                 // block's dominant — stream on both sides of the codec.
@@ -1016,7 +1034,9 @@ pub(crate) fn compress_block_with_seq(
     let header_refs = b.header_refs();
     let (names_c, qual_c) = rayon::join(
         || fqxv_tokenizer::encode(&header_refs),
-        // The platform resolves the quality-chunking request exactly as in
+        // The shared-reference path is non-Nanopore (issue #211), so the quantizer
+        // trial is worth running here; the platform (typically PacBio on this
+        // path) resolves the quality-chunking request exactly as in
         // [`compress_block`].
         || {
             fqxv_fqzcomp::encode_seq_chunked(
@@ -1064,6 +1084,12 @@ fn assemble_block_payload(
     qual_c: &[u8],
     params: &Params,
 ) -> Result<Vec<u8>> {
+    let digests = content_digests(b, params);
+    join_block_payload(&digests, b.n_reads(), names_c, seq_c, qual_c)
+}
+
+/// The digests of what `b` will decode to.
+pub(crate) fn content_digests(b: &RawBlock, params: &Params) -> StreamDigests {
     // End-to-end round-trip check: digest the block's decoded content (post-binning
     // quality, so lossy archives verify against what they emit) and store it at the
     // head of the payload. Lossless is the common case and borrows without a copy.
@@ -1071,20 +1097,29 @@ fn assemble_block_payload(
         QualityBinning::Lossless => Cow::Borrowed(&b.qual),
         binning => Cow::Owned(b.qual.iter().map(|&q| binning.apply(q)).collect()),
     };
-    let digests = stream_digests(
+    stream_digests(
         b.n_reads(),
         b.header_refs().into_iter(),
         &b.lens,
         &b.seq,
         &binned,
-    );
+    )
+}
 
+/// Lay out a block payload.
+pub(crate) fn join_block_payload(
+    digests: &StreamDigests,
+    n_reads: usize,
+    names_c: &[u8],
+    seq_c: &[u8],
+    qual_c: &[u8],
+) -> Result<Vec<u8>> {
     let mut out =
         Vec::with_capacity(STREAM_DIGESTS_LEN + 16 + names_c.len() + seq_c.len() + qual_c.len());
     out.extend_from_slice(&digests.names.to_le_bytes());
     out.extend_from_slice(&digests.seq.to_le_bytes());
     out.extend_from_slice(&digests.qual.to_le_bytes());
-    out.extend_from_slice(&(b.n_reads() as u32).to_le_bytes());
+    out.extend_from_slice(&(n_reads as u32).to_le_bytes());
     for stream in [names_c, seq_c, qual_c] {
         // Stream lengths are stored as u32. The MAX_BLOCK_SEQ_BYTES row-group
         // budget keeps every compressed stream well under this, but guard the
@@ -1153,7 +1188,7 @@ pub(crate) fn map_ordered<P, T, N, W, S>(
     cap: usize,
     mut next: N,
     work: W,
-    mut sink: S,
+    sink: S,
 ) -> Result<()>
 where
     P: Send,
@@ -1162,24 +1197,46 @@ where
     W: Fn(P) -> Result<T> + Sync,
     S: FnMut(T) -> Result<()>,
 {
-    use std::collections::VecDeque;
-    use std::sync::mpsc;
-    let cap = cap.max(1);
     let work = &work;
+    in_order(
+        pool,
+        cap,
+        |scope| {
+            let Some(p) = next()? else {
+                return Ok(None);
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            scope.spawn(move |_| {
+                let _ = tx.send(work(p));
+            });
+            Ok(Some(rx))
+        },
+        sink,
+    )
+}
+
+/// The ordering half of [`map_ordered`]: `start` begins the next item and returns where
+/// its result will arrive, or `None` after the last.
+pub(crate) fn in_order<'s, T, N, S>(
+    pool: &rayon::ThreadPool,
+    cap: usize,
+    mut start: N,
+    mut sink: S,
+) -> Result<()>
+where
+    N: FnMut(&rayon::Scope<'s>) -> Result<Option<mpsc::Receiver<Result<T>>>>,
+    S: FnMut(T) -> Result<()>,
+{
+    use std::collections::VecDeque;
+    let cap = cap.max(1);
     pool.in_place_scope(|scope| {
         let mut inflight: VecDeque<mpsc::Receiver<Result<T>>> = VecDeque::with_capacity(cap);
         let mut next_err: Option<Error> = None;
         let mut done = false;
         loop {
             while !done && inflight.len() < cap {
-                match next() {
-                    Ok(Some(p)) => {
-                        let (tx, rx) = mpsc::sync_channel(1);
-                        scope.spawn(move |_| {
-                            let _ = tx.send(work(p));
-                        });
-                        inflight.push_back(rx);
-                    }
+                match start(scope) {
+                    Ok(Some(rx)) => inflight.push_back(rx),
                     Ok(None) => done = true,
                     Err(e) => {
                         next_err = Some(e);
@@ -1268,28 +1325,10 @@ pub(crate) fn decode_block_parts_select(
     shared_ref: Option<&fqxv_lroverlap::Reference>,
     sel: StreamSelection,
 ) -> Result<BlockParts> {
-    let mut c = Cursor::new(buf);
-    let expected = StreamDigests {
-        names: c.u64()?,
-        seq: c.u64()?,
-        qual: c.u64()?,
-    };
-    let n_reads = c.u32()? as usize;
     // Slice out the three compressed streams (cheap, sequential), then decode
     // them concurrently — same rationale as the encode side.
-    let (names_s, seq_s, qual_s) = (c.slice_u32()?, c.slice_u32()?, c.slice_u32()?);
-    // The stream count is a constant here, not a field on disk, so a payload
-    // carrying a fourth stream would decode its first three and drop the rest
-    // without a word — the content digests below cover only the streams we did
-    // read, so they would confirm a correct-looking decode of an archive we had
-    // silently thrown data out of. Refuse instead: within format major 1 the
-    // payload is exactly three streams, and any writer adding a fourth must set a
-    // `required_features` bit so an older reader stops at the header.
-    if !c.rest().is_empty() {
-        return Err(Error::Malformed(
-            "block payload has trailing bytes after the three streams",
-        ));
-    }
+    let view = BlockView::parse(buf)?;
+    let (names_s, seq_s, qual_s) = (view.names, view.seq, view.qual);
     // A sequence-conditioned quality stream (long reads) must see the decoded
     // bases, so decode the sequence first and feed it in. Short-read quality is
     // sequence-blind, so keep decoding the two streams in parallel — the common
@@ -1333,37 +1372,90 @@ pub(crate) fn decode_block_parts_select(
             }
         },
     );
-    let names = names?;
-    let (seq_lens, seq) = seq_r?;
-    let (qual_lens, qual) = qual_r?;
-    // Per-read lengths: the sequence stream's when it was decoded, else the
-    // quality stream's (identical by construction — both are the read lengths);
-    // empty when neither stream was decoded.
-    let lens = if want_seq { seq_lens } else { qual_lens };
-    if (sel.names && names.len() != n_reads) || ((want_seq || want_qual) && lens.len() != n_reads) {
-        return Err(Error::Malformed("block stream length disagreement"));
-    }
-    // End-to-end check: each reconstructed stream must digest to the value the
-    // encoder stored. A mismatch here (with the frame CRC intact) means a codec
-    // decoded valid bytes into wrong output — the failure mode CRC cannot see —
-    // and the per-stream digests name which stream regressed. Only decoded
-    // streams can be checked; a skipped stream's digest inputs don't exist.
-    let got = stream_digests(n_reads, names.iter().map(Vec::as_slice), &lens, &seq, &qual);
-    for (decoded, ok, what) in [
-        (sel.names, got.names == expected.names, "block names digest"),
-        (want_seq, got.seq == expected.seq, "block sequence digest"),
-        (want_qual, got.qual == expected.qual, "block quality digest"),
-    ] {
-        if decoded && !ok {
-            return Err(Error::Corrupt {
-                what: what.to_string(),
-            });
+    view.finish(sel, want_seq, names?, seq_r?, qual_r?)
+}
+
+/// A block payload's fields, its streams still coded.
+pub(crate) struct BlockView<'a> {
+    expected: StreamDigests,
+    pub(crate) n_reads: usize,
+    pub(crate) names: &'a [u8],
+    pub(crate) seq: &'a [u8],
+    pub(crate) qual: &'a [u8],
+}
+
+impl<'a> BlockView<'a> {
+    pub(crate) fn parse(buf: &'a [u8]) -> Result<Self> {
+        let mut c = Cursor::new(buf);
+        let view = BlockView {
+            expected: StreamDigests {
+                names: c.u64()?,
+                seq: c.u64()?,
+                qual: c.u64()?,
+            },
+            n_reads: c.u32()? as usize,
+            names: c.slice_u32()?,
+            seq: c.slice_u32()?,
+            qual: c.slice_u32()?,
+        };
+        // The stream count is a constant here, not a field on disk, so a payload
+        // carrying a fourth stream would decode its first three and drop the rest
+        // without a word — the content digests cover only the streams we did
+        // read, so they would confirm a correct-looking decode of an archive we had
+        // silently thrown data out of. Refuse instead: within format major 1 the
+        // payload is exactly three streams, and any writer adding a fourth must set a
+        // `required_features` bit so an older reader stops at the header.
+        if !c.rest().is_empty() {
+            return Err(Error::Malformed(
+                "block payload has trailing bytes after the three streams",
+            ));
         }
+        Ok(view)
     }
-    // A sequence decoded only as the quality conditioner is not part of the
-    // caller's selection: return it empty, as promised.
-    let seq = if sel.sequence { seq } else { Vec::new() };
-    Ok((n_reads, names, lens, seq, qual))
+
+    /// Check the decoded streams against the digests and hand over what `sel` asked
+    /// for. `want_seq` says whether the sequence was decoded, which quality may need
+    /// even if `sel` does not; a stream that was not decoded is empty.
+    pub(crate) fn finish(
+        &self,
+        sel: StreamSelection,
+        want_seq: bool,
+        names: Vec<Vec<u8>>,
+        (seq_lens, seq): (Vec<u32>, Vec<u8>),
+        (qual_lens, qual): (Vec<u32>, Vec<u8>),
+    ) -> Result<BlockParts> {
+        let (expected, n_reads, want_qual) = (&self.expected, self.n_reads, sel.quality);
+        // Per-read lengths: the sequence stream's when it was decoded, else the
+        // quality stream's (identical by construction — both are the read lengths);
+        // empty when neither stream was decoded.
+        let lens = if want_seq { seq_lens } else { qual_lens };
+        if (sel.names && names.len() != n_reads)
+            || ((want_seq || want_qual) && lens.len() != n_reads)
+        {
+            return Err(Error::Malformed("block stream length disagreement"));
+        }
+        // End-to-end check: each reconstructed stream must digest to the value the
+        // encoder stored. A mismatch here (with the frame CRC intact) means a codec
+        // decoded valid bytes into wrong output — the failure mode CRC cannot see —
+        // and the per-stream digests name which stream regressed. Only decoded
+        // streams can be checked; a skipped stream's digest inputs don't exist.
+        let got = stream_digests(n_reads, names.iter().map(Vec::as_slice), &lens, &seq, &qual);
+        for (decoded, ok, what) in [
+            (sel.names, got.names == expected.names, "block names digest"),
+            (want_seq, got.seq == expected.seq, "block sequence digest"),
+            (want_qual, got.qual == expected.qual, "block quality digest"),
+        ] {
+            if decoded && !ok {
+                return Err(Error::Corrupt {
+                    what: what.to_string(),
+                });
+            }
+        }
+        // A sequence decoded only as the quality conditioner is not part of the
+        // caller's selection: return it empty, as promised.
+        let seq = if sel.sequence { seq } else { Vec::new() };
+        Ok((n_reads, names, lens, seq, qual))
+    }
 }
 
 pub(crate) fn write_record(out: &mut Vec<u8>, name: &[u8], seq: &[u8], qual: &[u8]) {
@@ -1380,7 +1472,11 @@ pub(crate) fn decode_block(
     buf: &[u8],
     shared_ref: Option<&fqxv_lroverlap::Reference>,
 ) -> Result<(u64, Vec<u8>)> {
-    let (n_reads, names, lens, seq, qual) = decode_block_parts(buf, shared_ref)?;
+    fastq_of(decode_block_parts(buf, shared_ref)?)
+}
+
+/// A decoded block as FASTQ text, and its read count.
+pub(crate) fn fastq_of((n_reads, names, lens, seq, qual): BlockParts) -> Result<(u64, Vec<u8>)> {
     let mut out = Vec::with_capacity(seq.len() * 2 + qual.len());
     let mut off = 0usize;
     for i in 0..n_reads {
@@ -1428,7 +1524,14 @@ pub(crate) fn decode_block_group(
     g: usize,
     shared_ref: Option<&fqxv_lroverlap::Reference>,
 ) -> Result<(u64, Vec<Vec<u8>>)> {
-    let (n_reads, names, lens, seq, qual) = decode_block_parts(buf, shared_ref)?;
+    split_fastq_of(decode_block_parts(buf, shared_ref)?, g)
+}
+
+/// [`decode_block_group`] for a block already decoded.
+pub(crate) fn split_fastq_of(
+    (n_reads, names, lens, seq, qual): BlockParts,
+    g: usize,
+) -> Result<(u64, Vec<Vec<u8>>)> {
     if !n_reads.is_multiple_of(g) {
         return Err(Error::Malformed(
             "grouped block read count is not a multiple of the group size",
@@ -1469,6 +1572,11 @@ pub(crate) fn read_block<R: Read>(r: &mut R, index: u64) -> Result<Option<Vec<u8
             what: format!("block {index} (bad sync marker)"),
         });
     }
+    read_block_body(r, index)
+}
+
+/// [`read_block`] past the sync marker.
+pub(crate) fn read_block_body<R: Read>(r: &mut R, index: u64) -> Result<Option<Vec<u8>>> {
     let mut len = [0u8; 8];
     r.read_exact(&mut len).map_err(|_| Error::Truncated)?;
     let len = u64::from_le_bytes(len);

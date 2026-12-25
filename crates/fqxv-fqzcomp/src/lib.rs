@@ -10,11 +10,11 @@
 //!   counter, and the position within the read — the dominant signals in Illumina
 //!   quality streams (the same features fqz_comp conditions on).
 //! - **Sequence context** (long reads, via [`encode_seq`]): each quality is coded
-//!   as a few binary decisions, each predicted by several context tables whose
-//!   probabilities are mixed in the logit domain (`ctxmix`; `binmix` is its
-//!   predecessor, kept to read older archives). The contexts are built from the
-//!   neighbouring qualities, the read's mean quality and the sequence (bases on
-//!   both sides, homopolymer extent), which is where HiFi/ONT quality actually
+//!   as `ceil(log2 k)` binary bit-tree decisions, every bit predicted by several
+//!   context tiers (coarse/mid/rich) whose probabilities are mixed in the logit
+//!   domain — the binary-decomposition logistic mixer in `binmix`. The contexts
+//!   are built from the neighbouring qualities and the sequence (current base,
+//!   next base, homopolymer run-length), which is where HiFi/ONT quality actually
 //!   lives. This drops the position/delta features (useless on long reads) and
 //!   requires the decoded sequence at decode time (see
 //!   [`decode_seq`]/[`needs_sequence`]).
@@ -23,7 +23,7 @@
 //! decode and encode ([`encode_seq_chunked`] with a [`QualityChunking`]): a
 //! serially-coded warmup prefix trains the model, and the remaining reads
 //! split into whole-read chunks coded from snapshots of the warmed state — see
-//! `MODE_SEQ_CTXMIX` for the wire layout and
+//! `MODE_SEQ_BINMIX_CHUNKED` for the wire layout and
 //! `docs/design/parallel-decode.md` for the measured costs.
 //!
 //! Lossy quality binning ([`QualityBinning`]) is applied before modeling; the
@@ -62,7 +62,6 @@ use fqxv_range::{Decoder, Encoder, SimpleModel};
 use thiserror::Error;
 
 mod binmix;
-mod ctxmix;
 
 /// Optional lossy quantization applied to quality scores before modeling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -191,7 +190,7 @@ pub enum ChunkVariant {
     /// Each chunk starts from a **clone** of the snapshot and keeps adapting.
     /// The default and the recommended variant on both long-read platforms;
     /// decode memory scales with concurrently-active chunks (each clone is the
-    /// full model, up to ~500 MiB at long-read alphabet depth — the decoder
+    /// full model, up to ~336 MiB at long-read alphabet depth — the decoder
     /// runs chunk-at-a-time tasks so the rayon pool bounds active clones).
     #[default]
     WarmClone,
@@ -305,7 +304,7 @@ const MODE_SEQ: u8 = 1;
 /// mixing across coarse/mid/rich context tiers. Beats a single packed context on
 /// ratio — a per-block adaptive model can't exploit a richer *single* context but
 /// *can* mix a well-trained coarse model with a sparse rich one — and runs faster
-/// than the single-context coder. The long-read mode through 0.8; needs the
+/// than the single-context coder. The **default** long-read quality mode; needs the
 /// decoded bases like `MODE_SEQ`.
 const MODE_SEQ_BINMIX: u8 = 3;
 /// Long-read binary-mixing quality model with a **per-block context quantizer**
@@ -367,36 +366,6 @@ const MODE_SEQ_BINMIX_CHUNKED: u8 = 5;
 /// [`encode_seq_chunked`] trials 5 and 6 under the same segmentation and keeps
 /// the smaller, exactly as 3/4 are trialled serially.
 const MODE_SEQ_BINMIX_CHUNKED_Q: u8 = 6;
-/// Long-read quality model with **sequence-geometry contexts** ([`ctxmix`]): the
-/// successor of the binmix modes 3-6 and the mode the encoder writes for long
-/// reads. One mode covers serial and chunked streams; the context quantizer is
-/// always present, so nothing is trialled.
-///
-/// ```text
-/// version(=2) | binning | mode=7 | k | syms[k]   (in coding order, see `tree`)
-/// [1] tree        (0 balanced, 1 ranked: `syms` runs from most to least frequent,
-///                  and `k <= 16`)
-/// [2] × k         (context buckets of each symbol: 6 bits, 3 bits)
-/// [1] variant     (1 warm-clone; see [`MODE_SEQ_BINMIX_CHUNKED`])
-/// [v] K           (segment count, 1..=MAX_CHUNK_SEGMENTS; 1 is a serial stream)
-/// [v] warm_bases  (bases in the first segment; all of them when K = 1)
-/// [v] seg_len × K (each segment's coded byte length)
-/// lens            (the read-length array)
-/// payload         (segments concatenated)
-/// ```
-///
-/// Segment boundaries are derived exactly as in [`MODE_SEQ_BINMIX_CHUNKED`].
-const MODE_SEQ_CTXMIX: u8 = 7;
-/// [`MODE_SEQ_CTXMIX`] tree tag: `ceil(log2 k)` decisions per symbol.
-const TREE_BALANCED: u8 = 0;
-/// [`MODE_SEQ_CTXMIX`] tree tag: one decision per symbol tried, by frequency.
-const TREE_RANKED: u8 = 1;
-/// Largest alphabet the ranked tree may carry.
-const MAX_RANKED: usize = 16;
-/// Largest alphabet the encoder codes with the ranked tree. Binned qualities
-/// (Revio writes 7 levels) are skewed enough for it to be both smaller and faster;
-/// full-resolution alphabets code better balanced.
-const RANKED_SYMBOLS: usize = 8;
 
 /// Chunk-variant tag: warm-clone — each parallel chunk starts from a clone of
 /// the warmed snapshot and keeps adapting. The shipping default on both
@@ -788,7 +757,8 @@ fn dispatch_decode(
 /// selects the position context (`MODE_POS`); see [`encode_seq`] to let long
 /// reads condition quality on their bases.
 pub fn encode(lens: &[u32], quals: &[u8], binning: QualityBinning) -> Result<Vec<u8>> {
-    // Sequence-blind (`seq = &[]`) ⇒ short-read `MODE_POS`; the flag is moot here.
+    // Sequence-blind (`seq = &[]`) ⇒ short-read `MODE_POS`, which never reaches the
+    // quantizer trial, so the flag is moot here.
     encode_seq(lens, quals, &[], binning, false)
 }
 
@@ -797,26 +767,32 @@ pub fn encode(lens: &[u32], quals: &[u8], binning: QualityBinning) -> Result<Vec
 ///
 /// `seq` is the reads' concatenated bases in the same order and per-read lengths
 /// as `quals`. When it is present, non-empty, and the mean read length exceeds
-/// [`SEQ_MODE_MIN_MEAN_LEN`], the stream is coded in `MODE_SEQ_CTXMIX` — the
-/// context-mixing coder of `ctxmix`, which conditions on the neighbouring
-/// qualities and the sequence; otherwise it falls back to the sequence-blind `MODE_POS` and `seq` is ignored.
+/// [`SEQ_MODE_MIN_MEAN_LEN`], the stream is coded in `MODE_SEQ_BINMIX` — the
+/// binary-decomposition logistic mixer (`binmix`), which conditions on the
+/// neighbouring qualities and the sequence (base, next base, homopolymer run);
+/// otherwise it falls back to the sequence-blind `MODE_POS` and `seq` is ignored.
 /// Pass `&[]` for `seq` to force `MODE_POS` — that is exactly what [`encode`]
 /// does. Any sequence-context stream requires the decoded sequence at
-/// [`decode_seq`] time.
+/// [`decode_seq`] time. (The earlier single-context `MODE_SEQ` is still decodable
+/// but is no longer emitted.)
 pub fn encode_seq(
     lens: &[u32],
     quals: &[u8],
     seq: &[u8],
     binning: QualityBinning,
-    // Whether the binmix coder should trial its per-block context quantizer. Only
-    // [`ChunkVariant::WarmFrozen`] streams still use that coder.
+    // Whether to trial the per-block context quantizer (`MODE_SEQ_BINMIX_Q`). The
+    // quantizer only wins on skewed quality (PacBio HiFi/Revio); on the flatter
+    // Nanopore distribution it never does, so the caller passes `false` there to
+    // skip the histogram build + bounded probe entirely (0 bytes saved, pure cost —
+    // measured ~+5% ONT compress). The kept stream is byte-identical to the pre-#235
+    // `MODE_SEQ_BINMIX` baseline either way, so this only changes speed.
     try_quantizer: bool,
 ) -> Result<Vec<u8>> {
     encode_seq_chunked(lens, quals, seq, binning, try_quantizer, None)
 }
 
 /// [`encode_seq`] with opt-in **chunked** coding of a long-read quality stream
-/// (see `MODE_SEQ_CTXMIX`): a serially-coded warmup prefix trains the
+/// (`MODE_SEQ_BINMIX_CHUNKED`): a serially-coded warmup prefix trains the
 /// model, then the remaining reads split into `segments - 1` whole-read chunks
 /// coded **in parallel**, each from a snapshot of the warmed model — and a
 /// decoder fans the same chunks out, un-serializing the block's dominant
@@ -872,27 +848,149 @@ pub fn encode_seq_chunked(
     // original Phred scale (`cv = b - qmin`); only the coded symbol is the dense
     // index (`dv`).
     //
-    // Short reads keep the position context (`MODE_POS`); long reads take the
-    // mixing coder (`ctxmix`).
+    // Short reads keep the position context (`MODE_POS`). Long reads take the
+    // binary-decomposition mixing coder (`binmix`) and, on top of that, trial two
+    // context quantizers per block and keep the smaller (never-worse by
+    // construction — the same rule the sequence path uses):
+    //
+    // - `MODE_SEQ_BINMIX`   — the fixed `>>1`/`>>3`/`>>4` context shifts (baseline).
+    // - `MODE_SEQ_BINMIX_Q` — a per-block quantizer built from this block's quality
+    //   histogram (fqzcomp `qtab`). Its small table is transmitted in the header.
+    //
+    // The retired single-context `MODE_SEQ` stays decodable but is no longer emitted.
     if seq_mode {
-        let reads = LongReads {
-            lens,
-            quals: &binned,
-            seq,
-            dense: &dense,
-            syms: &syms,
+        // Chunked coding is opt-in and platform-gated by the caller, never a
+        // keep-smaller trial — a chunked stream always costs a little over the
+        // serial one (per-chunk flush + the snapshot's lost adaptation), so a
+        // size trial would always keep serial and the mode would never ship.
+        // Ineligible blocks (too small, too few reads) fall back to the serial
+        // modes, byte-identical to a `None` request.
+        if let Some(c) = chunking.filter(|c| chunking_eligible(lens, total, c)) {
+            return encode_binmix_chunked(
+                lens,
+                &binned,
+                seq,
+                &dense,
+                qmin,
+                k,
+                &syms,
+                binning,
+                try_quantizer,
+                c,
+            );
+        }
+        let flat = binmix::QCtx::flat();
+        let base_payload = binmix::encode(lens, &binned, seq, &dense, qmin, k, &flat);
+        let baseline = assemble_quality_stream(
             binning,
-        };
-        let chunking = chunking.filter(|c| chunking_eligible(lens, total, c));
-        if diag_qchunk_enabled() {
-            // The sweep describes the binmix coder, and only reports.
-            encode_binmix(&reads, try_quantizer, None)?;
+            MODE_SEQ_BINMIX,
+            k,
+            &syms,
+            &[],
+            &[],
+            lens,
+            &base_payload,
+        );
+
+        // On regimes where the quantizer never wins (Nanopore), skip the histogram
+        // build and the probe outright — the baseline is what would be kept anyway.
+        if !try_quantizer {
+            if diag_qchunk_enabled() {
+                qchunk_probe_binmix(
+                    lens,
+                    &binned,
+                    seq,
+                    &dense,
+                    qmin,
+                    k,
+                    &flat,
+                    MODE_SEQ_BINMIX,
+                    base_payload.len(),
+                );
+            }
+            return Ok(baseline);
         }
-        // The read-only snapshot variant exists for the binmix coder alone.
-        if chunking.is_some_and(|c| c.variant == ChunkVariant::WarmFrozen) {
-            return encode_binmix(&reads, try_quantizer, chunking);
+
+        // The per-block context quantizer, built from the full histogram.
+        let (qc, qtable) = build_quant_ctx(&binned, &syms, qmin);
+
+        // Bound the trial cost. Coding a second full quality stream to keep the
+        // smaller doubles the (dominant) long-read quality-encode work, and the
+        // quantizer only wins on **skewed** quality — HiFi/Revio, where the top of
+        // the Phred scale is packed — never on the flatter Nanopore distribution
+        // (measured: 0 bytes saved, so the second full encode is pure waste there).
+        // So probe a bounded prefix under both quantizers first and only pay the
+        // second full encode when the quantizer wins the probe. Skipping keeps the
+        // baseline, so this stays never-worse *by construction*; the probe can only
+        // ever forgo a win it failed to predict, never enlarge a block.
+        if !quant_wins_probe(lens, &binned, seq, &dense, qmin, k, &flat, &qc) {
+            if diag_qchunk_enabled() {
+                qchunk_probe_binmix(
+                    lens,
+                    &binned,
+                    seq,
+                    &dense,
+                    qmin,
+                    k,
+                    &flat,
+                    MODE_SEQ_BINMIX,
+                    base_payload.len(),
+                );
+            }
+            return Ok(baseline);
         }
-        Ok(encode_ctxmix(&reads, chunking))
+
+        let q_payload = binmix::encode(lens, &binned, seq, &dense, qmin, k, &qc);
+        let quantized = assemble_quality_stream(
+            binning,
+            MODE_SEQ_BINMIX_Q,
+            k,
+            &syms,
+            &qtable,
+            &[],
+            lens,
+            &q_payload,
+        );
+
+        // Keep the smaller; a tie keeps the baseline (no table, no swap for no
+        // gain). Fixed candidate order + this tie-break make the choice
+        // thread-independent and byte-deterministic.
+        //
+        // The FQXV_DIAG_QCHUNK sweep runs at this winner-decision point — under
+        // the winning quantizer, against the winning payload — so its deltas
+        // are relative to the bytes an archive would actually carry. Reporting
+        // only: the returned stream is untouched either way.
+        Ok(if quantized.len() < baseline.len() {
+            if diag_qchunk_enabled() {
+                qchunk_probe_binmix(
+                    lens,
+                    &binned,
+                    seq,
+                    &dense,
+                    qmin,
+                    k,
+                    &qc,
+                    MODE_SEQ_BINMIX_Q,
+                    q_payload.len(),
+                );
+            }
+            quantized
+        } else {
+            if diag_qchunk_enabled() {
+                qchunk_probe_binmix(
+                    lens,
+                    &binned,
+                    seq,
+                    &dense,
+                    qmin,
+                    k,
+                    &flat,
+                    MODE_SEQ_BINMIX,
+                    base_payload.len(),
+                );
+            }
+            baseline
+        })
     } else {
         let payload = dispatch_encode(lens, &binned, None, &dense, qmin, k);
         if diag_qchunk_enabled() {
@@ -909,247 +1007,6 @@ pub fn encode_seq_chunked(
             &payload,
         ))
     }
-}
-
-/// A long-read block on its way into a quality coder.
-struct LongReads<'a> {
-    lens: &'a [u32],
-    /// Qualities after binning, and the bases they belong to.
-    quals: &'a [u8],
-    seq: &'a [u8],
-    /// Index of each quality byte in `syms`, the ascending alphabet.
-    dense: &'a [u8; 256],
-    syms: &'a [u8],
-    binning: QualityBinning,
-}
-
-/// Code a long-read block as [`MODE_SEQ_CTXMIX`], in the segments of `chunking`
-/// (already checked for eligibility) or serially.
-///
-/// The bytes depend only on the reads and `chunking`: parallel segments start from
-/// copies of the same state and are concatenated in order. At most one model per
-/// worker thread, plus the one they are copied from, is alive at a time.
-fn encode_ctxmix(r: &LongReads<'_>, chunking: Option<QualityChunking>) -> Vec<u8> {
-    use rayon::prelude::*;
-    let (qmin, qmax) = (r.syms[0], r.syms[r.syms.len() - 1]);
-    let (quant, _) = build_quant_ctx(r.quals, r.syms, qmin);
-    let mut symbols = r.syms.to_vec();
-    let tree = if symbols.len() <= RANKED_SYMBOLS {
-        let mut count = [0u64; 256];
-        for &q in r.quals {
-            count[usize::from(q)] += 1;
-        }
-        // Stable: equally frequent symbols stay in ascending order.
-        symbols.sort_by_key(|&s| std::cmp::Reverse(count[usize::from(s)]));
-        ctxmix::Tree::Ranked
-    } else {
-        ctxmix::Tree::Balanced
-    };
-    let alphabet = ctxmix::Alphabet {
-        symbols: &symbols,
-        qmin,
-        qmax,
-        tree,
-        quant: &quant,
-    };
-
-    let offs = prefix_offsets(r.lens);
-    let code = |model: &mut ctxmix::Model, from: usize, to: usize| {
-        let bases = offs[from]..offs[to];
-        let (quals, seq) = (&r.quals[bases.clone()], &r.seq[bases]);
-        ctxmix::encode(model, &alphabet, &r.lens[from..to], quals, seq)
-    };
-    let mut model = alphabet.model();
-    let (warm_reads, chunks) = match &chunking {
-        Some(c) => (
-            warmup_reads(r.lens, chunk_warm_target(r.quals.len(), c)),
-            c.segments - 1,
-        ),
-        None => (r.lens.len(), 0),
-    };
-    let mut segments = vec![code(&mut model, 0, warm_reads)];
-    if chunks > 0 {
-        let bounds = chunk_boundaries(&r.lens[warm_reads..], chunks);
-        segments.par_extend(bounds.par_windows(2).map(|w| {
-            let (from, to) = (warm_reads + w[0], warm_reads + w[1]);
-            code(&mut model.clone(), from, to)
-        }));
-    }
-
-    let mut table = vec![match tree {
-        ctxmix::Tree::Balanced => TREE_BALANCED,
-        ctxmix::Tree::Ranked => TREE_RANKED,
-    }];
-    for &s in &symbols {
-        let cv = usize::from(s - qmin);
-        table.extend([quant.g1[cv], quant.g2[cv]]);
-    }
-    let mut segment_table = vec![CHUNK_VARIANT_WARM_CLONE];
-    write_varint(&mut segment_table, segments.len() as u64);
-    write_varint(&mut segment_table, offs[warm_reads] as u64);
-    for s in &segments {
-        write_varint(&mut segment_table, s.len() as u64);
-    }
-    assemble_quality_stream(
-        r.binning,
-        MODE_SEQ_CTXMIX,
-        symbols.len(),
-        &symbols,
-        &table,
-        &segment_table,
-        r.lens,
-        &segments.concat(),
-    )
-}
-
-/// Code a long-read block with the binmix coder (modes 3-6), which fqxv wrote for
-/// long reads up to 0.8. `chunking` has been checked for eligibility.
-fn encode_binmix(
-    r: &LongReads<'_>,
-    try_quantizer: bool,
-    chunking: Option<QualityChunking>,
-) -> Result<Vec<u8>> {
-    let LongReads {
-        lens,
-        quals: binned,
-        seq,
-        dense,
-        syms,
-        binning,
-    } = *r;
-    let (qmin, k) = (syms[0], syms.len());
-    // Chunked coding is opt-in and platform-gated by the caller, never a
-    // keep-smaller trial — a chunked stream always costs a little over the
-    // serial one (per-chunk flush + the snapshot's lost adaptation), so a
-    // size trial would always keep serial and the mode would never ship.
-    // Ineligible blocks (too small, too few reads) fall back to the serial
-    // modes, byte-identical to a `None` request.
-    if let Some(c) = chunking {
-        return encode_binmix_chunked(
-            lens,
-            binned,
-            seq,
-            dense,
-            qmin,
-            k,
-            syms,
-            binning,
-            try_quantizer,
-            c,
-        );
-    }
-    let flat = binmix::QCtx::flat();
-    let base_payload = binmix::encode(lens, binned, seq, dense, qmin, k, &flat);
-    let baseline = assemble_quality_stream(
-        binning,
-        MODE_SEQ_BINMIX,
-        k,
-        syms,
-        &[],
-        &[],
-        lens,
-        &base_payload,
-    );
-
-    // On regimes where the quantizer never wins (Nanopore), skip the histogram
-    // build and the probe outright — the baseline is what would be kept anyway.
-    if !try_quantizer {
-        if diag_qchunk_enabled() {
-            qchunk_probe_binmix(
-                lens,
-                binned,
-                seq,
-                dense,
-                qmin,
-                k,
-                &flat,
-                MODE_SEQ_BINMIX,
-                base_payload.len(),
-            );
-        }
-        return Ok(baseline);
-    }
-
-    // The per-block context quantizer, built from the full histogram.
-    let (qc, qtable) = build_quant_ctx(binned, syms, qmin);
-
-    // Bound the trial cost. Coding a second full quality stream to keep the
-    // smaller doubles the (dominant) long-read quality-encode work, and the
-    // quantizer only wins on **skewed** quality — HiFi/Revio, where the top of
-    // the Phred scale is packed — never on the flatter Nanopore distribution
-    // (measured: 0 bytes saved, so the second full encode is pure waste there).
-    // So probe a bounded prefix under both quantizers first and only pay the
-    // second full encode when the quantizer wins the probe. Skipping keeps the
-    // baseline, so this stays never-worse *by construction*; the probe can only
-    // ever forgo a win it failed to predict, never enlarge a block.
-    if !quant_wins_probe(lens, binned, seq, dense, qmin, k, &flat, &qc) {
-        if diag_qchunk_enabled() {
-            qchunk_probe_binmix(
-                lens,
-                binned,
-                seq,
-                dense,
-                qmin,
-                k,
-                &flat,
-                MODE_SEQ_BINMIX,
-                base_payload.len(),
-            );
-        }
-        return Ok(baseline);
-    }
-
-    let q_payload = binmix::encode(lens, binned, seq, dense, qmin, k, &qc);
-    let quantized = assemble_quality_stream(
-        binning,
-        MODE_SEQ_BINMIX_Q,
-        k,
-        syms,
-        &qtable,
-        &[],
-        lens,
-        &q_payload,
-    );
-
-    // Keep the smaller; a tie keeps the baseline (no table, no swap for no
-    // gain). Fixed candidate order + this tie-break make the choice
-    // thread-independent and byte-deterministic.
-    //
-    // The FQXV_DIAG_QCHUNK sweep runs at this winner-decision point — under
-    // the winning quantizer, against the winning payload — so its deltas
-    // are relative to the bytes an archive would actually carry. Reporting
-    // only: the returned stream is untouched either way.
-    Ok(if quantized.len() < baseline.len() {
-        if diag_qchunk_enabled() {
-            qchunk_probe_binmix(
-                lens,
-                binned,
-                seq,
-                dense,
-                qmin,
-                k,
-                &qc,
-                MODE_SEQ_BINMIX_Q,
-                q_payload.len(),
-            );
-        }
-        quantized
-    } else {
-        if diag_qchunk_enabled() {
-            qchunk_probe_binmix(
-                lens,
-                binned,
-                seq,
-                dense,
-                qmin,
-                k,
-                &flat,
-                MODE_SEQ_BINMIX,
-                base_payload.len(),
-            );
-        }
-        baseline
-    })
 }
 
 /// Assemble a full quality stream: `version | binning | mode | k | syms[k] |
@@ -1932,8 +1789,7 @@ pub fn decode_seq(src: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
         | MODE_SEQ_BINMIX
         | MODE_SEQ_BINMIX_Q
         | MODE_SEQ_BINMIX_CHUNKED
-        | MODE_SEQ_BINMIX_CHUNKED_Q
-        | MODE_SEQ_CTXMIX => true,
+        | MODE_SEQ_BINMIX_CHUNKED_Q => true,
         // Not corruption: the mode byte is the stream's extension point, so an
         // unknown value is a future coder this reader must refuse by name.
         m => return Err(Error::UnsupportedMode(m)),
@@ -1951,17 +1807,12 @@ pub fn decode_seq(src: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     } else {
         Vec::new()
     };
-    let ctxmix_table = if mode == MODE_SEQ_CTXMIX {
-        Some(CtxmixTable::read(&mut r, &syms)?)
-    } else {
-        None
-    };
     // The chunked modes transmit their segment table next (after the qtable
     // slot, before the length array — see `MODE_SEQ_BINMIX_CHUNKED`).
-    let chunk_table = match mode {
-        MODE_SEQ_BINMIX_CHUNKED | MODE_SEQ_BINMIX_CHUNKED_Q => Some(read_chunk_table(&mut r, 2)?),
-        MODE_SEQ_CTXMIX => Some(read_chunk_table(&mut r, 1)?),
-        _ => None,
+    let chunk_table = if mode == MODE_SEQ_BINMIX_CHUNKED || mode == MODE_SEQ_BINMIX_CHUNKED_Q {
+        Some(read_chunk_table(&mut r)?)
+    } else {
+        None
     };
     let lens = read_lens(&mut r)?;
 
@@ -2025,14 +1876,6 @@ pub fn decode_seq(src: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
             quals.resize(total, 0);
             decode_chunked(t, &lens, payload, seq, &syms, qmin, k, &qc, &mut quals)?;
         }
-        MODE_SEQ_CTXMIX => {
-            // Both parsed above for this mode.
-            let (Some(c), Some(t)) = (&ctxmix_table, &chunk_table) else {
-                return Err(Error::Malformed("missing chunk table"));
-            };
-            quals.resize(total, 0);
-            decode_ctxmix(&c.alphabet(&syms), t, &lens, payload, seq, &mut quals)?;
-        }
         _ => {
             let mut dec = Decoder::new(payload);
             dispatch_decode(
@@ -2064,13 +1907,13 @@ struct ChunkTable {
 /// ([`Error::UnsupportedChunkVariant`] — the chunked layout's extension point,
 /// with tag `0` reserved for a reset variant no writer emits) and bounding the
 /// declared segment count before any per-segment allocation.
-fn read_chunk_table(r: &mut ByteReader<'_>, min_segments: u64) -> Result<ChunkTable> {
+fn read_chunk_table(r: &mut ByteReader<'_>) -> Result<ChunkTable> {
     let variant = r.u8()?;
     if variant != CHUNK_VARIANT_WARM_CLONE && variant != CHUNK_VARIANT_WARM_FROZEN {
         return Err(Error::UnsupportedChunkVariant(variant));
     }
     let segments = r.varint()?;
-    if !(min_segments..=MAX_CHUNK_SEGMENTS as u64).contains(&segments) {
+    if !(2..=MAX_CHUNK_SEGMENTS as u64).contains(&segments) {
         return Err(Error::Malformed("chunk segment count out of range"));
     }
     let segments = segments as usize;
@@ -2115,71 +1958,6 @@ fn decode_chunked(
     quals: &mut [u8],
 ) -> Result<()> {
     use rayon::prelude::*;
-    let (warm, tasks) = split_segments(t, lens, payload, seq, quals)?;
-    // Serial warmup: train a fresh model over the leading reads, exactly as
-    // the encoder did; the state at its end is the chunk snapshot.
-    let mut mx = binmix::BinMixer::new(k);
-    binmix::decode_into(
-        &mut binmix::Adapting(&mut mx),
-        warm.lens,
-        warm.payload,
-        warm.seq,
-        syms,
-        qmin,
-        qc,
-        warm.out,
-    )?;
-    match t.variant {
-        CHUNK_VARIANT_WARM_CLONE => tasks.into_par_iter().try_for_each(|s| {
-            let mut clone = mx.clone();
-            binmix::decode_into(
-                &mut binmix::Adapting(&mut clone),
-                s.lens,
-                s.payload,
-                s.seq,
-                syms,
-                qmin,
-                qc,
-                s.out,
-            )
-        }),
-        CHUNK_VARIANT_WARM_FROZEN => {
-            let shared = &mx;
-            tasks.into_par_iter().try_for_each(|s| {
-                binmix::decode_into(
-                    &mut binmix::Frozen(shared),
-                    s.lens,
-                    s.payload,
-                    s.seq,
-                    syms,
-                    qmin,
-                    qc,
-                    s.out,
-                )
-            })
-        }
-        // `read_chunk_table` admits only the two tags above.
-        v => Err(Error::UnsupportedChunkVariant(v)),
-    }
-}
-
-/// One independently decodable run of reads of a chunked stream.
-struct Segment<'a> {
-    lens: &'a [u32],
-    payload: &'a [u8],
-    seq: &'a [u8],
-    out: &'a mut [u8],
-}
-
-/// Check a chunk table against the block and cut the block into the warmup
-/// segment and the parallel ones.
-fn split_segments<'a>(
-    t: &ChunkTable,
-    lens: &'a [u32],
-    payload: &'a [u8],
-    seq: &'a [u8],
-    quals: &'a mut [u8],
-) -> Result<(Segment<'a>, Vec<Segment<'a>>)> {
     let total = quals.len();
     // The transmitted segment lengths must tile the payload exactly — a table
     // whose lengths overflow, fall short, or overrun is hostile or corrupt.
@@ -2206,25 +1984,22 @@ fn split_segments<'a>(
             "chunk warmup boundary not on a read boundary",
         ));
     }
-    // A single segment holds every read, including empty ones at the end, which
-    // `warmup_reads` leaves out.
-    let wreads = if t.segments == 1 && t.warm_bases == total {
-        lens.len()
-    } else {
-        wreads
-    };
     let n_chunks = t.segments - 1;
-    if n_chunks == 0 && wreads != lens.len() {
-        return Err(Error::Malformed("single segment does not cover the block"));
-    }
     let bounds = chunk_boundaries(&lens[wreads..], n_chunks);
+    // Serial warmup: train a fresh model over the leading reads, exactly as
+    // the encoder did; the state at its end is the chunk snapshot.
     let (warm_out, mut chunk_out) = quals.split_at_mut(t.warm_bases);
-    let warm = Segment {
-        lens: &lens[..wreads],
-        payload: &payload[..t.seg_lens[0]],
-        seq: &seq[..t.warm_bases],
-        out: warm_out,
-    };
+    let mut mx = binmix::BinMixer::new(k);
+    binmix::decode_into(
+        &mut binmix::Adapting(&mut mx),
+        &lens[..wreads],
+        &payload[..t.seg_lens[0]],
+        &seq[..t.warm_bases],
+        syms,
+        qmin,
+        qc,
+        warm_out,
+    )?;
     // Slice each chunk's payload, reads, bases, and disjoint output range.
     let mut tasks = Vec::with_capacity(n_chunks);
     let mut poff = t.seg_lens[0];
@@ -2234,84 +2009,31 @@ fn split_segments<'a>(
         chunk_out = tail;
         let pl = &payload[poff..poff + t.seg_lens[i + 1]];
         poff += t.seg_lens[i + 1];
-        tasks.push(Segment {
-            lens: &lens[a..b],
-            payload: pl,
-            seq: &seq[offs[a]..offs[b]],
-            out: head,
-        });
+        tasks.push((pl, &lens[a..b], &seq[offs[a]..offs[b]], head));
     }
-    Ok((warm, tasks))
-}
-
-/// The header fields only [`MODE_SEQ_CTXMIX`] has.
-struct CtxmixTable {
-    tree: ctxmix::Tree,
-    quant: binmix::QCtx,
-    qmin: u8,
-    qmax: u8,
-}
-
-impl CtxmixTable {
-    fn read(r: &mut ByteReader<'_>, syms: &[u8]) -> Result<Self> {
-        let tree = match r.u8()? {
-            TREE_BALANCED => ctxmix::Tree::Balanced,
-            TREE_RANKED if syms.len() <= MAX_RANKED => ctxmix::Tree::Ranked,
-            _ => return Err(Error::Malformed("bad quality symbol tree")),
-        };
-        // `syms` is never empty: the caller rejects `k == 0`.
-        let qmin = syms.iter().copied().min().unwrap_or(0);
-        let qmax = syms.iter().copied().max().unwrap_or(0);
-        let (mut g1, mut g2) = ([0u8; 256], [0u8; 256]);
-        let (table, _) = r.take(2 * syms.len())?.as_chunks::<2>();
-        for (&s, buckets) in syms.iter().zip(table) {
-            // Contexts mask the buckets, so any byte is in range.
-            g1[usize::from(s - qmin)] = buckets[0];
-            g2[usize::from(s - qmin)] = buckets[1];
+    match t.variant {
+        CHUNK_VARIANT_WARM_CLONE => tasks.into_par_iter().try_for_each(|(pl, l, s, o)| {
+            let mut clone = mx.clone();
+            binmix::decode_into(
+                &mut binmix::Adapting(&mut clone),
+                l,
+                pl,
+                s,
+                syms,
+                qmin,
+                qc,
+                o,
+            )
+        }),
+        CHUNK_VARIANT_WARM_FROZEN => {
+            let shared = &mx;
+            tasks.into_par_iter().try_for_each(|(pl, l, s, o)| {
+                binmix::decode_into(&mut binmix::Frozen(shared), l, pl, s, syms, qmin, qc, o)
+            })
         }
-        Ok(CtxmixTable {
-            tree,
-            quant: binmix::QCtx::from_tables(g1, g2, [0; 256]),
-            qmin,
-            qmax,
-        })
+        // `read_chunk_table` admits only the two tags above.
+        v => Err(Error::UnsupportedChunkVariant(v)),
     }
-
-    fn alphabet<'a>(&'a self, symbols: &'a [u8]) -> ctxmix::Alphabet<'a> {
-        ctxmix::Alphabet {
-            symbols,
-            qmin: self.qmin,
-            qmax: self.qmax,
-            tree: self.tree,
-            quant: &self.quant,
-        }
-    }
-}
-
-/// Decode a [`MODE_SEQ_CTXMIX`] payload into `quals`: the first segment serially,
-/// then the others in parallel from copies of the model it trained. The pool bounds
-/// the copies alive at once, not the segment count.
-fn decode_ctxmix(
-    alphabet: &ctxmix::Alphabet<'_>,
-    t: &ChunkTable,
-    lens: &[u32],
-    payload: &[u8],
-    seq: &[u8],
-    quals: &mut [u8],
-) -> Result<()> {
-    use rayon::prelude::*;
-    // Only the binmix coder has a read-only decoder.
-    if t.variant != CHUNK_VARIANT_WARM_CLONE {
-        return Err(Error::UnsupportedChunkVariant(t.variant));
-    }
-    let (first, rest) = split_segments(t, lens, payload, seq, quals)?;
-    let mut model = alphabet.model();
-    let decode = |model: &mut ctxmix::Model, s: Segment<'_>| {
-        ctxmix::decode(model, alphabet, s.lens, s.payload, s.seq, s.out)
-    };
-    decode(&mut model, first)?;
-    rest.into_par_iter()
-        .try_for_each(|s| decode(&mut model.clone(), s))
 }
 
 /// The set of quality values actually present, as a compact coding alphabet.
@@ -2577,23 +2299,6 @@ mod tests {
         (vec![len as u32; n], seq, qual)
     }
 
-    fn long_reads<'a>(
-        lens: &'a [u32],
-        quals: &'a [u8],
-        seq: &'a [u8],
-        syms: &'a [u8],
-        dense: &'a [u8; 256],
-    ) -> LongReads<'a> {
-        LongReads {
-            lens,
-            quals,
-            seq,
-            dense,
-            syms,
-            binning: QualityBinning::Lossless,
-        }
-    }
-
     #[test]
     fn roundtrip_seq_context_long_reads() {
         let (lens, seq, quals) = longread_fixture(40, 2000);
@@ -2643,8 +2348,7 @@ mod tests {
             &base_payload,
         );
 
-        let kept = encode_binmix(&long_reads(&lens, &quals, &seq, &syms, &dense), true, None)
-            .expect("encode");
+        let kept = encode_seq(&lens, &quals, &seq, QualityBinning::Lossless, true).expect("encode");
         assert!(
             kept.len() <= baseline.len(),
             "kept stream ({} B) must not exceed the baseline ({} B)",
@@ -3285,11 +2989,7 @@ mod tests {
 
     #[test]
     fn needs_sequence_knows_the_chunked_modes() {
-        for m in [
-            MODE_SEQ_BINMIX_CHUNKED,
-            MODE_SEQ_BINMIX_CHUNKED_Q,
-            MODE_SEQ_CTXMIX,
-        ] {
+        for m in [MODE_SEQ_BINMIX_CHUNKED, MODE_SEQ_BINMIX_CHUNKED_Q] {
             assert!(needs_sequence(&[FORMAT_VERSION, 0, m]));
         }
     }
@@ -3319,172 +3019,6 @@ mod tests {
             let (out_lens, out_quals) = decode_seq(&stream, &seq).expect("decode");
             proptest::prop_assert_eq!(out_lens, lens);
             proptest::prop_assert_eq!(out_quals, quals);
-        }
-    }
-
-    // --- sequence-geometry contexts (MODE_SEQ_CTXMIX) ------------------------
-
-    fn encode_ctxmix_fixture(
-        lens: &[u32],
-        seq: &[u8],
-        quals: &[u8],
-        c: Option<QualityChunking>,
-    ) -> Vec<u8> {
-        let (syms, dense) = dense_alphabet(quals).expect("alphabet");
-        let stream = encode_ctxmix(&long_reads(lens, quals, seq, &syms, &dense), c);
-        assert_eq!(stream.get(2), Some(&MODE_SEQ_CTXMIX));
-        stream
-    }
-
-    #[test]
-    fn ctxmix_is_the_long_read_default_and_beats_binmix() {
-        let (lens, seq, quals) = longread_fixture(40, 2000);
-        let stream = encode_seq(&lens, &quals, &seq, QualityBinning::Lossless, true).expect("enc");
-        assert_eq!(stream.get(2), Some(&MODE_SEQ_CTXMIX));
-        let (syms, dense) = dense_alphabet(&quals).expect("alphabet");
-        let old = encode_binmix(&long_reads(&lens, &quals, &seq, &syms, &dense), true, None)
-            .expect("binmix");
-        assert!(
-            stream.len() < old.len(),
-            "{} vs {}",
-            stream.len(),
-            old.len()
-        );
-    }
-
-    #[test]
-    fn ctxmix_bytes_and_decode_are_thread_count_invariant() {
-        let (lens, seq, quals) = longread_fixture(48, 1100);
-        let c = chunking(8, ChunkWarmup::Bases(12_000), ChunkVariant::WarmClone);
-        let pool = |n| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
-                .build()
-                .expect("pool")
-        };
-        let (one, four) = (pool(1), pool(4));
-        let a = one.install(|| encode_ctxmix_fixture(&lens, &seq, &quals, Some(c)));
-        let b = four.install(|| encode_ctxmix_fixture(&lens, &seq, &quals, Some(c)));
-        assert_eq!(a, b, "encode must be thread-count invariant");
-        for p in [&one, &four] {
-            let (l, q) = p.install(|| decode_seq(&a, &seq).expect("decode"));
-            assert!(l == lens && q == quals);
-        }
-    }
-
-    #[test]
-    fn ctxmix_codes_every_alphabet_size() {
-        // Both trees, both sides of every layout step, and the one-symbol alphabet.
-        let bases = b"ACGTTTTGCAAN";
-        for k in [1usize, 2, 3, 8, 9, 16, 17, 32, 33, 64, 65, 93, 94] {
-            let seq: Vec<u8> = (0..6_000).map(|i| bases[i * i % 12]).collect();
-            let quals: Vec<u8> = (0..6_000)
-                .map(|i| 33 + ((i * 7 + i / 11) % k) as u8)
-                .collect();
-            let lens = [0u32, 2_500, 0, 3_499, 1, 0];
-            for c in [
-                None,
-                Some(chunking(2, ChunkWarmup::Bases(0), ChunkVariant::WarmClone)),
-            ] {
-                let stream = encode_ctxmix_fixture(&lens, &seq, &quals, c);
-                let (l, q) = decode_seq(&stream, &seq).unwrap_or_else(|e| panic!("k={k}: {e}"));
-                assert!(l == lens && q == quals, "k={k}");
-            }
-        }
-    }
-
-    /// `version | binning | mode | k | syms | tree | buckets | segments | lens |
-    /// payload` for 64 reads of one base.
-    fn ctxmix_stream(syms: &[u8], tree: u8, segments: &[u8], payload: &[u8]) -> Vec<u8> {
-        let mut s = vec![FORMAT_VERSION, 0, MODE_SEQ_CTXMIX, syms.len() as u8];
-        s.extend_from_slice(syms);
-        s.push(tree);
-        s.extend(std::iter::repeat_n(0xFF, 2 * syms.len()));
-        s.extend_from_slice(segments);
-        s.extend_from_slice(&[64, 1, 1]);
-        s.extend_from_slice(payload);
-        s
-    }
-
-    #[test]
-    fn ctxmix_rejects_hostile_headers() {
-        let seq = [b'A'; 64];
-        let syms: Vec<u8> = (33..33 + 17).collect();
-        let serial = [CHUNK_VARIANT_WARM_CLONE, 1, 64, 8];
-        let malformed = |s: &[u8], what: &str| {
-            assert!(
-                matches!(decode_seq(s, &seq), Err(Error::Malformed(_))),
-                "{what}"
-            );
-        };
-        // The template itself parses: arbitrary payload bytes decode to something.
-        let good = ctxmix_stream(&syms[..2], TREE_RANKED, &serial, &[7; 8]);
-        assert_eq!(decode_seq(&good, &seq).expect("template").1.len(), 64);
-        malformed(&ctxmix_stream(&syms, 2, &serial, &[0; 8]), "unknown tree");
-        malformed(
-            &ctxmix_stream(&syms, TREE_RANKED, &serial, &[0; 8]),
-            "ranked tree over too many symbols",
-        );
-        for (table, what) in [
-            (&[1u8, 0, 64, 8][..], "no segments"),
-            (&[1, 1, 63, 8], "one segment short of the block"),
-            (&[1, 1, 65, 8], "boundary past the block"),
-            (&[1, 1, 64, 9], "segment longer than the payload"),
-            (&[1, 2, 64, 8], "table cut into the lengths"),
-        ] {
-            malformed(&ctxmix_stream(&syms, TREE_BALANCED, table, &[0; 8]), what);
-        }
-        let frozen = [CHUNK_VARIANT_WARM_FROZEN, 1, 64, 8];
-        assert!(matches!(
-            decode_seq(&ctxmix_stream(&syms, TREE_BALANCED, &frozen, &[0; 8]), &seq),
-            Err(Error::UnsupportedChunkVariant(CHUNK_VARIANT_WARM_FROZEN))
-        ));
-        for cut in 0..good.len() - 8 {
-            assert!(decode_seq(&good[..cut], &seq).is_err(), "cut at {cut}");
-        }
-    }
-
-    proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
-
-        #[test]
-        fn ctxmix_roundtrip_arbitrary(
-            reads in proptest::collection::vec(
-                proptest::collection::vec((33u8..=126, 0usize..6), 0..200), 4..20),
-            levels in 1u8..=94,
-            segments in 1usize..6,
-        ) {
-            let lens: Vec<u32> = reads.iter().map(|r| r.len() as u32).collect();
-            let (quals, seq): (Vec<u8>, Vec<u8>) = reads
-                .concat()
-                .iter()
-                .map(|&(q, b)| (33 + (q - 33) % levels, b"ACGTNa"[b]))
-                .unzip();
-            let c = (segments > 1).then(|| {
-                chunking(segments, ChunkWarmup::TotalOverSegments, ChunkVariant::WarmClone)
-            });
-            let stream = encode_ctxmix_fixture(&lens, &seq, &quals, c);
-            let (l, q) = decode_seq(&stream, &seq).expect("decode");
-            proptest::prop_assert_eq!(l, lens);
-            proptest::prop_assert_eq!(q, quals);
-        }
-
-        /// A damaged stream decodes to an error or to wrong qualities, never a panic.
-        #[test]
-        fn ctxmix_survives_corruption(
-            at in proptest::collection::vec((0usize..1 << 16, 0u8..=255), 1..6),
-            levels in 2u8..=94,
-        ) {
-            let seq: Vec<u8> = (0..1_200).map(|i| b"ACGT"[i * i % 4]).collect();
-            let quals: Vec<u8> = (0..1_200u32).map(|i| 33 + (i * 31 % u32::from(levels)) as u8).collect();
-            let c = chunking(3, ChunkWarmup::TotalOverSegments, ChunkVariant::WarmClone);
-            let mut stream = encode_ctxmix_fixture(&[200; 6], &seq, &quals, Some(c));
-            for (i, b) in at {
-                // Header and payload alike, but keep the mode.
-                let i = 3 + i % (stream.len() - 3);
-                stream[i] = b;
-            }
-            let _ = decode_seq(&stream, &seq);
         }
     }
 

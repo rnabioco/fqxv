@@ -1,0 +1,539 @@
+//! Tests of the shared-reference layout.
+
+use super::*;
+use fqxv_shortref::{Encoder, Reads};
+use std::io::Cursor as IoCursor;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn bases(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| b"ACGT"[self.below(4)]).collect()
+    }
+}
+
+fn settings() -> SharedReference {
+    SharedReference {
+        first_chunk_spots: 1500,
+        chunk_spots: 500,
+        rewrite_after: vec![1500, 3000],
+        ..SharedReference::default()
+    }
+}
+
+fn params() -> Params {
+    Params {
+        block_reads: 500,
+        threads: 2,
+        shared_reference: Some(settings()),
+        ..Params::default()
+    }
+}
+
+/// `g` files of `spots` reads each, from one genome. Lengths vary, some bases are
+/// unusual, and some reads are from nowhere.
+fn files(g: usize, spots: usize, seed: u64) -> Vec<Vec<u8>> {
+    let mut r = Rng(seed);
+    let genome = r.bases(20_000 * g);
+    let mut out = vec![Vec::new(); g];
+    for i in 0..spots {
+        for (j, f) in out.iter_mut().enumerate() {
+            let len = if i % 9 == 0 { r.below(100) } else { 100 };
+            let at = r.below(genome.len() - 100);
+            let mut s = genome[at..at + len].to_vec();
+            if i % 40 == 0 {
+                s = r.bases(len);
+            }
+            if i % 31 == 0 && len > 20 {
+                s[5] = b'N';
+                s[6] = b'.';
+                s[10..15].make_ascii_lowercase();
+            }
+            let q: Vec<u8> = (0..len).map(|_| b"5?IIIIII"[r.below(8)]).collect();
+            f.extend_from_slice(format!("@r:{i} {}:N:0\n", j + 1).as_bytes());
+            f.extend_from_slice(&s);
+            f.extend_from_slice(b"\n+\n");
+            f.extend_from_slice(&q);
+            f.push(b'\n');
+        }
+    }
+    out
+}
+
+fn interleaved(files: &[Vec<u8>]) -> Vec<u8> {
+    let records: Vec<Vec<&[u8]>> = files
+        .iter()
+        .map(|f| f.split_inclusive(|&b| b == b'\n').collect())
+        .collect();
+    (0..records[0].len() / 4)
+        .flat_map(|i| records.iter().flat_map(move |f| &f[4 * i..4 * i + 4]))
+        .flat_map(|l| l.iter().copied())
+        .collect()
+}
+
+fn pack(files: &[Vec<u8>], params: Params) -> Vec<u8> {
+    let mut out = Vec::new();
+    let readers = files
+        .iter()
+        .map(|f| Box::new(&f[..]) as Box<dyn Read + Send>)
+        .collect();
+    let stats = compress_multi(readers, &mut out, params).unwrap();
+    assert_eq!(stats.out_bytes, out.len() as u64);
+    out
+}
+
+fn unpack(archive: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    decompress(archive, &mut out, 2)?;
+    Ok(out)
+}
+
+fn is_shared(archive: &[u8]) -> bool {
+    peek(archive).unwrap().shared_reference
+}
+
+fn footer_of(archive: &[u8]) -> Footer {
+    let mut r = IoCursor::new(archive);
+    let header = read_header(&mut r).unwrap();
+    read_footer(&mut r, &header).unwrap()
+}
+
+/// The archive's frames and blocks as they lie on disk, with what is before and after.
+fn pieces(archive: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
+    let footer = footer_of(archive);
+    let mut starts: Vec<usize> = footer.groups.iter().map(|g| g.0 as usize).collect();
+    starts.extend(footer.frames.iter().flatten().map(|f| f.offset as usize));
+    starts.sort_unstable();
+    let last = *starts.last().unwrap();
+    let len = u64::from_le_bytes(archive[last + 4..last + 12].try_into().unwrap());
+    let end = last + FRAME_HEAD_LEN + len as usize;
+    let first = starts[0];
+    let ends = starts[1..].iter().copied().chain([end]);
+    let mid = starts.iter().zip(ends);
+    let mid = mid.map(|(&a, b)| archive[a..b].to_vec()).collect();
+    (archive[..first].to_vec(), mid, archive[end..].to_vec())
+}
+
+fn is_frame(piece: &[u8]) -> bool {
+    piece.starts_with(&FRAME_MAGIC)
+}
+
+fn join(head: &[u8], mid: &[Vec<u8>], tail: &[u8]) -> Vec<u8> {
+    [head, &mid.concat(), tail].concat()
+}
+
+#[test]
+fn round_trips_for_every_group_size() {
+    for g in 1..=4 {
+        let input = files(g, 4000, g as u64);
+        let whole = interleaved(&input);
+        let archive = pack(&input, params());
+        assert!(is_shared(&archive), "group {g}");
+        let frames = footer_of(&archive).frames.unwrap();
+        let count = |k: FrameKind| frames.iter().filter(|f| f.kind == k as u8).count();
+        assert!(count(FrameKind::Extend) >= 5);
+        assert_eq!(count(FrameKind::Extend), count(FrameKind::Literals));
+        assert!(count(FrameKind::Rewrite) >= 1);
+        for threads in [1, 5] {
+            let mut out = Vec::new();
+            decompress(&archive[..], &mut out, threads).unwrap();
+            assert!(out == whole, "group {g}");
+        }
+        let mut split = vec![Vec::new(); g];
+        decompress_split(&archive[..], &mut split, 2).unwrap();
+        assert!(split == input);
+
+        // The same reads from one interleaved stream.
+        let mut one = Vec::new();
+        compress_interleaved(&whole[..], &mut one, params(), g as u8).unwrap();
+        assert!(one == archive);
+        let mut auto = Vec::new();
+        compress_auto(&whole[..], &mut auto, params()).unwrap();
+        assert!(unpack(&auto).unwrap() == whole);
+        assert!(is_shared(&auto));
+    }
+}
+
+#[test]
+fn every_selection_reads_the_same_records() {
+    let input = files(2, 3000, 7);
+    let archive = pack(&input, params());
+    let mut full: Vec<Record> = Vec::new();
+    decompress_records_select(&archive[..], 2, StreamSelection::ALL, |r| full.push(r)).unwrap();
+    assert_eq!(full.len(), 6000);
+    for (names, sequence, quality) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
+        let sel = StreamSelection {
+            names,
+            sequence,
+            quality,
+        };
+        let mut some = Vec::new();
+        decompress_records_select(&archive[..], 2, sel, |r| some.push(r)).unwrap();
+        assert_eq!(some.len(), full.len());
+        for (a, b) in some.iter().zip(&full) {
+            assert!(!names || a.name == b.name);
+            assert!(!sequence || a.seq == b.seq);
+            assert!(!quality || a.qual == b.qual);
+        }
+    }
+    let seen = std::sync::Mutex::new(vec![0u8; full.len()]);
+    decompress_records_par(
+        &archive[..],
+        3,
+        || (),
+        |(), i, r| {
+            assert!(r.to_record() == full[i as usize]);
+            seen.lock().unwrap()[i as usize] += 1;
+            Ok(())
+        },
+        |(), ()| (),
+    )
+    .unwrap();
+    assert!(seen.into_inner().unwrap().iter().all(|&n| n == 1));
+}
+
+#[test]
+fn output_does_not_depend_on_threads() {
+    let input = files(2, 3000, 8);
+    let with = |threads| {
+        let p = Params {
+            threads,
+            ..params()
+        };
+        pack(&input, p)
+    };
+    let one = with(1);
+    assert!(is_shared(&one));
+    assert!(one == with(3) && one == with(8));
+}
+
+#[test]
+fn input_it_does_not_help_gets_the_plain_layout() {
+    let plain = || Params {
+        shared_reference: None,
+        ..params()
+    };
+    let mut r = Rng(9);
+    // Unrelated reads.
+    let mut noise = Vec::new();
+    for i in 0..4000 {
+        let s = r.bases(80);
+        noise.extend_from_slice(format!("@n{i}\n").as_bytes());
+        noise.extend_from_slice(&s);
+        noise.extend_from_slice(b"\n+\n");
+        noise.extend_from_slice(&[b'I'; 80]);
+        noise.push(b'\n');
+    }
+    // Long reads.
+    let genome = r.bases(20_000);
+    let mut long = Vec::new();
+    for i in 0..60 {
+        let at = r.below(18_000);
+        long.extend_from_slice(format!("@l{i}\n").as_bytes());
+        long.extend_from_slice(&genome[at..at + 2000]);
+        long.extend_from_slice(b"\n+\n");
+        long.extend_from_slice(&[b'I'; 2000]);
+        long.push(b'\n');
+    }
+    for input in [noise, long, Vec::new(), b"@one\nACGT\n+\nIIII\n".to_vec()] {
+        let archive = pack(std::slice::from_ref(&input), params());
+        assert!(!is_shared(&archive));
+        assert!(archive == pack(std::slice::from_ref(&input), plain()));
+        assert!(unpack(&archive).unwrap() == input);
+    }
+    // Five reads per spot are too many, and encryption excludes it.
+    let wide = files(5, 400, 10);
+    assert!(pack(&wide, params()) == pack(&wide, plain()));
+}
+
+#[test]
+fn damage_is_an_error() {
+    let input = files(2, 2500, 11);
+    let whole = interleaved(&input);
+    let archive = pack(&input, params());
+    let (head, mid, tail) = pieces(&archive);
+    assert!(join(&head, &mid, &tail) == archive);
+
+    // One bit, anywhere in the block region.
+    let mut r = Rng(12);
+    let region = head.len()..archive.len() - tail.len();
+    for _ in 0..150 {
+        let mut bad = archive.clone();
+        bad[region.start + r.below(region.len())] ^= 1 << r.below(8);
+        assert!(unpack(&bad).is_err());
+        assert!(verify(IoCursor::new(&bad), 1).is_err());
+    }
+    // Cut short.
+    for _ in 0..40 {
+        let cut = region.start + r.below(region.len());
+        match unpack(&archive[..cut]) {
+            Ok(got) => assert!(whole.starts_with(&got)),
+            Err(_) => continue,
+        }
+    }
+    // Frames lost, repeated and exchanged, each intact in itself.
+    for i in (0..mid.len()).filter(|&i| is_frame(&mid[i])) {
+        let mut lost = mid.clone();
+        lost.remove(i);
+        assert!(
+            unpack(&join(&head, &lost, &tail)).is_err(),
+            "frame {i} lost"
+        );
+        let mut twice = mid.clone();
+        twice.insert(i, mid[i].clone());
+        assert!(unpack(&join(&head, &twice, &tail)).is_err());
+        let mut swapped = mid.clone();
+        swapped.swap(i, i + 1);
+        assert!(unpack(&join(&head, &swapped, &tail)).is_err());
+    }
+}
+
+#[test]
+fn damage_past_the_checksums_is_an_error_too() {
+    // As a hostile writer would leave it: every CRC right.
+    let input = files(2, 2500, 23);
+    let whole = interleaved(&input);
+    let (head, mid, tail) = pieces(&pack(&input, params()));
+    let mut r = Rng(24);
+    for _ in 0..400 {
+        let mut mid = mid.clone();
+        let i = r.below(mid.len());
+        let start = if is_frame(&mid[i]) {
+            FRAME_HEAD
+        } else {
+            FRAME_HEAD_LEN
+        };
+        let p = &mut mid[i];
+        // Half of the time near the front, where the lengths and counts are.
+        let span = p.len() - start;
+        let span = if r.below(2) == 0 { span.min(80) } else { span };
+        for _ in 0..1 + r.below(3) {
+            p[start + r.below(span)] = r.next() as u8;
+        }
+        let crc = crc32c(&p[start..]).to_le_bytes();
+        p[12..16].copy_from_slice(&crc);
+        if let Ok(got) = unpack(&join(&head, &mid, &tail)) {
+            assert!(got == whole, "piece {i} decoded wrong");
+        }
+    }
+}
+
+#[test]
+fn a_frame_of_another_archive_is_refused() {
+    let a = pack(&files(2, 2500, 13), params());
+    let b = pack(&files(2, 2500, 14), params());
+    let ((head, a, tail), (_, b, _)) = (pieces(&a), pieces(&b));
+    let last = |p: &[Vec<u8>]| {
+        (0..p.len())
+            .rfind(|&i| is_frame(&p[i]) && p[i][FRAME_HEAD] == FrameKind::Extend as u8)
+            .unwrap()
+    };
+    let mut mixed = a.clone();
+    mixed[last(&a)] = b[last(&b)].clone();
+    assert!(matches!(
+        unpack(&join(&head, &mixed, &tail)),
+        Err(Error::Malformed(
+            "reference frame does not follow from the ones before it"
+        ))
+    ));
+}
+
+#[test]
+fn parity_is_skipped() {
+    let input = files(1, 2500, 15);
+    let archive = pack(&input, params());
+    let (head, mut mid, tail) = pieces(&archive);
+    for p in mid.iter_mut().filter(|p| is_frame(p)) {
+        p[FRAME_HEAD - 4..FRAME_HEAD].copy_from_slice(&77u32.to_le_bytes());
+        p.extend_from_slice(&[0xa5; 77]);
+    }
+    assert!(unpack(&join(&head, &mid, &tail)).unwrap() == input[0]);
+}
+
+#[test]
+fn unknown_frames_ask_for_an_upgrade() {
+    let archive = pack(&files(1, 2500, 16), params());
+    let (head, mid, tail) = pieces(&archive);
+    for (at, value) in [(0, 9u8), (1, 2)] {
+        let mut mid = mid.clone();
+        mid[0][FRAME_HEAD + at] = value;
+        let crc = crc32c(&mid[0][FRAME_HEAD..]);
+        mid[0][12..16].copy_from_slice(&crc.to_le_bytes());
+        let e = unpack(&join(&head, &mid, &tail)).unwrap_err();
+        assert!(matches!(e, Error::UnsupportedMethod { .. }), "{e}");
+        assert!(e.to_string().contains("upgrade fqxv"), "{e}");
+    }
+}
+
+#[test]
+fn the_reference_limit_is_enforced() {
+    let archive = pack(&files(1, 2500, 17), params());
+    let with = |max_reference| {
+        let opts = DecodeOptions {
+            max_reference: Some(max_reference),
+            threads: 2,
+            ..DecodeOptions::default()
+        };
+        decompress(&archive[..], io::sink(), opts)
+    };
+    assert!(with(1 << 20).is_ok());
+    assert!(matches!(with(5000), Err(Error::Shortref(_))));
+}
+
+#[test]
+fn the_bit_goes_with_nothing_else() {
+    let archive = pack(&files(2, 2500, 18), params());
+    let refused = |at: usize, value: u8| {
+        let mut bad = archive.clone();
+        bad[at] = value;
+        let crc = crc32c(&bad[..HEADER_PREFIX_LEN]);
+        bad[HEADER_PREFIX_LEN..HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+        let e = unpack(&bad).unwrap_err();
+        assert!(e.to_string().contains("upgrade fqxv"), "{at} {value}: {e}");
+    };
+    assert_eq!(archive[6], 8);
+    for bits in [9, 12, 24] {
+        refused(6, bits);
+    }
+    refused(16, FLAG_PLUS_NORMALIZED | FLAG_GLOBAL_REFERENCE);
+    refused(17, 5);
+}
+
+#[test]
+fn literals_may_come_chunks_ahead() {
+    // The layout a later writer may use: the literals of all chunks first.
+    let spots = 600;
+    let input = files(2, 3 * spots, 19);
+    let whole = interleaved(&input);
+    let mut fq = &whole[..];
+    let mut blocks = Vec::new();
+    for _ in 0..3 {
+        let mut b = RawBlock::default();
+        let (mut d, mut s, mut q) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..2 * spots {
+            assert!(read_raw_record(&mut fq, &mut d, &mut s, &mut q).unwrap());
+            b.push_raw(&d, &s, &q);
+        }
+        blocks.push(b);
+    }
+    let mut enc = Encoder::new(fqxv_shortref::Params::default()).unwrap();
+    let coded: Vec<_> = blocks
+        .iter()
+        .map(|b| {
+            let reads = Reads::new(b.seq.clone(), &b.lens, 2).unwrap();
+            enc.encode_chunk(&reads, &[], &[spots]).unwrap()
+        })
+        .collect();
+
+    let params = Params::default();
+    let mut archive = Vec::new();
+    let mut out = CrcWriter::new(&mut archive);
+    let prefix = HeaderPrefix {
+        seq_order: 11,
+        binning: 0,
+        flags: FLAG_PLUS_NORMALIZED,
+        group_size: 2,
+        platform: Platform::Illumina,
+        required_features: crate::feature::SHARED_REFERENCE,
+    };
+    let at = write_header_prefix(&mut out, &prefix, &[]).unwrap();
+    let mut index = FooterIndex::new_at(at);
+    let (mut stats, mut chain) = (Stats::default(), Chain::default());
+    let mut pieces = Vec::new();
+    for c in coded {
+        let body = c.literals.encode(|_| false).unwrap();
+        let (ix, st) = (&mut index, &mut stats);
+        chain
+            .write(&mut out, FrameKind::Literals, &body, ix, st)
+            .unwrap();
+        pieces.push((c.extend, c.blocks));
+    }
+    for (i, ((extend, slices), b)) in pieces.iter().zip(&blocks).enumerate() {
+        let (ix, st) = (&mut index, &mut stats);
+        chain
+            .write(&mut out, FrameKind::Extend, extend, ix, st)
+            .unwrap();
+        let refs = BlockRefs {
+            digest: chain.digest,
+            literals: i as u32,
+            first_slice: 0,
+        };
+        let seq = refs.stream(&slices[0], &[b.seq.len() as u64]).unwrap();
+        let names = fqxv_tokenizer::encode(&b.header_refs()).unwrap();
+        let qual = fqxv_fqzcomp::encode(&b.lens, &b.qual, QualityBinning::Lossless).unwrap();
+        let digests = content_digests(b, &params);
+        let payload = join_block_payload(&digests, b.n_reads(), &names, &seq, &qual).unwrap();
+        write_block(&mut out, b.n_reads(), payload, st, ix, None).unwrap();
+    }
+    write_footer(&mut out, &index, stats.reads, None).unwrap();
+    for threads in [1, 4] {
+        let mut got = Vec::new();
+        decompress(&archive[..], &mut got, threads).unwrap();
+        assert!(got == whole);
+    }
+}
+
+#[test]
+fn inspect_counts_the_reference() {
+    let archive = pack(&files(2, 2500, 20), params());
+    let info = inspect(IoCursor::new(&archive)).unwrap();
+    let frames = footer_of(&archive).frames.unwrap();
+    assert!(info.shared_reference);
+    assert_eq!(info.reads, 5000);
+    let bytes: u64 = frames.iter().map(|f| f.len).sum();
+    assert_eq!(info.reference_bytes, bytes);
+    // Without the footer it is found by walking the file.
+    let scanned = inspect(IoCursor::new(&archive[..archive.len() - 5])).unwrap();
+    assert_eq!(
+        (scanned.reads, scanned.blocks, scanned.seq_bytes),
+        (info.reads, info.blocks, info.seq_bytes)
+    );
+    assert_eq!(scanned.reference_bytes, info.reference_bytes);
+}
+
+#[test]
+fn checks_that_skip_decoding_cover_the_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.fqxv");
+    let archive = pack(&files(1, 2500, 21), params());
+    let check = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        let open = || std::fs::File::open(&path).unwrap();
+        let quick = verify_quick(&open(), 2).is_ok();
+        let report = verify_report(&open(), true, 2).unwrap();
+        (quick, report.passed())
+    };
+    assert_eq!(check(&archive), (true, true));
+    for f in footer_of(&archive).frames.unwrap() {
+        let mut bad = archive.clone();
+        bad[f.offset as usize + FRAME_HEAD + 9] ^= 1;
+        assert_eq!(check(&bad), (false, false));
+    }
+}
+
+#[test]
+fn what_is_not_supported_yet_says_so() {
+    let archive = pack(&files(1, 2500, 22), params());
+    let e = decompress_recover(IoCursor::new(&archive), io::sink(), 1).unwrap_err();
+    assert!(e.to_string().contains("shared-reference"), "{e}");
+    let (_, mid, _) = pieces(&archive);
+    let block = mid.iter().find(|p| !is_frame(p)).unwrap();
+    let e = decode_block_contents(&block[FRAME_HEAD_LEN..]).unwrap_err();
+    assert!(e.to_string().contains("whole archive"), "{e}");
+}

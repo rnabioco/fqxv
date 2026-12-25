@@ -1,9 +1,8 @@
 # Shared reference for short reads
 
-> **Status: proposal, not implemented.** Nothing here is in `fqxv` yet. The sizes
-> and times come from a throwaway prototype that codes only the sequence stream.
-> [Decisions needed](#decisions-needed) lists what has to be settled before code
-> is written.
+> **Status: steps 1 to 3 of the [plan](#implementation-plan) are implemented**
+> (#342), behind the hidden `--shared-reference` flag. The sizes and times on this
+> page come from the prototype, unless they say otherwise.
 
 ## Summary
 
@@ -19,6 +18,13 @@
 - Recommendation: build it for `--max` first, where it also replaces a path that
   runs out of memory on a human genome. Decide on the default level after one
   release.
+
+## Measured in fqxv
+
+With all streams, the 30x human genome below compressed to 11.30 GB (sequence 4.92 GB)
+in 1,931 s with a peak of 34.9 GB, and decoded in 578 s with a peak of 18.6 GB. The
+decoded reads were identical to the input. This was with 32 threads and gzip input, on
+cores shared with other work, so the times are upper bounds.
 
 ## Problem and evidence
 
@@ -108,6 +114,10 @@ diagonals, and count mismatches without gaps on the best 16. Then:
   to another.
 - Over 480, store the read as a **literal**.
 
+Reads under 100 bases on average use 1 k-mer in 4 instead of 1 in 16, both in the index
+and to assemble. A 36-base read holds 13 24-mers, so at 1 in 16 most have none sampled.
+See [Sampling for short reads](#sampling-for-short-reads).
+
 **3. Extend.** A read is novel if it scores above 49 + 30% of its length and its
 qualities predict fewer than 2 errors. Assemble novel reads and append contigs of
 two or more reads. During the first 80M spots, then also assemble reads that still
@@ -162,6 +172,25 @@ Three rules for the implementation:
   from the SPRING and PgRC papers. Implement from this page and the papers, never
   from their source, and update `THIRD-PARTY-NOTICES.md`.
 
+### Sampling for short reads
+
+Sequence stream of public runs at different sampling rates, and today's `fqxv` on the
+same files, in MB. Denser sampling helps the index as much as the assembly: 1 in 4 for
+assembly alone gives only part of the gain.
+
+| run | reads | 1 in 16 | 1 in 4 for assembly only | **1 in 4** | 1 in 2 | default | `--max` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| SRR001665, *E. coli* | 2x36 | 143.5 | 91.1 | **60.1** | 48.8 | 186.6 | 87.6 |
+| SRR1045806, human ChIP | 36 | 409.2 | 384.2 | **292.0** | 280.8 | 287.6 | over 70 GB of memory |
+| SRR1042852, yeast RNA | 51 | 256.3 | 221.1 | **179.1** | 172.7 | 234.4 | 186.1 |
+| SRR13872969, human RNA | 2x51 | 452.3 | 388.0 | **328.9** | 320.4 | 596.3 | over 70 GB |
+| SRR1039508, human RNA | 2x63 | 211.2 | 168.3 | **156.9** | 155.3 | 645.4 | 246.4 |
+| SRR11361902, human ATAC | 2x75 | 494.9 | 466.1 | **429.2** | 418.0 | 613.9 | over 70 GB |
+
+1 in 2 saves another 1 to 4%, and 19% on *E. coli*, for up to 60% more CPU. The
+ChIP run covers little of the genome more than once, so the reference does not pay
+there. Such files are what the never-larger check is for.
+
 ## Format
 
 | item | value | already taken |
@@ -179,7 +208,7 @@ nor with the reordered layout.
 **Frames.** Each chunk is written as its frames, then its blocks:
 
 ```text
-[4] "FQXR"  [8] payload length  [4] CRC-32C  payload  parity
+[4] "FQXR"  [8] payload length  [4] CRC-32C  [4] parity length  payload  parity
 payload:
   [1] kind       1 extend, 2 rewrite, 3 literals
   [1] options    bit0: standalone, needs no earlier frame
@@ -190,6 +219,9 @@ payload:
       kind 3: literal bases, and where each slice's begin
 ```
 
+The parity length is 0 until step 4, and a reader skips parity it cannot use, so
+adding it will not need another feature bit.
+
 The state digest is a hash of the previous digest and this frame's payload, so it
 identifies the whole chain. The histogram describes one chunk but sits in the
 extend frame because every block in the chunk needs it.
@@ -197,13 +229,25 @@ extend frame because every block in the chunk needs it.
 **Blocks** keep their layout. A method 6 sequence stream starts:
 
 ```text
-[1] 6   [8] state digest   [4] literal frame ordinal   [1] slice count
-[4] x count: slice lengths   slices
+[1] 6   [8] state digest   [4] literal frame ordinal
+[4] index of the block's first slice in that frame   [2] slice count
+[4 coded length, 4 bases] x count   slices
 ```
+
+The first-slice index makes a block readable without the ones before it in its chunk.
+Stating the bases of each slice bounds what a reader allocates.
 
 A block whose digest does not match the reader's state is refused. It is never
 decoded against the wrong reference. The existing digest of decoded sequence still
 applies.
+
+**Literals ahead.** On human with a full reference, decoding took three times as long
+because only one chunk's literals were known at a time. So a literals frame may stand
+any distance ahead of its blocks, up to 16 frames and 2^33 bases, and a reader decodes
+literals as soon as it reads them, chunks before the reference gets there.
+
+**Quality** is coded without sequence in these archives, so that reading names or
+quality never needs the reference.
 
 **Footer.** Between the row groups and `total_reads`: `"FQXS"`, a frame count, and
 for each frame its offset, length, CRC and kind. As in #340, the changed size also

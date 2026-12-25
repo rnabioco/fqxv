@@ -17,13 +17,14 @@ mod crc;
 
 pub use container::{
     BlockContents, ContentStats, DecodeOptions, EncryptSpec, Estimate, GroupLoc, Index, Info,
-    Params, Platform, QUAL_MAX, Record, RecordReader, RecordRef, Recovery, SpoolOptions, Stats,
-    Stream, StreamSelection, SuffixParse, VerifyCheck, VerifyReport, compress, compress_auto,
-    compress_interleaved, compress_multi, content_stats, decode_block_contents, decode_names,
-    decode_quality, decode_quality_with_seq, decode_read_order, decode_sequence, decompress,
-    decompress_fasta, decompress_records, decompress_records_par, decompress_records_par_select,
-    decompress_records_select, decompress_recover, decompress_split, estimate, expected_reads,
-    inspect, peek, quality_needs_sequence, verify, verify_quick, verify_report, verify_roundtrip,
+    Params, Platform, QUAL_MAX, Record, RecordReader, RecordRef, Recovery, SharedReference,
+    SpoolOptions, Stats, Stream, StreamSelection, SuffixParse, VerifyCheck, VerifyReport, compress,
+    compress_auto, compress_interleaved, compress_multi, content_stats, decode_block_contents,
+    decode_names, decode_quality, decode_quality_with_seq, decode_read_order, decode_sequence,
+    decompress, decompress_fasta, decompress_records, decompress_records_par,
+    decompress_records_par_select, decompress_records_select, decompress_recover, decompress_split,
+    estimate, expected_reads, inspect, peek, quality_needs_sequence, verify, verify_quick,
+    verify_report, verify_roundtrip,
 };
 pub use fqxv_crypt::KdfParams;
 pub use fqxv_fqzcomp::QualityBinning;
@@ -125,12 +126,18 @@ pub mod feature {
     /// frame between the header and the first block records which block each read
     /// is in. A reader without this would emit the reads in the wrong order.
     pub const GROUPED: u64 = 1 << 2;
+    /// Short-read sequence is coded against a reference assembled from the reads,
+    /// which is stored in pieces between the blocks. A reader without this would not
+    /// know those pieces, and could not rebuild the sequence. See
+    /// `docs/design/shared-reference.md`.
+    pub const SHARED_REFERENCE: u64 = 1 << 3;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
 /// word with any bit outside this mask is rejected by
 /// `read_header`.
-pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE | feature::ENCRYPTED | feature::GROUPED;
+pub const KNOWN_FEATURES: u64 =
+    feature::GLOBAL_REFERENCE | feature::ENCRYPTED | feature::GROUPED | feature::SHARED_REFERENCE;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]
@@ -215,6 +222,10 @@ pub enum Error {
     /// Long-read overlap sequence codec failure.
     #[error(transparent)]
     Lroverlap(#[from] fqxv_lroverlap::Error),
+    /// Short-read shared-reference codec failure, including a reference longer than
+    /// [`DecodeOptions::max_reference`].
+    #[error(transparent)]
+    Shortref(#[from] fqxv_shortref::Error),
     /// rANS coder failure (permutation stream).
     #[error(transparent)]
     Rans(#[from] fqxv_rans::Error),

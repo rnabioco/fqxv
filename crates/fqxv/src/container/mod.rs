@@ -58,6 +58,16 @@
 //!     [ ] high byte of the same (rANS), only when n_blocks > 256
 //!       Read i of the original file is the next unread one of its block, because
 //!       reads keep their file order within a block.
+//! reference frames (between the blocks, present iff the SHARED_REFERENCE feature bit
+//!   is set, never together with any other feature bit, reordering or G > 4):
+//!   [4] "FQXR"  [8] payload length (LE)  [4] CRC-32C of the payload (LE)
+//!   [4] parity length (LE), written as 0  [ ] payload  [ ] parity (skipped)
+//!     payload: [1] kind (1 extend, 2 rewrite, 3 literals)
+//!              [1] options (bit0: applies to an empty reference)
+//!              [4] ordinal (LE), counting all frames from 0
+//!              kinds 1 and 2: [8] state digest (LE): xxh3-64 of the digest before
+//!                (0 at the start) and of this payload without the digest
+//!              [ ] contents, for `fqxv_shortref`
 //! repeated until the terminator:
 //!   [4] BLOCK_MAGIC "FQXB" -- per-block sync marker; recovery scans for it to
 //!       resynchronize to a block boundary when the footer is lost or a length
@@ -83,6 +93,10 @@
 //!     bytes in isolation).
 //!   only with the GROUPED feature bit:
 //!     [4] magic "FQXO"  [8] offset  [4] len  [4] CRC-32C of the order bytes
+//!   only with the SHARED_REFERENCE feature bit:
+//!     [4] magic "FQXS"  [4] frame count (LE)
+//!     per reference frame: [8] offset of its marker  [8] payload length
+//!                          [4] CRC-32C  [1] kind
 //!   [8] total_reads (LE)
 //!   [4] whole_file_crc (LE)  -- CRC-32C of the archive from byte 0 through the
 //!       total_reads field; a one-pass end-to-end integrity check (`verify`)
@@ -169,6 +183,8 @@ mod records;
 mod records_par;
 mod reorder;
 mod select;
+mod shared_read;
+mod shared_write;
 mod spool;
 mod stream_select;
 mod verify;
@@ -184,6 +200,8 @@ pub(crate) use inspect::*;
 pub(crate) use parse::*;
 pub(crate) use reorder::*;
 pub(crate) use select::*;
+pub(crate) use shared_read::*;
+pub(crate) use shared_write::*;
 pub(crate) use spool::*;
 pub(crate) use stream_select::*;
 // `decompress` and `verify` expose only their public surface (below) to the rest
@@ -211,6 +229,7 @@ pub use random_access::{
 };
 pub use records::{Record, RecordReader, decompress_records};
 pub use records_par::{RecordRef, decompress_records_par, decompress_records_par_select};
+pub use shared_write::SharedReference;
 pub use spool::SpoolOptions;
 pub use stream_select::{StreamSelection, decompress_fasta, decompress_records_select};
 pub use verify::{
@@ -218,5 +237,7 @@ pub use verify::{
     verify_roundtrip,
 };
 
+#[cfg(test)]
+mod shared_tests;
 #[cfg(test)]
 mod tests;
