@@ -1,0 +1,744 @@
+//! The shared-reference layout for short reads, and decoding it.
+//!
+//! Sequence is coded against a reference assembled from the reads, which the archive
+//! stores in pieces: *frames* that stand between the blocks and that every later block
+//! depends on. [`compress_shared`] writes the layout; `docs/design/shared-reference.md`
+//! has the reasons for it.
+//!
+//! A frame extends the reference, rewrites it, or holds the bases of reads that are not
+//! on it. The first two must be applied in order, after the last block that needs the
+//! reference as it was. The third kind depends on nothing. So decoding has three parts:
+//! names, quality and literal bases on the pool as they are read, up to the usual number
+//! of blocks ahead; one thread that follows the reference and hands out the sequence of
+//! each block as soon as its reference is there; and whichever of a block's two halves
+//! ends last puts them together.
+
+use super::*;
+use fqxv_shortref::{ChunkLiterals, Histogram, Literals, ReferenceDecoder, SLICE_SPOTS};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Sync marker of a reference frame.
+pub(crate) const FRAME_MAGIC: [u8; 4] = *b"FQXR";
+/// Frame overhead before the payload: marker, `[8]` payload length, `[4]` CRC-32C of
+/// the payload, `[4]` length of the parity that follows the payload. This build writes
+/// no parity and skips any it finds.
+pub(crate) const FRAME_HEAD: usize = FRAME_MAGIC.len() + 8 + CRC_LEN + 4;
+/// Payload bytes before the digest: kind, options, ordinal.
+const PAYLOAD_HEAD: usize = 6;
+/// Longest payload accepted. A chunk's literal bases take at most 2 GiB.
+const MAX_FRAME_PAYLOAD: u64 = 1 << 33;
+/// The frame needs no earlier one: it applies to an empty reference.
+const OPTION_STANDALONE: u8 = 1;
+
+/// Most literal bases that may wait for their blocks.
+pub(crate) const MAX_LITERALS_WAITING_BASES: u64 = 1 << 33;
+/// Most literal frames that may wait for their blocks. The writer has one at a time; the
+/// rest is room for one that puts them further ahead.
+const MAX_LITERALS_WAITING: usize = 16;
+/// Most bases of a block coded against the reference.
+pub(crate) const MAX_SHARED_BLOCK_BASES: u64 = 1 << 29;
+/// Most reads of one, since reads may be empty.
+pub(crate) const MAX_SHARED_BLOCK_READS: usize = 1 << 26;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameKind {
+    /// Adds to the reference.
+    Extend = 1,
+    /// Replaces the reference.
+    Rewrite = 2,
+    /// The bases of a chunk's reads that are not on the reference.
+    Literals = 3,
+}
+
+/// The digest of the reference's state after a frame: of the state before it, and of
+/// everything in the frame. It names the whole chain of frames up to here.
+fn chain(before: u64, head: &[u8], body: &[u8]) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&before.to_le_bytes());
+    h.update(head);
+    h.update(body);
+    h.digest()
+}
+
+/// The frames so far, as the writer or the reader sees them.
+#[derive(Debug, Default)]
+pub(crate) struct Chain {
+    /// Frames so far, which is the next one's ordinal.
+    pub(crate) frames: u32,
+    /// Digest of the reference's state.
+    pub(crate) digest: u64,
+    /// Literal frames not yet left behind, as ordinal and bases.
+    literals: VecDeque<(u32, u64)>,
+}
+
+/// A checked frame.
+struct Frame {
+    kind: FrameKind,
+    standalone: bool,
+    ordinal: u32,
+    payload: Vec<u8>,
+    body: usize,
+}
+
+impl Frame {
+    fn body(&self) -> &[u8] {
+        &self.payload[self.body..]
+    }
+}
+
+impl Chain {
+    /// Write a frame, and note it for the footer.
+    pub(crate) fn write<W: Write>(
+        &mut self,
+        w: &mut W,
+        kind: FrameKind,
+        body: &[u8],
+        index: &mut FooterIndex,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        let mut head = vec![kind as u8, 0];
+        head.extend_from_slice(&self.frames.to_le_bytes());
+        if kind != FrameKind::Literals {
+            self.digest = chain(self.digest, &head, body);
+            head.extend_from_slice(&self.digest.to_le_bytes());
+        }
+        self.frames += 1;
+        let len = (head.len() + body.len()) as u64;
+        if len > MAX_FRAME_PAYLOAD {
+            return Err(Error::Malformed("reference frame too long"));
+        }
+        let crc = crc32c_combine(crc32c(&head), crc32c(body), body.len() as u64);
+        w.write_all(&FRAME_MAGIC)?;
+        w.write_all(&len.to_le_bytes())?;
+        w.write_all(&crc.to_le_bytes())?;
+        w.write_all(&0u32.to_le_bytes())?;
+        w.write_all(&head)?;
+        w.write_all(body)?;
+        index.frames.get_or_insert_default().push(FrameLoc {
+            offset: index.offset,
+            len,
+            crc,
+            kind: kind as u8,
+        });
+        index.offset += FRAME_HEAD as u64 + len;
+        stats.out_bytes += FRAME_HEAD as u64 + len;
+        Ok(())
+    }
+
+    /// Check that a frame read back is the one that belongs here.
+    fn admit(&mut self, payload: Vec<u8>) -> Result<Frame> {
+        let mut c = Cursor::new(&payload);
+        let (kind, options, ordinal) = (c.u8()?, c.u8()?, c.u32()?);
+        let kind = match kind {
+            1 => FrameKind::Extend,
+            2 => FrameKind::Rewrite,
+            3 => FrameKind::Literals,
+            method => {
+                return Err(Error::UnsupportedMethod {
+                    stream: "reference frame",
+                    method,
+                });
+            }
+        };
+        if options & !OPTION_STANDALONE != 0 {
+            return Err(Error::UnsupportedMethod {
+                stream: "reference frame options",
+                method: options,
+            });
+        }
+        if ordinal != self.frames {
+            return Err(Error::Malformed("reference frame missing or out of order"));
+        }
+        let standalone = options & OPTION_STANDALONE != 0;
+        if kind == FrameKind::Literals {
+            let limit = usize::try_from(MAX_LITERALS_WAITING_BASES).unwrap_or(usize::MAX);
+            let bases = ChunkLiterals::count(c.rest(), limit)? as u64;
+            let waiting: u64 = self.literals.iter().map(|l| l.1).sum();
+            if self.literals.len() >= MAX_LITERALS_WAITING
+                || waiting + bases > MAX_LITERALS_WAITING_BASES
+            {
+                return Err(Error::Malformed("too many literal bases without a block"));
+            }
+            self.literals.push_back((ordinal, bases));
+        } else {
+            let before = if standalone { 0 } else { self.digest };
+            let stated = c.u64()?;
+            if stated != chain(before, &payload[..PAYLOAD_HEAD], c.rest()) {
+                return Err(Error::Malformed(
+                    "reference frame does not follow from the ones before it",
+                ));
+            }
+            self.digest = stated;
+        }
+        self.frames += 1;
+        let body = c.pos();
+        Ok(Frame {
+            kind,
+            standalone,
+            ordinal,
+            payload,
+            body,
+        })
+    }
+
+    /// Check that a block's sequence can be decoded where it stands, and let go of the
+    /// literals before its own.
+    fn admit_block(&mut self, refs: &BlockRefs) -> Result<()> {
+        if refs.digest != self.digest {
+            return Err(Error::Malformed(
+                "block belongs to another state of the reference",
+            ));
+        }
+        while self.literals.front().is_some_and(|l| l.0 < refs.literals) {
+            self.literals.pop_front();
+        }
+        if self.literals.front().is_none_or(|l| l.0 != refs.literals) {
+            return Err(Error::Malformed("block's literal bases are missing"));
+        }
+        Ok(())
+    }
+}
+
+/// What a method 6 sequence stream says ahead of its slices.
+///
+/// ```text
+/// [1] 6
+/// [8] digest of the reference's state
+/// [4] ordinal of the frame with its literal bases
+/// [4] which of that frame's slices is the block's first
+/// [2] slice count
+/// per slice: [4] coded length  [4] bases
+/// slices
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BlockRefs {
+    pub(crate) digest: u64,
+    pub(crate) literals: u32,
+    pub(crate) first_slice: u32,
+}
+
+/// A coded slice, and how many bases it holds.
+type Slice<'a> = (&'a [u8], usize);
+
+impl BlockRefs {
+    /// Put a stream together from slices and the bases each decodes to.
+    pub(crate) fn stream(&self, slices: &[Vec<u8>], bases: &[u64]) -> Result<Vec<u8>> {
+        const LONG: Error = Error::Malformed("block too large for the shared reference");
+        let total: usize = slices.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(19 + 8 * slices.len() + total);
+        out.push(SEQ_METHOD_SHARED);
+        out.extend_from_slice(&self.digest.to_le_bytes());
+        out.extend_from_slice(&self.literals.to_le_bytes());
+        out.extend_from_slice(&self.first_slice.to_le_bytes());
+        let n = u16::try_from(slices.len()).map_err(|_| LONG)?;
+        out.extend_from_slice(&n.to_le_bytes());
+        for (s, &b) in slices.iter().zip(bases) {
+            for x in [s.len() as u64, b] {
+                let x = u32::try_from(x).map_err(|_| LONG)?;
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for s in slices {
+            out.extend_from_slice(s);
+        }
+        Ok(out)
+    }
+
+    /// Read a stream back into its slices, each with its number of bases.
+    fn parse(stream: &[u8]) -> Result<(Self, Vec<Slice<'_>>)> {
+        let mut c = Cursor::new(stream);
+        c.u8()?;
+        let refs = BlockRefs {
+            digest: c.u64()?,
+            literals: c.u32()?,
+            first_slice: c.u32()?,
+        };
+        let n = u16::from_le_bytes(c.take(2)?.try_into().unwrap());
+        let sizes = (0..n)
+            .map(|_| Ok((c.u32()? as usize, c.u32()? as usize)))
+            .collect::<Result<Vec<_>>>()?;
+        if sizes.iter().map(|s| s.1 as u64).sum::<u64>() > MAX_SHARED_BLOCK_BASES {
+            return Err(Error::Malformed("block states too many bases"));
+        }
+        let slices = sizes
+            .into_iter()
+            .map(|(len, bases)| Ok((c.take(len)?, bases)))
+            .collect::<Result<_>>()?;
+        if !c.rest().is_empty() {
+            return Err(Error::Malformed("bytes after the slices of a block"));
+        }
+        Ok((refs, slices))
+    }
+}
+
+/// What stands next in the block region.
+enum Item {
+    Block(Vec<u8>),
+    Frame(Vec<u8>),
+}
+
+/// Read the next block or frame, or `None` at the end of the region, under the rules of
+/// [`read_block`]. With `skip`, a frame's payload is passed over and comes back empty.
+fn read_item<R: Read>(r: &mut R, block: u64, frame: u32, skip: bool) -> Result<Option<Item>> {
+    let mut magic = [0u8; 4];
+    match r.read_exact(&mut magic) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    match magic {
+        BLOCK_MAGIC => return Ok(read_block_body(r, block)?.map(Item::Block)),
+        FRAME_MAGIC => {}
+        _ => {
+            return Err(Error::Corrupt {
+                what: format!("block {block} or reference frame {frame} (bad sync marker)"),
+            });
+        }
+    }
+    let mut head = [0u8; FRAME_HEAD - 4];
+    r.read_exact(&mut head).map_err(|_| Error::Truncated)?;
+    let mut c = Cursor::new(&head);
+    let (len, crc, parity) = (c.u64()?, c.u32()?, u64::from(c.u32()?));
+    if len > MAX_FRAME_PAYLOAD {
+        return Err(Error::Malformed("reference frame too long"));
+    }
+    let mut payload = Vec::new();
+    if !skip {
+        // As in `read_block`, allocate only for bytes that are there.
+        r.by_ref().take(len).read_to_end(&mut payload)?;
+        if payload.len() as u64 != len {
+            return Err(Error::Truncated);
+        }
+        if crc32c(&payload) != crc {
+            return Err(Error::Corrupt {
+                what: format!("reference frame {frame}"),
+            });
+        }
+    }
+    let rest = parity + if skip { len } else { 0 };
+    if io::copy(&mut r.by_ref().take(rest), &mut io::sink())? != rest {
+        return Err(Error::Truncated);
+    }
+    Ok(Some(Item::Frame(payload)))
+}
+
+/// If a frame starts at the reader's position, its whole length on disk and that of its
+/// payload. Leaves the reader somewhere within it.
+pub(crate) fn peek_frame<R: Read>(r: &mut R) -> Option<(u64, u64)> {
+    let mut head = [0u8; FRAME_HEAD];
+    r.read_exact(&mut head).ok()?;
+    let mut c = Cursor::new(head.strip_prefix(&FRAME_MAGIC)?);
+    let (len, _, parity) = (c.u64().ok()?, c.u32().ok()?, u64::from(c.u32().ok()?));
+    (len <= MAX_FRAME_PAYLOAD).then_some((FRAME_HEAD as u64 + len + parity, len))
+}
+
+/// Which frames in the footer's list do not match their checksum.
+pub(crate) fn failed_frames<R: Read + Seek>(r: &mut R, frames: &[FrameLoc]) -> Vec<u64> {
+    let mut ok = |i: usize, f: &FrameLoc| -> Result<bool> {
+        r.seek(SeekFrom::Start(f.offset))?;
+        let item = read_item(r, 0, i as u32, false)?;
+        Ok(matches!(item, Some(Item::Frame(p)) if p.len() as u64 == f.len && crc32c(&p) == f.crc))
+    };
+    (0..frames.len())
+        .filter(|&i| !ok(i, &frames[i]).unwrap_or(false))
+        .map(|i| i as u64)
+        .collect()
+}
+
+// --- decoding ---------------------------------------------------------------------
+
+type SequenceHalf = Result<(Vec<u32>, Vec<u8>)>;
+type OtherHalf = Result<(Vec<Vec<u8>>, (Vec<u32>, Vec<u8>))>;
+
+/// A block being decoded in two halves.
+struct Job<P, T> {
+    payload: Vec<u8>,
+    wait: Mutex<Waiting<P>>,
+    done: SyncSender<Result<T>>,
+}
+
+struct Waiting<P> {
+    prep: Option<P>,
+    sequence: Option<SequenceHalf>,
+    other: Option<OtherHalf>,
+}
+
+/// What [`decode_shared`] is asked for.
+struct Task<'a, F> {
+    pool: &'a rayon::ThreadPool,
+    sel: StreamSelection,
+    group: usize,
+    finish: F,
+}
+
+impl<F: Sync> Task<'_, F> {
+    /// Hand in one half of a block. The second to arrive completes it.
+    fn hand_in<P, T>(&self, job: &Job<P, T>, half: impl FnOnce(&mut Waiting<P>))
+    where
+        F: Fn(P, BlockParts) -> Result<T>,
+    {
+        let (prep, sequence, other) = {
+            let mut w = job.wait.lock().expect("no panic while held");
+            half(&mut w);
+            if w.sequence.is_none() || w.other.is_none() {
+                return;
+            }
+            (w.prep.take(), w.sequence.take(), w.other.take())
+        };
+        let (Some(prep), Some(sequence), Some(other)) = (prep, sequence, other) else {
+            return;
+        };
+        let out = sequence.and_then(|sequence| {
+            let (names, quality) = other?;
+            let view = BlockView::parse(&job.payload)?;
+            let parts = view.finish(self.sel, self.sel.sequence, names, sequence, quality)?;
+            (self.finish)(prep, parts)
+        });
+        // The receiver is gone if decoding has already failed.
+        let _ = job.done.send(out);
+    }
+
+    fn names_and_quality(&self, payload: &[u8]) -> OtherHalf {
+        let view = BlockView::parse(payload)?;
+        let (names, quality) = rayon::join(
+            || match self.sel.names {
+                true => fqxv_tokenizer::decode(view.names),
+                false => Ok(Vec::new()),
+            },
+            || match self.sel.quality {
+                true if fqxv_fqzcomp::needs_sequence(view.qual) => Err(Error::Malformed(
+                    "quality in a shared-reference archive depends on sequence",
+                )),
+                true => Ok(fqxv_fqzcomp::decode(view.qual)?),
+                false => Ok((Vec::new(), Vec::new())),
+            },
+        );
+        Ok((names?, quality?))
+    }
+
+    /// Apply the reference frames in order, and decode the sequence of every block with
+    /// the reference it needs. Returns the error of a frame if no block has shown it.
+    fn follow<P, T>(&self, steps: &Receiver<Step<P, T>>, limit: usize) -> Result<()>
+    where
+        P: Send,
+        T: Send,
+        F: Fn(P, BlockParts) -> Result<T> + Sync,
+    {
+        let mut state = State {
+            reference: ReferenceDecoder::new(limit),
+            coverage: None,
+        };
+        let mut failure = None;
+        let mut shelf = Shelf::default();
+        let mut next = steps.recv().ok();
+        while let Some(step) = next.take() {
+            if let Step::Frame(f) = step {
+                if let Err(e) = self.pool.install(|| state.apply(&f, limit)) {
+                    failure.get_or_insert(e);
+                }
+                next = steps.recv().ok();
+                continue;
+            }
+            // Blocks up to the next change of the reference. The scope ends when all of
+            // them are done, and then it may change.
+            let state = &state;
+            let mut step = Some(step);
+            self.pool.in_place_scope(|scope| {
+                while let Some(s) = step.take() {
+                    let (job, ordinal) = match s {
+                        Step::Frame(_) => {
+                            next = Some(s);
+                            return;
+                        }
+                        Step::Literals(ordinal, bases) => {
+                            shelf.0.insert(ordinal, Literal::Coming(bases));
+                            step = steps.recv().ok();
+                            continue;
+                        }
+                        Step::Block(job, ordinal) => (job, ordinal),
+                    };
+                    // Even if the block is lost, to let go of the ones before.
+                    let literals = shelf.get(ordinal);
+                    let ready = match &state.coverage {
+                        Some(hist) => literals.map(|l| (hist, l)),
+                        None => Err(failure
+                            .take()
+                            .unwrap_or(Error::Malformed("an earlier reference frame was damaged"))),
+                    };
+                    match ready {
+                        Ok((hist, literals)) => scope.spawn(move |_| {
+                            let rf = state.reference.reference();
+                            let l = &literals.0;
+                            let seq = decode_slices(&job.payload, rf, hist, l, self.group);
+                            drop(literals);
+                            self.hand_in(&job, |w| w.sequence = Some(seq));
+                        }),
+                        Err(e) => self.hand_in(&job, |w| w.sequence = Some(Err(e))),
+                    }
+                    step = steps.recv().ok();
+                }
+            });
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+/// What the thread that follows the reference is told, in file order.
+enum Step<P, T> {
+    /// An extend or rewrite frame.
+    Frame(Frame),
+    /// Literal frame `ordinal` is being decoded.
+    Literals(u32, Receiver<Result<Held>>),
+    /// Decode the block's sequence, with the literals of this frame.
+    Block(Arc<Job<P, T>>, u32),
+}
+
+struct State {
+    reference: ReferenceDecoder,
+    /// Coverage of the reference by the chunk that extended it last. `None` before the
+    /// first one, after a rewrite, and once a frame was damaged.
+    coverage: Option<Histogram>,
+}
+
+impl State {
+    fn apply(&mut self, f: &Frame, limit: usize) -> Result<()> {
+        self.coverage = None;
+        if f.standalone {
+            self.reference = ReferenceDecoder::new(limit);
+        }
+        match f.kind {
+            FrameKind::Extend => self.coverage = Some(self.reference.extend(f.body())?),
+            FrameKind::Rewrite => self.reference.rewrite(f.body())?,
+            FrameKind::Literals => {}
+        }
+        Ok(())
+    }
+}
+
+/// Literal frames by ordinal.
+#[derive(Default)]
+struct Shelf(BTreeMap<u32, Literal>);
+
+enum Literal {
+    Coming(Receiver<Result<Held>>),
+    Here(Arc<Held>),
+    Failed,
+}
+
+/// Decoded literal bases, and the room they take up.
+struct Held(ChunkLiterals, #[allow(dead_code)] Room);
+
+/// Limits the literal bases decoded and not yet used. The reader stops at a frame that
+/// does not fit until the blocks before it have been decoded.
+#[derive(Default)]
+struct Budget {
+    used: Mutex<u64>,
+    freed: Condvar,
+}
+
+/// A share of a [`Budget`], given back when dropped.
+struct Room(Arc<Budget>, u64);
+
+impl Budget {
+    /// Wait for room for `bases`. [`Chain::admit`] has made sure that the frames whose
+    /// blocks are still to be read leave enough.
+    fn take(self: &Arc<Self>, bases: u64) -> Room {
+        let mut used = self.used.lock().expect("no panic while held");
+        while *used + bases > MAX_LITERALS_WAITING_BASES {
+            used = self.freed.wait(used).expect("no panic while held");
+        }
+        *used += bases;
+        Room(Arc::clone(self), bases)
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        if let Ok(mut used) = self.0.used.lock() {
+            *used -= self.1;
+        }
+        self.0.freed.notify_all();
+    }
+}
+
+impl Shelf {
+    /// Wait for frame `ordinal`, dropping those before it. Its error goes to the first
+    /// block that asks.
+    fn get(&mut self, ordinal: u32) -> Result<Arc<Held>> {
+        const FAILED: Error = Error::Malformed("the block's literal bases are damaged");
+        self.0 = self.0.split_off(&ordinal);
+        let l = self.0.get_mut(&ordinal).ok_or(FAILED)?;
+        if let Literal::Coming(rx) = l {
+            let got = rx.recv().unwrap_or(Err(FAILED));
+            *l = Literal::Failed;
+            *l = Literal::Here(Arc::new(got?));
+        }
+        match l {
+            Literal::Here(l) => Ok(Arc::clone(l)),
+            _ => Err(FAILED),
+        }
+    }
+}
+
+/// Decode a block's sequence against the reference.
+fn decode_slices(
+    payload: &[u8],
+    reference: &fqxv_shortref::Reference,
+    coverage: &Histogram,
+    literals: &ChunkLiterals,
+    group: usize,
+) -> SequenceHalf {
+    let view = BlockView::parse(payload)?;
+    let (refs, slices) = BlockRefs::parse(view.seq)?;
+    if view.n_reads > MAX_SHARED_BLOCK_READS {
+        return Err(Error::Malformed("block states too many reads"));
+    }
+    let spots = view.n_reads / group;
+    if !view.n_reads.is_multiple_of(group) || slices.len() != spots.div_ceil(SLICE_SPOTS) {
+        return Err(Error::Malformed("block's slices do not match its reads"));
+    }
+    let parts: Vec<(Vec<u32>, Vec<u8>)> = slices
+        .into_par_iter()
+        .enumerate()
+        .map(|(i, (src, bases))| {
+            let own: Literals<'_> = literals.slice(refs.first_slice as usize + i)?;
+            let n = SLICE_SPOTS.min(spots - i * SLICE_SPOTS);
+            let part = fqxv_shortref::decode_slice(reference, coverage, own, src, group, n, bases)?;
+            if part.1.len() != bases {
+                return Err(Error::Malformed("slice holds fewer bases than stated"));
+            }
+            Ok(part)
+        })
+        .collect::<Result<_>>()?;
+    let mut lens = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
+    let mut seq = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
+    for (l, s) in parts {
+        lens.extend(l);
+        seq.extend(s);
+    }
+    Ok((lens, seq))
+}
+
+/// [`decode_ordered`] for the shared-reference layout. `r` is just past the header.
+///
+/// `prep(index, reads)` runs on the calling thread in block order, `finish` on the pool
+/// with the decoded block, and `sink` on the calling thread, in order. At most `cap`
+/// blocks are in flight, and the literal bases and names and quality of all of them are
+/// decoded without waiting for the reference.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_shared<R, P, T, Pr, F, S>(
+    r: &mut R,
+    pool: &rayon::ThreadPool,
+    header: &Header,
+    opts: &DecodeOptions,
+    sel: StreamSelection,
+    mut prep: Pr,
+    finish: F,
+    sink: S,
+) -> Result<()>
+where
+    R: Read,
+    P: Send,
+    T: Send,
+    Pr: FnMut(u64, u64) -> Result<P>,
+    F: Fn(P, BlockParts) -> Result<T> + Sync,
+    S: FnMut(T) -> Result<()>,
+{
+    let limit = opts.max_reference.unwrap_or(u64::MAX);
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let cap = pool.current_num_threads().max(1);
+    let task = &Task {
+        pool,
+        sel,
+        group: usize::from(header.group_size.max(1)),
+        finish,
+    };
+    // Without the sequence there is no reference to follow, and no thread.
+    let skip = !sel.sequence;
+    std::thread::scope(|threads| {
+        let (steps, received) = sync_channel(cap + MAX_LITERALS_WAITING);
+        let follower = (!skip).then(|| threads.spawn(move || task.follow(&received, limit)));
+        let stopped = |_| Error::Malformed("reference worker terminated");
+        let mut chain = Chain::default();
+        let mut blocks = 0u64;
+        let budget = Arc::new(Budget::default());
+        let done = in_order(
+            pool,
+            cap,
+            |scope| loop {
+                let payload = match read_item(r, blocks, chain.frames, skip)? {
+                    None => return Ok(None),
+                    Some(Item::Frame(_)) if skip => {
+                        chain.frames = chain.frames.saturating_add(1);
+                        continue;
+                    }
+                    Some(Item::Frame(payload)) => {
+                        let frame = chain.admit(payload)?;
+                        let step = if frame.kind == FrameKind::Literals {
+                            let (tx, rx) = sync_channel(1);
+                            let ordinal = frame.ordinal;
+                            let bases = chain.literals.back().map_or(0, |l| l.1);
+                            let room = budget.take(bases);
+                            scope.spawn(move |_| {
+                                let bases = ChunkLiterals::decode(frame.body(), bases as usize);
+                                let _ = tx.send(bases.map(|b| Held(b, room)).map_err(Error::from));
+                            });
+                            Step::Literals(ordinal, rx)
+                        } else {
+                            Step::Frame(frame)
+                        };
+                        steps.send(step).map_err(stopped)?;
+                        continue;
+                    }
+                    Some(Item::Block(payload)) => payload,
+                };
+                let view = BlockView::parse(&payload)?;
+                let refs = match view.seq.first() {
+                    Some(&SEQ_METHOD_SHARED) if !skip => Some(BlockRefs::parse(view.seq)?.0),
+                    _ => None,
+                };
+                if let Some(refs) = &refs {
+                    chain.admit_block(refs)?;
+                }
+                let prep = prep(blocks, view.n_reads as u64)?;
+                blocks += 1;
+                let (done, result) = sync_channel(1);
+                let job = Arc::new(Job {
+                    payload,
+                    wait: Mutex::new(Waiting {
+                        prep: Some(prep),
+                        sequence: skip.then(|| Ok((Vec::new(), Vec::new()))),
+                        other: None,
+                    }),
+                    done,
+                });
+                if let Some(refs) = refs {
+                    let step = Step::Block(Arc::clone(&job), refs.literals);
+                    steps.send(step).map_err(stopped)?;
+                } else if !skip {
+                    let job = Arc::clone(&job);
+                    scope.spawn(move |_| {
+                        let seq = BlockView::parse(&job.payload)
+                            .and_then(|v| decode_sequence_stream(v.seq, None));
+                        task.hand_in(&job, |w| w.sequence = Some(seq));
+                    });
+                }
+                scope.spawn(move |_| {
+                    let other = task.names_and_quality(&job.payload);
+                    task.hand_in(&job, |w| w.other = Some(other));
+                });
+                return Ok(Some(result));
+            },
+            sink,
+        );
+        drop(steps);
+        let followed = follower.map_or(Ok(()), |f| {
+            f.join()
+                .unwrap_or(Err(Error::Malformed("reference worker terminated")))
+        });
+        done.and(followed)
+    })
+}

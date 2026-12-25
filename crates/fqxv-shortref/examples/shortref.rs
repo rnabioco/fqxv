@@ -34,18 +34,19 @@ fn main() -> fqxv_shortref::Result<()> {
     // One chunk of one block. Real chunks are larger, and follow one another.
     let mut encoder = Encoder::new(Params::default())?;
     let chunk = encoder.encode_chunk(&reads, &[], &[spots])?;
+    let literals = chunk.literals.encode(|_| false)?;
     let slices = &chunk.blocks[0];
     println!(
         "{} bases: reference {} bytes, literals {}, slices {}",
         seq.len(),
         chunk.extend.len(),
-        chunk.literals.len(),
+        literals.len(),
         slices.iter().map(Vec::len).sum::<usize>(),
     );
 
     let mut decoder = ReferenceDecoder::new(MAX_REFERENCE);
     let hist = decoder.extend(&chunk.extend)?;
-    let literals = ChunkLiterals::decode(&chunk.literals, seq.len())?;
+    let literals = ChunkLiterals::decode(&literals, seq.len())?;
     let (_, back) = decode_slice(
         decoder.reference(),
         &hist,

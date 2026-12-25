@@ -75,7 +75,8 @@ They are omitted from some edges above to keep the graph legible.
   blocks, auto-selected per block via the sequence stream's method byte and kept
   only when it beats the order-k model — see [Long-read support](longread.md).
 - **`fqxv-shortref`** — assembles a reference from short reads and codes them as
-  positions on it plus their differences, keeping file order. Not wired into the container yet.
+  positions on it plus their differences, keeping file order. The
+  container uses it only with the hidden `--shared-reference` flag.
 - **`fqxv-dna`** — a leaf crate of shared nucleotide primitives (the 2-bit ACGT
   lookup and reverse complement) that `fqxv-seq`, `fqxv-reorder`, and
   `fqxv-lroverlap` build on; the single source of truth so those variants can't
@@ -122,8 +123,8 @@ LZMA over the 2-bit-packed consensus — whichever comes out smaller.
   `--order any` / `--order shuffle`.
 - [Long-read support](longread.md) — what works on ONT/PacBio today, the
   measured per-stream gap to CoLoRd, and the overlap codec that closes it.
-- [Shared reference for short reads](shared-reference.md) — a proposal, not yet
-  implemented, for coding short reads against a reference assembled from the file.
+- [Shared reference for short reads](shared-reference.md) — coding short reads
+  against a reference assembled from the file. Partly implemented, behind a hidden flag.
 - [Testing & Robustness](testing.md) — coverage map, decoder-robustness
   guarantees, cross-release compatibility, and roadmap drawn from the upstream
   tools' issue trackers.

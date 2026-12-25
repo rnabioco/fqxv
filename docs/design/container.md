@@ -14,7 +14,7 @@ seek to any of them without scanning the file.
 [8]  required_features (LE u64) (coarse capability bits; an unknown set bit is
                                  refused rather than mis-decoded; bit0
                                  GLOBAL_REFERENCE, bit1 ENCRYPTED,
-                                 bit2 GROUPED)
+                                 bit2 GROUPED, bit3 SHARED_REFERENCE)
 [1]  sequence context order (k)
 [1]  quality binning tag        (0 lossless, 1 bin8, 2 bin4, 3 bin2,
                                  4 ont, 5 hifi)
@@ -51,6 +51,9 @@ repeated until the terminator:
   [8]  block payload length (LE, nonzero)
   [4]  CRC-32C of the payload (LE)       (verified before the block is decoded)
   [ ]  block payload
+  only with SHARED_REFERENCE, between blocks: reference frames, marked "FQXR"
+                                (see [Shared reference for short
+                                 reads](#shared-reference-for-short-reads))
 [4]  "FQXB" [8] 0               (zero-length terminator frame)
 footer:
   [4]  n_row_groups (LE)
@@ -62,6 +65,9 @@ footer:
                    [4] stream_crc32c (LE)   (over exactly those coded bytes)
   only with GROUPED: [4] "FQXO"  [8] offset  [4] len  [4] CRC-32C (LE)
                                         (of the order bytes)
+  only with SHARED_REFERENCE: [4] "FQXS"  [4] frame count (LE)
+    per reference frame: [8] offset of its marker  [8] payload length
+                         [4] CRC-32C  [1] kind
   [8]  total_reads (LE)
   [4]  whole_file_crc (LE)              (CRC-32C of byte 0 .. total_reads)
   [4]  footer_crc (LE)                  (CRC-32C of the footer body above)
@@ -130,31 +136,14 @@ self-describing and one file may mix codecs block to block:
 | `3` | raw large-window LZMA over the block's bases (`fqxv-seq`'s clean-room LZMA) |
 | `4` | multi-reference tiling against earlier raw reads (Nanopore, PacBio) |
 | `5` | match model: bases predicted from an earlier copy on either strand (`fqxv-seq`'s `matchcm`) |
+| `6` | short reads against the reference in the archive's reference frames (`fqxv-shortref`) |
 
 The encoder codes several candidates and keeps the smallest, so the method byte
 records a measured outcome rather than a mode the user selected; order-k is always
 among them, which is what makes a long-read codec unable to enlarge a block. An
 unrecognized value is refused (`UnsupportedMethod`) rather than guessed at, and
-method `2` fails closed when the archive carries no reference frame. See
+methods `2` and `6` fail closed without the reference they need. See
 [long reads](longread.md#wiring-and-the-per-block-coverage-cap).
-
-### Quality mode bytes
-
-The `qual` stream opens `[version = 2] [binning tag] [mode]`, and the mode names
-its context model:
-
-| byte | model | written |
-| --- | --- | --- |
-| `0` | position contexts, sequence-blind | short reads |
-| `1` | single sequence context | no released 1.x writer |
-| `3`, `4` | mixing coder, fixed / per-block context buckets | long reads, through 0.8 |
-| `5`, `6` | `3` and `4` in parallel chunks | long reads, 0.7 through 0.8 |
-| `7` | mixing coder with sequence-geometry contexts, serial or in chunks | long reads |
-
-Every mode but `0` needs the block's decoded sequence. An unrecognized mode is
-refused as `unsupported quality context mode N; this archive needs a newer fqxv`.
-Like a sequence method byte, it is an alternative coding of the same stream, so it
-takes no feature bit. The layouts are in `fqxv-fqzcomp`'s `MODE_*` docs.
 
 ## Streaming vs. seeking
 
@@ -199,8 +188,8 @@ the plain layout; reordered archives use a distinct self-describing layout
 
 The per-group record size is a compile-time constant recorded nowhere on disk, so
 a reader checks the footer body's length **exactly** against its `n_row_groups` —
-`4 + 60 × n_row_groups + 8 + 4` bytes, 20 more in a grouped archive — and rejects
-any other size. Merely
+`4 + 60 × n_row_groups + 8 + 4` bytes, 20 more in a grouped archive, 8 plus 21 per
+frame more in a shared-reference archive — and rejects any other size. Merely
 requiring "large enough" would let a footer written at a different stride pass its
 own CRC and then be walked at the wrong one, producing offsets that survive the
 range checks and get reported as fact. The consequence is deliberate: **the footer
@@ -349,6 +338,72 @@ refused. `--recover` restores the order of the surviving reads as long as the or
 frame and the footer are intact, and otherwise emits them as stored and says so.
 Column projection returns a row group as stored; `Index::read_order_range` and
 `decode_read_order` give a client what it needs to reorder whole columns.
+
+## Shared reference for short reads
+
+Behind the hidden `--shared-reference` flag, short-read sequence is coded as positions
+on a reference that is assembled from the reads and stored between the blocks
+(`SHARED_REFERENCE` feature bit, sequence method 6). Reads keep their file order.
+[The design](shared-reference.md) has the algorithm and the reasons; this is the layout.
+
+**Frames.** The writer works in chunks of several blocks. A chunk is written as an
+optional rewrite frame, an extend frame, a literals frame, and then its blocks:
+
+```text
+[4]  "FQXR"
+[8]  payload length (LE)
+[4]  CRC-32C of the payload (LE)
+[4]  parity length (LE)     (written as 0; a reader skips the parity)
+[ ]  payload:
+       [1] kind             (1 extend, 2 rewrite, 3 literals)
+       [1] options          (bit0: standalone, applies to an empty reference)
+       [4] ordinal (LE)     (counts all frames from 0)
+       [8] state digest     (kinds 1 and 2 only)
+       [ ] contents
+[ ]  parity
+```
+
+An extend or rewrite frame changes the reference, and its digest names the resulting
+state: xxh3-64 of the previous digest (0 at the start or if standalone), the kind,
+options and ordinal, and the contents. A missing, repeated or exchanged frame
+therefore breaks the ordinals or the chain, and is an error. An unknown kind or option
+asks for an upgrade.
+
+**Blocks.** A method 6 stream is
+
+```text
+[1] 6
+[8] state digest            (the reference must be in this state)
+[4] literals frame ordinal
+[4] index of the block's first slice in that frame
+[2] slice count             (one per 131,072 spots)
+per slice: [4] coded length  [4] bases
+[ ] slices
+```
+
+all little-endian. A block coded so has at most 2²⁹ bases and 2²⁶ reads. Any other sequence method
+may appear too, except 2.
+
+**Literals ahead.** A literals frame depends on nothing before it. It must precede the
+blocks that name it, and blocks name literals frames in order, so naming one releases
+those before it. Otherwise its place is free, within two limits that bound a reader's
+memory: at most 16 literals frames, holding at most 2³³ bases, may be waiting for their
+blocks. A reader can so decode literals several chunks ahead, while the reference, which
+is serial, catches up. This matters because literals are the slowest part of a genome
+that has outgrown the reference limit. The reader looks as many blocks ahead as it has
+threads.
+
+**Quality** is always coded without sequence here, so names and quality can be read
+without the reference.
+
+**Never larger, on the first chunk.** The first chunk is also coded with order-k. If the
+reference does not make it smaller, the archive is the plain one, byte for byte. Later,
+only blocks that take more than 1.7 bits a base are tried both ways.
+
+**What does not combine.** The bit is refused together with any other feature bit,
+reordering, or more than four reads per spot. `--recover`, encryption and projecting
+sequence are not supported yet. `DecodeOptions::max_reference` limits the memory a
+reader will spend on the reference.
 
 ## Grouping (paired-end and single-cell)
 

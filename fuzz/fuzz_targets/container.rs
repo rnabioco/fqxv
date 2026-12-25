@@ -16,7 +16,13 @@ use libfuzzer_sys::fuzz_target;
 use std::io::{sink, Cursor};
 
 fuzz_target!(|data: &[u8]| {
-    let _ = fqxv::decompress(Cursor::new(data), sink(), 1);
+    let opts = fqxv::DecodeOptions {
+        threads: 1,
+        // A few bytes can state a repetitive reference of any length.
+        max_reference: Some(1 << 22),
+        ..Default::default()
+    };
+    let _ = fqxv::decompress(Cursor::new(data), sink(), opts);
     let _ = fqxv::decompress_recover(Cursor::new(data), sink(), 1);
     let _ = fqxv::inspect(Cursor::new(data));
     let _ = fqxv::expected_reads(Cursor::new(data));

@@ -16,7 +16,8 @@
 //! - [`ReferenceDecoder`] and [`ChunkLiterals`]: follow it.
 //!
 //! The design, and the measurements behind it, are in
-//! `docs/design/shared-reference.md`. Nothing in `fqxv` uses this crate yet.
+//! `docs/design/shared-reference.md`. `fqxv` stores what this crate produces as the
+//! `SHARED_REFERENCE` layout.
 //!
 //! Decoding uses no floating point, whose results could differ between platforms,
 //! and treats its input as hostile: it returns an error rather than panicking, and
@@ -77,7 +78,7 @@ mod testutil;
 
 pub use align::{Alignment, MAX_PLACED, Placement};
 pub use decoder::{ChunkLiterals, ReferenceDecoder};
-pub use encoder::{CHUNK_SPOTS, EncodedChunk, Encoder, FIRST_CHUNK_SPOTS, Params};
+pub use encoder::{CHUNK_SPOTS, ChunkBases, EncodedChunk, Encoder, FIRST_CHUNK_SPOTS, Params};
 pub use histogram::Histogram;
 pub use index::Index;
 pub use map::map_reads;

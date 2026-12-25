@@ -208,6 +208,12 @@ pub struct Params {
     /// (`--order any`/`shuffle`/`--max`) in this release — [`encode_reordered`]
     /// refuses that combination.
     pub encrypt: Option<EncryptSpec>,
+    /// Code short-read sequence against a reference assembled from the reads, if that
+    /// makes the archive smaller ([`crate::feature::SHARED_REFERENCE`]). Read order is
+    /// kept. Ignored for long reads, for more than four reads per spot, and together with
+    /// [`Params::reorder`] or [`Params::encrypt`]. Experimental: takes about 25 GB of
+    /// memory for a human genome, and the reader about 4 GB.
+    pub shared_reference: Option<SharedReference>,
 }
 
 /// [`Params::encrypt`]'s payload: the passphrase (raw bytes — the caller decides
@@ -256,6 +262,7 @@ impl Default for Params {
             quality_chunks: 0,
             member_labels: Vec::new(),
             encrypt: None,
+            shared_reference: None,
         }
     }
 }
@@ -512,6 +519,11 @@ pub fn compress_auto<'a, R: Read + Send + 'a, W: Write>(
     if g == 1 && !params.reorder && stream_ok {
         return compress(prefix.as_slice().chain(reader), writer, params);
     }
+    if g > 1 && !long_read && shared_wanted(&params, usize::from(g)) {
+        params.platform = Some(resolve_platform_buf(params.platform, &prefix));
+        let whole = Box::new(prefix.as_slice().chain(reader)) as Box<dyn Read + Send + '_>;
+        return compress_streams(vec![whole], usize::from(g), writer, params);
+    }
     if !eof {
         reader.read_to_end(&mut prefix)?;
     }
@@ -519,9 +531,7 @@ pub fn compress_auto<'a, R: Read + Send + 'a, W: Write>(
         check_spot_coherence(&prefix, g as usize);
     }
     if params.reorder {
-        let all = buffer_records(&prefix)?;
-        drop(prefix); // the whole input: not needed once its records are buffered
-        return encode_reordered(all, writer, params, g);
+        return encode_reordered(buffer_records(&prefix)?, writer, params, g);
     }
     compress_buffered(&prefix, writer, params, g)
 }
@@ -664,13 +674,14 @@ pub fn compress_interleaved<R: Read + Send, W: Write>(
     if g == 1 {
         return compress(reader, writer, params);
     }
+    if shared_wanted(&params, usize::from(g)) {
+        return compress_streams(vec![Box::new(reader)], usize::from(g), writer, params);
+    }
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf)?;
     check_spot_coherence(&buf, g as usize);
     if params.reorder {
-        let all = buffer_records(&buf)?;
-        drop(buf); // the whole input: not needed once its records are buffered
-        return encode_reordered(all, writer, params, g);
+        return encode_reordered(buffer_records(&buf)?, writer, params, g);
     }
     compress_buffered(&buf, writer, params, g)
 }
@@ -709,6 +720,18 @@ pub fn compress_multi<'a, W: Write>(
     if g > u8::MAX as usize {
         return Err(Error::Malformed("too many interleaved inputs"));
     }
+    compress_streams(readers, g, writer, params)
+}
+
+/// [`compress_multi`] for spots of `g` reads, either one from each reader or all from the
+/// only one.
+fn compress_streams<'a, W: Write>(
+    readers: Vec<Box<dyn Read + Send + 'a>>,
+    g: usize,
+    writer: W,
+    params: Params,
+) -> Result<Stats> {
+    let files = readers.len();
     let mut fqs: Vec<BufReader<Box<dyn Read + Send + 'a>>> =
         readers.into_iter().map(BufReader::new).collect();
     // Per-member scratch buffers, reused across records (raw definition line,
@@ -726,62 +749,15 @@ pub fn compress_multi<'a, W: Write>(
         // Buffer every spot in interleaved order (m0₀, m1₀, …), then globally
         // cluster; the stored permutation restores this spot order on decode, so
         // grouped reorder is order-preserving and de-interleaves cleanly.
-        if g > 1 {
-            // Members are independent files: parse each on its own thread, then interleave the
-            // parsed records. Same `RawBlock`, same errors, so the archive is unchanged.
-            let parts: Vec<Result<RawBlock>> = std::thread::scope(|sc| {
-                let hs: Vec<_> = fqs
-                    .iter_mut()
-                    .map(|fq| {
-                        sc.spawn(move || -> Result<RawBlock> {
-                            let mut blk = RawBlock::default();
-                            let (mut d, mut s, mut q) = (Vec::new(), Vec::new(), Vec::new());
-                            while read_raw_record(fq, &mut d, &mut s, &mut q)? {
-                                blk.push_raw(&d, &s, &q);
-                            }
-                            Ok(blk)
-                        })
-                    })
-                    .collect();
-                hs.into_iter()
-                    .map(|h| h.join().expect("reader thread panicked"))
-                    .collect()
-            });
-            let parts: Vec<RawBlock> = parts.into_iter().collect::<Result<_>>()?;
-            let n0 = parts[0].n_reads();
-            if parts.iter().any(|p| p.n_reads() != n0) {
-                return Err(Error::Malformed("inputs have unequal read counts"));
-            }
-            let mut all = RawBlock::default();
-            all.header_buf
-                .reserve_exact(parts.iter().map(|p| p.header_buf.len()).sum());
-            all.header_ends.reserve_exact(n0 * g);
-            all.lens.reserve_exact(n0 * g);
-            all.seq
-                .reserve_exact(parts.iter().map(|p| p.seq.len()).sum());
-            all.qual
-                .reserve_exact(parts.iter().map(|p| p.qual.len()).sum());
-            let mut so = vec![0usize; g];
-            let mut hdrs: Vec<&[u8]> = Vec::with_capacity(g);
-            for i in 0..n0 {
-                hdrs.clear();
-                for (j, p) in parts.iter().enumerate() {
-                    let l = p.lens[i] as usize;
-                    let h = p.header(i);
-                    all.push_raw(h, &p.seq[so[j]..so[j] + l], &p.qual[so[j]..so[j] + l]);
-                    so[j] += l;
-                    hdrs.push(h);
-                }
-                cohere.observe(&hdrs);
-            }
-            drop(parts);
-            cohere.finish(g);
-            return encode_reordered(all, writer, params, g as u8);
-        }
         let mut all = RawBlock::default();
         loop {
             for j in 0..g {
-                if !read_raw_record(&mut fqs[j], &mut defs[j], &mut seqs[j], &mut quals[j])? {
+                if !read_raw_record(
+                    &mut fqs[j % files],
+                    &mut defs[j],
+                    &mut seqs[j],
+                    &mut quals[j],
+                )? {
                     if j == 0 {
                         members_at_eof(&mut fqs)?;
                         cohere.finish(g);
@@ -807,7 +783,12 @@ pub fn compress_multi<'a, W: Write>(
     // boundaries are byte-identical to reading it inline.
     let mut primed: PrimedSpot = Vec::with_capacity(g);
     for j in 0..g {
-        if !read_raw_record(&mut fqs[j], &mut defs[j], &mut seqs[j], &mut quals[j])? {
+        if !read_raw_record(
+            &mut fqs[j % files],
+            &mut defs[j],
+            &mut seqs[j],
+            &mut quals[j],
+        )? {
             if j == 0 {
                 members_at_eof(&mut fqs)?;
                 break; // empty input
@@ -826,7 +807,8 @@ pub fn compress_multi<'a, W: Write>(
     // byte-identical claim).
     let seq_budget = resolve_block_seq_bytes(&params, platform);
     let mut primed = Some(primed).filter(|p| !p.is_empty());
-    let stats = drive(writer, params, g as u8, platform, |b| {
+    let shared = shared_wanted(&params, g);
+    let fill = |b: &mut RawBlock| {
         // Emit the primed first spot into the first block before reading on.
         if let Some(spot) = primed.take() {
             for (header, seq, qual) in &spot {
@@ -839,7 +821,12 @@ pub fn compress_multi<'a, W: Write>(
         while b.n_reads() < block_reads && b.seq.len() < seq_budget {
             // Read one record from each input; member 0 EOF ends cleanly.
             for j in 0..g {
-                if !read_raw_record(&mut fqs[j], &mut defs[j], &mut seqs[j], &mut quals[j])? {
+                if !read_raw_record(
+                    &mut fqs[j % files],
+                    &mut defs[j],
+                    &mut seqs[j],
+                    &mut quals[j],
+                )? {
                     if j == 0 {
                         members_at_eof(&mut fqs)?;
                         return Ok(b.n_reads());
@@ -855,7 +842,12 @@ pub fn compress_multi<'a, W: Write>(
             }
         }
         Ok(b.n_reads())
-    })?;
+    };
+    let stats = if shared {
+        compress_shared(writer, params, g as u8, platform, fill)?
+    } else {
+        drive(writer, params, g as u8, platform, fill)?
+    };
     cohere.finish(g);
     Ok(stats)
 }

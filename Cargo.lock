@@ -604,6 +604,7 @@ dependencies = [
  "fqxv-rans",
  "fqxv-reorder",
  "fqxv-seq",
+ "fqxv-shortref",
  "fqxv-tokenizer",
  "memchr",
  "noodles-fastq",

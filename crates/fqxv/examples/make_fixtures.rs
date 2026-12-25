@@ -30,8 +30,8 @@ use std::fs;
 use std::path::Path;
 
 use fqxv::{
-    DecodeOptions, EncryptSpec, KdfParams, Params, Platform, QualityBinning, compress,
-    compress_auto, compress_multi,
+    DecodeOptions, EncryptSpec, KdfParams, Params, Platform, QualityBinning, SharedReference,
+    compress, compress_auto, compress_multi,
 };
 
 #[path = "../tests/support/mod.rs"]
@@ -578,44 +578,6 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
         },
     );
 
-    f.emit(
-        "quality_geometry",
-        Expect::Exact,
-        "long-read quality with sequence-geometry contexts, context mode 7",
-        || {
-            let mut r = rng(22);
-            let reference = genome(&mut r, 6_000);
-            let input = longread(&mut r, 30, 800, 1_500, &reference);
-            run(
-                input,
-                Params {
-                    platform: Some(Platform::Nanopore),
-                    ..Params::default()
-                },
-            )
-        },
-    );
-    f.emit(
-        "quality_geometry_chunked",
-        Expect::Exact,
-        "chunked context mode 7 over a small alphabet (ranked symbols)",
-        || {
-            let mut r = rng(23);
-            let input = chunk_sized(&mut r, |r, _| match r.below(4_000) {
-                0 => b'5',
-                1 => b'+',
-                _ => b'I',
-            });
-            run(
-                input,
-                Params {
-                    platform: Some(Platform::PacBio),
-                    ..Params::default()
-                },
-            )
-        },
-    );
-
     let deep = |seed: u64, n: usize| {
         let mut r = rng(seed);
         let reference = genome(&mut r, 30_000);
@@ -816,6 +778,77 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
                     platform: Some(Platform::PacBio),
                     group_reads: true,
                     block_seq_bytes: 130_000,
+                    ..Params::default()
+                },
+            )
+        },
+    );
+
+    f.emit(
+        "shared_paired",
+        Expect::Exact,
+        "G=2 short reads against a shared reference: rewritten, extended, one block without it",
+        || {
+            let mut r = rng(30);
+            let reference = genome(&mut r, 60_000);
+            let (mut r1, mut r2) = (Vec::new(), Vec::new());
+            for i in 0..6_000 {
+                let name = |m: u8| format!("{} {m}:N:0:ATCACG", illumina_name(i));
+                // One block is unlike the genome, too doubtful to enter the reference,
+                // and easy for order-k.
+                let (mut a, mut b, q) = if (4_500..5_000).contains(&i) {
+                    let mut low = || (0..100).map(|_| b"AC"[r.below(2)]).collect::<Vec<u8>>();
+                    (low(), low(), b'+')
+                } else {
+                    let at = r.below(reference.len() - 300);
+                    let end = at + 200 + r.below(100);
+                    let a = reference[at..at + 100].to_vec();
+                    (a, revcomp(&reference[end - 100..end]), b'I')
+                };
+                if i % 50 == 0 {
+                    a[r.below(100)] = b'N';
+                    b[40..50].make_ascii_lowercase();
+                }
+                if i % 7 == 0 {
+                    b.truncate(60 + r.below(40));
+                }
+                record(&mut r1, &name(1), &a, &vec![q; a.len()]);
+                record(&mut r2, &name(2), &b, &vec![q; b.len()]);
+            }
+            let mut out = Vec::new();
+            compress_multi(
+                vec![Box::new(&r1[..]), Box::new(&r2[..])],
+                &mut out,
+                Params {
+                    block_reads: 1_000,
+                    member_labels: vec!["R1".into(), "R2".into()],
+                    shared_reference: Some(SharedReference {
+                        // Too few to cover the genome, so later chunks fill gaps and
+                        // the rewrite has something to merge.
+                        first_chunk_spots: 1_000,
+                        chunk_spots: 1_000,
+                        rewrite_after: vec![3_000],
+                        ..SharedReference::default()
+                    }),
+                    ..Params::default()
+                },
+            )
+            .expect("shared_paired");
+            (out, interleave(&r1, &r2))
+        },
+    );
+    f.emit(
+        "shared_single",
+        Expect::Exact,
+        "short single-end reads against a shared reference",
+        || {
+            let mut r = rng(31);
+            let reference = genome(&mut r, 20_000);
+            let input = flat_reads(&mut r, 6_000, 50, &reference, 1, illumina_name);
+            run(
+                input,
+                Params {
+                    shared_reference: Some(SharedReference::default()),
                     ..Params::default()
                 },
             )

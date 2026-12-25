@@ -418,6 +418,12 @@ pub struct Info {
     /// Compressed bytes that record the original read order of a grouped archive.
     /// Included in `seq_bytes`, as a reordered archive's permutation is.
     pub order_bytes: u64,
+    /// Whether sequence is coded against a reference stored between the blocks
+    /// ([`crate::feature::SHARED_REFERENCE`]).
+    pub shared_reference: bool,
+    /// Compressed bytes of that reference and of the reads it does not cover. Included
+    /// in `seq_bytes`.
+    pub reference_bytes: u64,
 }
 
 /// Highest Phred quality value tracked in [`ContentStats::qual_hist`]. Raw
@@ -528,6 +534,7 @@ pub fn peek<R: Read>(reader: R) -> Result<Info> {
         member_labels: header.member_labels.clone(),
         encrypted: header.encryption.is_some(),
         grouped: header.is_grouped(),
+        shared_reference: header.is_shared(),
         ..Info::default()
     })
 }
@@ -571,6 +578,7 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
         member_labels: header.member_labels.clone(),
         encrypted: header.encryption.is_some(),
         grouped: header.is_grouped(),
+        shared_reference: header.is_shared(),
         ..Info::default()
     };
     // Whole-file global-cluster layout: [u64 n][flip][perm][name template]
@@ -612,7 +620,8 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
             info.blocks = footer.groups.len() as u64;
             info.whole_file_crc = Some(footer.whole_file_crc);
             info.order_bytes = footer.order.map_or(0, |o| u64::from(o.len));
-            info.seq_bytes += info.order_bytes;
+            info.reference_bytes = footer.frames.iter().flatten().map(|f| f.len).sum();
+            info.seq_bytes += info.order_bytes + info.reference_bytes;
             if info.encrypted {
                 // All three StreamLoc entries point at the same whole-block
                 // ciphertext (see `block::write_blocks`) — sum just one of them
@@ -692,6 +701,15 @@ pub(crate) fn scan_blocks_sequentially<R: Read + Seek>(
 ) -> Result<()> {
     let mut off = first_block;
     loop {
+        r.seek(SeekFrom::Start(off))?;
+        if info.shared_reference
+            && let Some((on_disk, payload)) = peek_frame(r)
+        {
+            info.reference_bytes += payload;
+            info.seq_bytes += payload;
+            off += on_disk;
+            continue;
+        }
         r.seek(SeekFrom::Start(off))?;
         // Frame head: [4] marker, [8] length, [4] CRC.
         let mut head = [0u8; FRAME_HEAD_LEN];

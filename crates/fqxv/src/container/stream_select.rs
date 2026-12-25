@@ -261,27 +261,42 @@ pub(crate) fn decompress_select<R: Read>(
                 return Ok(stats);
             }
             stats = Stats::default();
-            decode_ordered(
-                &mut r,
-                &pool,
-                batch,
-                |i, raw| Ok((i, raw)),
-                |(i, raw)| {
-                    let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
-                    decode_block_records_select(&buf, reference, sel)
-                },
-                |(reads, recs)| {
-                    if let Some(o) = &order {
-                        o.check_block(stats.blocks, reads)?;
-                    }
-                    for rec in recs {
-                        emit2(rec)?;
-                    }
-                    stats.reads += reads;
-                    stats.blocks += 1;
-                    Ok(())
-                },
-            )?;
+            let sink = |(reads, recs): (u64, Vec<Record>)| {
+                if let Some(o) = &order {
+                    o.check_block(stats.blocks, reads)?;
+                }
+                for rec in recs {
+                    emit2(rec)?;
+                }
+                stats.reads += reads;
+                stats.blocks += 1;
+                Ok(())
+            };
+            if header.is_shared() {
+                let finish = |(), parts| records_of(parts, sel);
+                decode_shared(
+                    &mut r,
+                    &pool,
+                    &header,
+                    &opts,
+                    sel,
+                    |_, _| Ok(()),
+                    finish,
+                    sink,
+                )?;
+            } else {
+                decode_ordered(
+                    &mut r,
+                    &pool,
+                    batch,
+                    |i, raw| Ok((i, raw)),
+                    |(i, raw)| {
+                        let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
+                        decode_block_records_select(&buf, reference, sel)
+                    },
+                    sink,
+                )?;
+            }
             if let Some(o) = &order {
                 o.check_complete(stats.blocks)?;
             }
@@ -299,7 +314,14 @@ fn decode_block_records_select(
     shared_ref: Option<&fqxv_lroverlap::Reference>,
     sel: StreamSelection,
 ) -> Result<(u64, Vec<Record>)> {
-    let (n_reads, mut names, lens, seq, qual) = decode_block_parts_select(buf, shared_ref, sel)?;
+    records_of(decode_block_parts_select(buf, shared_ref, sel)?, sel)
+}
+
+/// A decoded block as records.
+fn records_of(
+    (n_reads, mut names, lens, seq, qual): BlockParts,
+    sel: StreamSelection,
+) -> Result<(u64, Vec<Record>)> {
     let mut recs = Vec::with_capacity(n_reads);
     let mut off = 0usize;
     for i in 0..n_reads {

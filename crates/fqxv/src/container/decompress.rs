@@ -24,6 +24,11 @@ pub struct DecodeOptions {
     pub stored_order: bool,
     /// Where a grouped archive's reads wait while their original order is restored.
     pub spool: SpoolOptions,
+    /// Longest reference to build for an archive that needs one
+    /// ([`crate::feature::SHARED_REFERENCE`]), in bases. A quarter of a byte each, and
+    /// twice that at times. An archive that needs more is refused before the memory is
+    /// taken, naming the length it needs. `None` is the format's limit, 2^32.
+    pub max_reference: Option<u64>,
 }
 
 impl From<usize> for DecodeOptions {
@@ -165,27 +170,43 @@ pub fn decompress<R: Read, W: Write>(
         return Ok(stats);
     }
     let mut stats = Stats::default();
-    decode_ordered(
-        &mut r,
-        &pool,
-        batch,
-        |i, raw| Ok((i, raw)),
-        |(i, raw)| {
-            let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
-            decode_block(&buf, reference)
-        },
-        |(reads, fastq)| {
-            if let Some(o) = &order {
-                o.check_block(stats.blocks, reads)?;
-            }
-            w.write_all(&fastq)?;
-            trace!(reads, bytes = fastq.len(), "block decoded");
-            stats.reads += reads;
-            stats.blocks += 1;
-            stats.out_bytes += fastq.len() as u64;
-            Ok(())
-        },
-    )?;
+    let sink = |(reads, fastq): (u64, Vec<u8>)| {
+        if let Some(o) = &order {
+            o.check_block(stats.blocks, reads)?;
+        }
+        w.write_all(&fastq)?;
+        trace!(reads, bytes = fastq.len(), "block decoded");
+        stats.reads += reads;
+        stats.blocks += 1;
+        stats.out_bytes += fastq.len() as u64;
+        Ok(())
+    };
+    if header.is_shared() {
+        let finish = |(), parts| fastq_of(parts);
+        let all = StreamSelection::ALL;
+        decode_shared(
+            &mut r,
+            &pool,
+            &header,
+            &opts,
+            all,
+            |_, _| Ok(()),
+            finish,
+            sink,
+        )?;
+    } else {
+        decode_ordered(
+            &mut r,
+            &pool,
+            batch,
+            |i, raw| Ok((i, raw)),
+            |(i, raw)| {
+                let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
+                decode_block(&buf, reference)
+            },
+            sink,
+        )?;
+    }
     if let Some(o) = &order {
         o.check_complete(stats.blocks)?;
     }
@@ -362,25 +383,41 @@ pub fn decompress_split<R: Read, W: Write>(
         "decompress-split pool ready"
     );
     let mut stats = Stats::default();
-    decode_ordered(
-        &mut r,
-        &pool,
-        batch,
-        |i, raw| Ok((i, raw)),
-        |(i, raw)| {
-            let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
-            decode_block_group(&buf, g, reference)
-        },
-        |(reads, parts)| {
-            for (w, part) in writers.iter_mut().zip(&parts) {
-                w.write_all(part)?;
-            }
-            stats.reads += reads;
-            stats.blocks += 1;
-            stats.out_bytes += parts.iter().map(|p| p.len() as u64).sum::<u64>();
-            Ok(())
-        },
-    )?;
+    let sink = |(reads, parts): (u64, Vec<Vec<u8>>)| {
+        for (w, part) in writers.iter_mut().zip(&parts) {
+            w.write_all(part)?;
+        }
+        stats.reads += reads;
+        stats.blocks += 1;
+        stats.out_bytes += parts.iter().map(|p| p.len() as u64).sum::<u64>();
+        Ok(())
+    };
+    if header.is_shared() {
+        let finish = |(), parts| split_fastq_of(parts, g);
+        let all = StreamSelection::ALL;
+        decode_shared(
+            &mut r,
+            &pool,
+            &header,
+            &opts,
+            all,
+            |_, _| Ok(()),
+            finish,
+            sink,
+        )?;
+    } else {
+        decode_ordered(
+            &mut r,
+            &pool,
+            batch,
+            |i, raw| Ok((i, raw)),
+            |(i, raw)| {
+                let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
+                decode_block_group(&buf, g, reference)
+            },
+            sink,
+        )?;
+    }
     for w in writers.iter_mut() {
         w.flush()?;
     }
@@ -435,6 +472,11 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     if header.flags & FLAG_GLOBAL_REORDER != 0 {
         return Err(Error::Malformed(
             "recover supports only the plain layout; reordered archives decode all-or-nothing",
+        ));
+    }
+    if header.is_shared() {
+        return Err(Error::Malformed(
+            "recover does not support shared-reference archives yet; use decompress",
         ));
     }
     let cipher = cipher_for_header(&header, &opts)?;

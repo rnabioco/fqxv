@@ -109,13 +109,32 @@ pub struct ChunkLiterals {
 }
 
 impl ChunkLiterals {
-    /// Decode [`EncodedChunk::literals`](crate::EncodedChunk::literals), refusing more
-    /// than `max_bases` bases.
+    /// Decode what [`ChunkBases::encode`](crate::ChunkBases::encode) wrote, refusing
+    /// more than `max_bases` bases.
     ///
     /// # Errors
     /// If the data is damaged or holds too many bases.
     pub fn decode(src: &[u8], max_bases: usize) -> Result<Self> {
         let mut r = ByteReader::new(src);
+        let ends = Self::ends(&mut r, max_bases)?;
+        let seq = decode_parts(&mut r, ends.last().copied().unwrap_or(0))?;
+        if !r.rest().is_empty() {
+            return Err(Error::Malformed("bytes after literal bases"));
+        }
+        Ok(ChunkLiterals { seq, ends })
+    }
+
+    /// How many bases `src` holds, without decoding them.
+    ///
+    /// # Errors
+    /// If the counts are damaged or sum to more than `max_bases`.
+    pub fn count(src: &[u8], max_bases: usize) -> Result<usize> {
+        let ends = Self::ends(&mut ByteReader::new(src), max_bases)?;
+        Ok(ends.last().copied().unwrap_or(0))
+    }
+
+    /// Read where each slice's bases end.
+    fn ends(r: &mut ByteReader<'_>, max_bases: usize) -> Result<Vec<usize>> {
         let mut ends = Vec::new();
         let mut total = 0usize;
         // Each count takes a byte or more, so the input bounds the list.
@@ -127,11 +146,7 @@ impl ChunkLiterals {
                 .ok_or(Error::Malformed("more literal bases than expected"))?;
             ends.push(total);
         }
-        let seq = decode_parts(&mut r, total)?;
-        if !r.rest().is_empty() {
-            return Err(Error::Malformed("bytes after literal bases"));
-        }
-        Ok(ChunkLiterals { seq, ends })
+        Ok(ends)
     }
 
     /// Number of slices.

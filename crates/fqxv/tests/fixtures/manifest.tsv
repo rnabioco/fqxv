@@ -16,8 +16,6 @@ lzma	634500	3935594200	raw-sequence LZMA long-read codec
 longread_ref	1613600	659199912	shared whole-file long-read reference frame
 quality_chunked	34051000	1193255538	chunked long-read quality, context mode 5
 quality_chunked_q	34051000	3913204377	chunked long-read quality with per-block quantizer, context mode 6
-quality_geometry	69832	580844050	long-read quality with sequence-geometry contexts, context mode 7
-quality_geometry_chunked	34051000	1426364336	chunked context mode 7 over a small alphabet (ranked symbols)
 reorder_keep	2701333	2876304599	reorder layout with a stored permutation (--order any)
 reorder_discard	2576000	2741482128	reorder layout, names coded in clustered order, no permutation
 reorder_norescue	1858893	754783184	reorder layout with single-contig sequence blocks (--no-rescue)
@@ -27,5 +25,7 @@ reorder_ref_orderk	2802666	1278962637	reorder global reference coded order-k (no
 overlap	806806	2478080078	per-block overlap-consensus long-read codec
 match_model	964800	1007938503	match-model long-read sequence codec, with non-ACGT runs
 grouped	964872	4094830037	overlapping long reads grouped into blocks, original order stored
+shared_paired	2971694	119887291	G=2 short reads against a shared reference: rewritten, extended, one block without it
+shared_single	825877	218776160	short single-end reads against a shared reference
 encrypted	71100	2344743086	encrypted plain layout (test passphrase)
 encrypted_longread	1613576	1668252839	encrypted archive with a sealed long-read reference frame

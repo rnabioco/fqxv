@@ -202,6 +202,11 @@ pub fn verify_quick(file: &File, threads: usize) -> Result<()> {
     }
     let footer = read_footer(&mut r, &header)?;
     check_order_frame(&mut r, &header)?;
+    if let Some(&frame) = failed_frames(&mut r, footer.frames.as_deref().unwrap_or(&[])).first() {
+        return Err(Error::Corrupt {
+            what: format!("reference frame {frame}"),
+        });
+    }
     quick_check_blocks(file, &footer, threads)
 }
 
@@ -388,6 +393,15 @@ pub fn verify_report(
             Ok(()) => report.push("read order", true, ""),
             Err(e) => report.push("read order", false, e.to_string()),
         }
+    }
+    // Damage here costs the sequence of every later block, so name it.
+    if let Some(frames) = &footer.frames {
+        let failed = failed_frames(&mut r, frames);
+        let mut detail = format!("{}/{} intact", frames.len() - failed.len(), frames.len());
+        if !failed.is_empty() {
+            detail += &format!("; failed: {}", summarize_indices(&failed));
+        }
+        report.push("reference frames", failed.is_empty(), detail);
     }
 
     if let Some(enc) = &header.encryption {

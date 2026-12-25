@@ -15,10 +15,6 @@ bars in this document were written **before** the measurements landed.
 > and warm-frozen carried for its O(1)-memory decode. See `fqxv-fqzcomp`'s
 > mode docs for the final wire layout; this document remains the design
 > record and measurement archive.
->
-> Long reads are now written as mode **7** ([contexts](longread.md#quality-contexts)),
-> which keeps this chunking (same boundaries, warm-clone only) around a different
-> model. The costs and model sizes measured below are those of modes 3-6.
 
 ## Problem
 

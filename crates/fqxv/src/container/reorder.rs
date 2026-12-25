@@ -503,7 +503,8 @@ fn prepare_reordered_clustered(
         // fixed blocks compressed in parallel (`encode_reference_frame`). This is
         // fast — it replaces the single-threaded xz pass that used to dominate
         // compress time — and adds no external-compressor dependency.
-        Some((reference, places))
+        let ref_payload = pool.install(|| encode_reference_frame(&reference, order))?;
+        Some((reference, places, ref_payload))
     } else {
         None
     };
@@ -515,189 +516,161 @@ fn prepare_reordered_clustered(
         block_local: Vec<u8>,
         with_ref: Vec<u8>,
     }
-    #[allow(clippy::type_complexity)]
-    let (choices, template, keep_order, name_blocks, perm_c, ref_payload_bg) =
-        std::thread::scope(|sc| -> Result<_> {
-            // The reference frame's winning coding is a single-window LZMA: one thread, ~5 s on a 3 GB
-            // input. Nothing below needs its bytes until the whole-file decision, so code it in the
-            // background while the blocks and names are coded. Output is unchanged.
-            let ref_job = global.as_ref().map(|(reference, _)| {
-                let pool = &pool;
-                sc.spawn(move || pool.install(|| encode_reference_frame(reference, order)))
-            });
-            let choices: Vec<BlockChoice> = pool.install(|| {
-                ranges
-                    .par_iter()
-                    .map(|&(s, e)| -> Result<BlockChoice> {
-                        let refs: Vec<&[u8]> = (s..e).map(cl_read).collect();
-                        let anch = &cl_anchors[s..e];
-                        // v3 (literal-rescue) generalizes v2 (single-contig): it attaches
-                        // reads v2 would strand as literals and otherwise degenerates to the
-                        // same coding, so on the adaptive `rescue` path it is the block-local
-                        // floor on its own — coding v2 too is near-redundant. `--no-rescue`
-                        // still uses v2 (the fast single-contig path is the whole point of
-                        // that flag).
-                        let block_local = if params.rescue {
-                            fqxv_reorder::encode_clustered_rescue(&refs, anch, order)?
-                        } else {
-                            fqxv_reorder::encode_clustered(&refs, anch, order)?
-                        };
-                        let with_ref = match &global {
-                            Some((reference, places)) => {
-                                let v4 = fqxv_reorder::encode_global_block(
-                                    &refs,
-                                    &places[s..e],
-                                    reference,
-                                )?;
-                                if v4.len() < block_local.len() {
-                                    v4
-                                } else {
-                                    block_local.clone()
-                                }
-                            }
-                            None => Vec::new(), // unused when there is no reference
-                        };
-                        Ok(BlockChoice {
-                            block_local,
-                            with_ref,
-                        })
-                    })
-                    .collect::<Result<_>>()
-            })?;
-
-            // 5b. Names, then the keep_order decision, then quality.
-            //
-            // Reorder has two layouts: keep_order codes names/quality in ORIGINAL order
-            // and stores a permutation; otherwise they're coded in CLUSTERED order and no
-            // permutation is stored (reads emerge clustered). For single-end input we
-            // pick ADAPTIVELY: counter-style names (e.g. SRA `.N N`) delta-code to almost
-            // nothing in original order, so a permutation is cheaper than a scrambled
-            // name stream; random names are the reverse. Grouped input (the permutation
-            // reconstructs spots) and an explicit `params.keep_order` force keep_order.
-
-            // Names coded in ORIGINAL order, per block.
-            let names_original = || -> Result<Vec<Vec<u8>>> {
-                pool.install(|| {
-                    ranges
-                        .par_iter()
-                        .map(|&(s, e)| {
-                            let headers: Vec<&[u8]> = (s..e).map(|i| all.header(i)).collect();
-                            Ok(fqxv_tokenizer::encode(&headers)?)
-                        })
-                        .collect()
-                })
-            };
-            // Names coded in CLUSTERED order, per block.
-            let names_clustered = || -> Result<Vec<Vec<u8>>> {
-                pool.install(|| {
-                    ranges
-                        .par_iter()
-                        .map(|&(s, e)| {
-                            let headers: Vec<&[u8]> = plan.order[s..e]
-                                .iter()
-                                .map(|&oi| all.header(oi as usize))
-                                .collect();
-                            Ok(fqxv_tokenizer::encode(&headers)?)
-                        })
-                        .collect()
-                })
-            };
-            // Global permutation (byte-plane split → rANS), coded with whichever order is
-            // smaller (decode auto-detects). The two regimes differ: on huge inputs
-            // order-1 wins (real byte-to-byte correlation, its per-context header
-            // amortized); on small-to-medium inputs order-1's ~130 KB header dominates
-            // and order-0 wins — picking the smaller keeps keep_order efficient at every
-            // size. Perm encode is a small fraction of total, so trying both is cheap.
-            let encode_perm = || -> Result<Vec<u8>> {
-                let mut planes = vec![0u8; n * 4];
-                for (i, &x) in plan.order.iter().enumerate() {
-                    planes[i] = x as u8;
-                    planes[n + i] = (x >> 8) as u8;
-                    planes[2 * n + i] = (x >> 16) as u8;
-                    planes[3 * n + i] = (x >> 24) as u8;
-                }
-                let o0 = fqxv_rans::encode(&planes, fqxv_rans::Order::Zero)?;
-                let o1 = fqxv_rans::encode(&planes, fqxv_rans::Order::One)?;
-                Ok(if o0.len() <= o1.len() { o0 } else { o1 })
-            };
-
-            // Discard-order (opt-in, single-end): if the names are purely positional (a
-            // counter), regenerate them from a tiny template instead of coding them — no
-            // name stream, no permutation. Reorder-lossy (reads are renumbered), gated on
-            // `params.regenerate_names`. When the names ARE a regenerable counter we
-            // reproduce them exactly; otherwise (Illumina tile/x/y, spliced counters that
-            // reset, …) we still renumber — with a fresh synthetic 1..n counter — rather
-            // than falling back to storing a full permutation. This is SPRING's behavior:
-            // discarding read identity is exactly what the caller opted into, and it drops
-            // the ~read-count-sized permutation that otherwise dominates a reordered
-            // archive. Only whole-file order-preserving inputs (`keep_order`, grouped)
-            // keep the permutation.
-            let template = if params.regenerate_names && !(params.keep_order || g > 1) {
-                let orig_names: Vec<&[u8]> = (0..n).map(|i| all.header(i)).collect();
-                Some(
-                    fqxv_tokenizer::detect_template(&orig_names)
-                        .unwrap_or_else(fqxv_tokenizer::NameTemplate::renumber),
-                )
-            } else {
-                None
-            };
-
-            let (keep_order, name_blocks, perm_c) = if template.is_some() {
-                // Clustered layout, no permutation, empty (regenerated) name blocks.
-                (false, vec![Vec::new(); ranges.len()], Vec::new())
-            } else if params.keep_order || g > 1 {
-                (true, names_original()?, encode_perm()?)
-            } else {
-                // Adaptive: keep_order iff original-order names + permutation beat the
-                // clustered-order name stream. (Quality's order dependence is second-order
-                // and ignored here.) Deterministic — sizes don't depend on thread count.
-                let orig = names_original()?;
-                let clustered = names_clustered()?;
-                let perm = encode_perm()?;
-                let keep_bytes = orig.iter().map(Vec::len).sum::<usize>() + perm.len();
-                let cluster_bytes = clustered.iter().map(Vec::len).sum::<usize>();
-                if keep_bytes < cluster_bytes {
-                    (true, orig, perm)
+    let choices: Vec<BlockChoice> = pool.install(|| {
+        ranges
+            .par_iter()
+            .map(|&(s, e)| -> Result<BlockChoice> {
+                let refs: Vec<&[u8]> = (s..e).map(cl_read).collect();
+                let anch = &cl_anchors[s..e];
+                // v3 (literal-rescue) generalizes v2 (single-contig): it attaches
+                // reads v2 would strand as literals and otherwise degenerates to the
+                // same coding, so on the adaptive `rescue` path it is the block-local
+                // floor on its own — coding v2 too is near-redundant. `--no-rescue`
+                // still uses v2 (the fast single-contig path is the whole point of
+                // that flag).
+                let block_local = if params.rescue {
+                    fqxv_reorder::encode_clustered_rescue(&refs, anch, order)?
                 } else {
-                    (false, clustered, Vec::new())
-                }
-            };
+                    fqxv_reorder::encode_clustered(&refs, anch, order)?
+                };
+                let with_ref = match &global {
+                    Some((reference, places, _)) => {
+                        let v4 =
+                            fqxv_reorder::encode_global_block(&refs, &places[s..e], reference)?;
+                        if v4.len() < block_local.len() {
+                            v4
+                        } else {
+                            block_local.clone()
+                        }
+                    }
+                    None => Vec::new(), // unused when there is no reference
+                };
+                Ok(BlockChoice {
+                    block_local,
+                    with_ref,
+                })
+            })
+            .collect::<Result<_>>()
+    })?;
 
-            let ref_payload_bg = match ref_job {
-                Some(h) => Some(h.join().expect("reference-frame thread panicked")?),
-                None => None,
-            };
-            Ok((
-                choices,
-                template,
-                keep_order,
-                name_blocks,
-                perm_c,
-                ref_payload_bg,
-            ))
-        })?;
     // Whole-file decision: adopt the reference layout only if it is strictly
     // smaller than the block-local layout (reference frame included).
-    drop(global);
-    let (use_reference, seq_blocks, ref_payload): (bool, Vec<Vec<u8>>, Vec<u8>) =
-        match ref_payload_bg {
-            Some(ref_payload) => {
-                let with_ref_total =
-                    ref_payload.len() + choices.iter().map(|c| c.with_ref.len()).sum::<usize>();
-                let block_local_total = choices.iter().map(|c| c.block_local.len()).sum::<usize>();
-                if with_ref_total < block_local_total {
-                    let blocks = choices.into_iter().map(|c| c.with_ref).collect();
-                    (true, blocks, ref_payload)
-                } else {
-                    let blocks = choices.into_iter().map(|c| c.block_local).collect();
-                    (false, blocks, Vec::new())
-                }
-            }
-            None => {
+    let (use_reference, seq_blocks, ref_payload): (bool, Vec<Vec<u8>>, Vec<u8>) = match global {
+        Some((_, _, ref_payload)) => {
+            let with_ref_total =
+                ref_payload.len() + choices.iter().map(|c| c.with_ref.len()).sum::<usize>();
+            let block_local_total = choices.iter().map(|c| c.block_local.len()).sum::<usize>();
+            if with_ref_total < block_local_total {
+                let blocks = choices.into_iter().map(|c| c.with_ref).collect();
+                (true, blocks, ref_payload)
+            } else {
                 let blocks = choices.into_iter().map(|c| c.block_local).collect();
                 (false, blocks, Vec::new())
             }
-        };
+        }
+        None => {
+            let blocks = choices.into_iter().map(|c| c.block_local).collect();
+            (false, blocks, Vec::new())
+        }
+    };
+
+    // 5b. Names, then the keep_order decision, then quality.
+    //
+    // Reorder has two layouts: keep_order codes names/quality in ORIGINAL order
+    // and stores a permutation; otherwise they're coded in CLUSTERED order and no
+    // permutation is stored (reads emerge clustered). For single-end input we
+    // pick ADAPTIVELY: counter-style names (e.g. SRA `.N N`) delta-code to almost
+    // nothing in original order, so a permutation is cheaper than a scrambled
+    // name stream; random names are the reverse. Grouped input (the permutation
+    // reconstructs spots) and an explicit `params.keep_order` force keep_order.
+
+    // Names coded in ORIGINAL order, per block.
+    let names_original = || -> Result<Vec<Vec<u8>>> {
+        pool.install(|| {
+            ranges
+                .par_iter()
+                .map(|&(s, e)| {
+                    let headers: Vec<&[u8]> = (s..e).map(|i| all.header(i)).collect();
+                    Ok(fqxv_tokenizer::encode(&headers)?)
+                })
+                .collect()
+        })
+    };
+    // Names coded in CLUSTERED order, per block.
+    let names_clustered = || -> Result<Vec<Vec<u8>>> {
+        pool.install(|| {
+            ranges
+                .par_iter()
+                .map(|&(s, e)| {
+                    let headers: Vec<&[u8]> = plan.order[s..e]
+                        .iter()
+                        .map(|&oi| all.header(oi as usize))
+                        .collect();
+                    Ok(fqxv_tokenizer::encode(&headers)?)
+                })
+                .collect()
+        })
+    };
+    // Global permutation (byte-plane split → rANS), coded with whichever order is
+    // smaller (decode auto-detects). The two regimes differ: on huge inputs
+    // order-1 wins (real byte-to-byte correlation, its per-context header
+    // amortized); on small-to-medium inputs order-1's ~130 KB header dominates
+    // and order-0 wins — picking the smaller keeps keep_order efficient at every
+    // size. Perm encode is a small fraction of total, so trying both is cheap.
+    let encode_perm = || -> Result<Vec<u8>> {
+        let mut planes = vec![0u8; n * 4];
+        for (i, &x) in plan.order.iter().enumerate() {
+            planes[i] = x as u8;
+            planes[n + i] = (x >> 8) as u8;
+            planes[2 * n + i] = (x >> 16) as u8;
+            planes[3 * n + i] = (x >> 24) as u8;
+        }
+        let o0 = fqxv_rans::encode(&planes, fqxv_rans::Order::Zero)?;
+        let o1 = fqxv_rans::encode(&planes, fqxv_rans::Order::One)?;
+        Ok(if o0.len() <= o1.len() { o0 } else { o1 })
+    };
+
+    // Discard-order (opt-in, single-end): if the names are purely positional (a
+    // counter), regenerate them from a tiny template instead of coding them — no
+    // name stream, no permutation. Reorder-lossy (reads are renumbered), gated on
+    // `params.regenerate_names`. When the names ARE a regenerable counter we
+    // reproduce them exactly; otherwise (Illumina tile/x/y, spliced counters that
+    // reset, …) we still renumber — with a fresh synthetic 1..n counter — rather
+    // than falling back to storing a full permutation. This is SPRING's behavior:
+    // discarding read identity is exactly what the caller opted into, and it drops
+    // the ~read-count-sized permutation that otherwise dominates a reordered
+    // archive. Only whole-file order-preserving inputs (`keep_order`, grouped)
+    // keep the permutation.
+    let template = if params.regenerate_names && !(params.keep_order || g > 1) {
+        let orig_names: Vec<&[u8]> = (0..n).map(|i| all.header(i)).collect();
+        Some(
+            fqxv_tokenizer::detect_template(&orig_names)
+                .unwrap_or_else(fqxv_tokenizer::NameTemplate::renumber),
+        )
+    } else {
+        None
+    };
+
+    let (keep_order, name_blocks, perm_c) = if template.is_some() {
+        // Clustered layout, no permutation, empty (regenerated) name blocks.
+        (false, vec![Vec::new(); ranges.len()], Vec::new())
+    } else if params.keep_order || g > 1 {
+        (true, names_original()?, encode_perm()?)
+    } else {
+        // Adaptive: keep_order iff original-order names + permutation beat the
+        // clustered-order name stream. (Quality's order dependence is second-order
+        // and ignored here.) Deterministic — sizes don't depend on thread count.
+        let orig = names_original()?;
+        let clustered = names_clustered()?;
+        let perm = encode_perm()?;
+        let keep_bytes = orig.iter().map(Vec::len).sum::<usize>() + perm.len();
+        let cluster_bytes = clustered.iter().map(Vec::len).sum::<usize>();
+        if keep_bytes < cluster_bytes {
+            (true, orig, perm)
+        } else {
+            (false, clustered, Vec::new())
+        }
+    };
 
     // Everything except quality is now coded. Total the coded non-quality content
     // (sequence + names + the fixed costs reorder alone pays) for the never-worse

@@ -3,8 +3,7 @@
 
 use fqxv_dna::revcomp;
 use fqxv_shortref::{
-    ChunkLiterals, EncodedChunk, Encoder, Error, Params, Reads, ReferenceDecoder, decode_slice,
-    expected_errors,
+    ChunkLiterals, Encoder, Error, Params, Reads, ReferenceDecoder, decode_slice, expected_errors,
 };
 use proptest::prelude::*;
 
@@ -65,7 +64,8 @@ fn sequence(genome: &[u8], run: &Run) -> (Vec<u8>, Vec<u32>, Vec<u32>) {
 
 /// What the encoder produced, in order.
 enum Piece {
-    Chunk(EncodedChunk, Vec<usize>),
+    /// What it adds to the reference, its literals, its blocks and their sizes.
+    Chunk(Vec<u8>, Vec<u8>, Vec<Vec<Vec<u8>>>, Vec<usize>),
     Rewrite(Vec<u8>),
 }
 
@@ -88,7 +88,8 @@ fn encode(
             .map(|a| block.min(reads.spots() - a))
             .collect();
         let c = enc.encode_chunk(&reads, errors, &blocks).unwrap();
-        out.push(Piece::Chunk(c, blocks));
+        let literals = c.literals.encode(|_| false).unwrap();
+        out.push(Piece::Chunk(c.extend, literals, c.blocks, blocks));
         out.extend(enc.rewrite().unwrap().map(Piece::Rewrite));
     }
     (out, enc.reference().len())
@@ -101,11 +102,11 @@ fn decode(pieces: &[Piece], group: usize, limit: usize) -> Result<(Vec<u8>, Vec<
     for p in pieces {
         match p {
             Piece::Rewrite(r) => dec.rewrite(r)?,
-            Piece::Chunk(c, blocks) => {
-                let hist = dec.extend(&c.extend)?;
-                let literals = ChunkLiterals::decode(&c.literals, MAX)?;
+            Piece::Chunk(extend, literals, coded, blocks) => {
+                let hist = dec.extend(extend)?;
+                let literals = ChunkLiterals::decode(literals, MAX)?;
                 let mut k = 0;
-                for (b, &n) in c.blocks.iter().zip(blocks) {
+                for (b, &n) in coded.iter().zip(blocks) {
                     // Every slice but a block's last is full, and these blocks have one.
                     assert_eq!(b.len(), 1);
                     let l = literals.slice(k)?;
@@ -126,9 +127,9 @@ fn bytes(pieces: &[Piece]) -> Vec<&[u8]> {
     for p in pieces {
         match p {
             Piece::Rewrite(r) => v.push(r),
-            Piece::Chunk(c, _) => {
-                v.extend([&c.extend[..], &c.literals]);
-                v.extend(c.blocks.iter().flatten().map(Vec::as_slice));
+            Piece::Chunk(extend, literals, coded, _) => {
+                v.extend([&extend[..], literals]);
+                v.extend(coded.iter().flatten().map(Vec::as_slice));
             }
         }
     }
@@ -268,11 +269,36 @@ fn a_failed_piece_ends_decoding() {
     let genome = Rng(81).bases(1000);
     let reads = sequence(&genome, &paired(7, 100));
     let (pieces, _) = encode(&reads, 2, &small(), (100, 100));
-    let Piece::Chunk(c, _) = &pieces[0] else {
+    let Piece::Chunk(extend, ..) = &pieces[0] else {
         panic!("chunk comes first")
     };
-    assert!(dec.extend(&c.extend).is_err());
-    assert!(ReferenceDecoder::new(1 << 20).extend(&c.extend).is_ok());
+    assert!(dec.extend(extend).is_err());
+    assert!(ReferenceDecoder::new(1 << 20).extend(extend).is_ok());
+}
+
+#[test]
+fn a_block_can_be_left_out_of_the_literals() {
+    // Unrelated reads, so that all are literals.
+    let seq = Rng(82).bases(3000);
+    let reads = Reads::new(seq.clone(), &[100; 30], 1).unwrap();
+    let mut enc = Encoder::new(Params::default()).unwrap();
+    let errors = [u32::MAX; 30];
+    let c = enc.encode_chunk(&reads, &errors, &[10, 10, 10]).unwrap();
+    assert_eq!([0, 1, 2].map(|b| c.literals.of_block(b)), [1000; 3]);
+    let coded = c.literals.encode(|b| b == 1).unwrap();
+    assert_eq!(ChunkLiterals::count(&coded, 2000).unwrap(), 2000);
+    assert!(ChunkLiterals::count(&coded, 1999).is_err());
+    let literals = ChunkLiterals::decode(&coded, 2000).unwrap();
+    let mut dec = ReferenceDecoder::new(1 << 20);
+    let hist = dec.extend(&c.extend).unwrap();
+    for (b, want) in seq.chunks(1000).enumerate() {
+        let l = literals.slice(b).unwrap();
+        let got = decode_slice(dec.reference(), &hist, l, &c.blocks[b][0], 1, 10, 1000);
+        match b {
+            1 => assert!(got.is_err()),
+            _ => assert_eq!(got.unwrap().1, want),
+        }
+    }
 }
 
 #[test]

@@ -320,6 +320,7 @@ where
             &pool,
             &header,
             selection,
+            &opts,
             cipher.as_ref(),
             &states,
             &visit,
@@ -351,6 +352,7 @@ fn par_visit_plain<R, S, I, V>(
     pool: &rayon::ThreadPool,
     header: &Header,
     sel: StreamSelection,
+    opts: &DecodeOptions,
     cipher: Option<&fqxv_crypt::ArchiveCipher>,
     states: &StatePool<'_, S, I>,
     visit: &V,
@@ -381,6 +383,22 @@ where
         ..Stats::default()
     };
     let mut base = 0u64;
+    let sink = |(reads, bytes): (u64, u64)| {
+        stats.reads += reads;
+        stats.blocks += 1;
+        stats.out_bytes += bytes;
+        Ok(())
+    };
+    if header.is_shared() {
+        let prep = |_, reads| {
+            let at = BlockIndices::From(base);
+            base += reads;
+            Ok(at)
+        };
+        let finish = |at, parts| visit_parts(parts, &at, sel, states, visit);
+        decode_shared(&mut r, pool, header, opts, sel, prep, finish, sink)?;
+        return Ok(stats);
+    }
     decode_ordered(
         &mut r,
         pool,
@@ -400,13 +418,11 @@ where
             base += reads;
             Ok((opened, at))
         },
-        |(opened, at)| visit_block(&opened, &at, reference, sel, states, visit),
-        |(reads, bytes)| {
-            stats.reads += reads;
-            stats.blocks += 1;
-            stats.out_bytes += bytes;
-            Ok(())
+        |(opened, at)| {
+            let parts = decode_block_parts_select(&opened, reference, sel)?;
+            visit_parts(parts, &at, sel, states, visit)
         },
+        sink,
     )?;
     if let Some(o) = &order {
         o.check_complete(stats.blocks)?;
@@ -432,13 +448,12 @@ impl BlockIndices {
     }
 }
 
-/// Decode one plain-layout block under `sel` and visit its records in index
+/// Visit the records of a plain-layout block decoded under `sel` in index
 /// order with a checked-out state; deselected [`RecordRef`] fields are empty.
 /// Returns `(reads, emitted field bytes)`.
-fn visit_block<S, I, V>(
-    payload: &[u8],
+fn visit_parts<S, I, V>(
+    (n_reads, names, lens, seq, qual): BlockParts,
     at: &BlockIndices,
-    reference: Option<&fqxv_lroverlap::Reference>,
     sel: StreamSelection,
     states: &StatePool<'_, S, I>,
     visit: &V,
@@ -447,7 +462,6 @@ where
     I: Fn() -> S,
     V: Fn(&mut S, u64, RecordRef<'_>) -> Result<()>,
 {
-    let (n_reads, names, lens, seq, qual) = decode_block_parts_select(payload, reference, sel)?;
     let mut st = states.take();
     let mut off = 0usize;
     let mut bytes = 0u64;

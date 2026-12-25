@@ -1,0 +1,501 @@
+//! Writing the shared-reference layout for short reads (see [`shared_read`]).
+//!
+//! [`shared_read`]: super::shared_read
+
+use super::*;
+use fqxv_shortref::{Encoder, Reads, SLICE_SPOTS};
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, sync_channel};
+use tracing::info;
+
+/// Most bases a chunk takes, whatever its number of spots.
+const MAX_CHUNK_BASES: u64 = 1 << 33;
+/// Most bases of one chunk stored as literals. The blocks past it are coded without the
+/// reference. Two chunks' worth is what a reader agrees to hold.
+const MAX_CHUNK_LITERALS: u64 = MAX_LITERALS_WAITING_BASES / 2;
+/// A block that takes more than this many bits per ten bases against the reference is
+/// tried without it too. The context model needs about 19 for a large genome.
+const TRY_ALONE_ABOVE: u64 = 17;
+
+/// Settings of the shared-reference layout for short reads
+/// ([`crate::feature::SHARED_REFERENCE`]). They decide the bytes written; a reader needs
+/// none of them.
+#[derive(Debug, Clone)]
+pub struct SharedReference {
+    /// Spots in the first chunk, which starts the reference. The whole chunk is held in
+    /// memory. A small one gives a fragmented reference.
+    pub first_chunk_spots: usize,
+    /// Spots in every later chunk.
+    pub chunk_spots: usize,
+    /// Rewrite the reference, merging its pieces, after this many spots, in increasing
+    /// order.
+    pub rewrite_after: Vec<u64>,
+    /// Longest the reference may grow, in bases. A reader needs up to half a byte of
+    /// memory for each.
+    pub max_reference: usize,
+    /// Use one k-mer in `1 << sample_bits` to place and assemble reads. `None` decides
+    /// by read length.
+    pub sample_bits: Option<u32>,
+}
+
+impl Default for SharedReference {
+    fn default() -> Self {
+        let p = fqxv_shortref::Params::default();
+        SharedReference {
+            first_chunk_spots: fqxv_shortref::FIRST_CHUNK_SPOTS,
+            chunk_spots: fqxv_shortref::CHUNK_SPOTS,
+            rewrite_after: p.rewrite_after,
+            max_reference: p.max_reference,
+            sample_bits: None,
+        }
+    }
+}
+
+impl SharedReference {
+    /// The codec's settings for reads of this mean length.
+    fn codec(&self, mean_len: u64) -> fqxv_shortref::Params {
+        let bits = self.sample_bits.unwrap_or(sample_bits_for(mean_len));
+        fqxv_shortref::Params {
+            index_sample_bits: bits,
+            assembly_sample_bits: bits,
+            max_reference: self.max_reference,
+            rewrite_after: self.rewrite_after.clone(),
+            ..fqxv_shortref::Params::default()
+        }
+    }
+}
+
+/// The k-mer sampling rate for reads of this mean length, as its log2. Most reads of 36
+/// bases have no k-mer at all at 1 in 16. `docs/design/shared-reference.md` has the
+/// measurements.
+fn sample_bits_for(mean_len: u64) -> u32 {
+    if mean_len < 100 { 2 } else { 4 }
+}
+
+/// Whether `params` asks for the shared reference and nothing it cannot be combined
+/// with.
+pub(crate) fn shared_wanted(params: &Params, group: usize) -> bool {
+    params.shared_reference.is_some()
+        && !params.reorder
+        && params.encrypt.is_none()
+        && group <= fqxv_shortref::MAX_GROUP
+}
+
+/// A block with its names and quality coded.
+struct Part {
+    digests: StreamDigests,
+    names: Vec<u8>,
+    qual: Vec<u8>,
+    lens: Vec<u32>,
+    seq: Vec<u8>,
+    /// Expected sequencing errors of each read.
+    errors: Vec<u32>,
+    /// The sequence, if the layout was already known to be the plain one.
+    coded: Option<Vec<u8>>,
+}
+
+impl Part {
+    fn code(b: RawBlock, params: &Params, platform: Platform, plain: bool) -> Result<Self> {
+        let headers = b.header_refs();
+        let ((names, qual), (digests, errors)) = rayon::join(
+            || {
+                rayon::join(
+                    || fqxv_tokenizer::encode(&headers),
+                    // Never by sequence, so that reading quality needs no reference.
+                    || fqxv_fqzcomp::encode(&b.lens, &b.qual, params.quality_binning),
+                )
+            },
+            || {
+                let mut rest = &b.qual[..];
+                let errors = b.lens.iter().map(|&l| {
+                    let (q, r) = rest.split_at(l as usize);
+                    rest = r;
+                    fqxv_shortref::expected_errors(q)
+                });
+                let errors = errors.collect();
+                (content_digests(&b, params), errors)
+            },
+        );
+        let mut part = Part {
+            digests,
+            names: names?,
+            qual: qual?,
+            lens: b.lens,
+            seq: b.seq,
+            errors,
+            coded: None,
+        };
+        if plain {
+            part.coded = Some(alone(&part.lens, &part.seq, params, platform)?);
+            part.seq = Vec::new();
+        }
+        Ok(part)
+    }
+
+    /// Whether the block is within the limits of the shared codec.
+    fn may_share(&self) -> bool {
+        let bases: u64 = self.lens.iter().map(|&l| u64::from(l)).sum();
+        bases <= MAX_SHARED_BLOCK_BASES && self.lens.len() <= MAX_SHARED_BLOCK_READS
+    }
+}
+
+/// Code a block's sequence without the reference.
+fn alone(lens: &[u32], seq: &[u8], params: &Params, platform: Platform) -> Result<Vec<u8>> {
+    encode_sequence_stream(lens, seq, params, platform, Consensus::Try)
+}
+
+/// Compress short reads against a reference built from them, if that makes the archive
+/// smaller, and as the plain layout otherwise. `fill` is as for [`drive`].
+///
+/// One thread parses, one keeps the pool coding names and quality and gathers blocks
+/// into chunks, and the calling thread codes the sequence of one chunk after another.
+/// Which layout is smaller is decided on the first chunk, before anything is written.
+pub(crate) fn compress_shared<W, F>(
+    writer: W,
+    params: Params,
+    group_size: u8,
+    platform: Platform,
+    mut fill: F,
+) -> Result<Stats>
+where
+    W: Write,
+    F: FnMut(&mut RawBlock) -> Result<usize> + Send,
+{
+    let mut first = RawBlock::default();
+    fill(&mut first)?;
+    let long = first.n_reads() == 0 || super::reorder::is_long_read(&first.lens);
+    let mut first = Some(first);
+    let mut fill = move |b: &mut RawBlock| match first.take() {
+        Some(f) => {
+            *b = f;
+            Ok(b.n_reads())
+        }
+        None => fill(b),
+    };
+    let settings = match &params.shared_reference {
+        Some(s) if !long => s.clone(),
+        _ => return drive(writer, params, group_size, platform, fill),
+    };
+
+    let pool = &build_pool(params.threads)?;
+    let params = &params;
+    let group = usize::from(group_size.max(1));
+    // Set once the plain layout is chosen, to have the sequence coded with the rest. That
+    // only saves time: a block is the same bytes whichever thread codes its sequence.
+    let plain = &AtomicBool::new(false);
+    let stopped = || Error::Malformed("compression stopped");
+    std::thread::scope(|threads| {
+        let (raw_tx, raw_rx) = sync_channel::<RawBlock>(2);
+        let (chunk_tx, chunk_rx) = sync_channel::<Vec<Part>>(1);
+        let reader = threads.spawn(move || -> Result<()> {
+            loop {
+                let mut b = RawBlock::default();
+                if fill(&mut b)? == 0 || raw_tx.send(b).is_err() {
+                    return Ok(());
+                }
+            }
+        });
+        let mut target = settings.first_chunk_spots;
+        let later = settings.chunk_spots;
+        let coder = threads.spawn(move || -> Result<()> {
+            let (mut chunk, mut spots, mut bases) = (Vec::new(), 0usize, 0u64);
+            map_ordered(
+                pool,
+                pool.current_num_threads(),
+                || Ok(raw_rx.recv().ok()),
+                |b| Part::code(b, params, platform, plain.load(Ordering::Relaxed)),
+                |part| {
+                    spots += part.lens.len() / group;
+                    bases += part.lens.iter().map(|&l| u64::from(l)).sum::<u64>();
+                    chunk.push(part);
+                    // Stop while another block of the usual size still fits.
+                    if spots >= target || bases + MAX_SHARED_BLOCK_BASES > MAX_CHUNK_BASES {
+                        (spots, bases, target) = (0, 0, later);
+                        let full = std::mem::take(&mut chunk);
+                        chunk_tx.send(full).map_err(|_| stopped())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            if !chunk.is_empty() {
+                chunk_tx.send(chunk).map_err(|_| stopped())?;
+            }
+            Ok(())
+        });
+        let written = write_chunks(
+            writer, &settings, params, group_size, platform, pool, plain, &chunk_rx,
+        );
+        // Lets the other two stop if writing failed.
+        drop(chunk_rx);
+        let coded = coder.join().unwrap_or_else(|_| Err(stopped()));
+        let read = reader.join().unwrap_or_else(|_| Err(stopped()));
+        // The cause comes before what it led to.
+        read?;
+        let mut w = written?;
+        coded?;
+        let footer = write_footer(&mut w.out, &w.index, w.stats.reads, None)?;
+        w.out.flush()?;
+        w.stats.out_bytes += footer;
+        Ok(w.stats)
+    })
+}
+
+/// An archive being written.
+struct Archive<W: Write> {
+    out: CrcWriter<BufWriter<W>>,
+    index: FooterIndex,
+    stats: Stats,
+    chain: Chain,
+}
+
+impl<W: Write> Archive<W> {
+    /// Write the header.
+    fn new(
+        writer: W,
+        params: &Params,
+        group_size: u8,
+        platform: Platform,
+        shared: bool,
+    ) -> Result<Self> {
+        let mut out = CrcWriter::new(BufWriter::new(writer));
+        let header = if shared {
+            let prefix = HeaderPrefix {
+                seq_order: params.seq_order,
+                binning: binning_tag(params.quality_binning),
+                flags: FLAG_PLUS_NORMALIZED,
+                group_size,
+                platform,
+                required_features: crate::feature::SHARED_REFERENCE,
+            };
+            let ext = encode_member_labels(&params.member_labels, group_size);
+            write_header_prefix(&mut out, &prefix, &ext)?
+        } else {
+            write_header(&mut out, params, group_size, platform, None)?
+        };
+        Ok(Archive {
+            out,
+            index: FooterIndex::new_at(header),
+            stats: Stats {
+                group_size,
+                out_bytes: header,
+                ..Stats::default()
+            },
+            chain: Chain::default(),
+        })
+    }
+
+    fn frame(&mut self, kind: FrameKind, body: &[u8]) -> Result<()> {
+        self.chain
+            .write(&mut self.out, kind, body, &mut self.index, &mut self.stats)
+    }
+
+    fn block(&mut self, part: &Part, seq: &[u8]) -> Result<()> {
+        let n = part.lens.len();
+        let payload = join_block_payload(&part.digests, n, &part.names, seq, &part.qual)?;
+        let (out, stats, index) = (&mut self.out, &mut self.stats, &mut self.index);
+        write_block(out, n, payload, stats, index, None)
+    }
+}
+
+/// Code the sequence of each chunk and write the archive up to its footer.
+#[allow(clippy::too_many_arguments)]
+fn write_chunks<W: Write>(
+    writer: W,
+    settings: &SharedReference,
+    params: &Params,
+    group_size: u8,
+    platform: Platform,
+    pool: &rayon::ThreadPool,
+    plain: &AtomicBool,
+    chunks: &Receiver<Vec<Part>>,
+) -> Result<Archive<W>> {
+    let alone = |lens: &[u32], seq: &[u8]| alone(lens, seq, params, platform);
+    let Ok(mut parts) = chunks.recv() else {
+        // Reading or coding failed, and its error is the one reported.
+        return Err(Error::Malformed("compression stopped"));
+    };
+    let (reads, bases) = parts.iter().fold((0u64, 0u64), |(n, b), p| {
+        (n + p.lens.len() as u64, b + p.seq.len() as u64)
+    });
+    let mut encoder = Encoder::new(settings.codec(bases / reads.max(1)))?;
+    let group = usize::from(group_size.max(1));
+
+    let coded = pool.install(|| Chunk::code(&mut encoder, &mut parts, group, true, alone))?;
+    let (with, without) = coded.sizes();
+    let shared = with < without;
+    info!(with, without, shared, "tried a shared reference");
+    let mut ar = Archive::new(writer, params, group_size, platform, shared)?;
+    if !shared {
+        plain.store(true, Ordering::Relaxed);
+        drop(encoder);
+        for (part, seq) in parts.iter().zip(&coded.alone) {
+            ar.block(part, seq.as_deref().unwrap_or_default())?;
+        }
+        drop((parts, coded));
+        while let Ok(parts) = chunks.recv() {
+            let seqs: Vec<Vec<u8>> = pool.install(|| {
+                parts
+                    .par_iter()
+                    .map(|p| match &p.coded {
+                        Some(seq) => Ok(seq.clone()),
+                        None => alone(&p.lens, &p.seq),
+                    })
+                    .collect::<Result<_>>()
+            })?;
+            for (part, seq) in parts.iter().zip(&seqs) {
+                ar.block(part, seq)?;
+            }
+        }
+        return Ok(ar);
+    }
+
+    coded.write(&mut ar, &parts)?;
+    drop(parts);
+    while let Ok(mut parts) = chunks.recv() {
+        // Only now that something follows is a better reference worth anything.
+        if let Some(body) = pool.install(|| encoder.rewrite())? {
+            ar.frame(FrameKind::Rewrite, &body)?;
+        }
+        let coded = pool.install(|| Chunk::code(&mut encoder, &mut parts, group, false, alone))?;
+        coded.write(&mut ar, &parts)?;
+    }
+    Ok(ar)
+}
+
+/// The coded sequence of a chunk.
+struct Chunk {
+    extend: Vec<u8>,
+    literals: Vec<u8>,
+    /// Slices of each block, and the bases in each slice.
+    slices: Vec<(Vec<Vec<u8>>, Vec<u64>)>,
+    /// Each block coded without the reference, where that was tried.
+    alone: Vec<Option<Vec<u8>>>,
+    /// Whether the block is stored that way.
+    omit: Vec<bool>,
+}
+
+impl Chunk {
+    /// Code a chunk, taking the sequence out of `parts`. With `both`, code every block
+    /// without the reference too.
+    fn code(
+        encoder: &mut Encoder,
+        parts: &mut [Part],
+        group: usize,
+        both: bool,
+        alone: impl Fn(&[u32], &[u8]) -> Result<Vec<u8>> + Sync,
+    ) -> Result<Self> {
+        let mut seq = Vec::with_capacity(parts.iter().map(|p| p.seq.len()).sum());
+        let mut lens = Vec::with_capacity(parts.iter().map(|p| p.lens.len()).sum());
+        let mut errors = Vec::with_capacity(lens.capacity());
+        for p in parts.iter_mut() {
+            seq.extend_from_slice(&std::mem::take(&mut p.seq));
+            lens.extend_from_slice(&p.lens);
+            errors.append(&mut p.errors);
+        }
+        let spots: Vec<usize> = parts.iter().map(|p| p.lens.len() / group).collect();
+        let reads = Reads::new(seq, &lens, group)?;
+        let coded = encoder.encode_chunk(&reads, &errors, &spots)?;
+        drop((lens, errors));
+
+        // Bytes each block takes against the reference, literals at two bits each.
+        let taken = |i: usize| -> u64 {
+            let slices: usize = coded.blocks[i].iter().map(|s| s.len() + 8).sum();
+            slices as u64 + coded.literals.of_block(i) as u64 / 4
+        };
+        // Which blocks cannot be stored that way.
+        let mut literals = 0u64;
+        let barred: Vec<bool> = (0..parts.len())
+            .map(|i| {
+                let more = literals + coded.literals.of_block(i) as u64;
+                let barred = !parts[i].may_share() || more > MAX_CHUNK_LITERALS;
+                if !barred {
+                    literals = more;
+                }
+                barred
+            })
+            .collect();
+        let mut starts = vec![0];
+        for (i, n) in spots.iter().enumerate() {
+            starts.push(starts[i] + n);
+        }
+        let alone: Vec<Option<Vec<u8>>> = parts
+            .par_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let bases: u64 = p.lens.iter().map(|&l| u64::from(l)).sum();
+                if both || barred[i] || taken(i) * 80 > bases * TRY_ALONE_ABOVE {
+                    let seq = reads.original(starts[i]..starts[i + 1]);
+                    return alone(&p.lens, &seq).map(Some);
+                }
+                Ok(None)
+            })
+            .collect::<Result<_>>()?;
+        drop(reads);
+        let omit: Vec<bool> = alone
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                a.as_ref()
+                    .is_some_and(|a| barred[i] || (a.len() as u64) < taken(i))
+            })
+            .collect();
+        let literals = coded.literals.encode(|i| omit[i])?;
+        let slices = coded
+            .blocks
+            .into_iter()
+            .zip(parts)
+            .map(|(slices, p)| {
+                let bases = p
+                    .lens
+                    .chunks(SLICE_SPOTS * group)
+                    .map(|l| l.iter().map(|&l| u64::from(l)).sum())
+                    .collect();
+                (slices, bases)
+            })
+            .collect();
+        Ok(Chunk {
+            extend: coded.extend,
+            literals,
+            slices,
+            alone,
+            omit,
+        })
+    }
+
+    /// Bytes of sequence in the archive so far with the reference and without it, if
+    /// every block was coded both ways.
+    fn sizes(&self) -> (u64, u64) {
+        // The frame list's head, and for each frame its entry there and its own head.
+        const FRAMES: usize = 8 + 2 * (21 + FRAME_HEAD + 14);
+        let alone = |i: usize| self.alone[i].as_ref().map_or(0, Vec::len);
+        let without: usize = (0..self.alone.len()).map(alone).sum();
+        let blocks: usize = (0..self.alone.len())
+            .map(|i| match self.omit[i] {
+                true => alone(i),
+                false => 19 + self.slices[i].0.iter().map(|s| s.len() + 8).sum::<usize>(),
+            })
+            .sum();
+        let with = FRAMES + self.extend.len() + self.literals.len() + blocks;
+        (with as u64, without as u64)
+    }
+
+    fn write<W: Write>(&self, ar: &mut Archive<W>, parts: &[Part]) -> Result<()> {
+        ar.frame(FrameKind::Extend, &self.extend)?;
+        let mut refs = BlockRefs {
+            digest: ar.chain.digest,
+            literals: ar.chain.frames,
+            first_slice: 0,
+        };
+        ar.frame(FrameKind::Literals, &self.literals)?;
+        for (i, part) in parts.iter().enumerate() {
+            let (slices, bases) = &self.slices[i];
+            match &self.alone[i] {
+                Some(seq) if self.omit[i] => ar.block(part, seq)?,
+                _ => ar.block(part, &refs.stream(slices, bases)?)?,
+            }
+            refs.first_slice += slices.len() as u32;
+        }
+        Ok(())
+    }
+}
