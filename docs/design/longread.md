@@ -381,9 +381,10 @@ close to the 28.5 MB of the whole file as one block. The archive goes from 123.5
 75.6 MB, against 86.4 MB for CoLoRd's `-p ratio`. The original order costs a few
 kilobytes. Names cost 0.1 MB more, because their counters no longer step by one.
 
-It pays less where one block already covers the genome many times: 0.2% on 300×
-amplicon HiFi and about 2% on Nanopore. The encoder measures and keeps the smaller
-archive. How reads are chosen, the layout and the memory bounds are in
+It pays less where one block already covers the genome many times: 0.2–0.5% of the
+archive on amplicon and bacterial HiFi, and 1.4% on a recent Nanopore run. On an
+older, noisier Nanopore run the grouped archive was larger, and the encoder, which
+always measures both, kept the other. How reads are chosen, the layout and the memory bounds are in
 [Container format](container.md#grouped-long-reads).
 
 ### Cost / benefit
