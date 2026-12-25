@@ -116,7 +116,9 @@ impl Table {
         let mut ctx: Vec<[u32; 6]> = Vec::new();
         let mut role: Vec<u8> = Vec::new();
         for i in 0..take {
-            let spot = i * nspots / take;
+            // In 128 bits: the product passes 2^32 once a block has 53,688 spots, and a
+            // 32-bit `usize` would then sample other spots than a 64-bit one (or overflow).
+            let spot = (i as u128 * nspots as u128 / take as u128) as usize;
             let mut mate_nt = 0usize;
             let mut first: Vec<u8> = Vec::new();
             for mate in 0..g {
@@ -394,6 +396,28 @@ mod tests {
             Table::fit(&Reads { group: 3, ..reads }),
             Err(Error::UnsupportedGroup(3))
         ));
+    }
+
+    /// The sample reaches the end of a block of more than 2^32 / 80,000 spots, where the
+    /// spot index, worked out in a 32-bit `usize`, would overflow.
+    #[test]
+    fn sample_spans_a_block_of_many_spots() {
+        let n = 100_000;
+        let mut quals = vec![b'F'; n];
+        quals[60_000..].fill(b'#');
+        let (bases, lens) = (vec![b'A'; n], vec![1u32; n]);
+        let reads = Reads {
+            quals: &quals,
+            bases: &bases,
+            lens: &lens,
+            group: 1,
+        };
+        let table = Table::fit(&reads).unwrap();
+        // Two values, 60 to 40, in one context: 0.97 bits each, 12 KB. A sample that
+        // never saw the second value would spend 15 bits on each one: 75 KB.
+        let coded = encode(&table, &reads).unwrap();
+        assert!(coded.len() < 16_000, "{} bytes", coded.len());
+        assert_eq!(decode(&table, &coded, &bases, &lens, 1).unwrap(), quals);
     }
 
     /// Reads with structure to learn: quality falls along the read and read 2 follows read 1.
