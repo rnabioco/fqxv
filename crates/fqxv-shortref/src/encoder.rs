@@ -27,8 +27,7 @@ pub const FIRST_CHUNK_SPOTS: usize = 24 << 20;
 /// Spots every later chunk should hold.
 pub const CHUNK_SPOTS: usize = 2 << 20;
 
-/// Assembly samples 1 in 16 k-mers of reads, and 1 in 8 of contigs being merged.
-const READ_SAMPLE_BITS: u32 = 4;
+/// Merging contigs samples 1 in 8 of their k-mers.
 const CONTIG_SAMPLE_BITS: u32 = 3;
 /// Working memory of assembly, in bytes per novel base. Human reads took about 2.4.
 const BYTES_PER_NOVEL_BASE: usize = 3;
@@ -45,6 +44,9 @@ const MIN_BRIDGE: usize = 34;
 pub struct Params {
     /// log2 of the k-mer sampling rate of the index.
     pub index_sample_bits: u32,
+    /// log2 of the k-mer sampling rate when assembling reads. A read with no sampled
+    /// k-mer is never joined to another, so very short reads need a low value.
+    pub assembly_sample_bits: u32,
     /// Longest the reference may grow, padding included. At most
     /// [`MAX_REFERENCE`].
     pub max_reference: usize,
@@ -66,6 +68,7 @@ impl Default for Params {
     fn default() -> Self {
         Params {
             index_sample_bits: 4,
+            assembly_sample_bits: 4,
             max_reference: MAX_REFERENCE,
             single_read_spots: 80 << 20,
             rewrite_after: vec![48 << 20, 112 << 20],
@@ -161,7 +164,7 @@ impl Encoder {
     /// # Errors
     /// If the parameters are out of range.
     pub fn new(params: Params) -> Result<Self> {
-        if params.index_sample_bits > 8
+        if params.index_sample_bits.max(params.assembly_sample_bits) > 8
             || !(2 * PAD..=MAX_REFERENCE).contains(&params.max_reference)
         {
             return Err(Error::Input("encoder parameters out of range"));
@@ -271,7 +274,8 @@ impl Encoder {
                 from = novel.get(fit).copied().unwrap_or(reads.len());
                 novel.truncate(fit);
                 let old_end = self.rf.end();
-                self.append(contigs_of(reads, &novel, kind.min_reads));
+                let bits = self.params.assembly_sample_bits;
+                self.append(contigs_of(reads, &novel, kind.min_reads, bits));
                 if self.rf.end() == old_end {
                     continue;
                 }
@@ -485,10 +489,10 @@ fn pair_of(reads: &Reads, i: usize) -> Option<(usize, usize)> {
 
 /// Assemble the reads numbered `novel`, which is in order, into contigs of at least
 /// `min_reads`.
-fn contigs_of(reads: &Reads, novel: &[usize], min_reads: u32) -> Vec<Vec<u8>> {
+fn contigs_of(reads: &Reads, novel: &[usize], min_reads: u32, sample_bits: u32) -> Vec<Vec<u8>> {
     let mut layout = {
         let seqs: Vec<&[u8]> = novel.iter().map(|&i| reads.read(i)).collect();
-        assemble(&seqs, READ_SAMPLE_BITS)
+        assemble(&seqs, sample_bits)
     };
     if min_reads > 1 {
         let sizes = layout.sizes();

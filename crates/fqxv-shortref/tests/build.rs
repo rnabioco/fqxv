@@ -166,6 +166,7 @@ proptest! {
     fn round_trips(
         seed: u64,
         group in 1usize..=4,
+        sample in 0u32..=4,
         spots in 0usize..1500,
         min in 0usize..200,
         spread in 0usize..200,
@@ -183,6 +184,7 @@ proptest! {
         rewrite_after.sort_unstable();
         let params = Params {
             index_sample_bits: 1,
+            assembly_sample_bits: sample,
             max_reference: limit,
             assembly_memory: memory,
             rewrite_after,
