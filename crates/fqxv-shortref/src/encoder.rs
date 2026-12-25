@@ -292,29 +292,8 @@ impl Encoder {
 
     /// Append contigs, or the longest of them if not all fit.
     fn append(&mut self, contigs: Vec<Vec<u8>>) {
-        let mut room = self.params.max_reference.saturating_sub(self.rf.len());
-        let mut shortest = 0;
-        if contigs.iter().map(Vec::len).sum::<usize>() > room {
-            let mut lens: Vec<usize> = contigs.iter().map(Vec::len).collect();
-            lens.par_sort_unstable_by(|a, b| b.cmp(a));
-            let mut sum = 0;
-            shortest = lens
-                .into_iter()
-                .find(|l| {
-                    sum += l;
-                    sum > room
-                })
-                .unwrap_or(0);
-        }
-        self.rf.open();
-        for c in contigs {
-            if c.len() >= shortest && c.len() <= room && !c.is_empty() {
-                room -= c.len();
-                self.starts.push(self.rf.seq.len() as u32);
-                self.rf.seq.extend_bases(&c);
-            }
-        }
-        self.rf.close();
+        let room = self.params.max_reference.saturating_sub(self.rf.len());
+        push_contigs(&mut self.rf, &mut self.starts, &contigs, room);
     }
 
     /// Whether another rewrite may come, so that it is worth remembering joins.
@@ -405,20 +384,16 @@ impl Encoder {
         self.index = Index::new(self.params.index_sample_bits);
         let contigs = self.merged();
         let mut new = Reference::new();
-        new.open();
         let mut starts = Vec::with_capacity(contigs.len());
-        for c in contigs {
-            starts.push(new.seq.len() as u32);
-            new.seq.extend_bases(&c);
-            if new.seq.len() >= self.rf.end() {
-                break;
-            }
-        }
-        new.close();
+        let room = self.params.max_reference - new.len();
+        push_contigs(&mut new, &mut starts, &contigs, room);
+        drop(contigs);
         self.index.add(&self.rf, PAD);
         self.rewritten_len = self.rf.len();
-        if new.len() >= self.rf.len() {
-            return Ok(None); // Nothing merged, so the old one is as good.
+        // Split reads add some sequence of their own. That is worth it if they joined
+        // enough contigs, and otherwise the old reference is as good.
+        if new.len() >= self.rf.len() && starts.len() * 10 > self.starts.len() * 9 {
+            return Ok(None);
         }
         let mut out = Vec::new();
         write_varint(&mut out, (new.end() - PAD) as u64);
@@ -475,6 +450,33 @@ impl Encoder {
             .collect();
         scaffold(merged.contigs, &links)
     }
+}
+
+/// Append `contigs` to `rf`, noting where each starts. If they are longer than `room`
+/// together, only the longest that fit are kept.
+fn push_contigs(rf: &mut Reference, starts: &mut Vec<u32>, contigs: &[Vec<u8>], mut room: usize) {
+    let mut shortest = 0;
+    if contigs.iter().map(Vec::len).sum::<usize>() > room {
+        let mut lens: Vec<usize> = contigs.iter().map(Vec::len).collect();
+        lens.par_sort_unstable_by(|a, b| b.cmp(a));
+        let mut sum = 0;
+        shortest = lens
+            .into_iter()
+            .find(|l| {
+                sum += l;
+                sum > room
+            })
+            .unwrap_or(0);
+    }
+    rf.open();
+    for c in contigs {
+        if c.len() >= shortest && c.len() <= room && !c.is_empty() {
+            room -= c.len();
+            starts.push(rf.seq.len() as u32);
+            rf.seq.extend_bases(c);
+        }
+    }
+    rf.close();
 }
 
 /// The two mates of spot `i`, as positions within it.
