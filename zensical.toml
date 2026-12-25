@@ -26,6 +26,7 @@ nav = [
     { "Container Format" = "design/container.md" },
     { "Read Reordering" = "design/reordering.md" },
     { "Long-read Support" = "design/longread.md" },
+    { "Shared Reference (proposal)" = "design/shared-reference.md" },
     { "Testing & Robustness" = "design/testing.md" },
   ] },
   { "Benchmarks" = "benchmarks.md" },
