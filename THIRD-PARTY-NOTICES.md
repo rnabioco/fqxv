@@ -54,6 +54,16 @@ implement.
   (Chandak et al., *Bioinformatics* 2019) — algorithmic references for the
   pseudogenome / read-reordering engine. Reimplemented from the papers.
 
+## Shared reference for short reads (`fqxv-shortref`)
+
+- The ideas of assembling a reference from the reads and coding each read as a
+  position on it plus its mismatches come from the SPRING (Chandak et al.,
+  *Bioinformatics* 2019) and PgRC (Kowalski & Grabowski, *Bioinformatics* 2020 and
+  2025) papers. The algorithm and the stream layout are this project's own, written
+  from `docs/design/shared-reference.md`. No SPRING or PgRC source was consulted.
+- The 64-bit range coder with carry propagation (`fqxv_range::wide`) follows the
+  textbook construction (Martin 1979). No source was used.
+
 ## Long reads (quality binning, overlap codec)
 
 - CoLoRd (Kokot, Gudyś, Li & Deorowicz, *Nature Methods* 2022, MIT) —

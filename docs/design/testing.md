@@ -98,10 +98,10 @@ crash the process**:
   `rejects_huge_length_count`, `rejects_huge_total_length`,
   `decode_never_aborts_on_garbage` in both `fqxv-fqzcomp` and `fqxv-seq`.
   Mirrors the htscodecs fqzcomp 1-bp buffer-overrun fix (NEWS 1.5.2).
-- ✅ **`cargo-fuzz` harness over every decoder.** `fuzz/fuzz_targets/` has seven
+- ✅ **`cargo-fuzz` harness over every decoder.** `fuzz/fuzz_targets/` has eight
   coverage-guided targets — `container`, `rans`, `tokenizer`, `seq`, `fqzcomp`,
-  `reorder`, `lroverlap` — each feeding arbitrary bytes straight to a decode entry
-  point, the invariant being that a decoder returns `Ok`/`Err` on *any* input and
+  `reorder`, `lroverlap`, `shortref` — each feeding arbitrary bytes straight to a
+  decode entry point, the invariant being that a decoder returns `Ok`/`Err` on *any* input and
   never panics/aborts (release is `panic = "abort"`). This complements the in-tree
   proptest corruption harness (`crates/fqxv/tests/corruption.rs`), which mutates
   valid encodings in normal CI. See `fuzz/README.md`.

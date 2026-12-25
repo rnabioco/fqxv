@@ -21,6 +21,7 @@ fqxv-seq = { path = "../crates/fqxv-seq" }
 fqxv-fqzcomp = { path = "../crates/fqxv-fqzcomp" }
 fqxv-reorder = { path = "../crates/fqxv-reorder" }
 fqxv-lroverlap = { path = "../crates/fqxv-lroverlap" }
+fqxv-shortref = { path = "../crates/fqxv-shortref" }
 
 [profile.release]
 debug = 1
@@ -80,6 +81,13 @@ bench = false
 [[bin]]
 name = "lroverlap"
 path = "fuzz_targets/lroverlap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shortref"
+path = "fuzz_targets/shortref.rs"
 test = false
 doc = false
 bench = false

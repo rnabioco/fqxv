@@ -104,6 +104,11 @@ ones. Build understanding bottom-up:
   rANS). `encode`/`decode` are the container's sequence path for long-read blocks
   (auto-selected, kept only when it beats order-k). Sibling of `fqxv-reorder`;
   never depends on it.
+- **`fqxv-shortref`** (→ bytes, dna, range) — short-read coding against a shared
+  reference: packed reference, sampled 24-mer index, mapping, coverage histogram,
+  and the slice coder. Not used by the container yet; the plan is
+  `docs/design/shared-reference.md` (#342). Its decoders use no floating point,
+  which the crate enforces with a clippy lint.
 - **`fqxv-crypt`** — leaf crate wrapping the container's optional encryption
   envelope: Argon2id key derivation and per-block ChaCha20-Poly1305 AEAD
   seal/open. Unlike every other leaf crate in this DAG, it is **not**

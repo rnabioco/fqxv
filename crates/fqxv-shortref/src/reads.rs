@@ -1,0 +1,286 @@
+//! A batch of reads in file order, normalized for mapping.
+
+use std::ops::Range;
+
+use fqxv_bytes::{read_varint, write_varint};
+use rayon::prelude::*;
+
+use crate::{Error, MAX_GROUP, Result};
+
+/// Bases normalized per task.
+const PIECE: usize = 1 << 20;
+
+/// Where each read starts.
+#[derive(Debug)]
+enum Offsets {
+    Fixed(usize),
+    /// One more entry than there are reads.
+    Variable(Vec<u64>),
+}
+
+/// Reads grouped into spots of one to four.
+///
+/// Sequence is held as uppercase A/C/G/T/N. Lowercase runs and other bytes, which
+/// are rare, are kept on the side so that decoding restores them exactly.
+#[derive(Debug)]
+pub struct Reads {
+    seq: Vec<u8>,
+    offsets: Offsets,
+    n: usize,
+    group: usize,
+    odd: Odd,
+}
+
+/// The bytes of a read set that are not uppercase A/C/G/T/N.
+#[derive(Debug, Default)]
+struct Odd {
+    /// Runs of lowercase letters, `(start, length)`, in order.
+    lower: Vec<(u64, u64)>,
+    /// Bytes other than A/C/G/T/N once uppercased, `offset << 8 | byte`, in order.
+    other: Vec<u64>,
+}
+
+impl Reads {
+    /// Take a batch of reads laid end to end in `seq`. Reads `i * group ..
+    /// (i + 1) * group` make up spot `i`.
+    ///
+    /// # Errors
+    /// If `group` is not 1 to 4, the read count is not a multiple of it, or the
+    /// lengths do not sum to `seq.len()`.
+    pub fn new(mut seq: Vec<u8>, lens: &[u32], group: usize) -> Result<Self> {
+        if !(1..=MAX_GROUP).contains(&group) || !lens.len().is_multiple_of(group) {
+            return Err(Error::Input("reads do not form whole spots of one to four"));
+        }
+        if lens.iter().map(|&l| u64::from(l)).sum::<u64>() != seq.len() as u64 {
+            return Err(Error::Input(
+                "read lengths do not sum to the sequence length",
+            ));
+        }
+        let offsets = match lens.first() {
+            Some(&l) if lens.iter().any(|&x| x != l) => {
+                let mut v = Vec::with_capacity(lens.len() + 1);
+                let mut at = 0u64;
+                v.push(0);
+                for &l in lens {
+                    at += u64::from(l);
+                    v.push(at);
+                }
+                Offsets::Variable(v)
+            }
+            first => Offsets::Fixed(first.map_or(0, |&l| l as usize)),
+        };
+        let odd = normalize(&mut seq);
+        Ok(Reads {
+            seq,
+            offsets,
+            n: lens.len(),
+            group,
+            odd,
+        })
+    }
+
+    /// Number of reads.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    /// Whether there are no reads.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Reads per spot.
+    #[must_use]
+    pub fn group(&self) -> usize {
+        self.group
+    }
+
+    /// Number of spots.
+    #[must_use]
+    pub fn spots(&self) -> usize {
+        self.n / self.group
+    }
+
+    /// Total bases.
+    #[must_use]
+    pub fn bases(&self) -> usize {
+        self.seq.len()
+    }
+
+    fn span(&self, reads: Range<usize>) -> Range<usize> {
+        match &self.offsets {
+            Offsets::Fixed(l) => reads.start * l..reads.end * l,
+            Offsets::Variable(v) => v[reads.start] as usize..v[reads.end] as usize,
+        }
+    }
+
+    /// Normalized bases of read `i`.
+    ///
+    /// # Panics
+    /// If `i` is out of range.
+    #[inline]
+    pub(crate) fn read(&self, i: usize) -> &[u8] {
+        &self.seq[self.span(i..i + 1)]
+    }
+
+    /// Serialize the odd bytes of the given spots, relative to their first base.
+    /// Empty when there are none.
+    pub(crate) fn write_odd(&self, spots: Range<usize>, out: &mut Vec<u8>) {
+        let span = self.span(spots.start * self.group..spots.end * self.group);
+        let (lo, hi) = (span.start as u64, span.end as u64);
+        let a = self.odd.lower.partition_point(|&(s, n)| s + n <= lo);
+        let b = self.odd.lower.partition_point(|&(s, _)| s < hi);
+        let c = self.odd.other.partition_point(|&x| x >> 8 < lo);
+        let d = self.odd.other.partition_point(|&x| x >> 8 < hi);
+        if a == b && c == d {
+            return;
+        }
+        let mut at = lo;
+        write_varint(out, (b - a) as u64);
+        for &(s, n) in &self.odd.lower[a..b] {
+            let (s, e) = (s.max(lo), (s + n).min(hi));
+            write_varint(out, s - at);
+            write_varint(out, e - s);
+            at = e;
+        }
+        let mut at = lo;
+        write_varint(out, (d - c) as u64);
+        for &x in &self.odd.other[c..d] {
+            write_varint(out, (x >> 8) - at);
+            out.push(x as u8);
+            at = x >> 8;
+        }
+    }
+}
+
+/// Restore the odd bytes written by [`Reads::write_odd`] into decoded sequence.
+pub(crate) fn apply_odd(mut src: &[u8], seq: &mut [u8]) -> Result<()> {
+    const BAD: Error = Error::Malformed("bad exception list");
+    if src.is_empty() {
+        return Ok(());
+    }
+    fn varint(src: &mut &[u8]) -> Result<usize> {
+        let mut p = 0;
+        let v = read_varint(src, &mut p).ok_or(BAD)?;
+        *src = &src[p..];
+        usize::try_from(v).map_err(|_| BAD)
+    }
+    // Lowercasing comes last, so find the end of its list first.
+    let runs = src;
+    for _ in 0..varint(&mut src)? {
+        varint(&mut src)?;
+        varint(&mut src)?;
+    }
+    let mut at = 0usize;
+    for _ in 0..varint(&mut src)? {
+        at = at.checked_add(varint(&mut src)?).ok_or(BAD)?;
+        let (&b, rest) = src.split_first().ok_or(BAD)?;
+        src = rest;
+        *seq.get_mut(at).ok_or(BAD)? = b;
+    }
+    if !src.is_empty() {
+        return Err(BAD);
+    }
+    let mut src = runs;
+    let mut at = 0usize;
+    for _ in 0..varint(&mut src)? {
+        let start = at.checked_add(varint(&mut src)?).ok_or(BAD)?;
+        at = start.checked_add(varint(&mut src)?).ok_or(BAD)?;
+        seq.get_mut(start..at).ok_or(BAD)?.make_ascii_lowercase();
+    }
+    Ok(())
+}
+
+/// Uppercase `seq` and replace anything but A/C/G/T/N by N, returning what is
+/// needed to undo it.
+fn normalize(seq: &mut [u8]) -> Odd {
+    let pieces: Vec<Odd> = seq
+        .par_chunks_mut(PIECE)
+        .enumerate()
+        .map(|(k, piece)| {
+            let mut odd = Odd::default();
+            if piece
+                .iter()
+                .all(|b| matches!(b, b'A' | b'C' | b'G' | b'T' | b'N'))
+            {
+                return odd;
+            }
+            for (i, b) in piece.iter_mut().enumerate() {
+                let at = (k * PIECE + i) as u64;
+                if b.is_ascii_lowercase() {
+                    b.make_ascii_uppercase();
+                    push_run(&mut odd.lower, at, 1);
+                }
+                if !matches!(b, b'A' | b'C' | b'G' | b'T' | b'N') {
+                    odd.other.push(at << 8 | u64::from(*b));
+                    *b = b'N';
+                }
+            }
+            odd
+        })
+        .collect();
+    let mut all = Odd::default();
+    for p in pieces {
+        for (s, n) in p.lower {
+            push_run(&mut all.lower, s, n);
+        }
+        all.other.extend(p.other);
+    }
+    all
+}
+
+/// Append a run, joining it to the last one if they touch.
+fn push_run(runs: &mut Vec<(u64, u64)>, start: u64, len: u64) {
+    match runs.last_mut() {
+        Some(r) if r.0 + r.1 == start => r.1 += len,
+        _ => runs.push((start, len)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn odd_bytes_round_trip(
+            seq in proptest::collection::vec(prop_oneof![
+                6 => prop::sample::select(&b"ACGTN"[..]),
+                2 => prop::sample::select(&b"acgtn"[..]),
+                1 => any::<u8>(),
+            ], 0..300),
+            cut in 0usize..300,
+        ) {
+            // Two spots of one read each, so runs are split at the boundary.
+            let cut = cut.min(seq.len());
+            let r = Reads::new(seq.clone(), &[cut as u32, (seq.len() - cut) as u32], 1).unwrap();
+            let mut back = Vec::new();
+            for i in 0..2 {
+                let mut s = r.read(i).to_vec();
+                prop_assert!(s.iter().all(|b| b"ACGTN".contains(b)));
+                let mut odd = Vec::new();
+                r.write_odd(i..i + 1, &mut odd);
+                apply_odd(&odd, &mut s).unwrap();
+                back.extend(s);
+            }
+            prop_assert_eq!(back, seq);
+        }
+
+        #[test]
+        fn hostile_lists_never_panic(src: Vec<u8>, n in 0usize..200) {
+            let _ = apply_odd(&src, &mut vec![b'A'; n]);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_shapes() {
+        assert!(Reads::new(vec![b'A'; 4], &[2, 2], 3).is_err());
+        assert!(Reads::new(vec![b'A'; 4], &[2, 1], 2).is_err());
+        assert!(Reads::new(vec![b'A'; 5], &[1; 5], 5).is_err());
+        assert!(Reads::new(vec![], &[], 0).is_err());
+        assert!(Reads::new(vec![], &[], 2).unwrap().is_empty());
+    }
+}
