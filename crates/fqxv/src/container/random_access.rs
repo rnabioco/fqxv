@@ -357,7 +357,7 @@ pub fn decode_sequence(coded: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
 /// function errors cleanly (never panics) on such a stream.
 pub fn decode_quality(coded: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     refuse_static(coded)?;
-    Ok(fqxv_fqzcomp::decode(coded)?)
+    Ok(decode_block_quality(coded, &[])?)
 }
 
 /// A stream coded from the quality table says so, instead of failing as some
@@ -400,7 +400,7 @@ pub fn decode_quality_with_table(
     if is_static(coded) {
         return Ok((lens.to_vec(), decode_static(coded, Some(table), lens, seq)?));
     }
-    Ok(fqxv_fqzcomp::decode_seq(coded, seq)?)
+    Ok(decode_block_quality(coded, seq)?)
 }
 
 /// Decode a projected **quality** stream that was coded against its sequence
@@ -409,7 +409,7 @@ pub fn decode_quality_with_table(
 /// stream `seq` is ignored, so this is always safe to call.
 pub fn decode_quality_with_seq(coded: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     refuse_static(coded)?;
-    Ok(fqxv_fqzcomp::decode_seq(coded, seq)?)
+    Ok(decode_block_quality(coded, seq)?)
 }
 
 /// Decoded contents of one block: parallel per-read names and lengths, plus the

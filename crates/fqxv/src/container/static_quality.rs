@@ -561,7 +561,7 @@ pub(crate) fn decode_clustered_quality(
         return pool.install(|| {
             payloads
                 .par_iter()
-                .map(|p| Ok(fqxv_fqzcomp::decode(p)?))
+                .map(|p| Ok(decode_block_quality(p, &[])?))
                 .collect()
         });
     }
@@ -601,7 +601,7 @@ pub(crate) fn decode_clustered_quality(
             .enumerate()
             .map(|(b, p)| {
                 if !is_static(p) {
-                    return Ok(fqxv_fqzcomp::decode(p)?);
+                    return Ok(decode_block_quality(p, &[])?);
                 }
                 let range = starts[b]..starts[b] + block_reads[b];
                 let mut lens = Vec::with_capacity(range.len());

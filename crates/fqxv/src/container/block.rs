@@ -1364,6 +1364,20 @@ pub(crate) fn payload_stream_locs(payload: &[u8], block_offset: u64) -> Result<[
     Ok(locs)
 }
 
+/// The most quality a stream in a block may declare. Writers close a block at
+/// [`MAX_BLOCK_SEQ_BYTES`] of sequence, and may run past it by the spot that crosses
+/// the line; twice the budget leaves that room.
+const MAX_BLOCK_QUALS: usize = 2 * MAX_BLOCK_SEQ_BYTES;
+
+/// Decode a block's quality stream, given its bases if the stream is conditioned
+/// on them (`&[]` otherwise).
+pub(crate) fn decode_block_quality(
+    qual: &[u8],
+    seq: &[u8],
+) -> fqxv_fqzcomp::Result<(Vec<u32>, Vec<u8>)> {
+    fqxv_fqzcomp::decode_seq_bounded(qual, seq, MAX_BLOCK_QUALS)
+}
+
 /// Decoded block streams: (n_reads, names, per-read lengths, sequence, quality).
 pub(crate) type BlockParts = (usize, Vec<Vec<u8>>, Vec<u32>, Vec<u8>, Vec<u8>);
 
@@ -1460,7 +1474,7 @@ pub(crate) fn decode_block_parts_select(
                     Ok((lens, seq)) if from_table => {
                         decode_static(qual_s, shared.quality, lens, seq).map(|q| (lens.clone(), q))
                     }
-                    Ok((_, seq)) => fqxv_fqzcomp::decode_seq(qual_s, seq).map_err(Error::from),
+                    Ok((_, seq)) => decode_block_quality(qual_s, seq).map_err(Error::from),
                     // Sequence decode failed; the block errors on `seq_r?` below,
                     // before this is looked at.
                     Err(_) => Ok((Vec::new(), Vec::new())),
@@ -1469,7 +1483,7 @@ pub(crate) fn decode_block_parts_select(
             } else {
                 rayon::join(decode_seq, || {
                     if want_qual {
-                        fqxv_fqzcomp::decode_seq(qual_s, &[]).map_err(Error::from)
+                        decode_block_quality(qual_s, &[]).map_err(Error::from)
                     } else {
                         Ok((Vec::new(), Vec::new()))
                     }

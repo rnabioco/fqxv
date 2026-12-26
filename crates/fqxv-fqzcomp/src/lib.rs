@@ -1961,6 +1961,13 @@ pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
 /// order and per-read lengths as the qualities) — see [`needs_sequence`]. For a
 /// `MODE_POS` stream `seq` is ignored and may be `&[]`.
 pub fn decode_seq(src: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
+    decode_seq_bounded(src, seq, MAX_DECODED_QUALS)
+}
+
+/// [`decode_seq`] for a caller that knows how much quality a stream can hold: one
+/// that declares more than `max_quals` bytes is refused before anything is sized by
+/// it. A few bytes can declare any length, so decode untrusted input with this.
+pub fn decode_seq_bounded(src: &[u8], seq: &[u8], max_quals: usize) -> Result<(Vec<u32>, Vec<u8>)> {
     let mut r = ByteReader::new(src);
     if r.u8()? != FORMAT_VERSION {
         return Err(Error::Malformed("unsupported version"));
@@ -1985,6 +1992,12 @@ pub fn decode_seq(src: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
         return Err(Error::AlphabetTooLarge(k));
     }
     let syms = r.take(k)?.to_vec();
+    // Every writer of these modes lists the alphabet in ascending order, and the
+    // coders take its first symbol as the smallest. `MODE_SEQ_CTXMIX` alone orders
+    // it otherwise, and does not use that origin.
+    if mode != MODE_SEQ_CTXMIX && !syms.is_sorted_by(|a, b| a < b) {
+        return Err(Error::Malformed("quality alphabet is not ascending"));
+    }
     let qmin = syms[0];
     // The quantizer modes transmit the per-block context quantizer here, after the
     // symbol alphabet and before the length array (see `assemble_quality_stream`).
@@ -2028,7 +2041,7 @@ pub fn decode_seq(src: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     // below. So first reject any `total` past an absolute ceiling. This is not a
     // ratio (which would lose data): no real single decode approaches it — quality
     // is one byte per base and a container block caps at `MAX_BLOCK_SEQ_BYTES`.
-    if total > MAX_DECODED_QUALS {
+    if total > max_quals.min(MAX_DECODED_QUALS) {
         return Err(Error::Malformed("declared total length exceeds maximum"));
     }
     // A `MODE_SEQ` stream conditions each quality on its base, so the caller must
@@ -3323,6 +3336,25 @@ mod tests {
             Err(Error::Malformed(m)) => assert!(m.contains("read boundary"), "{m}"),
             other => panic!("want Malformed(read boundary), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_stream_declaring_more_than_the_caller_allows_is_refused() {
+        let coded = encode(&[4, 4], b"IIIIFFFF", QualityBinning::Lossless).unwrap();
+        assert!(decode_seq_bounded(&coded, &[], 8).is_ok());
+        assert!(matches!(
+            decode_seq_bounded(&coded, &[], 7),
+            Err(Error::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn an_alphabet_out_of_order_is_refused() {
+        let mut coded = encode(&[4, 4], b"IIIIFFFF", QualityBinning::Lossless).unwrap();
+        // version, binning, mode, k, then the two symbols.
+        assert_eq!(&coded[3..6], &[2, b'F', b'I']);
+        coded.swap(4, 5);
+        assert!(matches!(decode(&coded), Err(Error::Malformed(_))));
     }
 
     #[test]
