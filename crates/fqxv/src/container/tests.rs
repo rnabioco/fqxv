@@ -2762,13 +2762,13 @@ fn block_seq_budget_resolves_per_platform_and_clamps() {
 /// Quality chunking resolves per platform on auto (0): the long-read platforms
 /// take the measured warm-clone operating point (K = 8, ONT's fixed 8 MiB
 /// warmup vs HiFi's total/K), short-read platforms stay serial, and `1` (the
-/// CLI's `--max`) pins serial everywhere. Pure-function test for the same
+/// CLI's `--level 9`) pins serial everywhere. Pure-function test for the same
 /// reason as the block budget above — the coder's own eligibility floor is
 /// 16 MiB of quality, far too big to exercise end-to-end here (the fqzcomp
 /// crate pins the wire round-trips; real-data validation covers the composed
 /// path).
 #[test]
-fn quality_chunking_resolves_per_platform_and_max_pins_serial() {
+fn quality_chunking_resolves_per_platform_and_level_9_pins_serial() {
     use fqxv_fqzcomp::{ChunkVariant, ChunkWarmup};
     let auto = Params::default();
     let ont = super::compress::resolve_quality_chunking(&auto, Platform::Nanopore)
@@ -2791,7 +2791,18 @@ fn quality_chunking_resolves_per_platform_and_max_pins_serial() {
             "short-read/unknown platforms stay serial ({p:?})"
         );
     }
-    // `--max` (quality_chunks = 1) pins the serial smallest layout everywhere.
+    // The CLI's default: Nanopore as on auto, PacBio serial.
+    let nanopore_only = Params {
+        quality_chunks_nanopore_only: true,
+        ..Params::default()
+    };
+    let ont = super::compress::resolve_quality_chunking(&nanopore_only, Platform::Nanopore);
+    assert_eq!(ont.map(|c| c.segments), Some(LONGREAD_QUALITY_CHUNKS));
+    assert!(
+        super::compress::resolve_quality_chunking(&nanopore_only, Platform::PacBio).is_none(),
+        "the CLI's default must leave PacBio serial"
+    );
+    // Level 9 (quality_chunks = 1) pins the serial smallest layout everywhere.
     let pinned = Params {
         quality_chunks: 1,
         ..Params::default()

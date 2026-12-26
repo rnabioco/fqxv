@@ -6,6 +6,8 @@ a cross-read **overlap sequence codec** and **long-read quality tuning** —
 against the field (CoLoRd, NanoSpring, ENANO/RENANO).
 
 On this page `--max` is the CLI's default, by its old name, and "default" is `--fast`.
+One thing has changed: on Nanopore the default now takes `--fast`'s block budget and
+quality segments, to decode in parallel (#273). `--level 9` keeps the serial layout.
 
 Where each lever stands:
 
@@ -48,7 +50,7 @@ The container and codecs were hardened for long reads already:
   — a single read can be 4.29 Gbp; no truncation, no per-read overflow.
 - Blocks are cut by a **raw-sequence byte budget** — 64 MiB for Nanopore,
   256 MiB otherwise (`LONGREAD_BLOCK_SEQ_BYTES` / `MAX_BLOCK_SEQ_BYTES`,
-  overridable via `Params::block_seq_bytes`; `--max` pins the cap) — not just a
+  overridable via `Params::block_seq_bytes`; the CLI's `--level 9` pins the cap) — not just a
   read count, so a file of 14 kb reads does not collapse into one giant row
   group. The Nanopore budget is deliberately smaller: block count is the decode
   parallelism ceiling, and 256 MiB left typical single-flowcell ONT files at

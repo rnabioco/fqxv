@@ -76,8 +76,17 @@ in memory; their order is restored.
 
 **Use `--fast`** when time or memory is short, or when the archive must decode on
 many threads or be read at random: reading sequence from the middle of a default
-archive first decodes the reference up to there, and default Nanopore archives have
-few blocks to decode in parallel.
+short-read archive first decodes the reference up to there, and default PacBio
+archives have few blocks to decode in parallel.
+
+**Nanopore is an exception to "smallest".** By default its archives are laid out as
+`--fast` lays them out, in 64 MiB blocks whose qualities are coded in eight segments,
+so that they decode on many threads. On a 0.6 GB run that layout cost 1.6% of the
+archive at level 5 and decoded at 67 MB/s on 32 threads, where the smallest layout
+stays at 11 MB/s from two threads up ([Decode scaling](../decode-scaling.md), measured
+before 0.9's larger quality model). The default still searches harder for overlaps
+than `--fast` and groups reads. `--level 9` writes the larger blocks and unsegmented
+qualities, but does not group reads.
 
 `--order shuffle` can be smaller still for single-end reads, by discarding their names
 and order.
@@ -210,8 +219,8 @@ the report says so.
 
 The archive is a run of independently-coded **row groups** (blocks); the row
 group is the unit of parallelism, of coarse random access, and of remote column
-projection. Its size comes from `--level`, and the default uses the largest — higher effort uses larger
-groups, which train the sequence model on more reads for a better ratio. Pass
+projection. Its size comes from `--level`, and the default uses the largest, except on Nanopore
+(below) — higher effort uses larger groups, which train the sequence model on more reads for a better ratio. Pass
 `--block-reads <N>` to set it directly and decouple granularity from effort.
 
 The trade-off is real. Smaller groups mean finer random access and more
@@ -224,12 +233,12 @@ fetches cheaper; for a write-once/read-sequentially archive leave it alone.
 
 **Long reads are sized in bytes, not reads.** A long-read file holds so few
 reads that the read count never binds; blocks are cut by a raw-sequence byte
-budget instead. For Nanopore input that budget is **64 MiB** with `--fast` (other
-platforms use the 256 MiB cap): on a 576 MB MinION file that is 5 blocks
+budget instead. For Nanopore input that budget is **64 MiB**, by default and up to
+`--level 8` (other platforms use the 256 MiB cap): on a 576 MB MinION file that is 5 blocks
 instead of 2, which took full decode from flat-at-any-thread-count to 3.2×
 faster at 8 threads, and `--fasta` from 4.6 s to 1.9 s, for +1.08% archive
-size. The default keeps maximal 256 MiB blocks — it is meant to be the smallest
-archive, and the last ~1% lives in the sequence codec's per-block coverage.
+size. `--level 9` keeps maximal 256 MiB blocks, since the last ~1% lives in the
+sequence codec's per-block coverage.
 To trade further in either direction pass `--block-reads`: with it the read
 count alone governs the cut (e.g. `--block-reads 2000` on ~14 kb reads is
 ~28 MB groups — more parallelism at ~+3% size; a large N restores maximal

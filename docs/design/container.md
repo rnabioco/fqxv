@@ -350,7 +350,7 @@ parallelism — and 256 MiB left a typical single-flowcell ONT file at ~2 blocks
 with a decode curve flat in the thread count (issue #273). 64 MiB is the
 measured knee: +1.08% archive for 3.2× full decode at 8 threads on a 576 MB
 MinION file, the cost concentrated in the overlap codec's per-block coverage.
-The CLI's default pins the cap back (smallest-archive contract), and an explicit
+The CLI's default takes this budget too; `--level 9` pins the cap back, and an explicit
 `--block-reads` also pins it so the read count alone governs. The budget is a
 pure function of input and parameters — platform comes from the caller or
 content/name detection, never the pool — so thread-count determinism survives.

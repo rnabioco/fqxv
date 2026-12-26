@@ -179,7 +179,8 @@ walks blocks must not assume they are in file order.
   reference or read grouping). `--fast` is `--level 5`; `--level 1-9` maps to sequence
   context order and block size via `level_to_order`/`level_to_block` in
   `fqxv-cli/src/main.rs`. `--max-lossy` adds quality binning. `--max` is a deprecated,
-  hidden name for the default and must stay lossless.
+  hidden name for the default and must stay lossless. On Nanopore the default gives up
+  a percent or two for parallel decode (`long_read_layout`); `--level 9` does not.
 - **Encryption stays per-block.** When `Params.encrypt`/an archive's
   `feature::ENCRYPTED` bit is set, sealing/opening must stay a per-block,
   order-free operation (`fqxv_crypt::ArchiveCipher`) — never a stream cipher

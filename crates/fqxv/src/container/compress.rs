@@ -70,7 +70,8 @@ pub(crate) fn resolve_quality_chunking(
 ) -> Option<fqxv_fqzcomp::QualityChunking> {
     let segments = match params.quality_chunks {
         0 => match platform {
-            Platform::Nanopore | Platform::PacBio => LONGREAD_QUALITY_CHUNKS,
+            Platform::Nanopore => LONGREAD_QUALITY_CHUNKS,
+            Platform::PacBio if !params.quality_chunks_nanopore_only => LONGREAD_QUALITY_CHUNKS,
             _ => 1,
         },
         n => n,
@@ -186,11 +187,18 @@ pub struct Params {
     /// it **chunked** ([`LONGREAD_QUALITY_CHUNKS`] segments: a serial warmup
     /// plus K−1 chunks that encode and decode in parallel), for a measured
     /// ~0.2–0.4% of archive size. `1` pins the serial (smallest) layout — the
-    /// CLI's default does this, to write the smallest archive — and an
-    /// explicit K ≥ 2 forces that segment count. Short-read platforms are
+    /// CLI's `--level 9` does this — and an explicit K ≥ 2 forces that segment
+    /// count. Short-read platforms are
     /// always serial (their quality decodes block-parallel already); the coder
     /// also falls back to serial for blocks too small to be worth segmenting.
     pub quality_chunks: usize,
+    /// With [`Params::quality_chunks`] at 0 (auto), segment only Nanopore quality and
+    /// leave PacBio's serial. No effect with an explicit segment count.
+    ///
+    /// The CLI's default sets this: it writes the smallest archive, except on Nanopore,
+    /// where the smallest one decodes at the same low speed on any number of threads
+    /// (issue #273).
+    pub quality_chunks_nanopore_only: bool,
     /// Per-member slot labels recorded in the archive, one per interleaved member
     /// (`"R1"`, `"I1"`, `"2"`, …). Purely descriptive: nothing in decode depends on
     /// them, they exist so `decompress_split` can restore the *original* per-slot
@@ -271,6 +279,7 @@ impl Default for Params {
             tile_max_refs: 1,
             block_seq_bytes: 0,
             quality_chunks: 0,
+            quality_chunks_nanopore_only: false,
             member_labels: Vec::new(),
             encrypt: None,
             shared_reference: None,
