@@ -31,6 +31,7 @@ preserved for the split.
 | `-o, --output <PATH>` | Output `.fqxv` path. Defaults to the first input's name with the FASTQ/gzip extension replaced by `.fqxv` (`reads.fastq.gz` → `reads.fqxv`), alongside the input. Required when reading from stdin (`-`). |
 | `-f, --force` | Overwrite the output archive if it already exists. By default `compress` refuses to clobber an existing file and errors before doing any work. |
 | `--verify` | After writing the archive, re-read and fully decode it to confirm it round-trips before reporting success — recommended before deleting the source FASTQ. See [Verifying on write](#verifying-on-write). |
+| `--rm-source` | Delete the input files, but only once the archive has been compared with them and flushed to disk. Implies `--verify`. See [Deleting the source](#deleting-the-source). |
 | `--fast` | Compress quickly and in less memory, for a larger archive. Still lossless. The same as `--level 5`. See [Choosing a mode](#choosing-a-mode). |
 | `--max-lossy` | Smallest archive, at the cost of quality detail: **changes the data**. Rounds quality scores to the coarsest table for the platform (2 levels for short reads, 4 for Nanopore, 5 for PacBio) and otherwise compresses as the default does. See [Choosing a mode](#choosing-a-mode). |
 | `--estimate [<FORMAT>]` | Predict the archive size and compression ratio from a sample of the input, then exit **without writing anything**. Bare `--estimate` prints the human report; `--estimate tsv` prints a two-line table (`file`, `input_bytes`, `est_fqxv_bytes`, `ratio`). Conflicts with `--verify`. See [Estimating compression](#estimating-compression). |
@@ -129,6 +130,9 @@ fqxv compress reads.fastq.gz --max-lossy
 # verify the archive round-trips before trusting (or deleting) the source
 fqxv compress reads.fastq.gz --verify
 
+# ...or compare it with the source and then delete the source
+fqxv compress reads.fastq.gz --rm-source
+
 # estimate the ratio and archive size from a sample, writing nothing
 fqxv compress reads.fastq.gz --estimate
 
@@ -155,14 +159,51 @@ fqxv compress reads.fastq.gz --verify
 
 This catches a codec or in-flight memory error that produced a CRC-valid but wrong
 archive, which the archive's own on-disk checksums cannot detect on their own. It
-is the check to run before deleting the source FASTQ.
+is the check to run before deleting the source FASTQ, or let
+[`--rm-source`](#deleting-the-source) do both. It does not read the source again.
 
-- On any failure — a decode error or a read-count mismatch — the archive is left
-  in place for inspection and the command exits non-zero. A bad archive is never
-  reported as done.
+- On any failure — a decode error or a read-count mismatch — the command exits
+  non-zero and nothing appears at the output path. What was written is kept beside it
+  as `.<name>.<pid>.partial` for inspection.
 - It adds a full decode pass, so expect a longer run.
 - It validates the bytes the encoder emitted, not long-term on-disk durability;
   for the latter, re-run [`fqxv verify`](verify.md) against the stored file later.
+
+## Deleting the source
+
+`--rm-source` replaces "compress, check, delete" with one command:
+
+```bash
+fqxv compress sample_R1.fastq.gz sample_R2.fastq.gz -o sample.fqxv --rm-source
+```
+
+The inputs are deleted at the very end, after each of these has succeeded:
+
+1. The archive's checksums hold, and it decodes to exactly the records of the inputs,
+   which are read again and compared byte for byte. `--verify` alone shows that the
+   archive holds what `fqxv` parsed; this also covers the parsing.
+2. The archive is flushed to disk, moved to its name, and its directory is flushed.
+3. No input has changed since it was first read.
+
+After an error or an interruption before that point, every input is still there and the
+exit status is not zero. If deleting itself fails, the archive is complete and the
+message says which input is left. The comparison ignores what archives drop by design:
+text after the `+` of a separator line, and whether the last line ends in a newline. For
+gzipped input it is the FASTQ that is compared; the `.gz` file cannot be recreated
+byte for byte.
+
+It is refused, before anything is written, for:
+
+- stdin, symbolic links, and anything else that is not a regular file;
+- an input that is also the output, under any name, or that is given twice;
+- `--max-lossy`, a lossy `--quality-bin`, `--order shuffle`, and `--order any` without
+  `--keep-order`;
+- files with Windows line endings, which archives do not keep.
+
+It works with `--encrypt`: the passphrase is then the only way back to the reads. Data
+flushed to a disk can still be lost with that disk, so this is no substitute for a second
+copy. A filesystem that cannot flush a directory makes the command fail and keep the
+inputs.
 
 ## Estimating compression
 

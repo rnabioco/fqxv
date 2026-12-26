@@ -4,9 +4,10 @@ mod output;
 mod password;
 mod progress;
 mod report;
+mod sources;
 
 use std::fs::File;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -197,12 +198,23 @@ enum Command {
         max: bool,
         /// Re-decode the archive after writing to confirm it round-trips.
         ///
-        /// Recommended before deleting the source FASTQ. Catches a codec or
+        /// Recommended before deleting the source FASTQ (or see `--rm-source`). Catches a codec or
         /// memory error that produced a CRC-valid-but-wrong archive. Adds a full
-        /// decode pass. On failure the archive is left in place and the
-        /// command exits non-zero.
+        /// decode pass. On failure the archive is kept under a temporary name
+        /// beside the output, and the command exits non-zero.
         #[arg(long, conflicts_with = "estimate")]
         verify: bool,
+        /// Delete the input files once the archive is known to hold them; implies
+        /// `--verify`.
+        ///
+        /// Goes further than `--verify`: decodes the archive and compares it with the
+        /// inputs, read again, byte for byte. Only then, with the archive flushed to
+        /// disk, are they deleted. After any error or interruption they are all still
+        /// there. Refused for stdin, symbolic links, an input that is also the output,
+        /// and options that do not keep everything (`--max-lossy`, `--quality-bin`,
+        /// `--order shuffle`, and `--order any` without `--keep-order`).
+        #[arg(long, conflicts_with_all = ["estimate", "max_lossy"])]
+        rm_source: bool,
         /// Estimate the ratio and archive size from a sample, then exit.
         ///
         /// Writes nothing, and does not code the data: it measures the empirical
@@ -770,6 +782,7 @@ fn main() -> anyhow::Result<()> {
             temp_dir,
             estimate,
             verify,
+            rm_source,
             encrypt,
             password_file,
             shared_reference,
@@ -812,6 +825,33 @@ fn main() -> anyhow::Result<()> {
             if encrypt && reorders {
                 anyhow::bail!("--encrypt does not support --order any/shuffle");
             }
+            let output = match output {
+                Some(p) => Some(p),
+                // Nothing is written, so stdin needs no name.
+                None if estimate.is_some() => None,
+                None => Some(default_archive_name(&inputs[0])?),
+            };
+            // Before the inputs are first read, so that a later change is noticed.
+            let sources = match &output {
+                Some(output) if rm_source => {
+                    if quality_bin != QualityBin::Lossless {
+                        anyhow::bail!("--rm-source cannot be combined with lossy --quality-bin");
+                    }
+                    if asked == ReadOrder::Shuffle || asked == ReadOrder::Any && !keep_order {
+                        anyhow::bail!(
+                            "--rm-source needs read order and names kept: \
+                             use --order preserve (the default) or --order any --keep-order"
+                        );
+                    }
+                    let sources = sources::Sources::check(&inputs, output)?;
+                    for path in &inputs {
+                        sources::refuse_crlf(open_input(path)?, path)?;
+                    }
+                    Some(sources)
+                }
+                _ => None,
+            };
+            let verify = verify || rm_source;
             warn_ineffective(asked, reorders, keep_order, no_rescue, block_reads);
             // With `--max-lossy`, picked from the first reads. Those of stdin cannot be
             // read twice, so they are kept to be put back in front of the rest.
@@ -894,7 +934,7 @@ fn main() -> anyhow::Result<()> {
                 // keeps the smaller, at more than twice the time.
                 // Grouping cannot be encrypted.
                 group_reads: best && !encrypt,
-                spool: spool_options(temp_dir),
+                spool: spool_options(temp_dir.clone()),
                 threads: cli.threads,
                 platform: platform.map(Into::into),
                 tile_band,
@@ -920,10 +960,7 @@ fn main() -> anyhow::Result<()> {
             if reorders {
                 warn_held_in_memory(&inputs);
             }
-            let output = match output {
-                Some(p) => p,
-                None => default_archive_name(&inputs[0])?,
-            };
+            let output = output.expect("named unless estimating");
             let in_size: u64 = inputs
                 .iter()
                 .filter_map(|p| std::fs::metadata(p).ok())
@@ -933,6 +970,11 @@ fn main() -> anyhow::Result<()> {
             // whole archive is on disk. An interrupted or failed run then never
             // leaves a footer-less, corrupt `.fqxv` at the destination path.
             let (archive, out) = output::AtomicOutput::create(&output, force)?;
+            // Kept to flush the archive through, once written.
+            let written = match &sources {
+                Some(_) => Some(out.try_clone().context("opening the output")?),
+                None => None,
+            };
 
             // The reorder path reads the whole input up front before its
             // single-threaded compute begins, so input-byte progress would stall
@@ -1006,9 +1048,14 @@ fn main() -> anyhow::Result<()> {
                         let opts = fqxv::DecodeOptions {
                             threads: cli.threads,
                             password: verify_password.clone(),
+                            spool: spool_options(temp_dir),
                             ..Default::default()
                         };
-                        fqxv::verify_roundtrip(f, opts).context("verifying the archive")
+                        if sources.is_some() {
+                            verify_against(f, &inputs, opts)
+                        } else {
+                            fqxv::verify_roundtrip(f, opts).context("verifying the archive")
+                        }
                     });
                 match verified {
                     Ok(decoded) if decoded == stats.reads => sp.abandon(),
@@ -1033,7 +1080,12 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             // Publish: atomically move the finished, verified archive into place.
-            archive.commit()?;
+            match &written {
+                Some(file) => archive
+                    .commit_durably(file)
+                    .context("--rm-source: no input was deleted")?,
+                None => archive.commit()?,
+            }
 
             // User-facing summary: printed to stderr, gated only on `--quiet` and
             // deliberately independent of the tracing log level. The structured
@@ -1045,7 +1097,23 @@ fn main() -> anyhow::Result<()> {
                     report::compress_summary(&names, &output, in_size, &stats, secs)
                 );
                 if verify {
-                    eprintln!("verified: archive fully decodes ({} reads)", stats.reads);
+                    let how = if sources.is_some() {
+                        "archive decodes to the input"
+                    } else {
+                        "archive fully decodes"
+                    };
+                    eprintln!("verified: {how} ({} reads)", stats.reads);
+                }
+            }
+            // Last, when nothing else can fail.
+            if let Some(sources) = sources {
+                let removed = sources.remove().with_context(|| {
+                    format!("--rm-source: the archive {} is complete", output.display())
+                })?;
+                if !cli.quiet {
+                    for path in removed {
+                        eprintln!("deleted: {}", path.display());
+                    }
                 }
             }
             tracing::debug!(
@@ -2431,6 +2499,27 @@ fn warn_shuffle(grouped: bool) {
              only count (such as SRA's) with new numbers; neither can be recovered"
         );
     }
+}
+
+/// Check an archive's structure, then decode it and compare it with the inputs it was
+/// made of. Gives the number of reads.
+fn verify_against(
+    mut archive: File,
+    inputs: &[PathBuf],
+    opts: fqxv::DecodeOptions,
+) -> anyhow::Result<u64> {
+    fqxv::verify(&mut archive, opts.clone()).context("verifying the archive")?;
+    archive.rewind()?;
+    let readers = inputs
+        .iter()
+        .map(|p| open_input(p))
+        .collect::<anyhow::Result<_>>()?;
+    let mut compare = sources::Compare::new(readers);
+    fqxv::decompress(archive, &mut compare, opts)
+        .context("comparing the archive with the input")?;
+    compare
+        .finish()
+        .context("comparing the archive with the input")
 }
 
 /// Uncompressed FASTQ below which holding the input in memory is not worth a warning.

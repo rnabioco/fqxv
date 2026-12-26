@@ -189,6 +189,25 @@ impl AtomicOutput {
         Ok(())
     }
 
+    /// [`commit`](AtomicOutput::commit), and wait until the disk has it: the bytes, then
+    /// the name. `file` is the handle they were written through, or a clone of it, which
+    /// also reports a write that failed after it returned.
+    ///
+    /// An error may leave the output in place, complete but not known to be durable.
+    pub(crate) fn commit_durably(self, file: &File) -> anyhow::Result<()> {
+        let path = self.final_path.clone();
+        file.sync_all()
+            .with_context(|| format!("flushing {} to disk", self.tmp.display()))?;
+        self.commit()?;
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .with_context(|| format!("flushing directory {} to disk", dir.display()))
+    }
+
     /// Disarm cleanup and hand back the temp path, leaving the bytes on disk.
     /// Used when a `--verify` read-after-write check fails: we refuse to publish
     /// a bad archive to `final_path`, but keep the output so the failure can be
