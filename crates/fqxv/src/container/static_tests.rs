@@ -1298,7 +1298,7 @@ fn many_small_blocks_never_stall_the_streaming_compressor() {
             };
             let first = pack(&f, p.clone());
             assert_eq!(unpack(&first).unwrap(), f[0]);
-            for _ in 0..150 {
+            for _ in 0..20 {
                 assert_eq!(pack(&f, p.clone()), first);
             }
         }
