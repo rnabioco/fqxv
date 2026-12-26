@@ -5,13 +5,13 @@ Set Shell "bash"
 Set FontFamily "Source Code Pro"
 Set FontSize 16
 Set Width 900
-Set Height 760
+Set Height 1260
 Set LetterSpacing 0
 Set LineHeight 1.2
 Set Padding 20
 Set Theme "Dracula"
 Set WindowBar Colorful
 
-Type "fqxv --help"
+Type "fqxv -h"
 Enter
 Sleep 3s
