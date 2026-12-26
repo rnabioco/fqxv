@@ -1248,8 +1248,8 @@ fn level_to_tile(level: u8) -> (usize, usize) {
     }
 }
 
-/// Projected compression of a FASTQ, from coding a bounded leading sample with the
-/// real codecs — the result of [`estimate`]. The byte counts describe the sample;
+/// Projected compression of a FASTQ, from a bounded leading sample — the result of
+/// [`estimate`]. The byte counts describe the sample;
 /// `ratio` is scale-invariant and holds for the whole file.
 #[pyclass(name = "Estimate", frozen)]
 struct PyEstimate {
@@ -1286,8 +1286,8 @@ impl PyEstimate {
     fn archive_bytes(&self) -> u64 {
         self.inner.archive_bytes
     }
-    /// `True` when the whole input fit in the sample, so the numbers are exact
-    /// rather than an extrapolation base.
+    /// `True` when the whole input fit in the sample, so the sizes are for the whole
+    /// file. They are still estimates.
     #[getter]
     fn exhausted(&self) -> bool {
         self.inner.exhausted
@@ -1317,10 +1317,11 @@ impl PyEstimate {
 
 /// Estimate the archive size and ratio for a FASTQ `source` (path or `bytes`,
 /// gzip/BGZF transparently decoded) without writing anything — the library behind
-/// `fqxv compress --estimate`. Codes the leading `sample_reads` records with the
-/// real codecs at the given effort `level` and `quality_binning`. Reordering is
-/// not modelled, so for data the real run would reorder this is a conservative
-/// lower bound (the archive comes out this size or smaller).
+/// `fqxv compress --estimate`. Samples the leading `sample_reads` records (at most
+/// 300,000 reads or 256 MiB of sequence), codes the names, and predicts sequence and
+/// quality from their entropy at the given effort `level` and `quality_binning`.
+/// Redundancy across reads is not modelled, so an archive written by the CLI's default
+/// comes out this size or smaller.
 ///
 /// `source` may also be a list/tuple of sources — paired mates (R1/R2), 10x
 /// R1/R2/I1/I2, or sharded lanes — which all compress into one archive. Each is
@@ -1406,7 +1407,7 @@ fn estimate(
                 seq_bytes: a.seq_bytes + est.seq_bytes,
                 qual_bytes: a.qual_bytes + est.qual_bytes,
                 archive_bytes: a.archive_bytes + est.archive_bytes,
-                // The aggregate is exact only if every input was fully consumed.
+                // The aggregate covers the whole input only if every part was consumed.
                 exhausted: a.exhausted && est.exhausted,
                 // The group's shared platform (consistency checked above); carry the
                 // first known one so an Unknown mate doesn't erase it.

@@ -8,6 +8,11 @@
     Nanopore is the exception: the new default uses the parallel layout of `--fast`, so
     the flat `--max` curve in the ONT table is what `--level 9` gives, not the default.
 
+    The short-read `--max` curves are for the reordered layout of releases up to 0.8.
+    The default now codes short reads against a
+    [shared reference](design/shared-reference.md), whose decode has not been measured
+    here yet.
+
 How fast does the archive turn back into FASTQ when you throw cores at it?
 
 The BINSEQ paper ([Teyssier & Dobin 2026, *PLOS Comput Biol*,

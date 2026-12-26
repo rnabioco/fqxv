@@ -166,8 +166,9 @@ print(info.reads, info.blocks, info.format_version, info.platform)
 `reordered`, `keep_order`, `regenerated_names`, `plus_normalized`,
 `format_version`, `seq_order`, `quality_binning`, `names_bytes`,
 `sequence_bytes`, `quality_bytes`, `platform`, `whole_file_crc`,
-`required_features`, `member_labels`, `grouped`, `encrypted`, and
-`encrypted_bytes`.
+`required_features`, `member_labels`, `grouped`, `encrypted`, `encrypted_bytes`, and, for
+the experimental [fitted quality table](../design/static-quality.md), `static_quality`,
+`quality_table_bytes` and `static_quality_blocks`.
 `inspect()` never needs a passphrase; `decompress_to_path`/
 `decompress_to_bytes` take a `password=` keyword for an
 [encrypted](#reading-encrypted-archives) archive, same as `fqxv.open()`.
@@ -259,8 +260,9 @@ original order, `None` for every other archive.
 ## Estimating a compression ratio
 
 `fqxv.estimate()` projects an archive's size from a **FASTQ** input (not an
-archive) by coding a bounded leading sample with the real codecs — the library
-behind `fqxv compress --estimate`. gzip/BGZF input is decoded transparently, and
+archive) from a bounded leading sample — the library behind
+`fqxv compress --estimate`. Names are coded for real; sequence and quality sizes are
+predicted from their entropy, usually within 1 to 2% of a real `--fast` run. gzip/BGZF input is decoded transparently, and
 nothing is written.
 
 ```python
@@ -275,16 +277,18 @@ est = fqxv.estimate(["R1.fastq.gz", "R2.fastq.gz"], level=9)
 `sequence_bytes`, `quality_bytes`, `archive_bytes`, `exhausted`, `platform`, and
 `ratio`. The byte counts describe the sample; `ratio` (raw ÷ archive) is
 scale-invariant and holds for the whole file. `exhausted` is `True` when the whole
-input fit in the sample, so the numbers are exact rather than an extrapolation
-base. `platform` is the lowercase token detected from the sample (`"illumina"`,
+input fit in the sample; the sizes are then for the whole file, but still estimates. `platform` is the lowercase token detected from the sample (`"illumina"`,
 `"nanopore"`, `"pacbio"`, `"mgi"`, `"unknown"`) — not the same spelling as
 `Info.platform`, which is the human label.
 
 Keyword arguments: `level` (1-9, default `5`), `quality_binning` (`"lossless"`,
 `"bin8"`, `"bin4"`, `"bin2"`, `"ont"`, `"hifi"`), `sample_reads` (default
-`1048576`), and `threads`. A grouped estimate splits `sample_reads` across its
-inputs and rejects a cross-platform mix. Reordering and interleaving are not
-modelled, so the real archive comes out this size or smaller.
+`1048576`), and `threads`. However high `sample_reads` is, the sample stops at 300,000
+reads or 256 MiB of sequence. A grouped estimate splits `sample_reads` across its
+inputs and rejects a cross-platform mix. The estimate is for
+`fqxv compress --level N` (level 5 is `--fast`). What the CLI's default gains from
+redundancy across reads is not modelled, so a default archive comes out this size or
+smaller.
 
 ## Verifying an archive
 

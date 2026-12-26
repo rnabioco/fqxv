@@ -106,7 +106,7 @@ Bioconda instead, which is convenient for ad-hoc runs but makes the pipeline
 non-reproducible.
 
 Pass `--threads ${task.cpus}` so `fqxv` respects the executor's allocation
-rather than its default of 16 workers. Output is deterministic regardless of
+rather than its default of all the cores it can see. Output is deterministic regardless of
 thread count, so the same input still produces a byte-identical archive when the
 allocation changes. `--verify` re-decodes the fresh archive and only commits it
 on a clean round-trip, which is worth the time in a pipeline that deletes its
@@ -192,6 +192,7 @@ fqxv-reorder  = { git = "https://github.com/rnabioco/fqxv.git" }  # read cluster
 fqxv-lroverlap= { git = "https://github.com/rnabioco/fqxv.git" }  # long-read overlap codec
 fqxv-shortref = { git = "https://github.com/rnabioco/fqxv.git" }  # short reads against a shared reference
 fqxv-qtable   = { git = "https://github.com/rnabioco/fqxv.git" }  # static-table coding of four-value qualities
+fqxv-crypt    = { git = "https://github.com/rnabioco/fqxv.git" }  # archive encryption (RustCrypto)
 fqxv-align    = { git = "https://github.com/rnabioco/fqxv.git" }  # banded alignment / WFA
 fqxv-bytes    = { git = "https://github.com/rnabioco/fqxv.git" }  # shared byte primitives
 fqxv-dna      = { git = "https://github.com/rnabioco/fqxv.git" }  # shared nucleotide primitives

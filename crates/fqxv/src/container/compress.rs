@@ -133,12 +133,12 @@ pub struct Params {
     /// `reorder` is false. Decode dispatches the codec per block from a version
     /// byte, so blocks may mix versions.
     pub rescue: bool,
-    /// In single-end reorder mode, if the read names are purely positional (a
-    /// counter, e.g. SRA `@RUN.N N`), discard the original order and regenerate
-    /// the names from a stored template instead of coding them — no permutation,
-    /// no name stream. **Reorder-lossy: reads are renumbered** (sequence/quality
-    /// preserved exactly). Ignored unless the names are detected as regenerable;
-    /// ignored for grouped input. Opt-in.
+    /// In single-end reorder mode, discard the original order and names, and
+    /// number the reads instead — no permutation, no name stream. **Reorder-lossy:
+    /// neither can be recovered** (sequence/quality preserved exactly). Names that
+    /// only count (e.g. SRA `@RUN.N N`) keep their form, from a stored template;
+    /// any others, such as instrument names, become `1..n`. Ignored for grouped
+    /// input and with [`Params::keep_order`]. Opt-in.
     pub regenerate_names: bool,
     /// Put overlapping long reads in the same block, wherever they are in the file,
     /// if that makes the archive smaller ([`crate::feature::GROUPED`]). The original
@@ -154,14 +154,14 @@ pub struct Params {
     /// Sequencing platform to record. `None` (default) auto-detects it from the
     /// leading read names; `Some(_)` forces the recorded value.
     pub platform: Option<Platform>,
-    /// Alignment band half-width for the multi-reference tiler (Nanopore long-read
-    /// blocks only — the only path that runs it). Wider bands recover more of each
+    /// Alignment band half-width for the multi-reference tiler (Nanopore and
+    /// PacBio blocks only). Wider bands recover more of each
     /// read's drift against its neighbour at more alignment time. Ratio/speed only;
     /// the block self-describes, so decode is unaffected. Default 256 (the codec's
     /// own default); the CLI raises it at the top effort levels.
     pub tile_band: usize,
-    /// Best-of-N reference fan-out for the multi-reference tiler (Nanopore blocks
-    /// only). At ONT coverage many earlier reads overlap a span with independent
+    /// Best-of-N reference fan-out for the multi-reference tiler (Nanopore and
+    /// PacBio blocks only). At ONT coverage many earlier reads overlap a span with independent
     /// error patterns; trying `tile_max_refs` of them and keeping the cheapest edit
     /// script is the dominant ONT sequence-ratio lever. Ratio/speed only. Default 1
     /// (greedy single reference); the CLI raises it at the top effort levels and by

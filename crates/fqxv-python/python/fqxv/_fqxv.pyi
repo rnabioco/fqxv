@@ -158,7 +158,7 @@ class SequenceReader:
 
 @final
 class Estimate:
-    """Projected compression of a FASTQ from coding a bounded leading sample."""
+    """Projected compression of a FASTQ, estimated from a bounded leading sample."""
 
     @property
     def sample_reads(self) -> int: ...

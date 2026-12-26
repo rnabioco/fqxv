@@ -21,6 +21,7 @@ explore the raw byte space with coverage feedback (finding cases mutation won't)
 | `matchcm` | `fqxv_seq::matchcm::decode` |
 | `fqzcomp` | `fqxv_fqzcomp::decode` |
 | `reorder` | `fqxv_reorder::decode_clustered_auto` + `GlobalReference::{decode,decode_blocked,decode_lzma,decode_packed}` |
+| `lroverlap` | `fqxv_lroverlap` decoders |
 | `shortref` | `fqxv_shortref::{Histogram::decode, decode_slice}` |
 | `shortref_reference` | `fqxv_shortref::{ReferenceDecoder, ChunkLiterals}` |
 | `qtable` | `fqxv_qtable::{Table::from_bytes, decode}` |
@@ -51,14 +52,9 @@ aborting. A genuine *infallible* over-allocation still aborts via
 `handle_alloc_error`, and a hang is caught by libFuzzer's per-input timeout — both
 are real crashes.
 
-**Known: decompression-bomb OOMs.** The `seq`, `fqzcomp`, and `reorder` targets
-can OOM: a header may declare a large output the *standalone* codec API allocates
-for (up to the RSS limit) before erroring. That is resource exhaustion, not a
-memory-safety bug — and the **container** (the real trust boundary) bounds it
-structurally, so its target is bomb-resistant. `rans` and `tokenizer` have their
-count/length-driven allocations bounded by input size, so they are clean too.
-Bounding the remaining three the same way (issue #90) is what lets them join the
-weekly schedule; until then they run on manual dispatch only.
+**An OOM is a finding.** Every decoder is meant to bound what a header may make it allocate, by the
+size of its input or against what the block can hold, so a target that runs out of memory
+has found a missing bound.
 
 A crash writes a reproducer under `fuzz/artifacts/<target>/`; replay it with:
 
@@ -83,8 +79,7 @@ an empty corpus; seeding still speeds them up (drop any encoded stream in
 ## CI
 
 `.github/workflows/fuzz.yml` runs the fuzz targets for a short, bounded time. The
-**weekly schedule** (Mondays) runs only the verified OOM-clean targets
-(`container`, `rans`, `tokenizer`); **manual dispatch** runs all six (for hunting,
-where the decompression-bomb OOMs above are expected findings to triage). It is
+**weekly schedule** (Mondays) and **manual dispatch** run every target above except
+`lroverlap`, which has to be run by hand. It is
 **non-blocking** — a separate workflow from `ci.yml`, so it never gates a PR. A
 crash uploads its reproducer as an artifact and fails that run for visibility.

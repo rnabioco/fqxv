@@ -242,13 +242,14 @@ enum Command {
         /// smaller quality stream at the cost of exact fidelity.
         #[arg(long, value_enum, default_value_t = QualityBin::Lossless, help_heading = "Advanced")]
         quality_bin: QualityBin,
-        /// Read-order guarantee: `preserve` (default) or `any`.
+        /// Read-order guarantee: `preserve` (default), `any` or `shuffle`.
         ///
         /// `preserve` restores the original order on decompress. `any` allows
         /// read reordering to exploit depth redundancy for a better ratio —
         /// single-end reads may come back in a different order; paired/grouped
         /// input still round-trips in order (the mate interleaving requires it),
-        /// it just costs a stored permutation. `any` and `shuffle` hold the whole
+        /// it just costs a stored permutation. `shuffle` also discards the original
+        /// order and names of single-end reads. `any` and `shuffle` hold the whole
         /// input in memory: at least twice the size of the uncompressed FASTQ.
         #[arg(long, value_enum, default_value_t = ReadOrder::Preserve, help_heading = "Advanced")]
         order: ReadOrder,
@@ -519,9 +520,9 @@ enum ReadOrder {
     Any,
     /// Discard the original read order AND names entirely for the smallest
     /// archive: renumber the reads and regenerate the names, dropping both the
-    /// order permutation and the name stream. Names that are a positional counter
-    /// (e.g. SRA `@RUN.N N`) are reproduced exactly; otherwise the reads are
-    /// renumbered with a fresh 1..n counter. **Reorder-lossy — original names and
+    /// order permutation and the name stream. Names that only count (e.g. SRA
+    /// `@RUN.N N`) keep their form but land on other reads; any other names are
+    /// replaced with a fresh 1..n counter. **Reorder-lossy — original names and
     /// order are not recoverable** (sequence and quality preserved exactly).
     /// Single-end only.
     Shuffle,
@@ -2495,8 +2496,8 @@ fn warn_shuffle(grouped: bool) {
         );
     } else {
         warn!(
-            "--order shuffle discards the original read order, and replaces read names that \
-             only count (such as SRA's) with new numbers; neither can be recovered"
+            "--order shuffle discards the original read order and all original read names, \
+             and numbers the reads instead; neither can be recovered"
         );
     }
 }

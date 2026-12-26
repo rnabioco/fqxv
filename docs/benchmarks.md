@@ -7,6 +7,18 @@
     default gives up a percent or two of the size to decode in parallel, so its archives
     are slightly larger than the `--max` layout.
 
+!!! warning "Some fqxv figures are older than the current release"
+
+    They will be measured again. The figures for the other tools still stand. Until then:
+
+    - **Short reads, `--max` rows:** size, speed and memory all differ now, because
+      `--max` [changed how it codes short reads](#what-max-does-now).
+    - **Short reads, default rows:** the ratios hold, because `--fast` writes the same
+      bytes. It has become faster since.
+    - **Long reads, all fqxv rows:** archives are smaller now. The match model, read
+      grouping and the larger quality model all came later. On the Revio WGS run,
+      grouping alone reached 36.3× (see [that table](#long-reads-ont-pacbio)).
+
 Field comparison against general-purpose and FASTQ-specific compressors on two
 real Illumina RNA-seq runs spanning both quality regimes. Produced by the
 harness in `bench/`, 4M-read subsets, 44 threads per tool, single node.
@@ -37,8 +49,8 @@ How decompression throughput scales with thread count is measured separately in
 uniquely among the tools here, **deterministic** (byte-identical output
 regardless of thread count):
 
-- **`fqxv`** (default) — fast, block-local, preserves everything.
-- **`--max`** — deepest context, plus redundancy across reads. Every read and
+- **`fqxv`** (the default then, `--fast` now) — fast, block-local, preserves everything.
+- **`--max`** (the default now) — deepest context, plus redundancy across reads. Every read and
   name comes back exactly, in order (see [`--max`](#what-max-does-now)).
 - **`--order shuffle`** — the reorder-lossy best-ratio point: reads come back as
   the same sequence+quality multiset but **renumbered** (original names and order
@@ -145,7 +157,8 @@ MB (bytes ÷ 10⁶); bits/base is sequence only, over the true base count.
 ![Long-read compression ratio — fqxv vs CoLoRd](images/longread_ratio.light.png)
 
 *Whole-file lossless ratio, fqxv `-l9` vs CoLoRd `-p ratio -q org` (higher is
-better); fqxv in teal. CoLoRd is ahead on Nanopore and on the Revio WGS run.*
+better); fqxv in teal. Measured before read grouping, which puts fqxv ahead on the
+Revio WGS run.*
 
 **`ecoli_ont`** (DRR205413, 301 Mbase, 21,140 reads, mean Q≈11.5 — noisy older
 basecaller):
@@ -172,6 +185,11 @@ basecaller):
 | CoLoRd (default) | 26.17× | 104.8M | 43.4M | 59.5M | 0.257 |
 | `fqxv -l9` | 19.63× | 139.7M | 93.4M | **44.8M** | 0.553 |
 
+This table predates [read grouping](design/longread.md#grouping-reads-into-blocks), which
+the default now uses. With it this run came to **75.6M (36.3×)**, with 29.2M of
+sequence: smaller than CoLoRd `-p ratio` on both. The larger quality model that came
+after is not in that figure either.
+
 **`hifi_revio_amplicon`** (SRR37533400, Revio, 604 Mbase):
 
 | Tool | Ratio | Total | Sequence | Quality | Sequence bits/base |
@@ -194,7 +212,7 @@ and 20.17× on the amplicon set.
     long-read quality as context mode 7, which is smaller and slower to decode;
     these tables predate it ([contexts](design/longread.md#quality-contexts)).
 
-What the streams show:
+What the streams show in these runs, all measured before read grouping:
 
 - **HiFi quality is where fqxv leads.** Its binary-decomposition, context-mixing
   quality coder is smaller than CoLoRd's on all three HiFi sets (by 2% on
@@ -262,8 +280,8 @@ different coverage/error regime:
   than re-aligning the whole read, the coder seeds minimizers, chains them, and
   aligns only the short inter-anchor gaps (CoLoRd-style). On ONT, `-l9` sequence is
   **0.887 bits/base**. On Revio WGS it takes the stream from 0.683 to **0.553** and
-  the archive to **19.6×**, ahead of zstd -19 and xz -9 and still well behind
-  CoLoRd's HiFi mode (26.2× default, 31.7× `-p ratio`).
+  the archive to **19.6×**, ahead of zstd -19 and xz -9 and behind CoLoRd's HiFi mode
+  (26.2× default, 31.7× `-p ratio`). Grouping reads, which came later, takes it to 36.3×.
 
 See [Long-read support](design/longread.md) for the full analysis.
 
@@ -299,7 +317,7 @@ On E. coli MiSeq (SRR2627175, 2.19 M reads, GCF_000005845.2):
 | Mode | BAM vs original | Detail |
 | --- | --- | --- |
 | lossless (default) | **byte-identical** | every field, including the coordinate-sorted file |
-| `--order any` / `--order shuffle` | **byte-identical** | output order preserved on real SRA data |
+| `--order any` / `--order shuffle` | **byte-identical** | paired input, whose order and names both modes keep |
 | `--quality-bin bin8` | reads unmoved; QUAL only | mean \|Δ\| 1.10, max 4 Phred (72.7% of bases) |
 | `--quality-bin bin4` | reads unmoved; QUAL only | mean \|Δ\| 2.79, max 10 Phred (96.7%) |
 | `--quality-bin bin2` | reads unmoved; QUAL only | mean \|Δ\| 1.90, max 13 Phred (78.0%) |

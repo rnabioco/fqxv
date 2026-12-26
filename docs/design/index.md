@@ -24,6 +24,12 @@ graph TD
     C --> FQZ[fqxv-fqzcomp]
     C --> REO[fqxv-reorder]
     C --> LRO[fqxv-lroverlap]
+    C --> SHO[fqxv-shortref]
+    C --> QT[fqxv-qtable]
+    C --> CR[fqxv-crypt]
+    SHO --> SEQ
+    SHO --> RANGE
+    SHO --> DNA
     TOK --> RANS[fqxv-rans]
     SEQ --> RANGE[fqxv-range]
     SEQ --> DNA[fqxv-dna]
@@ -74,8 +80,13 @@ They are omitted from some edges above to keep the graph legible.
   blocks, auto-selected per block via the sequence stream's method byte and kept
   only when it beats the order-k model — see [Long-read support](longread.md).
 - **`fqxv-shortref`** — assembles a reference from short reads and codes them as
-  positions on it plus their differences, keeping file order. The
-  container uses it only with the hidden `--shared-reference` flag.
+  positions on it plus their differences, keeping file order. The CLI uses it by
+  default for up to four reads per spot, and keeps it when the archive is smaller — see
+  [Shared reference](shared-reference.md).
+- **`fqxv-qtable`** — codes qualities of at most four values from a table fitted to the
+  file. Written only behind a hidden flag — see [Static-table quality](static-quality.md).
+- **`fqxv-crypt`** — key derivation and per-block encryption for `--encrypt`, on
+  RustCrypto's crates — see [Encryption](encryption.md).
 - **`fqxv-dna`** — a leaf crate of shared nucleotide primitives (the 2-bit ACGT
   lookup and reverse complement) that `fqxv-seq`, `fqxv-reorder`, and
   `fqxv-lroverlap` build on; the single source of truth so those variants can't
@@ -123,10 +134,16 @@ LZMA over the 2-bit-packed consensus — whichever comes out smaller.
 - [Long-read support](longread.md) — what works on ONT/PacBio today, the
   measured per-stream gap to CoLoRd, and the overlap codec that closes it.
 - [Shared reference for short reads](shared-reference.md) — coding short reads
-  against a reference assembled from the file. Partly implemented, behind a hidden flag.
+  against a reference assembled from the file, which the default does.
 - [Static-table quality coding](static-quality.md) — coding four-value Illumina
   qualities from a table fitted to the file, sixteen reads at a time. Readable by
   this release; written only behind a hidden flag so far.
+- [Encryption](encryption.md) — how `--encrypt` seals an archive block by block, and what
+  it does and does not protect.
+- [Parallel decode](parallel-decode.md) — the design record for decoding one long-read
+  block on several threads.
+- [GPU encoding](gpu-encoding.md) — a study of coding quality on a GPU, and why fqxv does
+  not.
 - [Testing & Robustness](testing.md) — coverage map, decoder-robustness
   guarantees, cross-release compatibility, and roadmap drawn from the upstream
   tools' issue trackers.

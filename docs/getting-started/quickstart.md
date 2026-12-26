@@ -23,6 +23,13 @@ fqxv compress reads.fastq.gz -o reads.fqxv --fast --threads 16
 
 See [Choosing a mode](../cli/compress.md#choosing-a-mode).
 
+!!! warning "Archives need this release or newer to read"
+
+    fqxv 0.8 and older refuse most archives this release writes, with an "upgrade fqxv"
+    error. Upgrade everywhere the archives will be read, or use `--fast` on short reads,
+    which 0.8 still decodes. All long-read archives need this release, with `--fast` too.
+    This release reads every archive that older ones wrote.
+
 Not sure how well your data will compress? Add `--estimate` to predict the
 archive size and ratio from a sample of the input, writing nothing. The estimate is
 for `--fast`; the default comes out that size or smaller:
@@ -57,7 +64,8 @@ reads.fqxv
 │ plus line      │ normalized                  │
 │ format         │ v1.0                        │
 │ whole-file crc │ a1b2c3d4                    │
-│ file size      │ 46.25 MB (46,254,058 bytes) │
+│ file size      │ 44.11 MB (46,254,058 bytes) │
+│ encrypted      │ no                          │
 ╰────────────────┴─────────────────────────────╯
 ╭──────────┬────────────┬────────┬────────────╮
 │ stream   │      bytes │  share │ bytes/read │
