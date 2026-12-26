@@ -269,6 +269,8 @@ enum Command {
         /// budget normally sets the block size, an explicit N makes the read
         /// count alone govern the cut — e.g. `--block-reads 2000` on ~14 kb
         /// nanopore reads yields ~28 MB blocks for more decode parallelism.
+        /// Every block costs about 5 kB whatever it holds, so blocks of a few hundred
+        /// short reads or fewer make a much larger archive.
         /// Ignored where reads are reordered (`--order any`), which clusters globally,
         /// and where grouping long reads makes the archive smaller.
         #[arg(long, value_name = "N", help_heading = "Advanced")]

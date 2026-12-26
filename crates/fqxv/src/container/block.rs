@@ -2,7 +2,7 @@
 
 use super::*;
 use std::sync::mpsc;
-use tracing::trace;
+use tracing::{trace, warn};
 
 /// One block of parsed FASTQ records. Header text is packed into a single arena
 /// (`header_buf` + cumulative `header_ends`) rather than a `Vec` per record — the
@@ -232,7 +232,25 @@ pub(crate) fn write_block<W: Write>(
     stats.reads += n_reads as u64;
     stats.blocks += 1;
     stats.out_bytes += framed;
+    if mostly_overhead(stats) {
+        warn!(
+            "{} blocks written, of {} bytes on average; about 5 kB of each is a fixed cost, \
+             so more reads per block (--block-reads) would make a much smaller archive",
+            stats.blocks,
+            stats.out_bytes / stats.blocks
+        );
+    }
     Ok(())
+}
+
+/// Whether to warn now that blocks are too small. True at most once in a run.
+///
+/// Every block pays 4 to 6 kB whatever it holds, nearly all of it in the names (#133):
+/// the tokenizer codes eight streams or so with rANS, and each carries a table of 512
+/// bytes and 32 states of 4. That is about a fifth of the average block or more here,
+/// and some 50 MB in all.
+fn mostly_overhead(stats: &Stats) -> bool {
+    stats.blocks == 10_000 && stats.out_bytes / stats.blocks < 26_500
 }
 
 /// The footer's per-stream index for an encrypted block: all three [`StreamLoc`]

@@ -12,7 +12,7 @@
 //! for. Neither holds more than the blocks being coded in memory besides that.
 
 use super::*;
-use tracing::info;
+use tracing::{info, warn};
 
 // --- read order -------------------------------------------------------------------
 
@@ -449,6 +449,8 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
         platform,
         &pool,
     )?;
+    let largest = blocks.iter().map(Vec::len).max().unwrap_or(0);
+    let block_reads = params.block_reads;
     drop(blocks);
     let mut capped = Capped {
         inner: SpoolWriter::new(&params.spool),
@@ -466,6 +468,13 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
         "comparing grouped and ungrouped archives"
     );
     if capped.outgrown {
+        if largest > block_reads {
+            warn!(
+                "grouping overlapping reads made the archive smaller, with up to {largest} reads \
+                 per block; --block-reads {block_reads} is not used for it (--level 9 does not \
+                 group reads)"
+            );
+        }
         grouped.finish()?.copy_to(&mut writer)?;
         writer.flush()?;
         return Ok(stats);

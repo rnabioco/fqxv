@@ -232,6 +232,12 @@ to object storage where clients issue small `Range` reads — say, fetching just
 the read names, or just one row group — a smaller `--block-reads` makes those
 fetches cheaper; for a write-once/read-sequentially archive leave it alone.
 
+**Every group costs about 5 kB, whatever it holds**, nearly all of it in the names. That
+is nothing at the default sizes, but very small groups are mostly that cost: 20,000 reads
+of 150 bases (6.4 MB of FASTQ) came to 1.0 MB by default, 1.2 MB with `--block-reads
+1000`, 2.5 MB with 100, and 110 MB with 1. `compress` writes what was asked for, and
+warns after 10,000 groups if they average under 26 kB.
+
 **Long reads are sized in bytes, not reads.** A long-read file holds so few
 reads that the read count never binds; blocks are cut by a raw-sequence byte
 budget instead. For Nanopore input that budget is **64 MiB**, by default and up to

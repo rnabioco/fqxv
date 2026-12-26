@@ -92,6 +92,34 @@ fn reordering_a_large_input_says_what_it_holds() {
 }
 
 #[test]
+fn blocks_that_are_mostly_overhead_warn() {
+    let (i, a) = input("blocks");
+    let text: String = (0..10_001).map(|i| format!("@r{i}\nA\n+\nI\n")).collect();
+    std::fs::write(&i, text).unwrap();
+    let base = [
+        "compress",
+        i.to_str().unwrap(),
+        "-f",
+        "-o",
+        a.to_str().unwrap(),
+    ];
+    let said = |extra: &[&str]| fqxv(&[&base, extra].concat());
+
+    // Just under the number of blocks it takes.
+    assert!(!said(&["--block-reads", "2"]).contains("WARN"));
+    let warned = said(&["--block-reads", "1"]);
+    let size = std::fs::metadata(&a).unwrap().len();
+    std::fs::remove_file(&a).unwrap();
+    assert_eq!(
+        warned.matches("10000 blocks written").count(),
+        1,
+        "{warned}"
+    );
+    // Written as asked, at the cost the documentation gives.
+    assert!((5000..6000).contains(&(size / 10_001)), "{size}");
+}
+
+#[test]
 fn all_cores_by_default() {
     let out = Command::new(env!("CARGO_BIN_EXE_fqxv"))
         .args(["compress", "--help"])
