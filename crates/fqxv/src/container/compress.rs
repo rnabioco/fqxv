@@ -743,6 +743,10 @@ pub fn compress_multi<'a, W: Write>(
     compress_streams(readers, g, writer, params)
 }
 
+/// Buffer in front of each input of [`compress_streams`], in bytes. Every refill is a
+/// call through `dyn Read`, usually into a decompressor or a pipe.
+const INPUT_BUFFER: usize = 1 << 20;
+
 /// [`compress_multi`] for spots of `g` reads, either one from each reader or all from the
 /// only one.
 fn compress_streams<'a, W: Write>(
@@ -752,8 +756,10 @@ fn compress_streams<'a, W: Write>(
     params: Params,
 ) -> Result<Stats> {
     let files = readers.len();
-    let mut fqs: Vec<BufReader<Box<dyn Read + Send + 'a>>> =
-        readers.into_iter().map(BufReader::new).collect();
+    let mut fqs: Vec<BufReader<Box<dyn Read + Send + 'a>>> = readers
+        .into_iter()
+        .map(|r| BufReader::with_capacity(INPUT_BUFFER, r))
+        .collect();
     // Per-member scratch buffers, reused across records (raw definition line,
     // sequence, quality). `read_raw_record` keeps the header byte-exact.
     let mut defs: Vec<Vec<u8>> = vec![Vec::new(); g];
