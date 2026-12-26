@@ -30,6 +30,26 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let groups = index.groups().len();
+    let slice = |r: std::ops::Range<u64>| data.get(r.start as usize..r.end as usize);
+    // Quality coded from a quality table, read as a projection would read it.
+    let table = index
+        .quality_table_ranges()
+        .into_iter()
+        .flatten()
+        .find_map(|r| index.decode_quality_table(slice(r)?).ok());
+    if let Some(table) = &table {
+        for g in index.groups().iter().take(4) {
+            let (Some(seq), Some(qual)) = (
+                slice(g.stream_range(fqxv::Stream::Sequence)),
+                slice(g.stream_range(fqxv::Stream::Quality)),
+            ) else {
+                continue;
+            };
+            if let Ok((lens, bases)) = fqxv::decode_sequence(seq) {
+                let _ = fqxv::decode_quality_with_table(qual, &lens, &bases, table);
+            }
+        }
+    }
     if let Ok(mut reader) = fqxv::SequenceReader::new(data, index, Some(1 << 22)) {
         let mut fetch = |r: std::ops::Range<u64>| {
             data.get(r.start as usize..r.end as usize)
