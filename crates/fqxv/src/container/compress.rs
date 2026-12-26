@@ -1704,9 +1704,11 @@ where
     // reorders by index, so the output is byte-identical however the tasks
     // interleave.
     let pool = build_pool(params.threads)?;
-    // Blocks dispatched and not yet written.
-    let in_flight = nworkers * 2;
-    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<(usize, RawBlock)>(nworkers);
+    // Blocks dispatched and not yet written: one a thread, and some to take up
+    // the slack while the writer waits for a slow one. With the one queued and the
+    // one being parsed, this is what bounds the blocks held in memory.
+    let in_flight = nworkers + nworkers / 4;
+    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<(usize, RawBlock)>(1);
 
     // Set if the header cannot be written, so that the reader stops parsing.
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1806,10 +1808,13 @@ where
                 // Dispatcher: the block read ahead of the header is block 0.
                 inner.spawn(move || {
                     let head = first.map(|b| (0, b));
-                    for (idx, blk) in head.into_iter().chain(work_rx) {
-                        if permit_tx.send(()).is_err() {
-                            break; // writer gone
-                        }
+                    let mut blocks = head.into_iter().chain(work_rx);
+                    // The permit comes first, so that this thread holds no block
+                    // while it waits for one. The send fails if the writer has gone.
+                    while permit_tx.send(()).is_ok() {
+                        let Some((idx, blk)) = blocks.next() else {
+                            break;
+                        };
                         let quality = QualityPlan {
                             table: table.map(|t| (t, g)),
                             precoded: first_qual.filter(|_| idx == 0),
