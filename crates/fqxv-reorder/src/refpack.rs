@@ -137,7 +137,9 @@ pub(crate) fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
         read_varint(src, &mut p).ok_or(Error::Malformed("refpack: bad lens raw len"))? as usize;
     let lens_coded_len =
         read_varint(src, &mut p).ok_or(Error::Malformed("refpack: bad lens coded len"))? as usize;
-    if lens_raw_len > max_plausible {
+    // Each contig length is a `u32` varint, 5 bytes at most. Without this a few
+    // bytes can have LZMA produce megabytes before anything else is looked at.
+    if lens_raw_len > max_plausible.min(nc.saturating_mul(5)) {
         return Err(Error::Malformed("refpack: lens length exceeds capacity"));
     }
     // `lens_coded_len` is an untrusted varint, so `p + lens_coded_len` overflows.
@@ -207,6 +209,17 @@ mod tests {
         let (out_lens, out_seq) = decode(&coded).expect("decode");
         assert_eq!(out_lens, lens, "lens");
         assert_eq!(out_seq, seq, "seq");
+    }
+
+    #[test]
+    fn lengths_longer_than_the_contig_count_allows_are_refused() {
+        // Two contigs, and a claim of 8 MB of lengths from an empty stream.
+        let mut src = Vec::new();
+        for v in [2, 8_388_607, 0, 0, 0] {
+            write_varint(&mut src, v);
+        }
+        let err = decode(&src).expect_err("refused");
+        assert!(err.to_string().contains("lens length"), "{err}");
     }
 
     #[test]
