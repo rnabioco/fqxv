@@ -271,6 +271,9 @@ impl PyRecord {
 #[pyclass(name = "Reader", unsendable)]
 struct PyReader {
     inner: fqxv_core::RecordReader,
+    /// The error that cut a batch short, raised by the call after it so that the
+    /// records before it are not lost.
+    failed: Option<fqxv_core::Error>,
 }
 
 #[pymethods]
@@ -281,6 +284,9 @@ impl PyReader {
 
     fn __next__(mut slf: PyRefMut<'_, Self>) -> PyResult<Option<PyRecord>> {
         let py = slf.py();
+        if let Some(e) = slf.failed.take() {
+            return Err(map_err(e));
+        }
         // Release the GIL while blocking on the decode thread's channel. The
         // outstanding PyRefMut guard still blocks any concurrent borrow of this
         // Reader, so the &mut stays exclusive.
@@ -289,6 +295,38 @@ impl PyReader {
             None => Ok(None),
             Some(Ok(rec)) => Ok(Some(PyRecord { inner: rec })),
             Some(Err(e)) => Err(map_err(e)),
+        }
+    }
+
+    /// The next `n` records as a list, shorter only at the end of the archive, where it
+    /// is empty. The same records as `n` calls of `next()`, but the GIL is released
+    /// once for all of them. If decoding fails partway, the records before the failure
+    /// are returned and the next call raises.
+    fn read_batch(&mut self, py: Python<'_>, n: usize) -> PyResult<Vec<PyRecord>> {
+        if n == 0 {
+            return Err(PyValueError::new_err("n must be at least 1"));
+        }
+        if let Some(e) = self.failed.take() {
+            return Err(map_err(e));
+        }
+        let inner = &mut self.inner;
+        let (batch, failed) = py.detach(move || {
+            let mut batch = Vec::new();
+            while batch.len() < n {
+                match inner.next() {
+                    None => break,
+                    Some(Ok(rec)) => batch.push(PyRecord { inner: rec }),
+                    Some(Err(e)) => return (batch, Some(e)),
+                }
+            }
+            (batch, None)
+        });
+        match failed {
+            Some(e) if batch.is_empty() => Err(map_err(e)),
+            failed => {
+                self.failed = failed;
+                Ok(batch)
+            }
         }
     }
 
@@ -893,7 +931,10 @@ fn open(
     } else {
         fqxv_core::RecordReader::with_selection(reader, opts, selection)
     };
-    Ok(PyReader { inner })
+    Ok(PyReader {
+        inner,
+        failed: None,
+    })
 }
 
 /// Decompress an archive to interleaved FASTQ at `dest`. Returns the read count.
