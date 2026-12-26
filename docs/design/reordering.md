@@ -84,7 +84,9 @@ not preserved.
 
 ## End to end, and the real-world caveats
 
-`fqxv compress --order any` (or `--max`) turns on read reordering. On single-end
+`fqxv compress --order any` turns on read reordering. (`--max` no longer does:
+it uses a [shared reference](shared-reference.md), except for spots of more than
+four reads.) On single-end
 input the reads emerge clustered (order not preserved). On grouped (paired /
 single-cell) input a permutation is stored so the mate interleaving is
 reconstructed on decompress and `--split` — grouped reorder is therefore always

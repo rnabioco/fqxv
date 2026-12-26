@@ -1,8 +1,9 @@
 # Shared reference for short reads
 
-> **Status: steps 1 to 4 of the [plan](#implementation-plan) are implemented**
-> (#342), behind the hidden `--shared-reference` flag. The sizes and times on this
-> page come from the prototype, unless they say otherwise.
+> **Status: steps 1 to 5 of the [plan](#implementation-plan) are implemented**
+> (#342). `--max` writes this layout for short reads. Step 6, the default level,
+> is not decided. The sizes and times on this page come from the prototype, unless
+> they say otherwise.
 
 ## Summary
 
@@ -40,6 +41,31 @@ reads, 2x101) and chr21 of NA12878 (11.3 M reads, 2x150), with 32 threads:
 | `--recover`, nothing damaged | 15.7 s | 15.9 s |
 
 Each is one run on a shared node.
+
+### As `--max`
+
+Whole archives, in MB, from `--max` before and after it used this layout, both with 32
+threads. Every new archive was decoded and compared with its input. Times are single
+runs on shared nodes.
+
+| run | default | `--max` before | **`--max`** | smaller by | peak memory, before and after |
+| --- | --- | --- | --- | --- | --- |
+| DRR174812, human RNA-seq | 1167.7 | 496.1 | **425.5** | 14% | 28.8, 22.7 GB |
+| DRR174812, read 1 alone | 561.1 | 234.5 | **211.9** | 10% | 20.3, 11.6 GB |
+| SRR30869059, mouse RNA-seq | 1433.2 | 547.6 | **468.8** | 14% | 40.2, 34.4 GB |
+| NA12878, chr21 slice | 418.3 | 150.8 | **110.5** | 27% | 11.7, 8.9 GB |
+| SRR31911293, yeast | 973.4 | 321.0 | **260.5** | 19% | 18.0, 18.7 GB |
+| ERR13510779, Arabidopsis | 1146.4 | 618.5 | **582.2** | 6% | 45.3, 30.9 GB |
+| SRR14344971, Drosophila | 1341.8 | 775.0 | **693.1** | 11% | 56.0, 30.4 GB |
+| SRR30835853, mouse | 676.9 | 523.7 | **496.1** | 5% | 53.8, 22.4 GB |
+| SRR001665, *E. coli*, 2x36 | 367.9 | 274.7 | **240.8** | 12% | 7.2, 7.1 GB |
+| SRR1042852, yeast RNA, 51 | 735.1 | 693.9 | **679.9** | 2% | 20.6, 10.2 GB |
+| SRR1045806, human ChIP, 36 | 606.9 | 593.4 | **592.3** | 0.2% | 30.1, 12.3 GB |
+
+Peak memory is as `/usr/bin/time` reports it, in millions of KiB.
+
+The 30x human genome compressed with `--max` to 11.32 GB, against 31.81 GB at the default
+level, in 1,469 s with a peak of 58.7 million KiB (60 GB), and decoded identically.
 
 ## Problem and evidence
 
@@ -383,14 +409,14 @@ the user set a lower one.
 | Threads | Assembly sorts by content, never by arrival, and slices are independent, so output does not depend on thread count. Hash maps must not be iterated in the encoder. |
 | Long reads, #340 | Unaffected. Short reads only. |
 
-**`--max` and `--order`.** For short reads, `--max` would use the shared reference and
-always keep file order. It was smaller than today's `--max` on all seven datasets.
+**`--max` and `--order`.** For short reads, `--max` uses the shared reference and
+always keeps file order, except for spots of more than four reads, which it still reorders. It was smaller than today's `--max` on all seven datasets.
 `--order any` and `--order shuffle` keep the reordering code, because dropping the
 order can still be smaller and that comparison has not been made.
 
-**An existing bug.** `--max` was killed at 778 GB on this human genome, in a job with
-a 745 GiB limit. The clustered layout holds the whole file and its indexes in memory. This
-design would avoid that for `--max`, but `--order any` uses the same path and would
+**An existing bug.** Before this, `--max` was killed at 778 GB on this human genome, in a
+job with a 745 GiB limit. The clustered layout holds the whole file and its indexes in memory. This
+design avoids that for `--max`, but `--order any` uses the same path and would
 still fail. No issue has been filed.
 
 ## Implementation plan

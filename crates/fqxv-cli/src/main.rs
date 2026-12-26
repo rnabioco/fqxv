@@ -69,6 +69,9 @@ Examples:
 /// explains the release/development distinction.
 const VERSION: &str = env!("FQXV_VERSION");
 
+/// Most reads per spot the shared reference takes, so that `--max` can use it.
+const MAX_SHARED_SPOT: usize = 4;
+
 /// Reference-free FASTQ archiver for short-read data.
 #[derive(Debug, Parser)]
 #[command(name = "fqxv", version = VERSION, about, long_about = None, styles = STYLES, after_help = EXAMPLES)]
@@ -169,22 +172,22 @@ enum Command {
         force: bool,
         /// Maximum-compression preset (overrides `--level`/`--order`).
         ///
-        /// The deepest sequence context plus read reordering *where it helps*.
-        /// Reordering is applied to short-read data and automatically skipped
-        /// for long reads (nanopore/PacBio), which instead have overlapping reads
-        /// stored together when that is smaller; their original order is kept. That
+        /// The deepest sequence context, plus redundancy across reads *where it
+        /// helps*. Short reads are coded against a reference assembled from them,
+        /// which takes about 60 GB of memory for a human genome. Long reads
+        /// (nanopore/PacBio) instead have overlapping reads stored together; that
         /// takes over twice the time, and an input of more than 2 GiB is held in a
-        /// temporary file (`--temp-dir`). Single-end short reads may come back
-        /// reordered; names, sequence, and quality are preserved exactly (still
-        /// lossless).
+        /// temporary file (`--temp-dir`). Read order is kept, and names, sequence
+        /// and quality are preserved exactly. Spots of more than four reads are
+        /// reordered instead, and come back in their original order.
         #[arg(long)]
         max: bool,
         /// Re-decode the archive after writing to confirm it round-trips.
         ///
         /// Recommended before deleting the source FASTQ. Catches a codec or
         /// memory error that produced a CRC-valid-but-wrong archive. Roughly
-        /// doubles wall time (adds a decode pass; the reorder/`--max` path is
-        /// the heaviest). On failure the archive is left in place and the
+        /// doubles wall time (adds a decode pass; the reorder and `--max` paths
+        /// are the heaviest). On failure the archive is left in place and the
         /// command exits non-zero.
         #[arg(long, conflicts_with = "estimate")]
         verify: bool,
@@ -193,7 +196,7 @@ enum Command {
         /// Writes nothing, and does not code the data: it measures the empirical
         /// entropy of a bounded leading sample (names are the exception — those
         /// are coded with the real tokenizer) and projects the whole-file archive
-        /// from it, at a fraction of a real run's cost. Reordering
+        /// from it, at a fraction of a real run's cost. Redundancy across reads
         /// (`--order any`/`--max`) is not modeled, so with it the estimate is a
         /// conservative lower bound — the real archive comes out this size or
         /// smaller. Pass `tsv` for a two-line machine-readable table (`file`,
@@ -287,8 +290,8 @@ enum Command {
         /// environment variable, or (interactively, with confirmation) a hidden
         /// terminal prompt — in that order. There is no recovery without it:
         /// losing the passphrase means losing the archive. Not supported together
-        /// with --order any/shuffle or --max (which implies --order any) in this
-        /// release.
+        /// with --order any/shuffle in this release. With --max, long reads are
+        /// not grouped, and spots of more than four reads are refused.
         #[arg(long, help_heading = "Encryption")]
         encrypt: bool,
         /// Read the passphrase from a file's contents (requires --encrypt).
@@ -307,7 +310,7 @@ enum Command {
         ///
         /// Read order is preserved, and the reference is dropped if it does not make the
         /// archive smaller. Needs a release that reads this layout to decompress.
-        #[arg(long, hide = true, conflicts_with_all = ["max", "order"])]
+        #[arg(long, hide = true, conflicts_with = "order")]
         shared_reference: bool,
         /// Experimental: code four-value qualities from a table fitted to the file.
         ///
@@ -728,14 +731,21 @@ fn main() -> anyhow::Result<()> {
                 anyhow::bail!("at least one input FASTQ is required");
             }
             // `--max` is the best-ratio preset so users don't have to know the
-            // knobs: top effort level plus a request to reorder. The library then
-            // decides *dynamically* whether reordering actually pays off for the
-            // input — it is applied to short reads and skipped for long reads —
-            // so `--max` tracks "the best available for this data" rather than a
-            // fixed pair of flags. Overrides `--level`/`--order`.
+            // knobs: top effort level, plus whatever finds redundancy across reads.
+            // The library picks by the input — a shared reference for short reads,
+            // grouping for long ones — and keeps it only if it is smaller. Overrides
+            // `--level`/`--order`.
             let level = if max { 9 } else { level };
-            let order = if max { ReadOrder::Any } else { order };
             let interleaved = interleaved.filter(|_| inputs.len() == 1);
+            // The shared reference keeps read order. Spots wider than it takes, and
+            // `--static-quality`, which it cannot be combined with, reorder instead.
+            let spot = interleaved.map_or(inputs.len(), usize::from);
+            let max_shares = max && spot <= MAX_SHARED_SPOT && !static_quality;
+            let order = match (max, max_shares) {
+                (false, _) => order,
+                (true, true) => ReadOrder::Preserve,
+                (true, false) => ReadOrder::Any,
+            };
             // `--order any`/`shuffle` turn on reordering; the library forces the
             // permutation (keep_order) back on for grouped input, so paired
             // archives still round-trip in order regardless. `shuffle` additionally
@@ -743,8 +753,8 @@ fn main() -> anyhow::Result<()> {
             let reorders = order != ReadOrder::Preserve;
             if encrypt && reorders {
                 anyhow::bail!(
-                    "--encrypt does not support --order any/shuffle or --max (which implies \
-                     --order any) yet; use --order preserve (the default)"
+                    "--encrypt does not support --order any/shuffle, or --max with more than \
+                     four reads per spot or --static-quality"
                 );
             }
             // Resolved before any output file is created, so a passphrase typo or
@@ -795,7 +805,8 @@ fn main() -> anyhow::Result<()> {
                 regenerate_names: order == ReadOrder::Shuffle,
                 // The library compares the result with the ungrouped archive and
                 // keeps the smaller, at more than twice the time.
-                group_reads: max,
+                // Grouping cannot be encrypted.
+                group_reads: max && !encrypt,
                 spool: spool_options(temp_dir),
                 threads: cli.threads,
                 platform: platform.map(Into::into),
@@ -806,7 +817,8 @@ fn main() -> anyhow::Result<()> {
                 // Empty unless every input yields a distinct slot token.
                 member_labels: member_labels_for(&inputs),
                 encrypt: encrypt_spec,
-                shared_reference: shared_reference.then(fqxv::SharedReference::default),
+                shared_reference: (shared_reference || max_shares)
+                    .then(fqxv::SharedReference::default),
                 static_quality,
             };
             warn_redundant_binning(&inputs, params.quality_binning);
@@ -814,7 +826,7 @@ fn main() -> anyhow::Result<()> {
             // without writing an archive, so it short-circuits the whole compress
             // path (no output file is resolved or created).
             if let Some(fmt) = estimate {
-                return run_estimate(&inputs, params, reorders, fmt);
+                return run_estimate(&inputs, params, reorders || max_shares, fmt);
             }
             let output = match output {
                 Some(p) => p,
@@ -2695,7 +2707,7 @@ fn run_estimate(
     if reorders {
         let _ = writeln!(
             out,
-            "\nnote: --order/--max reordering is not modeled; the real archive will\n\
+            "\nnote: --order/--max is not modeled; the real archive will\n\
              be this size or smaller."
         );
     }

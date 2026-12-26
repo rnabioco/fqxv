@@ -211,8 +211,8 @@ pub struct Params {
     /// Code short-read sequence against a reference assembled from the reads, if that
     /// makes the archive smaller ([`crate::feature::SHARED_REFERENCE`]). Read order is
     /// kept. Ignored for long reads, for more than four reads per spot, and together with
-    /// [`Params::reorder`]. Experimental: takes about 25 GB of
-    /// memory for a human genome, and the reader about 4 GB.
+    /// [`Params::reorder`]. The CLI's `--max` sets it. Writing a human genome takes
+    /// about 35 GB of memory (60 GB at the CLI's top level), and reading it about 19 GB.
     pub shared_reference: Option<SharedReference>,
     /// Fit a table to the file's qualities and code from it every block whose quality
     /// stream comes out smaller that way ([`crate::feature::STATIC_QUALITY`]). It
@@ -846,7 +846,7 @@ fn compress_streams<'a, W: Write>(
     }
 
     // Keep whole spots together: round the block target down to a multiple of g.
-    let block_reads = (params.block_reads / g).max(1) * g;
+    let mut block_reads = (params.block_reads / g).max(1) * g;
     // Prime the first spot so the platform can be detected before the header is
     // written (this path streams, so no full buffer exists to peek). The fill
     // closure emits the primed spot before reading any further records, so block
@@ -875,10 +875,23 @@ fn compress_streams<'a, W: Write>(
     // Platform-resolved byte budget: must match `compress_buffered_plain`'s so an
     // explicit-Nanopore stream cuts the same blocks as the buffered path (#211's
     // byte-identical claim).
-    let seq_budget = resolve_block_seq_bytes(&params, platform);
+    let mut seq_budget = resolve_block_seq_bytes(&params, platform);
+    // The shared reference is for short reads. Long reads keep the layouts that need the
+    // whole input, so take all of it here. Nanopore codes the same either way, and streams.
+    let whole = shared_wanted(&params, g)
+        && params.platform != Some(Platform::Nanopore)
+        && super::reorder::is_long_read(
+            &primed
+                .iter()
+                .map(|(_, s, _)| s.len() as u32)
+                .collect::<Vec<_>>(),
+        );
+    if whole {
+        (block_reads, seq_budget) = (usize::MAX, usize::MAX);
+    }
     let mut primed = Some(primed).filter(|p| !p.is_empty());
     let shared = shared_wanted(&params, g);
-    let fill = |b: &mut RawBlock| {
+    let mut fill = |b: &mut RawBlock| {
         // Emit the primed first spot into the first block before reading on.
         if let Some(spot) = primed.take() {
             for (header, seq, qual) in &spot {
@@ -913,7 +926,13 @@ fn compress_streams<'a, W: Write>(
         }
         Ok(b.n_reads())
     };
-    let stats = if shared {
+    let stats = if whole {
+        let mut all = RawBlock::default();
+        fill(&mut all)?;
+        let text = super::reorder::serialize_block(&all);
+        drop(all);
+        compress_buffered(&text, writer, params, g as u8)?
+    } else if shared {
         compress_shared(writer, params, g as u8, platform, fill)?
     } else {
         drive(writer, params, g as u8, platform, fill)?

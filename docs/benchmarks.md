@@ -31,21 +31,20 @@ uniquely among the tools here, **deterministic** (byte-identical output
 regardless of thread count):
 
 - **`fqxv`** (default) — fast, block-local, preserves everything.
-- **`--max`** — deepest context + read reordering. Every read and name comes back
-  exactly. Paired and grouped input also keeps its order; single-end input may
-  come back reordered (see [Read order](#read-order-under-max)).
+- **`--max`** — deepest context, plus redundancy across reads. Every read and
+  name comes back exactly, in order (see [`--max`](#what-max-does-now)).
 - **`--order shuffle`** — the reorder-lossy best-ratio point: reads come back as
   the same sequence+quality multiset but **renumbered** (original names and order
   discarded), so no permutation is stored. This is the same trade SPRING makes by
   default, and it is where `fqxv` is smallest.
 
-### Read order under `--max`
+### What `--max` does now
 
-For single-end short reads, `--max` stores the original order only when that
-gives the smaller archive. Counter-style names, such as the SRA names in the runs
-below, favour keeping it, so these results are order-preserving. With other names,
-such as Illumina instrument names, reads can come back reordered. Add
-`--keep-order` to force the original order.
+The `--max` figures on this page were measured with releases up to 0.8, where it
+reordered short reads and stored a permutation to restore their order. Since then
+it codes them against a [shared reference](design/shared-reference.md) instead,
+which keeps the order without a permutation. The short-read `--max` rows have not
+been measured again.
 
 ## NovaSeq 6000, binned quality (DRR174812) — 4M reads, 572 Mbase
 
