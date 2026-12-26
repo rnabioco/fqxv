@@ -44,6 +44,8 @@
 //! non-ACGT byte from the exception list applied last (identical to
 //! [`crate::codec`]).
 
+use std::borrow::Cow;
+
 use rayon::prelude::*;
 
 use fqxv_bytes::{read_varint, write_varint};
@@ -192,11 +194,11 @@ impl TileStreams {
 /// One aligned candidate reference for a tile at `pos`: the oriented neighbour
 /// window it was aligned against, its edit script, where it lands, and a coding
 /// cost used only to rank candidates against each other (never on decode).
-struct Cand {
+struct Cand<'a> {
     /// Query position the tile ends at (`o.q_end` capped to the read length).
     te: usize,
     /// The neighbour span the ops are coded against (`reference[rs..re]`).
-    refwin: Vec<u8>,
+    refwin: Cow<'a, [u8]>,
     /// The (trailing-Del-trimmed) edit script producing `read[pos..te]`.
     ops: Vec<Op>,
     /// Neighbour start offset the edit script begins at.
@@ -444,7 +446,7 @@ fn cover_bestof(ctx: &ReadCtx, ovs: &[Overlap], max_refs: usize, s: &mut TileStr
 
         // Align up to `max_refs` of them; keep the cheapest amortised tile. Ties
         // keep the earlier (furthest-reaching) candidate, so selection is total.
-        let mut best: Option<Cand> = None;
+        let mut best: Option<Cand<'_>> = None;
         for o in covering.iter().take(max_refs) {
             let Some(c) = eval_candidate(ctx, o, pos) else {
                 continue;
@@ -487,7 +489,7 @@ fn cover_bestof(ctx: &ReadCtx, ovs: &[Overlap], max_refs: usize, s: &mut TileStr
 /// `pos` (the caller then stores that span as a literal, as the greedy cover does
 /// on `rs >= re`). Pure and side-effect free, so it is safe to call speculatively
 /// on several candidates before committing to one.
-fn eval_candidate(ctx: &ReadCtx, o: &Overlap, pos: usize) -> Option<Cand> {
+fn eval_candidate<'a>(ctx: &ReadCtx<'a>, o: &Overlap, pos: usize) -> Option<Cand<'a>> {
     let &ReadCtx {
         i,
         seq,
@@ -499,19 +501,16 @@ fn eval_candidate(ctx: &ReadCtx, o: &Overlap, pos: usize) -> Option<Cand> {
     } = ctx;
     let te = (o.q_end as usize).min(read.len());
     let target = &seq[offs[o.target as usize]..offs[o.target as usize + 1]];
-    let reference = if o.strand {
-        revcomp_acgt(target)
-    } else {
-        target.to_vec()
-    };
     // Map the query span into the neighbour's (query-oriented) frame.
     let off = i64::from(o.t_start) - i64::from(o.q_start);
     let rs = (pos as i64 + off).max(0) as usize;
-    let re = ((te as i64 + off).max(0) as usize + REF_TAIL).min(reference.len());
+    let re = ((te as i64 + off).max(0) as usize + REF_TAIL).min(target.len());
     if rs >= re {
         return None;
     }
-    let refwin = &reference[rs..re];
+    // Only the window is copied, and only to reverse-complement it: the neighbour is a
+    // whole read, often many times longer.
+    let refwin = oriented_window(target, o.strand, rs, re);
     let query = &read[pos..te];
     // Anchor-restricted coding (CoLoRd-style): recover the collinear anchor chain
     // (cheap — the coder needs it anyway) and emit its anchors as free copy-runs,
@@ -520,11 +519,11 @@ fn eval_candidate(ctx: &ReadCtx, o: &Overlap, pos: usize) -> Option<Cand> {
     // with the banded DP (the always-correct baseline). The decoder just replays
     // whichever Op stream this produced.
     let mut ops = match anchorgap
-        .then(|| anchor_chain(refwin, query, sketch))
+        .then(|| anchor_chain(&refwin, query, sketch))
         .flatten()
     {
-        Some(chain) => anchorgap_build(refwin, query, band, &chain, sketch.k as u32),
-        None => align_for_coding(refwin, query, band).ops,
+        Some(chain) => anchorgap_build(&refwin, query, band, &chain, sketch.k as u32),
+        None => align_for_coding(&refwin, query, band).ops,
     };
     // A trailing Del consumes only reference, never query, so it carries nothing
     // the decoder needs and would desync the "produced == tile_len" termination —
@@ -545,13 +544,23 @@ fn eval_candidate(ctx: &ReadCtx, o: &Overlap, pos: usize) -> Option<Cand> {
         .sum();
     Some(Cand {
         te,
-        refwin: refwin.to_vec(),
+        refwin,
         ops,
         rs,
         delta: i as u64 - u64::from(o.target), // >= 1
         strand: o.strand,
         cost_bits: TILE_FRAME_BITS + dist * TILE_EDIT_BITS,
     })
+}
+
+/// `read[rs..re]` in the frame of a query on the other strand if `flip`, else as it is.
+/// `rs <= re <= read.len()`.
+fn oriented_window(read: &[u8], flip: bool, rs: usize, re: usize) -> Cow<'_, [u8]> {
+    if flip {
+        Cow::Owned(revcomp_acgt(&read[read.len() - re..read.len() - rs]))
+    } else {
+        Cow::Borrowed(&read[rs..re])
+    }
 }
 
 /// Append a range-coded blob as `[varint symbol_count][varint blob_len][blob]`,
@@ -850,12 +859,10 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
             let rs = read_varint(&rs_stream, &mut rsp).ok_or(Error::Corrupt)? as usize;
 
             let nb = &seq[offs[target]..offs[target + 1]];
-            let neighbour = if strand {
-                revcomp_acgt(nb)
-            } else {
-                nb.to_vec()
-            };
-            let cs = neighbour.get(rs..).ok_or(Error::Corrupt)?;
+            if rs > nb.len() {
+                return Err(Error::Corrupt);
+            }
+            let cs = oriented_window(nb, strand, rs, nb.len());
 
             // Replay the tile's ops, applying each **directly** to `out_read` — no
             // intermediate `Vec<Op>`, so a hostile `tile_len` cannot inflate an op
