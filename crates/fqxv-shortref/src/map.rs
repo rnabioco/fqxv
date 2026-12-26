@@ -438,7 +438,10 @@ pub fn map_reads(rf: &Reference, ix: &Index, reads: &Reads) -> Result<Vec<Alignm
     out.try_reserve_exact(reads.len())
         .map_err(|_| Error::Input("too many reads in one batch"))?;
     out.resize(reads.len(), Alignment::LITERAL);
-    remap(rf, ix, reads, &mut out, |_, _| true);
+    // An empty reference, as the first chunk meets, holds nothing to look for.
+    if rf.end() > crate::PAD {
+        remap(rf, ix, reads, &mut out, |_, _| true);
+    }
     Ok(out)
 }
 

@@ -78,7 +78,9 @@ mod testutil;
 
 pub use align::{Alignment, MAX_PLACED, Placement};
 pub use decoder::{ChunkLiterals, ReferenceDecoder};
-pub use encoder::{CHUNK_SPOTS, ChunkBases, EncodedChunk, Encoder, FIRST_CHUNK_SPOTS, Params};
+pub use encoder::{
+    CHUNK_SPOTS, ChunkBases, EncodedChunk, Encoder, FIRST_CHUNK_SPOTS, Params, PendingChunk,
+};
 pub use histogram::Histogram;
 pub use index::Index;
 pub use map::map_reads;
