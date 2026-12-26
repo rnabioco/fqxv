@@ -600,6 +600,7 @@ dependencies = [
  "fqxv-dna",
  "fqxv-fqzcomp",
  "fqxv-lroverlap",
+ "fqxv-qtable",
  "fqxv-range",
  "fqxv-rans",
  "fqxv-reorder",

@@ -82,6 +82,29 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
     ("reorder_rescue", &["reorder_seq:3"]),
     ("reorder_paired", &["reorder", "group:2", "permutation"]),
     ("reorder_ref_orderk", &["reorder_ref:1"]),
+    // Quality coded from a table fitted to the file: the plain layout, with one
+    // block the table cannot code, and the reorder layout.
+    (
+        "static_paired",
+        &[
+            "group:2",
+            "ext:0x82",
+            "quality_table",
+            "qual:static",
+            "qual:0",
+            "multiblock",
+        ],
+    ),
+    (
+        "static_reorder",
+        &[
+            "reorder",
+            "group:2",
+            "ext:0x82",
+            "quality_table",
+            "qual:static",
+        ],
+    ),
     // Encryption.
     ("encrypted", &["encrypted", "ext:0x81"]),
     (
@@ -157,6 +180,11 @@ impl<'a> Cur<'a> {
 /// modes a qtable (mode 6 only) and the chunk variant. Mode 7 has a tree tag, the
 /// context buckets, then the chunk variant and segment count.
 fn quality_traits(q: &[u8], out: &mut BTreeSet<String>) {
+    // Coded from the archive's quality table: `[0x40][8 table digest][1 group]`.
+    if q[0] == 0x40 {
+        out.insert("qual:static".to_string());
+        return;
+    }
     let (mode, k) = (q[2], usize::from(q[3]));
     out.insert(format!("qbin:{}", q[1]));
     out.insert(format!("qual:{mode}"));
@@ -188,11 +216,24 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
     let ext_len = c.u16();
     let mut ext = Cur(c.take(ext_len), 0);
     c.take(4); // header crc
+    let mut table_len = 0;
     while ext.1 < ext.0.len() {
         let tag = ext.u8();
         let len = ext.u16();
-        ext.take(len);
+        let mut payload = Cur(ext.take(len), 0);
+        if tag == 0x82 {
+            // Quality table: `[4 length][8 digest]`.
+            table_len = payload.u32();
+        }
         out.insert(format!("ext:{tag:#04x}"));
+    }
+    if features & 0x20 != 0 {
+        // Two table frames follow the header, in either layout.
+        for _ in 0..2 {
+            assert_eq!(c.take(4), b"FQXT");
+            c.take(4 + table_len); // crc, table
+        }
+        out.insert("quality_table".to_string());
     }
     out.insert(format!("group:{group}"));
     out.insert(format!("platform:{platform}"));

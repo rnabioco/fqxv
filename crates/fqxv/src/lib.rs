@@ -17,14 +17,15 @@ mod crc;
 
 pub use container::{
     BlockContents, ContentStats, DecodeOptions, EncryptSpec, Estimate, GroupLoc, Index, Info,
-    Params, Platform, QUAL_MAX, Record, RecordReader, RecordRef, Recovery, SequenceReader,
-    SharedReference, SpoolOptions, Stats, Stream, StreamSelection, SuffixParse, VerifyCheck,
-    VerifyReport, compress, compress_auto, compress_interleaved, compress_multi, content_stats,
-    decode_block_contents, decode_names, decode_quality, decode_quality_with_seq,
-    decode_read_order, decode_sequence, decompress, decompress_fasta, decompress_records,
-    decompress_records_par, decompress_records_par_select, decompress_records_select,
-    decompress_recover, decompress_split, estimate, expected_reads, inspect, peek,
-    quality_needs_sequence, verify, verify_quick, verify_report, verify_roundtrip,
+    Params, Platform, QUAL_MAX, QualityTable, Record, RecordReader, RecordRef, Recovery,
+    SequenceReader, SharedReference, SpoolOptions, Stats, Stream, StreamSelection, SuffixParse,
+    VerifyCheck, VerifyReport, compress, compress_auto, compress_interleaved, compress_multi,
+    content_stats, decode_block_contents, decode_block_contents_with_table, decode_names,
+    decode_quality, decode_quality_with_seq, decode_quality_with_table, decode_read_order,
+    decode_sequence, decompress, decompress_fasta, decompress_records, decompress_records_par,
+    decompress_records_par_select, decompress_records_select, decompress_recover, decompress_split,
+    estimate, expected_reads, inspect, peek, quality_needs_sequence, quality_needs_table, verify,
+    verify_quick, verify_report, verify_roundtrip,
 };
 pub use fqxv_crypt::KdfParams;
 pub use fqxv_fqzcomp::QualityBinning;
@@ -137,6 +138,11 @@ pub mod feature {
     /// before 0.7 otherwise call such a stream malformed. Archives written before
     /// the bit existed lack it and decode the same.
     pub const QUALITY_CTXMIX: u64 = 1 << 4;
+    /// Quality streams may be coded from a table fitted to the file, which is stored
+    /// in two frames after the header. A reader without this would not expect those
+    /// frames, and could not decode such a stream. See
+    /// `docs/design/static-quality.md`.
+    pub const STATIC_QUALITY: u64 = 1 << 5;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
@@ -146,7 +152,8 @@ pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE
     | feature::ENCRYPTED
     | feature::GROUPED
     | feature::SHARED_REFERENCE
-    | feature::QUALITY_CTXMIX;
+    | feature::QUALITY_CTXMIX
+    | feature::STATIC_QUALITY;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]
@@ -235,6 +242,9 @@ pub enum Error {
     /// [`DecodeOptions::max_reference`].
     #[error(transparent)]
     Shortref(#[from] fqxv_shortref::Error),
+    /// Static-table quality codec failure.
+    #[error(transparent)]
+    Qtable(#[from] fqxv_qtable::Error),
     /// rANS coder failure (permutation stream).
     #[error(transparent)]
     Rans(#[from] fqxv_rans::Error),

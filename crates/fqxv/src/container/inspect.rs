@@ -425,6 +425,14 @@ pub struct Info {
     /// in `seq_bytes`, or in `encrypted_bytes` if the archive is encrypted. Does not
     /// count the parity that protects it, about a 32nd on top.
     pub reference_bytes: u64,
+    /// Whether the archive has a quality table
+    /// ([`crate::feature::STATIC_QUALITY`]): quality streams may be coded from it.
+    pub static_quality: bool,
+    /// Bytes the quality table takes, both copies. Included in `qual_bytes`.
+    pub quality_table_bytes: u64,
+    /// Blocks whose quality is coded from the table; the others use the adaptive
+    /// coder. 0 from [`peek`].
+    pub static_quality_blocks: u64,
 }
 
 /// Highest Phred quality value tracked in [`ContentStats::qual_hist`]. Raw
@@ -536,6 +544,7 @@ pub fn peek<R: Read>(reader: R) -> Result<Info> {
         encrypted: header.encryption.is_some(),
         grouped: header.is_grouped(),
         shared_reference: header.is_shared(),
+        static_quality: header.quality_table.is_some(),
         ..Info::default()
     })
 }
@@ -580,14 +589,18 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
         encrypted: header.encryption.is_some(),
         grouped: header.is_grouped(),
         shared_reference: header.is_shared(),
+        static_quality: header.quality_table.is_some(),
+        quality_table_bytes: header.quality_table.map_or(0, |t| t.frames_len()),
         ..Info::default()
     };
+    info.qual_bytes += info.quality_table_bytes;
     // Whole-file global-cluster layout: [u64 n][flip][perm][name template]
     // [global reference?][u32 n_blocks][seq blocks][name+qual blocks]. Permutation
     // is charged to seq; the name template (non-empty only in discard-order mode)
     // to names; the shared global reference (present iff FLAG_GLOBAL_REFERENCE) to
     // seq, since every version-4 block decodes against it.
     if header.flags & FLAG_GLOBAL_REORDER != 0 {
+        r.seek(SeekFrom::Start(header.frames_end()))?;
         let mut n8 = [0u8; 8];
         r.read_exact(&mut n8)?;
         info.reads = u64::from_le_bytes(n8);
@@ -606,7 +619,19 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
         }
         for _ in 0..n_blocks {
             info.names_bytes += skip_framed(&mut r)? as u64;
-            info.qual_bytes += skip_framed(&mut r)? as u64;
+            // Which coder the quality used is the first byte past the frame's
+            // length and CRC.
+            let mut head = [0u8; 4 + CRC_LEN + 1];
+            r.read_exact(&mut head[..4])?;
+            let len = u32::from_le_bytes(head[..4].try_into().unwrap()) as u64;
+            if info.static_quality && len > 0 {
+                r.read_exact(&mut head[4..])?;
+                info.static_quality_blocks += u64::from(is_static(&head[4 + CRC_LEN..]));
+                r.seek(SeekFrom::Current(len as i64 - 1))?;
+            } else {
+                r.seek(SeekFrom::Current((CRC_LEN as u64 + len) as i64))?;
+            }
+            info.qual_bytes += len;
         }
         return Ok(info);
     }
@@ -643,12 +668,25 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
                     info.seq_bytes += u64::from(streams[1].len);
                     info.qual_bytes += u64::from(streams[2].len);
                 }
+                // Which coder a block's quality used is its stream's first byte:
+                // one small read a block, and only for an archive with a table.
+                if info.static_quality {
+                    for streams in &footer.stream_locs {
+                        let mut first = [0u8; 1];
+                        if streams[2].len > 0 {
+                            r.seek(SeekFrom::Start(streams[2].offset))?;
+                            r.read_exact(&mut first)?;
+                            info.static_quality_blocks += u64::from(is_static(&first));
+                        }
+                    }
+                }
             }
         }
         Err(_) => {
-            // The blocks start past the whole-file frame, if there is one.
-            r.seek(SeekFrom::Start(header.header_len))?;
-            let mut first_block = header.header_len;
+            // The blocks start past the quality table's frames and the whole-file
+            // frame, if there are any.
+            r.seek(SeekFrom::Start(header.frames_end()))?;
+            let mut first_block = header.frames_end();
             if header.is_grouped() || header.flags & FLAG_GLOBAL_REFERENCE != 0 {
                 let len = skip_framed(&mut r)? as u64;
                 first_block += 4 + CRC_LEN as u64 + len;
@@ -681,6 +719,7 @@ pub(crate) fn scan_block_header<R: Read + Seek>(
         let perm_len = read_u32(r)? as i64;
         r.seek(SeekFrom::Current(perm_len))?;
     }
+    let before_qual = info.qual_bytes;
     for bytes in [
         &mut info.names_bytes,
         &mut info.seq_bytes,
@@ -689,6 +728,15 @@ pub(crate) fn scan_block_header<R: Read + Seek>(
         let len = read_u32(r)?;
         *bytes += u64::from(len);
         r.seek(SeekFrom::Current(i64::from(len)))?;
+    }
+    // Back one stream, to see which coder the quality used.
+    let qual_len = info.qual_bytes - before_qual;
+    if info.static_quality && qual_len > 0 {
+        let mut first = [0u8; 1];
+        r.seek(SeekFrom::Current(-(qual_len as i64)))?;
+        r.read_exact(&mut first)?;
+        info.static_quality_blocks += u64::from(is_static(&first));
+        r.seek(SeekFrom::Current(qual_len as i64 - 1))?;
     }
     Ok(n)
 }

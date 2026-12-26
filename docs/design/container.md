@@ -15,7 +15,7 @@ seek to any of them without scanning the file.
                                  refused rather than mis-decoded; bit0
                                  GLOBAL_REFERENCE, bit1 ENCRYPTED,
                                  bit2 GROUPED, bit3 SHARED_REFERENCE,
-                                 bit4 QUALITY_CTXMIX)
+                                 bit4 QUALITY_CTXMIX, bit5 STATIC_QUALITY)
 [1]  sequence context order (k)
 [1]  quality binning tag        (0 lossless, 1 bin8, 2 bin4, 3 bin2,
                                  4 ont, 5 hifi)
@@ -35,8 +35,16 @@ seek to any of them without scanning the file.
                                  tag is skipped. Tag 0x01 (non-critical) carries
                                  the per-member slot labels; tag 0x81 (critical)
                                  carries passphrase-encryption parameters — see
-                                 [encryption.md](encryption.md))
+                                 [encryption.md](encryption.md); tag 0x82
+                                 (critical) carries the quality table's length
+                                 and digest)
 [4]  header CRC-32C (LE)        (over the header prefix + extension region)
+quality table frames (present iff the STATIC_QUALITY feature bit is set; in both
+layouts they come right after the header), two copies back to back:
+  [4]  "FQXT"  [4] CRC-32C (LE)  [ ] table bytes
+                                (the table some blocks' quality is coded from;
+                                 its length is in the header's 0x82 record. See
+                                 [Quality tables](#quality-tables))
 optional whole-file reference frame (plain layout only; present iff flag bit5 and
 the GLOBAL_REFERENCE feature bit are set):
   [4]  len (LE)  [4] CRC-32C  [len] reference bytes
@@ -69,6 +77,8 @@ footer:
   only with SHARED_REFERENCE: [4] "FQXS"  [4] frame count (LE)
     per reference frame: [8] offset of its marker  [8] payload length
                          [4] CRC-32C  [1] kind
+  only with STATIC_QUALITY: [4] "FQXQ"  [8] offset  [4] len  [4] CRC-32C (LE)
+                                        (of the first copy's table bytes)
   [8]  total_reads (LE)
   [4]  whole_file_crc (LE)              (CRC-32C of byte 0 .. total_reads)
   [4]  footer_crc (LE)                  (CRC-32C of the footer body above)
@@ -174,6 +184,44 @@ otherwise long reads in later blocks are coded in modes `3` to `6`. Such input m
 short and long reads in one file, or is sorted by length. Where all reads are in hand,
 the bit is set if any block needs it.
 
+### Quality tables
+
+The first byte of a `qual` stream says which coder wrote it. `2`, the version byte
+above, is `fqxv-fqzcomp`. `0x40` is the static-table coder of `fqxv-qtable`, in an
+archive with the `STATIC_QUALITY` feature bit:
+
+```text
+[1]  0x40
+[8]  xxh3-64 of the table the stream was coded from (LE)
+[1]  reads per spot (1 or 2)
+[ ]  the coded qualities
+```
+
+The reads-per-spot byte has to equal the header's group size; a reader that has
+the header refuses a stream that says otherwise, and `Index::from_suffix`, which
+never reads the header, takes the byte as it stands under the stream's CRC-32C.
+
+Such a stream holds no read lengths. It is decoded with the block's lengths and
+bases, so selecting quality alone decodes that block's sequence too, as it does for
+long reads. The table is in the two frames after the header, and a reader uses the
+first copy whose marker, CRC-32C and digest (against the header's `0x82` record)
+all hold. A stream names its table by digest: one that names another table than
+the archive's is refused before anything is decoded. With both copies damaged,
+blocks coded from the table cannot be decoded; `decompress --recover` still returns
+the blocks that the adaptive coder wrote.
+
+Mode `7` has a feature bit so that older releases ask for an upgrade; readers that
+know it do not need the bit. `STATIC_QUALITY` is required of every reader, because
+of the frames: one that does not expect them would read the first as a block. The
+bit is set exactly when the archive has a table. Where the input is read as it is
+compressed, the first block decides that as well: the table is fitted to it, and
+kept if it pays for itself there. A table is never
+combined with encryption, with more than two reads per spot, with the long-read
+layouts (`GLOBAL_REFERENCE` in the plain layout, `GROUPED`), or with the
+[shared reference](#shared-reference-for-short-reads), whose layout keeps quality
+readable without the bases. The design and its
+measurements are in [static-table quality](static-quality.md).
+
 ## Streaming vs. seeking
 
 The block region carries an inline `[8]` length before every payload, so a
@@ -217,8 +265,9 @@ the plain layout; reordered archives use a distinct self-describing layout
 
 The per-group record size is a compile-time constant recorded nowhere on disk, so
 a reader checks the footer body's length **exactly** against its `n_row_groups` —
-`4 + 60 × n_row_groups + 8 + 4` bytes, 20 more in a grouped archive, 8 plus 21 per
-frame more in a shared-reference archive — and rejects any other size. Merely
+`4 + 60 × n_row_groups + 8 + 4` bytes, 20 more in a grouped archive or one with a
+quality table, 8 plus 21 per frame more in a shared-reference archive — and rejects
+any other size. Merely
 requiring "large enough" would let a footer written at a different stride pass its
 own CRC and then be walked at the wrong one, producing offsets that survive the
 range checks and get reported as fact. The consequence is deliberate: **the footer
@@ -252,7 +301,12 @@ tail to refetch when the first suffix fell short of the footer). From it,
 `Index::byte_ranges(groups, stream)` yields the byte ranges to fetch,
 `Index::verify_stream` checks a fetched column against its CRC, and
 `decode_names` / `decode_sequence` / `decode_quality` (or `decode_block_contents`
-for a whole fetched block) turn the fetched bytes back into reads. The reordered
+for a whole fetched block) turn the fetched bytes back into reads. Quality coded
+from a [quality table](#quality-tables) (`quality_needs_table`) also needs the
+table, from either of `Index::quality_table_ranges` through
+`Index::decode_quality_table`, and the row group's sequence:
+`decode_quality_with_table`, or `decode_block_contents_with_table` for a whole
+block. The reordered
 layout has no footer index, so `Index::read` rejects it — its streams are
 mutually dependent and cannot be projected. Sequence that is coded against a [shared
 reference](#shared-reference-for-short-reads) (`Index::needs_reference`) takes a
@@ -498,6 +552,8 @@ After the shared header, the reorder layout is a run of length-prefixed,
 CRC-guarded frames (each `[4] len · [4] CRC-32C · payload`):
 
 ```text
+     quality table      (two `"FQXT"` frames, only with STATIC_QUALITY; not framed
+                         like the rest: see the layout at the top)
 [8]  n_reads (LE)
      flip bitmap        (one bit per clustered read: stored reverse-complemented)
      permutation        (byte-plane split → rANS; empty when order is not kept)
@@ -508,6 +564,18 @@ CRC-guarded frames (each `[4] len · [4] CRC-32C · payload`):
      per block: names payload, quality payload
      output digest      (xxh3-64 over the reads in emit order)
 ```
+
+**Quality blocks.** Quality block `j` holds as many reads as sequence block `j`.
+Without keep-order they are that block's reads, in clustered order, and the
+adaptive coder's stream stores the qualities of a reverse-complemented read
+reversed, to lie along the stored bases. With keep-order they are the reads at the
+same positions of the original order, the reads of a spot next to each other. A
+block coded from the [quality table](#quality-tables) (first byte `0x40`) carries
+no count and no lengths: a reader takes the count from sequence block `j`, finds
+each read among the clustered ones (through the permutation, with keep-order),
+turns a reverse-complemented read back, and decodes the qualities in the read's
+own direction beside its own bases. Both kinds of block can be in one archive. The
+details are in [static-table quality](static-quality.md#the-clustered-layout).
 
 **Sequence codecs (chosen per block, smaller wins).** Each sequence block is
 differential-coded against the clustered order and tagged with a leading version
@@ -638,7 +706,9 @@ one question: *what must an old reader do when it meets this?*
   attempt it. `GROUPED` is the third: an old reader would decode every block and
   return the reads in the wrong order. `QUALITY_CTXMIX` gates a
   [quality mode](#quality-mode-bytes) rather than structure, so that old releases
-  ask for an upgrade instead of reporting a malformed stream. (An unknown *flags* bit
+  ask for an upgrade instead of reporting a malformed stream. `STATIC_QUALITY` gates
+  both: an old reader would take the [quality table](#quality-tables)'s frames for
+  the first block. (An unknown *flags* bit
   is refused the same way, as `UnsupportedFlags` — every flag changes how the
   archive is read, so a bit a reader does not act on must not be ignored — but the
   flags byte has only two free bits, so it is not an evolution mechanism. A new flag
@@ -674,7 +744,8 @@ digests only attest to what a reader chose to look at. So the reader closes both
 implicit extension points itself:
 
 - a footer body whose length is not exactly `4 + 60 × n_row_groups + 8 + 4` (plus
-  20 for a grouped archive, whose order entry must carry its marker) is rejected, rather than walked at a stride it guessed;
+  20 for a grouped archive or one with a quality table, whose entry must carry its
+  marker) is rejected, rather than walked at a stride it guessed;
 - a block payload with bytes left over after its three streams is rejected, rather
   than decoded as three streams and silently shortened.
 

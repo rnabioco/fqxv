@@ -570,7 +570,8 @@ fn write_grouped<W: Write>(
     let first = input.block(&blocks[0])?;
     let (seq, consensus) =
         pool.install(|| encode_sequence_stream_probe(&first.lens, &first.seq, params, platform))?;
-    let payload = pool.install(|| compress_block_with_seq(&first, params, platform, &seq, ctxmix));
+    let quality = QualityPlan::adaptive(ctxmix);
+    let payload = pool.install(|| compress_block_with_seq(&first, params, platform, &seq, quality));
     write_blocks(
         &mut w,
         &[first],
@@ -588,7 +589,7 @@ fn write_grouped<W: Write>(
         || Ok(rest.next()),
         |reads| {
             let blk = input.block(reads)?;
-            let payload = compress_block(&blk, params, platform, consensus, ctxmix)?;
+            let payload = compress_block(&blk, params, platform, consensus, quality)?;
             // Only the read count is needed from here on.
             let counted = RawBlock {
                 header_ends: blk.header_ends,

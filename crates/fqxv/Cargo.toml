@@ -25,6 +25,7 @@ fqxv-seq.workspace = true
 fqxv-reorder.workspace = true
 fqxv-lroverlap.workspace = true
 fqxv-shortref.workspace = true
+fqxv-qtable.workspace = true
 fqxv-crypt.workspace = true
 rayon.workspace = true
 tempfile.workspace = true

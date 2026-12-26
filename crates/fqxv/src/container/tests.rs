@@ -438,9 +438,9 @@ fn grouped_block_rejects_partial_spot() {
     let payload = &archive[start..start + payload_len];
 
     // g that divides the count still decodes; g = 2 does not divide 3 and errors.
-    assert!(decode_block_group(payload, 1, None).is_ok());
-    assert!(decode_block_group(payload, 3, None).is_ok());
-    let err = decode_block_group(payload, 2, None).unwrap_err();
+    assert!(decode_block_group(payload, 1, Shared::default()).is_ok());
+    assert!(decode_block_group(payload, 3, Shared::default()).is_ok());
+    let err = decode_block_group(payload, 2, Shared::default()).unwrap_err();
     assert!(
         matches!(err, Error::Malformed(_)),
         "partial-spot block must be rejected, got {err:?}"
@@ -3840,7 +3840,7 @@ fn block_payload_with_trailing_bytes_is_refused() {
     for _ in 0..3 {
         payload.extend_from_slice(&0u32.to_le_bytes());
     }
-    let clean = block::decode_block_parts(&payload, None);
+    let clean = block::decode_block_parts(&payload, Shared::default());
     assert!(
         !matches!(&clean, Err(Error::Malformed(m)) if m.contains("trailing bytes")),
         "a well-formed three-stream payload must not trip the guard: {clean:?}"
@@ -3854,7 +3854,7 @@ fn block_payload_with_trailing_bytes_is_refused() {
     ] {
         let mut forged = payload.clone();
         forged.extend_from_slice(&tail);
-        let err = block::decode_block_parts(&forged, None).unwrap_err();
+        let err = block::decode_block_parts(&forged, Shared::default()).unwrap_err();
         assert!(
             matches!(&err, Error::Malformed(m) if m.contains("trailing bytes")),
             "expected the trailing-bytes guard, got {err:?}"

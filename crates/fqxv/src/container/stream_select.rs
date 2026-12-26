@@ -225,17 +225,20 @@ pub(crate) fn decompress_select<R: Read>(
         if header.flags & FLAG_GLOBAL_REORDER != 0 {
             let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
             let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
+            let qtable = read_quality_table(&mut r, &header)?;
             stats = decode_reordered_select(
                 &mut r,
                 &pool,
                 keep_order,
                 has_reference,
+                qtable.as_ref(),
                 header.group_size,
                 sel,
                 &mut emit2,
             )?;
         } else {
             let cipher = cipher_for_header(&header, &opts)?;
+            let qtable = read_quality_table(&mut r, &header)?;
             // Whole-file shared reference frame (plain layout): only the
             // sequence decoder (and, transitively, sequence-conditioned
             // quality) indexes it, so a names-only pass skips its decode too.
@@ -246,7 +249,7 @@ pub(crate) fn decompress_select<R: Read>(
                 } else {
                     read_reference_frame(&mut r, header.flags, cipher.as_ref())?
                 };
-            let reference = reference.as_ref();
+            let shared = Shared::new(reference.as_ref(), qtable.as_ref());
             let order = read_order_frame(&mut r, &header)?;
             if let Some(order) = order.as_ref().filter(|_| !opts.stored_order) {
                 let mut stats =
@@ -293,7 +296,7 @@ pub(crate) fn decompress_select<R: Read>(
                     |i, raw| Ok((i, raw)),
                     |(i, raw)| {
                         let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
-                        decode_block_records_select(&buf, reference, sel)
+                        decode_block_records_select(&buf, shared, sel)
                     },
                     sink,
                 )?;
@@ -312,10 +315,10 @@ pub(crate) fn decompress_select<R: Read>(
 /// bounds-checked per-read slicing.
 fn decode_block_records_select(
     buf: &[u8],
-    shared_ref: Option<&fqxv_lroverlap::Reference>,
+    shared: Shared<'_>,
     sel: StreamSelection,
 ) -> Result<(u64, Vec<Record>)> {
-    records_of(decode_block_parts_select(buf, shared_ref, sel)?, sel)
+    records_of(decode_block_parts_select(buf, shared, sel)?, sel)
 }
 
 /// A decoded block as records.
@@ -412,8 +415,18 @@ pub(crate) fn read_reordered_streams_select<R: Read>(
     pool: &rayon::ThreadPool,
     keep_order: bool,
     has_reference: bool,
+    qtable: Option<&QualityTable>,
     sel: StreamSelection,
 ) -> Result<SelectedReorderStreams> {
+    // In an archive with a quality table, a quality block may need its reads'
+    // lengths and bases. Whether one does is only seen once the sequence frames are
+    // behind, so there the sequence is decoded for the quality's sake, and handed
+    // over only if it was asked for.
+    let asked = sel;
+    let sel = StreamSelection {
+        sequence: sel.sequence || (sel.quality && qtable.is_some()),
+        ..sel
+    };
     let mut n_buf = [0u8; 8];
     r.read_exact(&mut n_buf)?;
     let n = u64::from_le_bytes(n_buf) as usize;
@@ -491,6 +504,7 @@ pub(crate) fn read_reordered_streams_select<R: Read>(
 
     // Entropy-decode the selected partitions in parallel.
     let reference_ref = reference.as_ref();
+    let mut block_reads: Vec<usize> = Vec::new();
     let cl_reads: Vec<Vec<u8>> = if sel.sequence {
         let blocks: Vec<Vec<Vec<u8>>> = pool.install(|| {
             seq_payloads
@@ -498,6 +512,7 @@ pub(crate) fn read_reordered_streams_select<R: Read>(
                 .map(|p| Ok(fqxv_reorder::decode_clustered_any(p, reference_ref)?))
                 .collect::<Result<_>>()
         })?;
+        block_reads = blocks.iter().map(Vec::len).collect();
         let mut v = reserve_checked(n)?;
         for b in blocks {
             v.extend(b);
@@ -528,12 +543,16 @@ pub(crate) fn read_reordered_streams_select<R: Read>(
         Vec::new()
     };
     let (lens, quals): (Vec<u32>, Vec<u8>) = if sel.quality {
-        let blocks: Vec<(Vec<u32>, Vec<u8>)> = pool.install(|| {
-            qual_payloads
-                .par_iter()
-                .map(|p| Ok(fqxv_fqzcomp::decode(p)?))
-                .collect::<Result<_>>()
-        })?;
+        let blocks = decode_clustered_quality(
+            pool,
+            &qual_payloads,
+            qtable,
+            &cl_reads,
+            &block_reads,
+            &flip,
+            &perm_c,
+            keep_order,
+        )?;
         let mut lens: Vec<u32> = reserve_checked(n)?;
         let mut quals: Vec<u8> = Vec::new();
         for (ls, qs) in blocks {
@@ -552,7 +571,7 @@ pub(crate) fn read_reordered_streams_select<R: Read>(
         n_blocks,
         flip,
         perm_c,
-        cl_reads,
+        cl_reads: if asked.sequence { cl_reads } else { Vec::new() },
         names,
         lens,
         quals,
@@ -565,16 +584,18 @@ pub(crate) fn read_reordered_streams_select<R: Read>(
 /// decoding live in [`read_reordered_streams_select`]; this adds the per-record
 /// normalization (un-permute, un-flip, quality un-reverse, template name
 /// regeneration) and the emission loop.
+#[allow(clippy::too_many_arguments)]
 fn decode_reordered_select<R: Read>(
     r: R,
     pool: &rayon::ThreadPool,
     keep_order: bool,
     has_reference: bool,
+    qtable: Option<&QualityTable>,
     group_size: u8,
     sel: StreamSelection,
     emit: &mut dyn FnMut(Record) -> Result<()>,
 ) -> Result<Stats> {
-    let mut s = read_reordered_streams_select(r, pool, keep_order, has_reference, sel)?;
+    let mut s = read_reordered_streams_select(r, pool, keep_order, has_reference, qtable, sel)?;
     let n = s.n;
     let regen = s.template.is_some();
     let need_names = sel.names && !regen;

@@ -30,6 +30,7 @@ from ._fqxv import (
     open_index,
     parse_index_suffix,
     quality_needs_sequence_bytes,
+    quality_needs_table_bytes,
     read_block,
     read_names,
     read_qualities,
@@ -73,6 +74,7 @@ __all__ = [
     "decode_sequences_bytes",
     "decode_qualities_bytes",
     "quality_needs_sequence_bytes",
+    "quality_needs_table_bytes",
     # Remote (HTTP Range) reader
     "remote",
 ]

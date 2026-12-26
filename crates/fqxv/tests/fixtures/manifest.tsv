@@ -33,4 +33,6 @@ shared_parity	2971694	119887291	the same reads, with parity on every reference f
 encrypted_shared	2971694	119887291	the same reads encrypted: sealed reference frames
 shared_single	825877	218776160	short single-end reads against a shared reference
 encrypted	71100	2344743086	encrypted plain layout (test passphrase)
+static_paired	4512666	1989706740	G=2 qualities coded from a quality table; the middle block has a fifth value
+static_reorder	3006666	227576823	G=2 reorder layout with qualities coded from a quality table
 encrypted_longread	1613576	1668252839	encrypted archive with a sealed long-read reference frame

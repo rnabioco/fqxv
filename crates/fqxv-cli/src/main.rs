@@ -309,6 +309,13 @@ enum Command {
         /// archive smaller. Needs a release that reads this layout to decompress.
         #[arg(long, hide = true, conflicts_with_all = ["max", "order"])]
         shared_reference: bool,
+        /// Experimental: code four-value qualities from a table fitted to the file.
+        ///
+        /// Each block keeps whichever quality stream is smaller, so the archive is
+        /// never larger than without this. Needs a release that reads such archives
+        /// to decompress.
+        #[arg(long, hide = true, conflicts_with_all = ["encrypt", "shared_reference"])]
+        static_quality: bool,
     },
     /// Decompress a `.fqxv` file to FASTQ.
     ///
@@ -715,6 +722,7 @@ fn main() -> anyhow::Result<()> {
             encrypt,
             password_file,
             shared_reference,
+            static_quality,
         } => {
             if inputs.is_empty() {
                 anyhow::bail!("at least one input FASTQ is required");
@@ -799,6 +807,7 @@ fn main() -> anyhow::Result<()> {
                 member_labels: member_labels_for(&inputs),
                 encrypt: encrypt_spec,
                 shared_reference: shared_reference.then(fqxv::SharedReference::default),
+                static_quality,
             };
             warn_redundant_binning(&inputs, params.quality_binning);
             // `--estimate` samples the input and reports a projected ratio/size
@@ -1221,6 +1230,16 @@ struct StreamJson {
     per_read: Option<f64>,
 }
 
+/// `info --json`'s `quality_table`: an archive whose qualities may be coded from a
+/// table fitted to the file.
+#[derive(Debug, Serialize)]
+struct InfoQualityTable {
+    /// Bytes the table takes, both copies; counted in the quality stream's size.
+    bytes: u64,
+    /// Blocks whose quality is coded from the table.
+    blocks: u64,
+}
+
 /// JSON shape emitted by `fqxv info --json`. Mirrors the human report and adds
 /// derived fields (labels, percentages, bytes/read) so consumers don't have to
 /// recompute them. Unlike the TSV line this is free to grow.
@@ -1245,6 +1264,9 @@ struct InfoReport {
     read_order_preserved: bool,
     /// Whether blocks hold overlapping reads instead of consecutive ones.
     grouped: bool,
+    /// The archive's quality table; present only when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality_table: Option<InfoQualityTable>,
     plus_normalized: bool,
     /// Per-stream compressed sizes. Absent for an encrypted archive: whole-block
     /// encryption means the per-stream split can't be known without decrypting
@@ -1584,6 +1606,10 @@ fn info_json_report(fi: &FileInfo) -> InfoReport {
         reordered: info.reordered,
         read_order_preserved: info.keep_order,
         grouped: info.grouped,
+        quality_table: info.static_quality.then_some(InfoQualityTable {
+            bytes: info.quality_table_bytes,
+            blocks: info.static_quality_blocks,
+        }),
         plus_normalized: info.plus_normalized,
         streams: (!info.encrypted).then(|| InfoStreams {
             names: stream(info.names_bytes),
@@ -1702,6 +1728,17 @@ fn print_info_human(fi: &FileInfo) {
         let size = human_bytes(info.reference_bytes);
         let of = bool_word(info.encrypted, "encrypted data", "sequence");
         meta_row("shared reference", format!("{size}, part of the {of}"));
+    }
+    if info.static_quality {
+        meta_row(
+            "quality table",
+            format!(
+                "{} in two copies, part of the quality; {} of {} blocks coded from it",
+                human_bytes(info.quality_table_bytes),
+                group_digits(info.static_quality_blocks),
+                group_digits(info.blocks)
+            ),
+        );
     }
     meta_row(
         "plus line",

@@ -84,6 +84,10 @@ pub struct Index {
     order: Option<StreamLoc>,
     /// The frames of a shared reference.
     frames: Option<Vec<FrameLoc>>,
+    quality_table: Option<StreamLoc>,
+    /// The header's group size. `None` from [`Index::from_suffix`], which reads
+    /// the archive's tail and never sees the header.
+    reads_per_spot: Option<u8>,
     total_reads: u64,
     whole_file_crc: u32,
 }
@@ -129,7 +133,9 @@ impl Index {
         if header.encryption.is_some() {
             return Err(Error::EncryptedArchiveNotSupported);
         }
-        Index::from_footer(read_footer(&mut reader, &header)?)
+        let mut index = Index::from_footer(read_footer(&mut reader, &header)?)?;
+        index.reads_per_spot = Some(header.group_size);
+        Ok(index)
     }
 
     /// Parse the index from a buffer holding the archive's *tail*, IO-free.
@@ -194,6 +200,8 @@ impl Index {
             groups,
             order: footer.order,
             frames: footer.frames,
+            quality_table: footer.quality_table,
+            reads_per_spot: None,
             total_reads: footer.total_reads,
             whole_file_crc: footer.whole_file_crc,
         })
@@ -227,6 +235,52 @@ impl Index {
 
     pub(crate) fn frames(&self) -> &[FrameLoc] {
         self.frames.as_deref().unwrap_or(&[])
+    }
+
+    /// Where the two copies of the quality table are, for an archive whose quality
+    /// streams may be coded from one ([`quality_needs_table`]). Fetch the first and
+    /// read it with [`Index::decode_quality_table`], and fall back to the second if
+    /// that fails. `None` means the archive has no table and no such stream.
+    pub fn quality_table_ranges(&self) -> Option<[Range<u64>; 2]> {
+        self.quality_table.map(|t| {
+            let second = t.offset + u64::from(t.len) + TABLE_FRAME_HEAD as u64;
+            [
+                t.offset..t.offset + u64::from(t.len),
+                second..second + u64::from(t.len),
+            ]
+        })
+    }
+
+    /// Verify the bytes fetched for either of [`Index::quality_table_ranges`]. An
+    /// archive without a table has no such bytes, so there it is an error.
+    pub fn verify_quality_table(&self, bytes: &[u8]) -> Result<()> {
+        let table = self
+            .quality_table
+            .ok_or(Error::Malformed("the archive has no quality table"))?;
+        if table.crc != crc32c(bytes) {
+            return Err(Error::Corrupt {
+                what: "quality table".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Read the quality table from the bytes fetched for either of
+    /// [`Index::quality_table_ranges`], after checking them as
+    /// [`Index::verify_quality_table`] does.
+    ///
+    /// The table remembers the archive's reads per spot, and a quality stream that
+    /// names another number is then refused ([`decode_quality_with_table`]). An index
+    /// from [`Index::from_suffix`] has not seen the header, which is where that
+    /// number is: there the stream's own byte is taken, under the CRC-32C that
+    /// [`Index::verify_stream`] checks.
+    pub fn decode_quality_table(&self, bytes: &[u8]) -> Result<QualityTable> {
+        self.verify_quality_table(bytes)?;
+        let table = QualityTable::from_bytes(bytes)?;
+        Ok(match self.reads_per_spot {
+            Some(group) => table.for_group(group),
+            None => table,
+        })
     }
 
     /// The row groups, in archive order.
@@ -302,13 +356,51 @@ pub fn decode_sequence(coded: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
 /// [`decode_quality_with_seq`] decodes them given the block's decoded bases. This
 /// function errors cleanly (never panics) on such a stream.
 pub fn decode_quality(coded: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
+    refuse_static(coded)?;
     Ok(fqxv_fqzcomp::decode(coded)?)
+}
+
+/// A stream coded from the quality table says so, instead of failing as some
+/// unknown version of the adaptive coder's stream.
+fn refuse_static(coded: &[u8]) -> Result<()> {
+    if is_static(coded) {
+        return Err(Error::Malformed(
+            "this quality stream is coded from the archive's quality table; \
+             decode it with decode_quality_with_table",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a projected quality stream was coded against its sequence and so must
 /// be decoded with [`decode_quality_with_seq`] rather than [`decode_quality`].
 pub fn quality_needs_sequence(coded: &[u8]) -> bool {
-    fqxv_fqzcomp::needs_sequence(coded)
+    is_static(coded) || fqxv_fqzcomp::needs_sequence(coded)
+}
+
+/// Whether a projected quality stream was coded from the archive's quality table
+/// ([`crate::feature::STATIC_QUALITY`]) and so must be decoded with
+/// [`decode_quality_with_table`]. Such a stream also reports
+/// [`quality_needs_sequence`].
+pub fn quality_needs_table(coded: &[u8]) -> bool {
+    is_static(coded)
+}
+
+/// Decode a projected **quality** stream given the archive's quality table and the
+/// block's decoded sequence stream: `lens` and `seq` as [`decode_sequence`] returns
+/// them. Takes any quality stream; only one that [`quality_needs_table`] uses the
+/// table. One coded from another table than `table` is an error, and so is one whose
+/// reads-per-spot byte is not the archive's ([`Index::decode_quality_table`]).
+pub fn decode_quality_with_table(
+    coded: &[u8],
+    lens: &[u32],
+    seq: &[u8],
+    table: &QualityTable,
+) -> Result<(Vec<u32>, Vec<u8>)> {
+    if is_static(coded) {
+        return Ok((lens.to_vec(), decode_static(coded, Some(table), lens, seq)?));
+    }
+    Ok(fqxv_fqzcomp::decode_seq(coded, seq)?)
 }
 
 /// Decode a projected **quality** stream that was coded against its sequence
@@ -316,6 +408,7 @@ pub fn quality_needs_sequence(coded: &[u8]) -> bool {
 /// [`decode_sequence`], same order and per-read lengths). For a sequence-blind
 /// stream `seq` is ignored, so this is always safe to call.
 pub fn decode_quality_with_seq(coded: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
+    refuse_static(coded)?;
     Ok(fqxv_fqzcomp::decode_seq(coded, seq)?)
 }
 
@@ -339,10 +432,20 @@ pub struct BlockContents {
 /// digest check as streaming decompression, for a client that fetched an entire
 /// block rather than one stream.
 pub fn decode_block_contents(payload: &[u8]) -> Result<BlockContents> {
+    decode_block_contents_with_table(payload, None)
+}
+
+/// [`decode_block_contents`] for an archive with a quality table
+/// ([`Index::quality_table_ranges`]). Without the table, a block whose quality was
+/// coded from it fails closed.
+pub fn decode_block_contents_with_table(
+    payload: &[u8],
+    table: Option<&QualityTable>,
+) -> Result<BlockContents> {
     // As with [`decode_sequence`], a shared-reference block (issue #168) needs the
     // archive's reference frame, which a projected block payload does not carry, so
     // it fails closed. Order-k / self-contained overlap blocks decode as before.
-    Ok(decode_block_parts(payload, None)?.into())
+    Ok(decode_block_parts(payload, Shared::new(None, table))?.into())
 }
 
 impl From<BlockParts> for BlockContents {
