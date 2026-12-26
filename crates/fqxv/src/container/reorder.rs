@@ -1,5 +1,6 @@
 //! Globally-clustered (SPRING-style) reorder layout: encode and decode.
 
+use super::decompress::write_fastq;
 use super::*;
 use rayon::prelude::*;
 use tracing::info;
@@ -1272,12 +1273,39 @@ pub(crate) fn decode_reordered_whole<R: Read, W: Write>(
     qtable: Option<&QualityTable>,
 ) -> Result<Stats> {
     let pool = build_pool(threads)?;
-    let mut s = read_reordered_streams(r, &pool, has_reference, keep_order, qtable)?;
+    let mut w = BufWriter::new(writer);
+    let decoded = decode_reordered_each(
+        r,
+        &pool,
+        keep_order,
+        group_size,
+        has_reference,
+        qtable,
+        |name, seq, qual| {
+            write_fastq(&mut w, name, seq, qual)?;
+            Ok(())
+        },
+    );
+    w.flush()?;
+    decoded
+}
+
+/// [`decode_reordered_whole`], handing each record's `(name, seq, qual)` to `emit`
+/// instead of writing it. The whole-output digest is checked after the last record.
+pub(crate) fn decode_reordered_each<R: Read>(
+    r: R,
+    pool: &rayon::ThreadPool,
+    keep_order: bool,
+    group_size: u8,
+    has_reference: bool,
+    qtable: Option<&QualityTable>,
+    mut emit: impl FnMut(&[u8], &[u8], &[u8]) -> Result<()>,
+) -> Result<Stats> {
+    let mut s = read_reordered_streams(r, pool, has_reference, keep_order, qtable)?;
     let n = s.n;
     let n_blocks = s.n_blocks;
     let expected_digest = s.output_digest;
     let mut od = OutputDigest::new();
-    let mut w = BufWriter::new(writer);
     if keep_order {
         // Un-permute, then emit in original order against the original-order
         // names/quality.
@@ -1294,9 +1322,7 @@ pub(crate) fn decode_reordered_whole<R: Read, W: Write>(
                 return Err(Error::Malformed("reordered sequence length mismatch"));
             }
             od.push(&s.names[i], &seq_orig[i], qual);
-            let mut rec = Vec::with_capacity(l * 2 + s.names[i].len() + 8);
-            write_record(&mut rec, &s.names[i], &seq_orig[i], qual);
-            w.write_all(&rec)?;
+            emit(&s.names[i], &seq_orig[i], qual)?;
         }
     } else {
         // Reads emerge in clustered order; names/quality were coded clustered too.
@@ -1330,12 +1356,9 @@ pub(crate) fn decode_reordered_whole<R: Read, W: Write>(
                 &s.names[j]
             };
             od.push(name, &seq, &qual);
-            let mut rec = Vec::with_capacity(l * 2 + name.len() + 8);
-            write_record(&mut rec, name, &seq, &qual);
-            w.write_all(&rec)?;
+            emit(name, &seq, &qual)?;
         }
     }
-    w.flush()?;
     if od.finish() != expected_digest {
         return Err(Error::Corrupt {
             what: "reorder output digest".to_string(),

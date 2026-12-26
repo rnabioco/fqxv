@@ -95,7 +95,12 @@ pub(crate) fn decode_grouped<R: Read>(
 }
 
 /// Write one record as FASTQ text, returning its size.
-fn write_fastq<W: Write>(w: &mut W, name: &[u8], seq: &[u8], qual: &[u8]) -> Result<u64> {
+pub(crate) fn write_fastq<W: Write>(
+    w: &mut W,
+    name: &[u8],
+    seq: &[u8],
+    qual: &[u8],
+) -> Result<u64> {
     w.write_all(b"@")?;
     w.write_all(name)?;
     w.write_all(b"\n")?;

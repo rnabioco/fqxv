@@ -1,17 +1,12 @@
 //! Record-level decoding: pull one `(name, sequence, quality)` at a time instead
 //! of a serialized FASTQ byte stream.
 //!
-//! [`decompress`] writes interleaved FASTQ *text* to a [`Write`] sink; nothing in
-//! that path hands back structured records. This module adds that surface without
-//! any codec-specific logic: it drives the ordinary [`decompress`] into a
-//! [`Write`] sink that reassembles the emitted four-line records (the same trick
-//! [`content_stats`](super::content_stats) uses via `StatsSink`). Because it rides
-//! the canonical decode path it is **layout-complete for free** — plain, grouped,
-//! and both globally-clustered reorder layouts all funnel through the same sink —
-//! whereas decoding blocks directly (via `decode_block_contents`) would not handle
-//! the footer-less reorder layout.
+//! [`decompress`] writes interleaved FASTQ *text* to a [`Write`] sink. This module
+//! hands back structured records instead, straight from the decoded streams: it is the
+//! full selection of [`decompress_records_select`], so it covers every layout and makes
+//! every integrity check that [`decompress`] makes.
 //!
-//! Two entry points share one sink:
+//! Two entry points share one driver:
 //! - [`decompress_records`] — a push primitive; invokes a closure per record.
 //! - [`RecordReader`] — a pull [`Iterator`]; runs the decode on a background
 //!   thread feeding a bounded channel, so records stream out with bounded memory.
@@ -41,86 +36,22 @@ pub struct Record {
 /// memory; `send` blocks when full, so this is the backpressure knob.
 const CHANNEL_CAP: usize = 1024;
 
-/// A [`Write`] sink that reassembles decoded interleaved FASTQ into [`Record`]s
-/// and hands each to `emit`. Lines cycle name → sequence → `+` → quality; a record
-/// is emitted once its quality line completes. Line reassembly buffers across
-/// arbitrary chunk boundaries exactly like `StatsSink`. Crate-visible so the
-/// stream-selective path (`decompress_select`) can ride the canonical full
-/// decode when every stream is selected.
-pub(crate) struct RecordSink<F> {
-    emit: F,
-    /// Bytes of the current line seen so far (newline excluded).
-    line: Vec<u8>,
-    /// Which line of the current record: 0 name, 1 seq, 2 `+`, 3 qual.
-    line_no: u8,
-    /// Name/sequence stashed until the record's quality line completes it.
-    name: Vec<u8>,
-    seq: Vec<u8>,
-}
+/// Bytes of a FASTQ record besides its three fields: `@`, `+` and four newlines.
+const RECORD_FRAMING: u64 = 6;
 
-impl<F: FnMut(Record) -> io::Result<()>> RecordSink<F> {
-    pub(crate) fn new(emit: F) -> Self {
-        RecordSink {
-            emit,
-            line: Vec::new(),
-            line_no: 0,
-            name: Vec::new(),
-            seq: Vec::new(),
-        }
-    }
-
-    /// Commit the current line at its record position, emitting a record when the
-    /// quality line closes it. Buffers are moved (not copied) into the record.
-    fn commit_line(&mut self) -> io::Result<()> {
-        // Defensive, mirroring `StatsSink`: `write_record` emits `\n`-terminated
-        // lines with no `\r`, so this is a no-op in practice.
-        if self.line.last() == Some(&b'\r') {
-            self.line.pop();
-        }
-        match self.line_no {
-            0 => {
-                let mut name = std::mem::take(&mut self.line);
-                if name.first() == Some(&b'@') {
-                    name.remove(0);
-                }
-                self.name = name;
-            }
-            1 => self.seq = std::mem::take(&mut self.line),
-            2 => self.line.clear(), // `+` separator line
-            _ => {
-                let qual = std::mem::take(&mut self.line);
-                let record = Record {
-                    name: std::mem::take(&mut self.name),
-                    seq: std::mem::take(&mut self.seq),
-                    qual,
-                };
-                (self.emit)(record)?;
-            }
-        }
-        self.line_no = (self.line_no + 1) % 4;
-        Ok(())
-    }
-}
-
-impl<F: FnMut(Record) -> io::Result<()>> Write for RecordSink<F> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut rest = buf;
-        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-            self.line.extend_from_slice(&rest[..nl]);
-            self.commit_line()?;
-            rest = &rest[nl + 1..];
-        }
-        self.line.extend_from_slice(rest);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+/// Decode every record into `emit`, counting the bytes [`decompress`] would write.
+fn decode_records<R: Read>(
+    reader: R,
+    opts: DecodeOptions,
+    emit: impl FnMut(Record) -> io::Result<()>,
+) -> Result<Stats> {
+    let mut stats = decompress_select(reader, opts, StreamSelection::ALL, emit)?;
+    stats.out_bytes += RECORD_FRAMING * stats.reads;
+    Ok(stats)
 }
 
 /// Decode an archive and invoke `on_record` for every record, in original file
-/// order. Layout-agnostic (drives [`decompress`]). Returns the decode [`Stats`].
+/// order, whatever the layout. Returns the decode [`Stats`].
 ///
 /// ```no_run
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -135,18 +66,17 @@ pub fn decompress_records<R: Read>(
     opts: impl Into<DecodeOptions>,
     mut on_record: impl FnMut(Record),
 ) -> Result<Stats> {
-    let sink = RecordSink::new(move |rec| {
+    decode_records(reader, opts.into(), |rec| {
         on_record(rec);
         Ok(())
-    });
-    decompress(reader, sink, opts)
+    })
 }
 
 /// A pull [`Iterator`] over an archive's records.
 ///
 /// The decode runs on a background thread that feeds a bounded channel; [`next`]
 /// pulls from it, so records stream with bounded memory regardless of archive
-/// size. Handles every layout (it drives [`decompress`]).
+/// size. Handles every layout.
 ///
 /// A decode error surfaces as the iterator's final `Some(Err(_))` — because the
 /// terminal result (including a trailing-block corruption caught only at
@@ -173,12 +103,11 @@ impl RecordReader {
         let opts = opts.into();
         let (tx, rx) = sync_channel::<Record>(CHANNEL_CAP);
         let handle = thread::spawn(move || {
-            let sink = RecordSink::new(|rec| {
+            decode_records(reader, opts, |rec| {
                 tx.send(rec).map_err(|_| {
                     io::Error::new(io::ErrorKind::BrokenPipe, "record receiver dropped")
                 })
-            });
-            decompress(reader, sink, opts)
+            })
         });
         RecordReader {
             rx: Some(rx),
