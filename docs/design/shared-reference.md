@@ -26,6 +26,21 @@ in 1,931 s with a peak of 34.9 GB, and decoded in 578 s with a peak of 18.6 GB. 
 decoded reads were identical to the input. This was with 32 threads and gzip input, on
 cores shared with other work, so the times are upper bounds.
 
+Parity, encryption and recovery were measured on yeast RNA-seq (SRR453566, 11.5 M
+reads, 2x101) and chr21 of NA12878 (11.3 M reads, 2x150), with 32 threads:
+
+| | yeast RNA | chr21 |
+| --- | --- | --- |
+| default | 501.3 MB | 418.3 MB |
+| shared reference, no parity | 357.86 MB | 110.12 MB |
+| **with parity** | **358.21 MB** (+0.10%) | **110.52 MB** (+0.37%) |
+| encrypted | 358.21 MB (+271 B) | 110.52 MB (+269 B) |
+| compress: no parity, parity, encrypted | 38.0, 38.6, 38.7 s | 34.6, 34.4, 34.9 s |
+| decompress: no parity, parity, encrypted | 12.1, 12.0, 12.2 s | 12.5, 12.5, 12.7 s |
+| `--recover`, nothing damaged | 15.7 s | 15.9 s |
+
+Each is one run on a shared node.
+
 ## Problem and evidence
 
 The default codes each base from the 11 before it. That model never learns that a
@@ -296,6 +311,21 @@ option is reserved: readers support it, and nothing writes it.
   lost, as for damaged blocks now. Blocks coded with order-k still decode.
 - With no footer, scan for `FQXR` as well as `FQXB`.
 - `verify` checks and names damaged frames.
+
+Measured on 72.2 M reads (the two sets above, repeated, and DRR174812) in 69 blocks and
+seven chunks:
+
+| damage | reads lost |
+| --- | --- |
+| a run of 1/64 of any of the four frames tried | none; output identical |
+| first extend frame destroyed | all |
+| last extend frame destroyed | 863,978: the one block after it |
+| literals of the first chunk destroyed | 50,331,648: that chunk |
+| literals of the last chunk destroyed | 863,978: that chunk |
+| last 1,000 bytes before the footer, and the footer, cut off | 863,978: the last block |
+
+Without a footer, a block that is itself damaged is not counted in the reads lost, as in
+any archive.
 
 One thing to avoid copying: `decompress_recover` today returns an error if the
 long-read reference frame is damaged, although its comment says the affected blocks
