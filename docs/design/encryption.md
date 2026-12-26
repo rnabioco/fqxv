@@ -185,7 +185,7 @@ blocks does in every encrypted archive.
 
 ### Reorder layout: out of scope
 
-`FLAG_GLOBAL_REORDER` (`--order any`/`shuffle`/`--max`) is a different,
+`FLAG_GLOBAL_REORDER` (`--order any`/`shuffle`) is a different,
 footer-less, many-small-frames shape (flip bitmap, permutation, name
 template, per-block sequence/names/quality frames, trailing output digest)
 that would need its own nonce/AAD and tail-truncation design — not a drop-in
@@ -285,7 +285,7 @@ Two claims that don't conflict:
 - **Per-stream AEAD / preserving `fqxv.remote` column projection** on
   encrypted archives (scope decision 3) — `Index::read` refuses outright.
 - **Encrypting the `FLAG_GLOBAL_REORDER` layout** (`--order
-  any`/`shuffle`/`--max`) — rejected at `encode_reordered`; needs its own
+  any`/`shuffle`) — rejected at `encode_reordered`; needs its own
   nonce/AAD/truncation design given that layout's different shape.
 - **CLI-tunable Argon2id cost.** `KdfParams::DEFAULT` is used
   unconditionally; the chosen params still travel per-archive, so a future

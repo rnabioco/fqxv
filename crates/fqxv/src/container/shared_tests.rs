@@ -269,7 +269,16 @@ fn input_it_does_not_help_gets_the_plain_layout() {
         long.extend_from_slice(&[b'I'; 2000]);
         long.push(b'\n');
     }
-    for input in [noise, long, Vec::new(), b"@one\nACGT\n+\nIIII\n".to_vec()] {
+    // Long reads get the layouts that take the whole input.
+    let buffered = Params {
+        reorder: true,
+        ..plain()
+    };
+    let archive = pack(std::slice::from_ref(&long), params());
+    assert!(!is_shared(&archive));
+    assert!(archive == pack(std::slice::from_ref(&long), buffered));
+    assert!(unpack(&archive).unwrap() == long);
+    for input in [noise, Vec::new(), b"@one\nACGT\n+\nIIII\n".to_vec()] {
         let archive = pack(std::slice::from_ref(&input), params());
         assert!(!is_shared(&archive));
         assert!(archive == pack(std::slice::from_ref(&input), plain()));
@@ -555,5 +564,50 @@ fn checks_that_skip_decoding_cover_the_frames() {
         let mut bad = archive.clone();
         bad[f.offset as usize + FRAME_HEAD + 9] ^= 1;
         assert_eq!(check(&bad), (false, false));
+    }
+}
+
+/// Long reads must come out as they did when `--max` asked for reordering, which long
+/// reads skipped.
+#[test]
+fn long_reads_are_coded_as_under_reorder() {
+    let mut r = Rng(12);
+    let genome = r.bases(20_000);
+    let mut file = |mate: usize| {
+        let mut out = Vec::new();
+        for i in 0..60 {
+            let at = r.below(18_000);
+            out.extend_from_slice(format!("@l:{i} {mate}:N:0\n").as_bytes());
+            out.extend_from_slice(&genome[at..at + 2000]);
+            out.extend_from_slice(b"\n+\n");
+            out.extend_from_slice(&[b'I'; 2000]);
+            out.push(b'\n');
+        }
+        out
+    };
+    let input = [file(1), file(2)];
+    for platform in [None, Some(Platform::PacBio), Some(Platform::Nanopore)] {
+        let reorder = Params {
+            reorder: true,
+            shared_reference: None,
+            platform,
+            ..params()
+        };
+        let shared = Params {
+            platform,
+            ..params()
+        };
+        for files in [&input[..], &input[..1]] {
+            let auto = |p: &Params| {
+                let mut out = Vec::new();
+                compress_auto(&files[0][..], &mut out, p.clone()).unwrap();
+                out
+            };
+            let multi = pack(files, shared.clone());
+            assert!(!is_shared(&multi));
+            // Nanopore takes the streaming path, which codes the same blocks.
+            assert!(multi == pack(files, reorder.clone()), "{platform:?}");
+            assert!(auto(&shared) == auto(&reorder), "{platform:?}");
+        }
     }
 }
