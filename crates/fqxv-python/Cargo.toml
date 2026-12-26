@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 # The Python extension module is distributed as a wheel, not on crates.io.
 publish = false
@@ -35,3 +34,6 @@ flate2 = { workspace = true }
 # build.rs emits the `-undefined dynamic_lookup` cdylib link args that macOS
 # needs for an unlinked-libpython extension module; see the comment there.
 pyo3-build-config = { workspace = true }
+
+[lints]
+workspace = true

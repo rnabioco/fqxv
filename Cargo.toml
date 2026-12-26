@@ -10,7 +10,6 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rnabioco/fqxv"
-homepage = "https://github.com/rnabioco/fqxv"
 authors = ["Jay Hesselberth <jay.hesselberth@gmail.com>"]
 keywords = ["fastq", "compression", "bioinformatics", "genomics", "rans"]
 categories = ["compression", "science"]
