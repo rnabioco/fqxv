@@ -21,14 +21,50 @@ const CHUNK: usize = 1 << 16;
 
 /// The table one file's qualities are coded from: the file's quality values and
 /// [`ROWS`] rows of three logits (one per decision), in sixteenths.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Table {
     /// Quality values by role: `values[0]` is the highest ("top").
     values: Vec<u8>,
     pub(crate) rows: Vec<[i8; 3]>,
+    /// The rows as the vector coders index them, made the first time one of
+    /// them runs. Derived from `rows`: not part of the table's identity.
+    #[cfg(target_arch = "x86_64")]
+    wide: std::sync::OnceLock<crate::lanes::Wide>,
+}
+
+impl PartialEq for Table {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values && self.rows == other.rows
+    }
+}
+
+impl Eq for Table {}
+
+impl std::fmt::Debug for Table {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Table")
+            .field("values", &self.values)
+            .field("rows", &self.rows)
+            .finish()
+    }
 }
 
 impl Table {
+    fn new(values: Vec<u8>, rows: Vec<[i8; 3]>) -> Self {
+        Self {
+            values,
+            rows,
+            #[cfg(target_arch = "x86_64")]
+            wide: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The rows as the vector coders index them (see `lanes::widen`).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn wide(&self) -> &crate::lanes::Wide {
+        self.wide.get_or_init(|| crate::lanes::widen(&self.rows))
+    }
+
     /// A table from its parts: up to four distinct quality values, highest first,
     /// and exactly [`ROWS`] rows.
     ///
@@ -43,10 +79,7 @@ impl Table {
         if rows.len() != ROWS {
             return Err(Error::Malformed("wrong number of rows"));
         }
-        Ok(Self {
-            values: values.to_vec(),
-            rows,
-        })
+        Ok(Self::new(values.to_vec(), rows))
     }
 
     /// The quality values, highest first.
@@ -105,10 +138,7 @@ impl Table {
         if values.len() > 4 {
             return Err(Error::TooManyValues);
         }
-        let mut table = Self {
-            values,
-            rows: vec![[0; 3]; ROWS],
-        };
+        let mut table = Self::new(values, vec![[0; 3]; ROWS]);
 
         // The sample: every position of the chosen spots, with its rows and its role.
         let (g, nspots) = (reads.group, reads.lens.len() / reads.group);
@@ -291,8 +321,25 @@ fn sigmoid(z: i32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{decode, encode};
+    use crate::{Path, decode, decode_with, encode};
     use proptest::prelude::*;
+
+    /// Decode on every path the CPU has. They must agree: the same bytes, or an
+    /// error from each. Returns what the scalar decoder returned.
+    fn decode_on_every_path(
+        table: &Table,
+        src: &[u8],
+        bases: &[u8],
+        lens: &[u32],
+        group: usize,
+    ) -> Result<Vec<u8>> {
+        let want = decode_with(Path::Scalar, table, src, bases, lens, group);
+        for path in Path::ALL.into_iter().filter(|p| p.available()) {
+            let got = decode_with(path, table, src, bases, lens, group);
+            assert_eq!(got.as_ref().ok(), want.as_ref().ok(), "{path:?}");
+        }
+        want
+    }
 
     fn block(spec: &[(Vec<u8>, Vec<u8>)]) -> (Vec<u8>, Vec<u8>, Vec<u32>) {
         let quals: Vec<u8> = spec.iter().flat_map(|r| r.0.iter().copied()).collect();
@@ -358,18 +405,18 @@ mod tests {
             let (quals, bases, lens) = block(&spec);
             let reads = Reads { quals: &quals, bases: &bases, lens: &lens, group };
             let table = Table::fit(&reads).unwrap();
-            let _ = decode(&table, &src, &bases, &lens, group);
+            let _ = decode_on_every_path(&table, &src, &bases, &lens, group);
             let coded = encode(&table, &reads).unwrap();
             let mut damaged = coded.clone();
             damaged[at.index(coded.len())] ^= xor;
-            let _ = decode(&table, &damaged, &bases, &lens, group);
+            let _ = decode_on_every_path(&table, &damaged, &bases, &lens, group);
             let mut bytes = table.to_bytes();
             let i = at.index(bytes.len());
             let _ = Table::from_bytes(&bytes[..i]);
             bytes[i] ^= xor;
             if let Ok(other) = Table::from_bytes(&bytes) {
                 prop_assert_eq!(other.to_bytes(), bytes);
-                let _ = decode(&other, &coded, &bases, &lens, group);
+                let _ = decode_on_every_path(&other, &coded, &bases, &lens, group);
             }
         }
     }
@@ -385,10 +432,10 @@ mod tests {
         };
         let table = Table::fit(&reads).unwrap();
         let mut coded = encode(&table, &reads).unwrap();
-        assert!(decode(&table, &coded, b"", &[], 1).is_ok());
+        assert!(decode_on_every_path(&table, &coded, b"", &[], 1).is_ok());
         coded[0] ^= 1;
         assert!(matches!(
-            decode(&table, &coded, b"", &[], 1),
+            decode_on_every_path(&table, &coded, b"", &[], 1),
             Err(Error::Malformed(_))
         ));
     }

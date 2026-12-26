@@ -1,5 +1,11 @@
 //! The coder: contexts, the lane layout and the binary rANS.
+//!
+//! The scalar functions here are the specification of the stream. [`encode`]
+//! and [`decode`] run the fastest coder the CPU has; the vector coders
+//! (`avx2.rs`, `avx512.rs`) write and read the same bytes.
 
+#[cfg(target_arch = "x86_64")]
+use crate::lanes::{Block, MAX_LEN};
 use crate::{
     Error, LANES, LEVELS, NONE, OFFSETS, ONE, Reads, Result, SCALE, SETS, SIG, Table, starts,
 };
@@ -16,7 +22,7 @@ pub(crate) fn bucket(c: usize) -> usize {
 pub(crate) fn mate_bucket(c: usize) -> usize {
     usize::from(c > 0) + usize::from(c > 3) + usize::from(c > 9)
 }
-fn base_code(b: u8) -> usize {
+pub(crate) fn base_code(b: u8) -> usize {
     match b {
         b'A' | b'a' => 0,
         b'C' | b'c' => 1,
@@ -110,11 +116,118 @@ fn read_index(bi: usize, l: usize, mate: usize, group: usize) -> usize {
     (bi * LANES + l) * group + mate
 }
 
+/// Which implementation codes the stream. All of them write and read the same
+/// bytes; this exists so that tests and benchmarks can run each one.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Path {
+    /// One lane at a time: the specification, and the only path off x86-64.
+    Scalar,
+    /// Two eight-lane halves per step.
+    Avx2,
+    /// One sixteen-lane vector per step (AVX-512 F, BW, DQ and VL).
+    Avx512,
+}
+
+impl Path {
+    /// Every path, slowest first.
+    pub const ALL: [Self; 3] = [Self::Scalar, Self::Avx2, Self::Avx512];
+
+    /// Whether this CPU can run the path.
+    #[must_use]
+    pub fn available(self) -> bool {
+        match self {
+            Self::Scalar => true,
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2 => {
+                std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt")
+            }
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512 => {
+                Self::Avx2.available()
+                    && std::is_x86_feature_detected!("avx512f")
+                    && std::is_x86_feature_detected!("avx512bw")
+                    && std::is_x86_feature_detected!("avx512dq")
+                    && std::is_x86_feature_detected!("avx512vl")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            Self::Avx2 | Self::Avx512 => false,
+        }
+    }
+
+    /// The fastest path this CPU can run: what [`encode`] and [`decode`] use.
+    #[must_use]
+    pub fn best() -> Self {
+        if Self::Avx512.available() {
+            Self::Avx512
+        } else if Self::Avx2.available() {
+            Self::Avx2
+        } else {
+            Self::Scalar
+        }
+    }
+}
+
+/// The block for a vector coder, or `None` when the scalar coder has to take
+/// it: a read longer than the vector coders' buffers allow, or no qualities at all.
+#[cfg(target_arch = "x86_64")]
+fn vector_block<'a>(lens: &'a [u32], st: &'a [usize], group: usize) -> Option<Block<'a>> {
+    let maxlen = lens.iter().copied().max().unwrap_or(0) as usize;
+    // A block without qualities is not worth the vector coders' table.
+    (maxlen > 0 && maxlen <= MAX_LEN).then_some(Block {
+        lens,
+        st,
+        group,
+        maxlen,
+    })
+}
+
 /// Encode one block. The table must hold every quality value in it.
+///
+/// Runs the fastest coder the CPU has (AVX-512, AVX2 or scalar); the bytes are
+/// the same whichever runs.
 ///
 /// # Errors
 /// If the lengths do not describe the data, or a quality is not in the table.
 pub fn encode(table: &Table, reads: &Reads<'_>) -> Result<Vec<u8>> {
+    encode_with(Path::best(), table, reads)
+}
+
+/// [`encode`] on a chosen path.
+///
+/// # Errors
+/// As [`encode`], and [`Error::Unsupported`] if the CPU cannot run `path`.
+#[doc(hidden)]
+pub fn encode_with(path: Path, table: &Table, reads: &Reads<'_>) -> Result<Vec<u8>> {
+    if !path.available() {
+        return Err(Error::Unsupported("the CPU cannot run this path"));
+    }
+    #[cfg(target_arch = "x86_64")]
+    if path != Path::Scalar {
+        let st = starts(
+            reads.lens,
+            reads.group,
+            reads.bases.len(),
+            Some(reads.quals.len()),
+        )?;
+        if let Some(blk) = vector_block(reads.lens, &st, reads.group) {
+            let coded = match path {
+                // SAFETY: `available` saw every feature the function is compiled for.
+                Path::Avx512 => unsafe { crate::avx512::encode(table, reads, &blk) },
+                // SAFETY: as above.
+                _ => unsafe { crate::avx2::encode(table, reads, &blk) },
+            }?;
+            // `None`: a quality the table does not hold. The scalar coder names it.
+            if let Some(coded) = coded {
+                return Ok(coded);
+            }
+        }
+    }
+    encode_scalar(table, reads)
+}
+
+/// The scalar encoder: the specification of the stream.
+fn encode_scalar(table: &Table, reads: &Reads<'_>) -> Result<Vec<u8>> {
     let st = starts(
         reads.lens,
         reads.group,
@@ -200,8 +313,7 @@ pub fn encode(table: &Table, reads: &Reads<'_>) -> Result<Vec<u8>> {
             }
         }
     }
-    let mut out =
-        Vec::with_capacity(SETS * (LANES * 4 + 4) + 2 * words.iter().map(Vec::len).sum::<usize>());
+    let mut out = Vec::with_capacity(HEADER + 2 * words.iter().map(Vec::len).sum::<usize>());
     for lane in x.iter().flatten() {
         out.extend_from_slice(&lane.to_le_bytes());
     }
@@ -255,8 +367,54 @@ fn take(x: &mut u32, w: &mut Words<'_>, p: u32) -> Result<bool> {
     Ok(yes)
 }
 
+/// Bytes before the word streams: the states, then each stream's length in words.
+pub(crate) const HEADER: usize = SETS * (LANES * 4 + 4);
+
+/// A coded block's header: the states, and where each set's word stream lies
+/// in the block (`HEADER <= at[k] <= end[k] <= src.len()`).
+pub(crate) struct Head {
+    pub(crate) x: [[u32; LANES]; SETS],
+    pub(crate) at: [usize; SETS],
+    pub(crate) end: [usize; SETS],
+}
+
+/// Read and check a coded block's header: the streams must fill the block exactly.
+pub(crate) fn head(src: &[u8]) -> Result<Head> {
+    if src.len() < HEADER {
+        return Err(Error::Malformed("stream shorter than its header"));
+    }
+    let u32at = |o: usize| u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+    let mut h = Head {
+        x: [[0; LANES]; SETS],
+        at: [0; SETS],
+        end: [0; SETS],
+    };
+    let mut at = HEADER;
+    for k in 0..SETS {
+        for l in 0..LANES {
+            h.x[k][l] = u32at((k * LANES + l) * 4);
+        }
+        let bytes = (u32at(SETS * LANES * 4 + 4 * k) as usize)
+            .checked_mul(2)
+            .ok_or(Error::Malformed("stream length"))?;
+        let end = at
+            .checked_add(bytes)
+            .filter(|&e| e <= src.len())
+            .ok_or(Error::Malformed("stream length"))?;
+        (h.at[k], h.end[k]) = (at, end);
+        at = end;
+    }
+    if at != src.len() {
+        return Err(Error::Malformed("trailing bytes"));
+    }
+    Ok(h)
+}
+
 /// Decode one block's qualities. `bases`, `lens` and `group` are the block's
 /// own, already decoded.
+///
+/// Runs the fastest coder the CPU has (AVX-512, AVX2 or scalar); the result is
+/// the same whichever runs, for damaged streams too.
 ///
 /// # Errors
 /// If the lengths do not describe `bases`, or the stream is damaged. Never panics.
@@ -267,32 +425,63 @@ pub fn decode(
     lens: &[u32],
     group: usize,
 ) -> Result<Vec<u8>> {
+    decode_with(Path::best(), table, src, bases, lens, group)
+}
+
+/// [`decode`] on a chosen path.
+///
+/// # Errors
+/// As [`decode`], and [`Error::Unsupported`] if the CPU cannot run `path`.
+#[doc(hidden)]
+pub fn decode_with(
+    path: Path,
+    table: &Table,
+    src: &[u8],
+    bases: &[u8],
+    lens: &[u32],
+    group: usize,
+) -> Result<Vec<u8>> {
+    if !path.available() {
+        return Err(Error::Unsupported("the CPU cannot run this path"));
+    }
     let st = starts(lens, group, bases.len(), None)?;
-    let header = SETS * (LANES * 4 + 4);
-    if src.len() < header {
-        return Err(Error::Malformed("stream shorter than its header"));
+    // A quality is at most three decisions and a decision reads at most one word, so
+    // a longer stream could never be used up. Refused here, before a vector decoder
+    // copies it, so that memory follows the read lengths and not the stream's.
+    if src.len().saturating_sub(HEADER) / 6 > st[lens.len()] {
+        return Err(Error::Malformed("stream longer than its qualities can use"));
     }
-    let u32at = |o: usize| u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
-    let mut x = [[0u32; LANES]; SETS];
-    let mut streams: Vec<Words<'_>> = Vec::with_capacity(SETS);
-    let mut at = header;
-    for k in 0..SETS {
-        for l in 0..LANES {
-            x[k][l] = u32at((k * LANES + l) * 4);
-        }
-        let bytes = (u32at(SETS * LANES * 4 + 4 * k) as usize)
-            .checked_mul(2)
-            .ok_or(Error::Malformed("stream length"))?;
-        let end = at
-            .checked_add(bytes)
-            .filter(|&e| e <= src.len())
-            .ok_or(Error::Malformed("stream length"))?;
-        streams.push(Words { src, at, end });
-        at = end;
+    #[cfg(target_arch = "x86_64")]
+    if path != Path::Scalar
+        && let Some(blk) = vector_block(lens, &st, group)
+    {
+        return match path {
+            // SAFETY: `available` saw every feature the function is compiled for.
+            Path::Avx512 => unsafe { crate::avx512::decode(table, src, bases, &blk) },
+            // SAFETY: as above.
+            _ => unsafe { crate::avx2::decode(table, src, bases, &blk) },
+        };
     }
-    if at != src.len() {
-        return Err(Error::Malformed("trailing bytes"));
-    }
+    decode_scalar(table, src, bases, lens, group, &st)
+}
+
+/// The scalar decoder: the specification of the stream.
+fn decode_scalar(
+    table: &Table,
+    src: &[u8],
+    bases: &[u8],
+    lens: &[u32],
+    group: usize,
+    st: &[usize],
+) -> Result<Vec<u8>> {
+    let Head { mut x, at, end } = head(src)?;
+    let mut streams: Vec<Words<'_>> = (0..SETS)
+        .map(|k| Words {
+            src,
+            at: at[k],
+            end: end[k],
+        })
+        .collect();
     let nspots = lens.len() / group;
     let mut out = vec![0u8; st[lens.len()]];
     let mut mate_q: Vec<Vec<u8>> = Vec::new();
@@ -377,4 +566,466 @@ pub fn decode(
         return Err(Error::Malformed("states did not return to their start"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::ROWS;
+
+    /// The vector paths this CPU can run. On a CPU without AVX-512 (or without
+    /// AVX2) the tests below pass without having run that path; set
+    /// `FQXV_QTABLE_REQUIRE` (see `required_paths_are_available`) to make that a failure.
+    fn vector_paths() -> Vec<Path> {
+        [Path::Avx2, Path::Avx512]
+            .into_iter()
+            .filter(|p| p.available())
+            .collect()
+    }
+
+    fn xorshift(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    /// Rows with no structure at all.
+    fn noise(seed: u64) -> Vec<[i8; 3]> {
+        let mut s = seed | 1;
+        (0..ROWS)
+            .map(|_| {
+                let v = xorshift(&mut s);
+                [v as i8, (v >> 8) as i8, (v >> 16) as i8]
+            })
+            .collect()
+    }
+
+    const VALUES: &[u8; 4] = b"F:,#";
+    static NOISE4: LazyLock<Table> =
+        LazyLock::new(|| Table::from_parts(VALUES, noise(0x9E37_79B9_7F4A_7C15)).unwrap());
+    /// The same rows with only two values: roles 2 and 3 decode to nothing.
+    static NOISE2: LazyLock<Table> =
+        LazyLock::new(|| Table::from_parts(&VALUES[..2], noise(0x9E37_79B9_7F4A_7C15)).unwrap());
+    static OTHER4: LazyLock<Table> =
+        LazyLock::new(|| Table::from_parts(VALUES, noise(0x0123_4567_89AB_CDEF)).unwrap());
+
+    #[derive(Debug, Clone)]
+    struct Blk {
+        quals: Vec<u8>,
+        bases: Vec<u8>,
+        lens: Vec<u32>,
+        group: usize,
+        /// Four quality values, highest first; the qualities use some or all of them.
+        values: Vec<u8>,
+    }
+
+    impl Blk {
+        fn reads(&self) -> Reads<'_> {
+            Reads {
+                quals: &self.quals,
+                bases: &self.bases,
+                lens: &self.lens,
+                group: self.group,
+            }
+        }
+    }
+
+    /// Blocks whose qualities come from `values` (four, highest first): one or
+    /// two reads per spot, 0 to 44 spots (so up to three batches, the last
+    /// usually partial), one to four of the values in use, and read lengths from
+    /// a window that may start at zero, may be a single length, and reaches past
+    /// the cycle cap. Bases are mostly `ACGTN` in both cases, with any byte mixed in.
+    fn blocks_of(values: Vec<u8>) -> impl Strategy<Value = Blk> {
+        (
+            1..=2usize,
+            0..44usize,
+            1..=4usize,
+            prop_oneof![Just(0usize), 0..40usize, 0..300usize],
+            prop_oneof![Just(0usize), 1..12usize, 12..80usize],
+        )
+            .prop_flat_map(move |(group, spots, nvals, shortest, spread)| {
+                let q = prop::sample::select(values[..nvals].to_vec());
+                let base = prop_oneof![
+                    8 => prop::sample::select(b"ACGTNacgtn".to_vec()),
+                    1 => any::<u8>(),
+                ];
+                let read = (shortest..=shortest + spread).prop_flat_map(move |len| {
+                    (
+                        prop::collection::vec(q.clone(), len),
+                        prop::collection::vec(base.clone(), len),
+                    )
+                });
+                let values = values.clone();
+                prop::collection::vec(read, spots * group).prop_map(move |reads| Blk {
+                    quals: reads.iter().flat_map(|r| r.0.iter().copied()).collect(),
+                    bases: reads.iter().flat_map(|r| r.1.iter().copied()).collect(),
+                    lens: reads.iter().map(|r| r.0.len() as u32).collect(),
+                    group,
+                    values: values.clone(),
+                })
+            })
+    }
+
+    /// [`blocks_of`] any four distinct quality bytes.
+    fn blocks() -> impl Strategy<Value = Blk> {
+        prop::collection::btree_set(any::<u8>(), 4)
+            .prop_flat_map(|v| blocks_of(v.into_iter().rev().collect()))
+    }
+
+    /// Reads with something to learn: quality falls along the read, some spots
+    /// are worse throughout. `len` gives each read's length from its index.
+    fn structured(spots: usize, group: usize, len: fn(usize) -> usize, values: &[u8]) -> Blk {
+        let (mut quals, mut bases, mut lens) = (Vec::new(), Vec::new(), Vec::new());
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        for spot in 0..spots {
+            let bad = xorshift(&mut s).is_multiple_of(5);
+            for mate in 0..group {
+                let n = len(spot * group + mate);
+                for p in 0..n {
+                    let r = xorshift(&mut s) % 1000;
+                    let fall = (p as u64 * 2).min(400) + if bad { 250 } else { 0 };
+                    let role = if r < 20 + fall / 2 {
+                        2
+                    } else if r < 30 + fall {
+                        1
+                    } else if r == 999 {
+                        3
+                    } else {
+                        0
+                    };
+                    quals.push(values[role.min(values.len() - 1)]);
+                    bases.push(b"ACGTacgtN"[(xorshift(&mut s) % 9) as usize]);
+                }
+                lens.push(n as u32);
+            }
+        }
+        Blk {
+            quals,
+            bases,
+            lens,
+            group,
+            values: values.to_vec(),
+        }
+    }
+
+    /// Every vector path writes the scalar coder's bytes and decodes them to the input.
+    fn check(table: &Table, b: &Blk) -> std::result::Result<(), TestCaseError> {
+        let reads = b.reads();
+        let coded = encode_with(Path::Scalar, table, &reads).unwrap();
+        let back = decode_with(Path::Scalar, table, &coded, &b.bases, &b.lens, b.group).unwrap();
+        prop_assert_eq!(&back, &b.quals);
+        for path in vector_paths() {
+            let fast = encode_with(path, table, &reads).unwrap();
+            prop_assert_eq!(&fast, &coded, "{:?} encoder", path);
+            let back = decode_with(path, table, &coded, &b.bases, &b.lens, b.group).unwrap();
+            prop_assert_eq!(&back, &b.quals, "{:?} decoder", path);
+        }
+        Ok(())
+    }
+
+    /// The vector decoders do what the scalar one does with any stream: the same
+    /// bytes, or an error from both.
+    fn agree(table: &Table, src: &[u8], b: &Blk) -> std::result::Result<(), TestCaseError> {
+        let want = decode_with(Path::Scalar, table, src, &b.bases, &b.lens, b.group).ok();
+        for path in vector_paths() {
+            let got = decode_with(path, table, src, &b.bases, &b.lens, b.group).ok();
+            prop_assert_eq!(&got, &want, "{:?}", path);
+        }
+        Ok(())
+    }
+
+    /// A well-formed block around the given states and word streams.
+    fn assemble(states: &[u8], streams: [&[u8]; SETS]) -> Vec<u8> {
+        let mut out = states[..SETS * LANES * 4].to_vec();
+        for s in streams {
+            out.extend_from_slice(&((s.len() / 2) as u32).to_le_bytes());
+        }
+        for s in streams {
+            out.extend_from_slice(&s[..s.len() / 2 * 2]);
+        }
+        out
+    }
+
+    proptest! {
+        /// Fitted tables (through their byte form), any four quality bytes.
+        #[test]
+        fn vector_paths_match_scalar_with_a_fitted_table(b in blocks()) {
+            let table = Table::fit(&b.reads()).unwrap();
+            let table = Table::from_bytes(&table.to_bytes()).unwrap();
+            check(&table, &b)?;
+        }
+
+        /// Any rows at all.
+        #[test]
+        fn vector_paths_match_scalar_with_arbitrary_rows(b in blocks(), seed in any::<u64>()) {
+            let table = Table::from_parts(&b.values, noise(seed)).unwrap();
+            check(&table, &b)?;
+        }
+
+        /// Damaged input: bytes changed, the block cut short, words dropped from or
+        /// added to a stream with its length kept right, streams of noise behind a
+        /// well-formed header, plain noise, and a good stream read with the wrong
+        /// table. Every path returns what the scalar decoder returns; none panics.
+        #[test]
+        fn damaged_streams_decode_alike_on_every_path(
+            b in blocks_of(VALUES.to_vec()),
+            flips in prop::collection::vec((any::<prop::sample::Index>(), 1..=255u8), 1..4),
+            cut in any::<prop::sample::Index>(),
+            (drop0, drop1) in (0..5usize, 0..5usize),
+            junk in prop::collection::vec(any::<u8>(), 0..700),
+        ) {
+            let good = encode(&NOISE4, &b.reads()).unwrap();
+            agree(&NOISE4, &good, &b)?;
+
+            let mut flipped = good.clone();
+            for (at, x) in &flips {
+                flipped[at.index(good.len())] ^= *x;
+            }
+            agree(&NOISE4, &flipped, &b)?;
+            agree(&NOISE4, &good[..cut.index(good.len() + 1)], &b)?;
+
+            let h = head(&good).unwrap();
+            let (s0, s1) = (&good[h.at[0]..h.end[0]], &good[h.at[1]..h.end[1]]);
+            let shorter = [
+                &s0[..s0.len().saturating_sub(2 * drop0)],
+                &s1[..s1.len().saturating_sub(2 * drop1)],
+            ];
+            agree(&NOISE4, &assemble(&good, shorter), &b)?;
+            let longer = [
+                [s0, &junk[..junk.len().min(2 * drop0)]].concat(),
+                [s1, &junk[..junk.len().min(2 * drop1)]].concat(),
+            ];
+            agree(&NOISE4, &assemble(&good, [&longer[0], &longer[1]]), &b)?;
+
+            // Noise for the streams, behind the real states and behind noise states.
+            let (j0, j1) = junk.split_at(junk.len() / 2);
+            agree(&NOISE4, &assemble(&good, [j0, j1]), &b)?;
+            if junk.len() >= 2 * SETS * LANES * 4 {
+                let (states, rest) = junk.split_at(SETS * LANES * 4);
+                let (j0, j1) = rest.split_at(rest.len() / 3);
+                agree(&NOISE4, &assemble(states, [j0, j1]), &b)?;
+            }
+            agree(&NOISE4, &junk, &b)?;
+
+            // The wrong table: other rows, and a table with values for two roles only.
+            agree(&OTHER4, &good, &b)?;
+            agree(&NOISE2, &good, &b)?;
+        }
+    }
+
+    /// Batch boundaries and read shapes, at fixed sizes: no spots, one, a batch
+    /// less one, exactly one, one more; reads all empty, of one length, shorter
+    /// than a vector, with empty ones among them, ragged, and one far longer
+    /// than the rest.
+    #[test]
+    fn batch_edges_match_scalar() {
+        let shapes: [fn(usize) -> usize; 7] = [
+            |_| 0,
+            |_| 150,
+            |_| 151,
+            |i| 1 + i % 9,
+            |i| if i.is_multiple_of(3) { 0 } else { 40 + i % 5 },
+            |i| (i * 37) % 301,
+            |i| if i == 5 { 700 } else { 100 },
+        ];
+        for group in [1, 2] {
+            for spots in [0, 1, 2, 15, 16, 17, 31, 32, 33, 50] {
+                for (i, &shape) in shapes.iter().enumerate() {
+                    let b = structured(spots, group, shape, VALUES);
+                    check(&NOISE4, &b)
+                        .unwrap_or_else(|e| panic!("group {group}, {spots} spots, shape {i}: {e}"));
+                }
+            }
+        }
+    }
+
+    /// A block the size of a real one's batch run, with fitted tables, and with
+    /// one, two and three values in use.
+    #[test]
+    fn structured_reads_match_scalar_with_fitted_tables() {
+        for group in [1, 2] {
+            let b = structured(2000, group, |_| 150, VALUES);
+            check(&Table::fit(&b.reads()).unwrap(), &b).unwrap();
+        }
+        for n in 1..4 {
+            let b = structured(300, 2, |i| 140 + i % 20, &VALUES[..n]);
+            check(&Table::fit(&b.reads()).unwrap(), &b).unwrap();
+        }
+    }
+
+    /// Qualities with nothing to predict code to two bits each: several times
+    /// the vector encoders' first guess at a stream's size, so its buffer grows.
+    #[test]
+    fn unpredictable_qualities_grow_the_stream_buffers() {
+        let mut b = structured(700, 2, |_| 150, VALUES);
+        let mut s = 0x1234_5678_9ABC_DEF1u64;
+        for q in &mut b.quals {
+            *q = VALUES[(xorshift(&mut s) >> 20) as usize % 4];
+        }
+        let flat = Table::from_parts(VALUES, vec![[0; 3]; ROWS]).unwrap();
+        let coded = encode(&flat, &b.reads()).unwrap();
+        assert!(coded.len() > b.quals.len() / 5, "{} bytes", coded.len());
+        check(&flat, &b).unwrap();
+    }
+
+    /// The vector coders stop at reads of 16,384; a block with a longer one is
+    /// the scalar coder's, on every path.
+    #[test]
+    fn long_reads_match_scalar() {
+        const LONGEST: usize = 1 << 14;
+        for group in [1, 2] {
+            for long in [LONGEST - 1, LONGEST, LONGEST + 1] {
+                let lens: fn(usize) -> usize = if long < LONGEST {
+                    |i| if i == 3 { LONGEST - 1 } else { 50 }
+                } else if long == LONGEST {
+                    |i| if i == 3 { LONGEST } else { 50 }
+                } else {
+                    |i| if i == 3 { LONGEST + 1 } else { 50 }
+                };
+                let b = structured(20, group, lens, VALUES);
+                assert!(b.lens.contains(&(long as u32)));
+                check(&NOISE4, &b).unwrap();
+            }
+        }
+    }
+
+    /// A quality the table does not hold is the same error on every path: the
+    /// first such value in file order, wherever in a batch it sits.
+    #[test]
+    fn unknown_quality_is_named_on_every_path() {
+        let b = structured(40, 2, |_| 150, VALUES);
+        let last = b.quals.len() - 1;
+        let paths = Path::ALL.into_iter().filter(|p| p.available());
+        for path in paths {
+            for at in [0, 7, 148, 149, 150, 4801, last] {
+                let mut bad = b.clone();
+                bad.quals[at] = b'!';
+                bad.quals[last] = b'%';
+                let want = if at == last { b'%' } else { b'!' };
+                match encode_with(path, &NOISE4, &bad.reads()) {
+                    Err(Error::UnknownValue(v)) => assert_eq!(v, want, "{path:?} at {at}"),
+                    other => panic!("{path:?} at {at}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// Every path checks all 32 final states against the encoder's start. A lane
+    /// that a partial batch or an empty block never touches keeps its state, so
+    /// any change to it must be refused; a change to a lane that codes qualities
+    /// must come out as it does from the scalar decoder (an error, short of a
+    /// collision with another valid stream).
+    #[test]
+    fn every_path_checks_every_final_state() {
+        for (spots, group) in [(0, 1), (0, 2), (3, 1), (3, 2), (16, 2), (40, 2)] {
+            let b = structured(spots, group, |i| 30 + i % 7, VALUES);
+            let good = encode(&NOISE4, &b.reads()).unwrap();
+            for state in 0..SETS * LANES {
+                for bit in [0, 9, 16, 31] {
+                    let mut bad = good.clone();
+                    bad[state * 4 + bit / 8] ^= 1 << (bit % 8);
+                    agree(&NOISE4, &bad, &b).unwrap();
+                    if state % LANES >= spots {
+                        for path in Path::ALL.into_iter().filter(|p| p.available()) {
+                            let got = decode_with(path, &NOISE4, &bad, &b.bases, &b.lens, group);
+                            assert!(
+                                matches!(got, Err(Error::Malformed(_))),
+                                "{path:?}, {spots} spots, state {state}, bit {bit}: {got:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A stream with more words than its qualities could ever read is refused on
+    /// every path, whatever its length fields say.
+    #[test]
+    fn a_stream_longer_than_its_qualities_is_refused() {
+        for (spots, group) in [(0, 1), (1, 1), (17, 2)] {
+            let b = structured(spots, group, |_| 5, VALUES);
+            let total: usize = b.lens.iter().map(|&l| l as usize).sum();
+            let good = encode(&NOISE4, &b.reads()).unwrap();
+            // Grow set 1's stream to one word more than six bytes for each quality.
+            let have = good.len() - HEADER;
+            let words = (total * 6 - have) / 2 + 3;
+            let mut bad = good.clone();
+            bad.resize(good.len() + 2 * words, 0);
+            let field = SETS * LANES * 4 + 4;
+            let count = u32::from_le_bytes(bad[field..field + 4].try_into().unwrap());
+            bad[field..field + 4].copy_from_slice(&(count + words as u32).to_le_bytes());
+            for path in Path::ALL.into_iter().filter(|p| p.available()) {
+                assert_eq!(
+                    decode_with(path, &NOISE4, &good, &b.bases, &b.lens, group).unwrap(),
+                    b.quals
+                );
+                let got = decode_with(path, &NOISE4, &bad, &b.bases, &b.lens, group);
+                assert!(matches!(got, Err(Error::Malformed(_))), "{path:?}: {got:?}");
+            }
+        }
+    }
+
+    /// Asking for a path the CPU cannot run is an error, not a silent fallback.
+    #[test]
+    fn a_path_the_cpu_lacks_is_refused() {
+        assert!(Path::Scalar.available() && Path::best().available());
+        let b = structured(3, 2, |_| 20, VALUES);
+        let coded = encode(&NOISE4, &b.reads()).unwrap();
+        for path in Path::ALL {
+            if !path.available() {
+                assert!(matches!(
+                    encode_with(path, &NOISE4, &b.reads()),
+                    Err(Error::Unsupported(_))
+                ));
+                assert!(matches!(
+                    decode_with(path, &NOISE4, &coded, &b.bases, &b.lens, 2),
+                    Err(Error::Unsupported(_))
+                ));
+            }
+        }
+    }
+
+    /// The tests above skip a path the CPU lacks. A run that is meant to cover a
+    /// path names it in `FQXV_QTABLE_REQUIRE` (`avx2`, `avx512` or both, comma
+    /// separated), and this test fails if the CPU cannot run it.
+    #[test]
+    fn required_paths_are_available() {
+        let Ok(required) = std::env::var("FQXV_QTABLE_REQUIRE") else {
+            return;
+        };
+        for name in required.split(',').filter(|n| !n.is_empty()) {
+            let path = match name {
+                "avx2" => Path::Avx2,
+                "avx512" => Path::Avx512,
+                other => panic!("FQXV_QTABLE_REQUIRE: unknown path {other:?}"),
+            };
+            assert!(path.available(), "this CPU cannot run the {name} path");
+        }
+    }
+
+    /// The encoder's stream buffer keeps what was written when it grows.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn stream_buffer_grows_at_the_front() {
+        let mut s = crate::lanes::Back::new(4);
+        let mut want = std::collections::VecDeque::new();
+        for round in 0..300usize {
+            let n = round % 7;
+            let top = s.reserve(n + 3);
+            for i in 0..n {
+                let byte = (round * 31 + i) as u8;
+                // SAFETY: `reserve` made n + 3 bytes writable below `top`.
+                unsafe { *top.sub(i + 1) = byte };
+                want.push_front(byte);
+            }
+            s.wrote(n);
+        }
+        assert_eq!(s.bytes(), Vec::from(want));
+    }
 }
