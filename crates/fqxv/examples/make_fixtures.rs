@@ -393,6 +393,39 @@ fn illumina_name(i: usize) -> String {
     )
 }
 
+/// Long reads grouped by overlap, as an archive and its input.
+fn grouped_reads(encrypt: Option<EncryptSpec>) -> (Vec<u8>, Vec<u8>) {
+    let mut r = rng(21);
+    // Reads of four genomes dealt out in turn, so that neighbours in the file
+    // have nothing in common.
+    let sets: Vec<Vec<u8>> = (0..4)
+        .map(|k| {
+            let reference = genome(&mut r, 20_000);
+            both_strands(&flat_reads(&mut r, 40, 3_000, &reference, 5, |i| {
+                long_name(4 * i + k)
+            }))
+        })
+        .collect();
+    let lines: Vec<Vec<&[u8]>> = sets
+        .iter()
+        .map(|s| s.split_inclusive(|&c| c == b'\n').collect())
+        .collect();
+    let input: Vec<u8> = (0..40)
+        .flat_map(|i| lines.iter().flat_map(move |l| &l[4 * i..4 * i + 4]))
+        .flat_map(|l| l.iter().copied())
+        .collect();
+    run_auto(
+        input,
+        Params {
+            platform: Some(Platform::PacBio),
+            group_reads: true,
+            encrypt,
+            block_seq_bytes: 130_000,
+            ..Params::default()
+        },
+    )
+}
+
 /// Pairs that are coded against a shared reference, but for one block.
 fn shared_pairs(encrypt: Option<EncryptSpec>) -> (Vec<u8>, Vec<u8>) {
     let mut r = rng(30);
@@ -899,36 +932,7 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
         "grouped",
         Expect::Exact,
         "overlapping long reads grouped into blocks, original order stored",
-        || {
-            let mut r = rng(21);
-            // Reads of four genomes dealt out in turn, so that neighbours in the file
-            // have nothing in common.
-            let sets: Vec<Vec<u8>> = (0..4)
-                .map(|k| {
-                    let reference = genome(&mut r, 20_000);
-                    both_strands(&flat_reads(&mut r, 40, 3_000, &reference, 5, |i| {
-                        long_name(4 * i + k)
-                    }))
-                })
-                .collect();
-            let lines: Vec<Vec<&[u8]>> = sets
-                .iter()
-                .map(|s| s.split_inclusive(|&c| c == b'\n').collect())
-                .collect();
-            let input: Vec<u8> = (0..40)
-                .flat_map(|i| lines.iter().flat_map(move |l| &l[4 * i..4 * i + 4]))
-                .flat_map(|l| l.iter().copied())
-                .collect();
-            run_auto(
-                input,
-                Params {
-                    platform: Some(Platform::PacBio),
-                    group_reads: true,
-                    block_seq_bytes: 130_000,
-                    ..Params::default()
-                },
-            )
-        },
+        || grouped_reads(None),
     );
 
     f.emit(
@@ -1030,6 +1034,12 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
             .expect("static_reorder");
             (out, interleave(&r1, &r2))
         },
+    );
+    f.emit(
+        "encrypted_grouped",
+        Expect::Exact,
+        "the reads of `grouped` encrypted: sealed read order",
+        || grouped_reads(encrypt()),
     );
     f.emit(
         "encrypted_longread",

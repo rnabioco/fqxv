@@ -55,7 +55,7 @@ preserved for the split.
 
 | Option | Description |
 | --- | --- |
-| `--encrypt` | Encrypt the archive with a passphrase (ChaCha20-Poly1305, per-block AEAD). Not supported together with `--order any`/`shuffle`. Long reads are then not grouped, nor spots of more than four reads reordered, so those archives are larger. **There is no recovery without the passphrase** — losing it means losing the archive. See [Encryption](#encryption). |
+| `--encrypt` | Encrypt the archive with a passphrase (ChaCha20-Poly1305, per-block AEAD). Not supported together with `--order any`/`shuffle`. Spots of more than four reads are then not reordered, so those archives are larger. **There is no recovery without the passphrase** — losing it means losing the archive. See [Encryption](#encryption). |
 | `--password-file <PATH>` | Read the passphrase from a file's contents (a single trailing newline is stripped). Requires `--encrypt`. |
 
 ## Choosing a mode
@@ -315,7 +315,8 @@ kept. `--fast` and `--level` skip this.
 This needs the whole input before anything can be written, whether it comes from a
 file or a pipe. Up to 2 GiB of FASTQ is held in memory, and more goes to a temporary
 file about as large as the uncompressed FASTQ. If the system's temporary directory is
-small or held in memory, point `--temp-dir` at a disk with room.
+small or held in memory, point `--temp-dir` at a disk with room. With `--encrypt` the
+temporary file is encrypted too.
 
 Paired and single-cell input is not grouped.
 
@@ -383,8 +384,14 @@ no per-stream breakdown (that can't be known without decrypting every block);
 catches an archive whose trailing blocks were silently dropped — see
 [`fqxv verify`](verify.md#encryption).
 
-Not supported with `--order any`/`shuffle` in this release — that layout needs its own encryption design,
-distinct from the plain layout's per-block scheme. Column-projection random
+The size and number of reads of each block stay visible, and so does the layout. More
+than 2 GiB of long reads wait in a [temporary file](#grouping-long-reads) while they are
+grouped. It is encrypted under a random key that is never written, so neither the file nor
+what it leaves on the disk can be read. The memory of the process is not protected from
+being swapped out. See [Encryption](../design/encryption.md#temporary-files) for details.
+
+Not supported with `--order any`/`shuffle`. For short reads use the default,
+which looks for the same redundancy and keeps the read order. Column-projection random
 access (`fqxv.remote` in the Python bindings) is also not supported against an
 encrypted archive: whole-block encryption means a single stream can't be
 fetched or authenticated independently of the block that contains it, so

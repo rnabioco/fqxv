@@ -318,9 +318,9 @@ enum Command {
         /// environment variable, or (interactively, with confirmation) a hidden
         /// terminal prompt — in that order. There is no recovery without it:
         /// losing the passphrase means losing the archive. Not supported together
-        /// with --order any/shuffle in this release. Long reads are then not
-        /// grouped, and spots of more than four reads not reordered, so those
-        /// archives are larger.
+        /// with --order any/shuffle. Spots of more than four reads are then not
+        /// reordered, so those archives are larger. Reads that wait in a temporary
+        /// file are encrypted there too.
         #[arg(long, help_heading = "Encryption")]
         encrypt: bool,
         /// Read the passphrase from a file's contents (requires --encrypt).
@@ -932,8 +932,7 @@ fn main() -> anyhow::Result<()> {
                 regenerate_names: order == ReadOrder::Shuffle,
                 // The library compares the result with the ungrouped archive and
                 // keeps the smaller, at more than twice the time.
-                // Grouping cannot be encrypted.
-                group_reads: best && !encrypt,
+                group_reads: best,
                 spool: spool_options(temp_dir.clone()),
                 threads: cli.threads,
                 platform: platform.map(Into::into),

@@ -51,7 +51,7 @@ the GLOBAL_REFERENCE feature bit are set):
                                 (one framed long-read consensus reference,
                                  assembled once over the whole file; the footer's
                                  block offsets start past it)
-read-order frame (present iff the GROUPED feature bit is set):
+read-order frame (present iff the GROUPED feature bit is set; sealed if ENCRYPTED):
   [4]  len (LE)  [4] CRC-32C  [len] order bytes
                                 (which block each read is in; see
                                  [Grouped long reads](#grouped-long-reads))
@@ -432,8 +432,9 @@ whose blocks do not show their size before they are opened.
 
 **What does not combine.** Only single-end long reads are grouped. Paired and
 single-cell input, short reads and `--fast` archives are laid out as before.
-`GROUPED` together with encryption, a reference frame, reordering or `G > 1` is
-refused. `--recover` restores the order of the surviving reads as long as the order
+`GROUPED` together with a reference frame, reordering or `G > 1` is
+refused. Encryption is allowed: the order frame is sealed, and so are the temporary files
+([encryption.md](encryption.md#grouped-long-reads-the-read-order-sealed)). `--recover` restores the order of the surviving reads as long as the order
 frame and the footer are intact, and otherwise emits them as stored and says so.
 Column projection returns a row group as stored; `Index::read_order_range` and
 `decode_read_order` give a client what it needs to reorder whole columns.

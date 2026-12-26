@@ -66,8 +66,8 @@
 //!       feature refuses the archive (upgrade signal); a block referencing a
 //!       missing frame fails closed.
 //! read-order frame (present iff the GROUPED feature bit is set, never together
-//!   with the reference frame, reordering, encryption or G > 1):
-//!   [4] len (LE)  [4] CRC-32C  [len] order bytes:
+//!   with the reference frame, reordering or G > 1):
+//!   [4] len (LE)  [4] CRC-32C  [len] order bytes, sealed if ENCRYPTED:
 //!     [4] n_blocks  [8] n_reads  [8] xxh3-64 of the block numbers (LE u16 each)
 //!     [4] low_len  [low_len] low byte of each read's block number (rANS)
 //!     [ ] high byte of the same (rANS), only when n_blocks > 256
@@ -266,6 +266,7 @@ pub use shared_write::SharedReference;
 pub use spool::SpoolOptions;
 pub use static_quality::QualityTable;
 pub use stream_select::{StreamSelection, decompress_fasta, decompress_records_select};
+pub(crate) use verify::verify_footer_tag;
 pub use verify::{
     VerifyCheck, VerifyReport, expected_reads, verify, verify_quick, verify_report,
     verify_roundtrip,

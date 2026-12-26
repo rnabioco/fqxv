@@ -249,16 +249,23 @@ pub(crate) fn decompress_select<R: Read>(
                     read_reference_frame(&mut r, header.flags, cipher.as_ref())?
                 };
             let shared = Shared::new(reference.as_ref(), qtable.as_ref());
-            let order = read_order_frame(&mut r, &header)?;
+            let order = read_order_frame(&mut r, &header, cipher.as_ref())?;
             if let Some(order) = order.as_ref().filter(|_| !opts.stored_order) {
-                let mut stats =
-                    decode_grouped(&mut r, &pool, order, sel, &opts, |name, seq, qual| {
+                let mut stats = decode_grouped(
+                    &mut r,
+                    &pool,
+                    order,
+                    cipher.as_ref(),
+                    sel,
+                    &opts,
+                    |name, seq, qual| {
                         emit2(Record {
                             name: name.to_vec(),
                             seq: seq.to_vec(),
                             qual: qual.to_vec(),
                         })
-                    })?;
+                    },
+                )?;
                 stats.out_bytes = out_bytes;
                 return Ok(stats);
             }

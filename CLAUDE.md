@@ -185,7 +185,9 @@ walks blocks must not assume they are in file order.
   `feature::ENCRYPTED` bit is set, sealing/opening must stay a per-block,
   order-free operation (`fqxv_crypt::ArchiveCipher`) — never a stream cipher
   over the whole file — so it can't become a new serialization point against
-  the parallel-blocks invariant above.
+  the parallel-blocks invariant above. Anything new that is sealed needs an index no
+  other use has (the table in `docs/design/encryption.md`), and plaintext that has to
+  wait on disk goes through `SpoolWriter::sealed`.
 
 ## Conventions
 

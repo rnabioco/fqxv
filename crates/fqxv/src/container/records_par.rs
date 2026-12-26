@@ -376,7 +376,7 @@ where
     let shared = Shared::new(reference.as_ref(), qtable.as_ref());
     // A grouped archive's reads are visited block by block like any other's, under
     // the index they had in the original file.
-    let order = read_order_frame(&mut r, header)?;
+    let order = read_order_frame(&mut r, header, cipher)?;
     let mut positions = order.as_ref().map(ReadOrder::positions);
     let mut stats = Stats {
         group_size: header.group_size.max(1),

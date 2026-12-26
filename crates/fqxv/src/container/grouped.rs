@@ -159,11 +159,21 @@ impl ReadOrder {
 }
 
 /// Read the read-order frame if the archive has one. `r` is just past the header.
-pub(crate) fn read_order_frame<R: Read>(r: &mut R, header: &Header) -> Result<Option<ReadOrder>> {
+/// `cipher` is `Some` for an encrypted archive, whose frame is sealed.
+pub(crate) fn read_order_frame<R: Read>(
+    r: &mut R,
+    header: &Header,
+    cipher: Option<&fqxv_crypt::ArchiveCipher>,
+) -> Result<Option<ReadOrder>> {
     if !header.is_grouped() {
         return Ok(None);
     }
-    Ok(Some(ReadOrder::decode(&read_framed(r, "read order")?)?))
+    let bytes = read_framed(r, "read order")?;
+    let bytes = match cipher {
+        Some(c) => c.open_order_frame(&bytes)?,
+        None => bytes,
+    };
+    Ok(Some(ReadOrder::decode(&bytes)?))
 }
 
 /// Decode the read-order frame of a grouped archive, fetched by
@@ -219,9 +229,15 @@ pub(crate) fn frame_records(parts: BlockParts, sel: StreamSelection) -> Result<(
 }
 
 impl Restorer {
-    pub(crate) fn new(opts: &SpoolOptions) -> Self {
+    /// `sealed` encrypts the reads if they have to wait in a file, which is right for
+    /// those of an encrypted archive.
+    pub(crate) fn new(opts: &SpoolOptions, sealed: bool) -> Self {
         Restorer {
-            spool: SpoolWriter::new(opts),
+            spool: if sealed {
+                SpoolWriter::sealed(opts)
+            } else {
+                SpoolWriter::new(opts)
+            },
             start: Vec::new(),
         }
     }
@@ -342,11 +358,16 @@ impl SpooledInput {
     fn read<R: Read>(
         reader: R,
         opts: &SpoolOptions,
+        sealed: bool,
         pool: &rayon::ThreadPool,
     ) -> Result<(Self, Sketch)> {
         let mut r = BufReader::with_capacity(1 << 20, reader);
         let (mut def, mut seq, mut qual) = (Vec::new(), Vec::new(), Vec::new());
-        let mut text = SpoolWriter::new(opts);
+        let mut text = if sealed {
+            SpoolWriter::sealed(opts)
+        } else {
+            SpoolWriter::new(opts)
+        };
         let mut records: Vec<RecordAt> = Vec::new();
         let mut sketch = Sketch::new();
         let mut batch: Vec<u8> = Vec::new();
@@ -409,17 +430,16 @@ impl SpooledInput {
 /// The second is a real archive too, written until it is complete or has outgrown the
 /// first, so the choice is measured. Above [`SHARED_REFERENCE_MAX_TEXT`] it is the
 /// plain layout without a whole-file reference.
+///
+/// Under [`Params::encrypt`] both are encrypted, each with a salt, and so a key, of its
+/// own: two archives under one key would use every nonce twice. The input is encrypted
+/// too if it has to wait in a file.
 pub(crate) fn compress_grouped<R: Read, W: Write>(
     reader: R,
     mut writer: W,
     params: Params,
     platform: Platform,
 ) -> Result<Stats> {
-    if params.encrypt.is_some() {
-        return Err(Error::Malformed(
-            "encryption is not supported with read grouping in this release",
-        ));
-    }
     let params = Params {
         reorder: false,
         group_reads: false,
@@ -427,7 +447,8 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
         ..params
     };
     let pool = build_pool(params.threads)?;
-    let (input, sketch) = SpooledInput::read(reader, &params.spool, &pool)?;
+    let (input, sketch) =
+        SpooledInput::read(reader, &params.spool, params.encrypt.is_some(), &pool)?;
     let lens: Vec<u32> = input.records.iter().map(|r| r.seq).collect();
     let budget = resolve_block_seq_bytes(&params, platform);
     let blocks = pool.install(|| sketch.into_blocks(&lens, budget as u64));
@@ -542,6 +563,24 @@ fn write_grouped<W: Write>(
     let ctxmix = blocks
         .iter()
         .any(|reads| takes_ctxmix(reads.iter().map(|&i| input.records[i as usize].seq)));
+    let setup = match &params.encrypt {
+        Some(spec) => Some(setup_encryption(&spec.passphrase, spec.kdf)?),
+        None => None,
+    };
+    let mut ext = encode_member_labels(&params.member_labels, 1);
+    let mut required_features = quality_feature(ctxmix);
+    let cipher = setup.map(|(cipher, header)| {
+        required_features |= crate::feature::ENCRYPTED;
+        ext.extend_from_slice(&encode_encryption_ext(&header));
+        match order {
+            Some(_) => cipher.for_grouped_archive(),
+            None => cipher,
+        }
+    });
+    let cipher = cipher.as_ref();
+    if order.is_some() {
+        required_features |= crate::feature::GROUPED;
+    }
     let mut w = CrcWriter::new(BufWriter::new(writer));
     let header_len = write_header_prefix(
         &mut w,
@@ -551,21 +590,21 @@ fn write_grouped<W: Write>(
             flags: FLAG_PLUS_NORMALIZED,
             group_size: 1,
             platform,
-            required_features: quality_feature(ctxmix)
-                | match order {
-                    Some(_) => crate::feature::GROUPED,
-                    None => 0,
-                },
+            required_features,
         },
-        &encode_member_labels(&params.member_labels, 1),
+        &ext,
     )?;
     let mut index = FooterIndex::new_at(header_len);
     if let Some(order) = order {
-        write_framed(&mut w, order)?;
+        let order = match cipher {
+            Some(c) => Cow::Owned(c.seal_order_frame(order)),
+            None => Cow::Borrowed(order),
+        };
+        write_framed(&mut w, &order)?;
         index.order = Some(StreamLoc {
             offset: header_len + 4 + CRC_LEN as u64,
             len: order.len() as u32,
-            crc: crc32c(order),
+            crc: crc32c(&order),
         });
         index.offset += (4 + CRC_LEN + order.len()) as u64;
     }
@@ -590,7 +629,7 @@ fn write_grouped<W: Write>(
         vec![payload],
         &mut stats,
         &mut index,
-        None,
+        cipher,
     )?;
 
     let mut rest = blocks[1..].iter();
@@ -615,11 +654,11 @@ fn write_grouped<W: Write>(
                 vec![Ok(payload)],
                 &mut stats,
                 &mut index,
-                None,
+                cipher,
             )
         },
     )?;
-    let footer_bytes = write_footer(&mut w, &index, stats.reads, None)?;
+    let footer_bytes = write_footer(&mut w, &index, stats.reads, cipher)?;
     w.flush()?;
     stats.out_bytes += footer_bytes;
     Ok(stats)

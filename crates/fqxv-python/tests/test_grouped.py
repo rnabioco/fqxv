@@ -47,6 +47,34 @@ def test_columns_come_in_original_order():
         index.verify_read_order(data[start : end - 1])
 
 
+def test_encrypted():
+    path = ARCHIVE.with_name("encrypted_grouped.fqxv")
+    info = fqxv.inspect(path)
+    assert info.encrypted and info.grouped
+    assert info.sequence_bytes == 0 and info.encrypted_bytes > 0
+    password = b"fqxv-golden-fixture-passphrase"
+    plain = list(fqxv.open(ARCHIVE))
+    for streams in (("names", "sequence", "quality"), "names"):
+        got = list(fqxv.open(path, password=password, streams=streams))
+        assert [r.name for r in got] == NAMES
+    got = fqxv.open(path, password=password)
+    assert [(r.name, r.sequence, r.quality) for r in got] == [
+        (r.name, r.sequence, r.quality) for r in plain
+    ]
+    stored = [r.name for r in fqxv.open(path, password=password, any_order=True)]
+    assert stored == [r.name for r in fqxv.open(ARCHIVE, any_order=True)]
+    fqxv.verify(path)
+    fqxv.verify(path, password=password)
+    for wrong in (None, b"wrong"):
+        with pytest.raises(fqxv.FqxvError):
+            list(fqxv.open(path, password=wrong))
+    with pytest.raises(fqxv.FqxvError):
+        fqxv.open_index(path)
+    data = path.read_bytes()
+    with pytest.raises(fqxv.FqxvError):
+        fqxv.parse_index_suffix(data, len(data))
+
+
 def test_remote_columns_come_in_original_order():
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
     httpd.directory = str(ARCHIVE.parent)

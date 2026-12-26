@@ -74,6 +74,15 @@ const AAD_BLOCK: &[u8; 8] = b"FQXVBLK1";
 const AAD_FOOTER: &[u8; 8] = b"FQXVFTR1";
 /// See [`AAD_BLOCK`]; the whole-file reference frame's domain tag.
 const AAD_GREF: &[u8; 8] = b"FQXVGRF1";
+/// See [`AAD_BLOCK`]; the domain tag of the blocks of an archive that has a read-order
+/// frame. Being different from [`AAD_BLOCK`], it makes that frame impossible to take
+/// away: without it a reader would open the blocks as ordinary ones, which fails.
+const AAD_GROUPED_BLOCK: &[u8; 8] = b"FQXVGBK1";
+/// See [`AAD_BLOCK`]; the read-order frame's domain tag.
+const AAD_ORDER: &[u8; 8] = b"FQXVORD1";
+/// See [`AAD_BLOCK`]; the domain tag of a [`SpoolCipher`]'s chunks. Those have a key of
+/// their own, so this only guards against mistakes.
+const AAD_SPOOL: &[u8; 8] = b"FQXVTMP1";
 /// See [`AAD_BLOCK`]; the domain tag of the frames of a short-read shared reference.
 const AAD_SREF: &[u8; 8] = b"FQXVSRF1";
 
@@ -86,9 +95,11 @@ const FOOTER_INDEX: u64 = u64::MAX;
 /// Reserved block index for the whole-file reference frame; see
 /// [`FOOTER_INDEX`].
 const GREF_INDEX: u64 = u64::MAX - 1;
+/// Reserved block index for the read-order frame; see [`FOOTER_INDEX`].
+const ORDER_INDEX: u64 = u64::MAX - 2;
 /// Index of the first shared-reference frame; frame `n` has this plus `n`. Everything
 /// shares one key and the nonce depends on the index alone, so no block may have an index
-/// this high. `n` is 32 bits, which keeps frames clear of the two indices above.
+/// this high. `n` is 32 bits, which keeps frames clear of the three indices above.
 const SREF_BASE: u64 = 1 << 63;
 
 /// Errors from key derivation and authenticated encryption/decryption.
@@ -245,6 +256,8 @@ pub fn derive_key(pass: &Passphrase, salt: &[u8; SALT_LEN], kdf: KdfParams) -> R
 pub struct ArchiveCipher {
     cipher: ChaCha20Poly1305,
     nonce_id: [u8; NONCE_ID_LEN],
+    /// [`AAD_BLOCK`] or [`AAD_GROUPED_BLOCK`].
+    block_domain: &'static [u8; 8],
 }
 
 impl fmt::Debug for ArchiveCipher {
@@ -260,7 +273,44 @@ impl ArchiveCipher {
     #[must_use]
     pub fn new(key: ArchiveKey, nonce_id: [u8; NONCE_ID_LEN]) -> Self {
         let cipher = ChaCha20Poly1305::new(&Key::from(*key.0));
-        ArchiveCipher { cipher, nonce_id }
+        ArchiveCipher {
+            cipher,
+            nonce_id,
+            block_domain: AAD_BLOCK,
+        }
+    }
+
+    /// The same cipher for an archive with a read-order frame
+    /// ([`ArchiveCipher::seal_order_frame`]). Its blocks are sealed in a domain of
+    /// their own, so that they do not open in an archive that has lost the frame.
+    #[must_use]
+    pub fn for_grouped_archive(mut self) -> Self {
+        self.block_domain = AAD_GROUPED_BLOCK;
+        self
+    }
+
+    /// Seal `plaintext` as number `index` of `domain`. The pair must be used once.
+    fn seal(&self, domain: &[u8; 8], index: u64, plaintext: &[u8]) -> Vec<u8> {
+        let aad = self.aad_for(domain, index);
+        let payload = Payload {
+            msg: plaintext,
+            aad: &aad,
+        };
+        self.cipher
+            .encrypt(&self.nonce_for(index), payload)
+            .expect("ChaCha20Poly1305 seal cannot fail for in-bounds input")
+    }
+
+    /// Open what [`ArchiveCipher::seal`] sealed under the same domain and index.
+    fn open(&self, domain: &[u8; 8], index: u64, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let aad = self.aad_for(domain, index);
+        let payload = Payload {
+            msg: ciphertext,
+            aad: &aad,
+        };
+        self.cipher
+            .decrypt(&self.nonce_for(index), payload)
+            .map_err(|_| Error::Open)
     }
 
     fn nonce_for(&self, index: u64) -> Nonce {
@@ -293,7 +343,7 @@ impl ArchiveCipher {
             "block index collides with a reserved index"
         );
         let nonce = self.nonce_for(block_index);
-        let aad = self.aad_for(AAD_BLOCK, block_index);
+        let aad = self.aad_for(self.block_domain, block_index);
         self.cipher
             .encrypt(
                 &nonce,
@@ -314,7 +364,7 @@ impl ArchiveCipher {
     /// Returns [`Error::Open`] on authentication failure.
     pub fn open_block(&self, block_index: u64, ciphertext: &[u8]) -> Result<Vec<u8>> {
         let nonce = self.nonce_for(block_index);
-        let aad = self.aad_for(AAD_BLOCK, block_index);
+        let aad = self.aad_for(self.block_domain, block_index);
         self.cipher
             .decrypt(
                 &nonce,
@@ -406,6 +456,21 @@ impl ArchiveCipher {
             .map_err(|_| Error::Open)
     }
 
+    /// Seal the read-order frame of an archive whose blocks hold overlapping reads. An
+    /// archive has at most one.
+    #[must_use]
+    pub fn seal_order_frame(&self, plaintext: &[u8]) -> Vec<u8> {
+        self.seal(AAD_ORDER, ORDER_INDEX, plaintext)
+    }
+
+    /// Open the frame sealed by [`ArchiveCipher::seal_order_frame`].
+    ///
+    /// # Errors
+    /// Returns [`Error::Open`] on authentication failure.
+    pub fn open_order_frame(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        self.open(AAD_ORDER, ORDER_INDEX, ciphertext)
+    }
+
     /// Seal frame `ordinal` of a short-read shared reference. The frames of an archive
     /// are counted from 0 in file order, whatever they hold, so each is bound to its
     /// place among them.
@@ -439,6 +504,38 @@ impl ArchiveCipher {
                 },
             )
             .map_err(|_| Error::Open)
+    }
+}
+
+/// Seals plaintext that has to wait in a temporary file, under a random key that is
+/// never written anywhere and is gone once this is dropped. The key is not derived from
+/// a passphrase and shares nothing with an archive's.
+#[derive(Debug)]
+pub struct SpoolCipher(ArchiveCipher);
+
+impl SpoolCipher {
+    /// A cipher with a new random key. Use one per file: chunks are numbered from 0.
+    ///
+    /// # Errors
+    /// Returns [`Error::Rng`] if the OS random source is unavailable.
+    pub fn new() -> Result<Self> {
+        let key = ArchiveKey(Zeroizing::new(random_bytes32()?));
+        // The key is used for one file only, so there is nothing to tell apart.
+        Ok(SpoolCipher(ArchiveCipher::new(key, [0; NONCE_ID_LEN])))
+    }
+
+    /// Seal chunk `index`, [`TAG_LEN`] bytes longer. Seal each index once.
+    #[must_use]
+    pub fn seal_chunk(&self, index: u64, plaintext: &[u8]) -> Vec<u8> {
+        self.0.seal(AAD_SPOOL, index, plaintext)
+    }
+
+    /// Open chunk `index`.
+    ///
+    /// # Errors
+    /// Returns [`Error::Open`] if it is not what was sealed under that index.
+    pub fn open_chunk(&self, index: u64, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        self.0.open(AAD_SPOOL, index, ciphertext)
     }
 }
 
@@ -583,6 +680,51 @@ mod tests {
     }
 
     #[test]
+    fn the_order_frame_is_nothing_else() {
+        let c = shared_cipher();
+        let ct = c.seal_order_frame(b"order");
+        assert_eq!(c.open_order_frame(&ct).unwrap(), b"order");
+        assert!(c.open_reference_frame(&ct).is_err());
+        assert!(c.open_shared_frame(0, &ct).is_err());
+        assert!(c.open_block(0, &ct).is_err());
+        // Not even under its own nonce.
+        assert!(c.open_block(ORDER_INDEX, &ct).is_err());
+        assert!(
+            c.open_order_frame(&c.seal_reference_frame(b"order"))
+                .is_err()
+        );
+        assert!(c.open_order_frame(&c.seal_shared_frame(0, b"x")).is_err());
+        assert!(c.open_order_frame(&c.seal_block(0, b"x")).is_err());
+    }
+
+    #[test]
+    fn blocks_of_a_grouped_archive_open_only_in_one() {
+        let plain = cipher_for(b"pw", [1; SALT_LEN], [2; NONCE_ID_LEN]);
+        let grouped = cipher_for(b"pw", [1; SALT_LEN], [2; NONCE_ID_LEN]).for_grouped_archive();
+        for i in [0, 7] {
+            let ct = grouped.seal_block(i, b"block");
+            assert_eq!(grouped.open_block(i, &ct).unwrap(), b"block");
+            assert!(grouped.open_block(i + 1, &ct).is_err());
+            assert!(plain.open_block(i, &ct).is_err());
+            assert!(
+                grouped
+                    .open_block(i, &plain.seal_block(i, b"block"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn spool_chunks_are_bound_to_their_place_and_file() {
+        let (a, b) = (SpoolCipher::new().unwrap(), SpoolCipher::new().unwrap());
+        let ct = a.seal_chunk(3, b"reads");
+        assert_eq!(ct.len(), 5 + TAG_LEN);
+        assert_eq!(a.open_chunk(3, &ct).unwrap(), b"reads");
+        assert!(a.open_chunk(2, &ct).is_err());
+        assert!(b.open_chunk(3, &ct).is_err());
+    }
+
+    #[test]
     fn no_two_uses_share_a_nonce() {
         let c = shared_cipher();
         // The ends of each range, which do not overlap.
@@ -592,6 +734,7 @@ mod tests {
             SREF_BASE - 1,
             frame(0),
             frame(u32::MAX),
+            ORDER_INDEX,
             GREF_INDEX,
             FOOTER_INDEX,
         ];
