@@ -7,6 +7,7 @@ use fqxv_shortref::{Encoder, Reads, SLICE_SPOTS};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Arc, Mutex};
 use tracing::info;
 
 /// Most bases a chunk takes, whatever its number of spots.
@@ -85,47 +86,46 @@ struct Part {
     names: Vec<u8>,
     qual: Vec<u8>,
     lens: Vec<u32>,
-    seq: Vec<u8>,
+    /// Shared with the block's trial, while one runs.
+    seq: Arc<Vec<u8>>,
     /// Expected sequencing errors of each read.
     errors: Vec<u32>,
-    /// The sequence, if the layout was already known to be the plain one.
+    /// The sequence coded without the reference, where that is done already.
     coded: Option<Vec<u8>>,
+    /// Where a trial running in the background will leave it.
+    trial: Option<Mutex<Receiver<Result<Vec<u8>>>>>,
 }
 
 impl Part {
     fn code(b: RawBlock, params: &Params, platform: Platform, plain: bool) -> Result<Self> {
         let headers = b.header_refs();
-        let ((names, qual), (digests, errors)) = rayon::join(
-            || {
-                rayon::join(
-                    || fqxv_tokenizer::encode(&headers),
-                    // Never by sequence, so that reading quality needs no reference.
-                    || fqxv_fqzcomp::encode(&b.lens, &b.qual, params.quality_binning),
-                )
-            },
-            || {
-                let mut rest = &b.qual[..];
-                let errors = b.lens.iter().map(|&l| {
-                    let (q, r) = rest.split_at(l as usize);
-                    rest = r;
-                    fqxv_shortref::expected_errors(q)
-                });
-                let errors = errors.collect();
-                (content_digests(&b, params), errors)
-            },
-        );
+        // In turn, not joined: a worker waiting in a join takes up other work, a
+        // whole block or a step of the encoder's, and buries this one beneath it.
+        // Blocks are coded side by side as it is.
+        let names = fqxv_tokenizer::encode(&headers);
+        // Never by sequence, so that reading quality needs no reference.
+        let qual = fqxv_fqzcomp::encode(&b.lens, &b.qual, params.quality_binning);
+        let mut rest = &b.qual[..];
+        let errors = b.lens.iter().map(|&l| {
+            let (q, r) = rest.split_at(l as usize);
+            rest = r;
+            fqxv_shortref::expected_errors(q)
+        });
+        let errors = errors.collect();
+        let digests = content_digests(&b, params);
         let mut part = Part {
             digests,
             names: names?,
             qual: qual?,
             lens: b.lens,
-            seq: b.seq,
+            seq: Arc::new(b.seq),
             errors,
             coded: None,
+            trial: None,
         };
         if plain {
             part.coded = Some(alone(&part.lens, &part.seq, params, platform)?);
-            part.seq = Vec::new();
+            part.seq = Arc::default();
         }
         Ok(part)
     }
@@ -135,7 +135,36 @@ impl Part {
         let bases: u64 = self.lens.iter().map(|&l| u64::from(l)).sum();
         bases <= MAX_SHARED_BLOCK_BASES && self.lens.len() <= MAX_SHARED_BLOCK_READS
     }
+
+    /// Start coding the block's sequence without the reference on `pool`.
+    fn start_trial(&mut self, pool: &rayon::ThreadPool, params: &Arc<Params>, platform: Platform) {
+        let (tx, rx) = sync_channel(1);
+        let (lens, seq) = (self.lens.clone(), Arc::clone(&self.seq));
+        let params = Arc::clone(params);
+        pool.spawn(move || {
+            // Nothing waits for it if compression has stopped.
+            let _ = tx.send(alone(&lens, &seq, &params, platform));
+        });
+        self.trial = Some(Mutex::new(rx));
+    }
+
+    /// Wait for the trial, if one was started. Without its result, which only a
+    /// panic would lose, the sequence is coded again when it is wanted.
+    fn finish_trial(&mut self) -> Result<()> {
+        let done = self.trial.take().and_then(|rx| {
+            let rx = rx.into_inner().ok()?;
+            rx.recv().ok()
+        });
+        if let Some(coded) = done {
+            self.coded = Some(coded?);
+        }
+        Ok(())
+    }
 }
+
+/// Most trials run at once. Each has a model of its own, hundreds of megabytes, and
+/// more of them do not get through the blocks any sooner.
+const MAX_TRIALS: usize = 4;
 
 /// Code a block's sequence without the reference.
 fn alone(lens: &[u32], seq: &[u8], params: &Params, platform: Platform) -> Result<Vec<u8>> {
@@ -181,6 +210,12 @@ where
     // Set once the plain layout is chosen, to have the sequence coded with the rest. That
     // only saves time: a block is the same bytes whichever thread codes its sequence.
     let plain = &AtomicBool::new(false);
+    // The first chunk is coded both ways. The way without the reference needs nothing
+    // from the rest, so it starts as soon as a block is parsed, a few at a time and
+    // beside the pool. With too few threads to spare any, it waits for the chunk.
+    let trials = (pool.current_num_threads() / 4).min(MAX_TRIALS);
+    let trial_pool = (trials > 0).then(|| build_pool(trials)).transpose()?;
+    let trial_params = Arc::new(params.clone());
     let stopped = || Error::Malformed("compression stopped");
     std::thread::scope(|threads| {
         let (raw_tx, raw_rx) = sync_channel::<RawBlock>(2);
@@ -197,18 +232,26 @@ where
         let later = settings.chunk_spots;
         let coder = threads.spawn(move || -> Result<()> {
             let (mut chunk, mut spots, mut bases) = (Vec::new(), 0usize, 0u64);
+            let mut first_chunk = true;
             map_ordered(
                 pool,
                 pool.current_num_threads(),
                 || Ok(raw_rx.recv().ok()),
                 |b| Part::code(b, params, platform, plain.load(Ordering::Relaxed)),
-                |part| {
+                |mut part| {
+                    if first_chunk
+                        && part.coded.is_none()
+                        && let Some(trial_pool) = &trial_pool
+                    {
+                        part.start_trial(trial_pool, &trial_params, platform);
+                    }
                     spots += part.lens.len() / group;
                     bases += part.lens.iter().map(|&l| u64::from(l)).sum::<u64>();
                     chunk.push(part);
                     // Stop while another block of the usual size still fits.
                     if spots >= target || bases + MAX_SHARED_BLOCK_BASES > MAX_CHUNK_BASES {
                         (spots, bases, target) = (0, 0, later);
+                        first_chunk = false;
                         let full = std::mem::take(&mut chunk);
                         chunk_tx.send(full).map_err(|_| stopped())?;
                     }
@@ -221,10 +264,8 @@ where
             Ok(())
         });
         let written = write_chunks(
-            writer, &settings, params, group_size, platform, pool, plain, &chunk_rx,
+            writer, &settings, params, group_size, platform, pool, plain, chunk_rx,
         );
-        // Lets the other two stop if writing failed.
-        drop(chunk_rx);
         let coded = coder.join().unwrap_or_else(|_| Err(stopped()));
         let read = reader.join().unwrap_or_else(|_| Err(stopped()));
         // The cause comes before what it led to.
@@ -330,7 +371,9 @@ fn write_chunks<W: Write>(
     platform: Platform,
     pool: &rayon::ThreadPool,
     plain: &AtomicBool,
-    chunks: &Receiver<Vec<Part>>,
+    // Taken by value: dropped on the way out, which lets the other threads stop if
+    // writing failed.
+    chunks: Receiver<Vec<Part>>,
 ) -> Result<Archive<W>> {
     let alone = |lens: &[u32], seq: &[u8]| alone(lens, seq, params, platform);
     let Ok(mut parts) = chunks.recv() else {
@@ -343,7 +386,9 @@ fn write_chunks<W: Write>(
     let mut encoder = Encoder::new(settings.codec(bases / reads.max(1)))?;
     let group = usize::from(group_size.max(1));
 
-    let coded = pool.install(|| Chunk::code(&mut encoder, &mut parts, group, true, alone))?;
+    let coded = pool.install(|| {
+        Pending::begin(&mut encoder, &mut parts, group)?.finish(&mut parts, group, true, alone)
+    })?;
     let (with, without) = coded.sizes();
     let shared = with < without;
     info!(with, without, shared, "tried a shared reference");
@@ -373,17 +418,47 @@ fn write_chunks<W: Write>(
     }
 
     coded.write(&mut ar, &parts)?;
-    drop(parts);
-    while let Ok(mut parts) = chunks.recv() {
-        // Only now that something follows is a better reference worth anything.
-        if let Some(body) = pool.install(|| encoder.rewrite())? {
-            ar.frame(FrameKind::Rewrite, &body)?;
-        }
-        let coded = pool.install(|| Chunk::code(&mut encoder, &mut parts, group, false, alone))?;
-        coded.write(&mut ar, &parts)?;
-    }
+    drop((parts, coded));
+    // From here each chunk is finished and written while the next is encoded. The
+    // encoder sees the chunks in order, on a thread of its own; this one writes, and
+    // hands over with no queue, so at most one chunk is being finished.
+    std::thread::scope(|threads| {
+        let (tx, rx) = sync_channel::<Encoded>(0);
+        let encoding = threads.spawn(move || -> Result<()> {
+            while let Ok(mut parts) = chunks.recv() {
+                // Only now that something follows is a better reference worth
+                // anything.
+                let rewrite = pool.install(|| encoder.rewrite())?;
+                let chunk = pool.install(|| Pending::begin(&mut encoder, &mut parts, group))?;
+                if tx.send((rewrite, chunk, parts)).is_err() {
+                    break; // writing failed
+                }
+            }
+            Ok(())
+        });
+        // `rx` moves in, and is gone if writing fails.
+        let written = (|| -> Result<()> {
+            for (rewrite, chunk, mut parts) in rx {
+                if let Some(body) = rewrite {
+                    ar.frame(FrameKind::Rewrite, &body)?;
+                }
+                let coded = pool.install(|| chunk.finish(&mut parts, group, false, alone))?;
+                coded.write(&mut ar, &parts)?;
+            }
+            Ok(())
+        })();
+        let encoded = encoding
+            .join()
+            .unwrap_or(Err(Error::Malformed("compression stopped")));
+        written?;
+        encoded
+    })?;
     Ok(ar)
 }
+
+/// A chunk on its way from the encoding thread to the writing one, with the rewrite
+/// frame that goes before it.
+type Encoded = (Option<Vec<u8>>, Pending, Vec<Part>);
 
 /// The coded sequence of a chunk.
 struct Chunk {
@@ -397,16 +472,17 @@ struct Chunk {
     omit: Vec<bool>,
 }
 
-impl Chunk {
-    /// Code a chunk, taking the sequence out of `parts`. With `both`, code every block
-    /// without the reference too.
-    fn code(
-        encoder: &mut Encoder,
-        parts: &mut [Part],
-        group: usize,
-        both: bool,
-        alone: impl Fn(&[u32], &[u8]) -> Result<Vec<u8>> + Sync,
-    ) -> Result<Self> {
+/// A chunk the encoder is done with, not yet fully coded.
+struct Pending {
+    reads: Reads,
+    coded: fqxv_shortref::PendingChunk,
+    /// Spots of each block.
+    spots: Vec<usize>,
+}
+
+impl Pending {
+    /// Take the sequence out of `parts` and encode it.
+    fn begin(encoder: &mut Encoder, parts: &mut [Part], group: usize) -> Result<Self> {
         let mut seq = Vec::with_capacity(parts.iter().map(|p| p.seq.len()).sum());
         let mut lens = Vec::with_capacity(parts.iter().map(|p| p.lens.len()).sum());
         let mut errors = Vec::with_capacity(lens.capacity());
@@ -417,8 +493,31 @@ impl Chunk {
         }
         let spots: Vec<usize> = parts.iter().map(|p| p.lens.len() / group).collect();
         let reads = Reads::new(seq, &lens, group)?;
-        let coded = encoder.encode_chunk(&reads, &errors, &spots)?;
-        drop((lens, errors));
+        let coded = encoder.begin_chunk(&reads, &errors, &spots)?;
+        Ok(Pending {
+            reads,
+            coded,
+            spots,
+        })
+    }
+
+    /// Code what is left. With `both`, code every block without the reference too.
+    fn finish(
+        self,
+        parts: &mut [Part],
+        group: usize,
+        both: bool,
+        alone: impl Fn(&[u32], &[u8]) -> Result<Vec<u8>> + Sync,
+    ) -> Result<Chunk> {
+        let Pending {
+            reads,
+            coded,
+            spots,
+        } = self;
+        let coded = coded.finish()?;
+        for p in parts.iter_mut() {
+            p.finish_trial()?;
+        }
 
         // Bytes each block takes against the reference, literals at two bits each.
         let taken = |i: usize| -> u64 {
@@ -447,6 +546,9 @@ impl Chunk {
             .map(|(i, p)| {
                 let bases: u64 = p.lens.iter().map(|&l| u64::from(l)).sum();
                 if both || barred[i] || taken(i) * 80 > bases * TRY_ALONE_ABOVE {
+                    if let Some(coded) = &p.coded {
+                        return Ok(Some(coded.clone()));
+                    }
                     let seq = reads.original(starts[i]..starts[i + 1]);
                     return alone(&p.lens, &seq).map(Some);
                 }
@@ -484,7 +586,9 @@ impl Chunk {
             omit,
         })
     }
+}
 
+impl Chunk {
     /// Bytes of sequence in the archive so far with the reference and without it, if
     /// every block was coded both ways.
     fn sizes(&self) -> (u64, u64) {

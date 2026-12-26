@@ -4766,8 +4766,8 @@ fn quality_feature_bit_combines_with_grouping_and_encryption() {
 }
 
 /// A writer that takes `left` bytes and then fails, as a full disk does.
-struct FailsAfter {
-    left: usize,
+pub(super) struct FailsAfter {
+    pub(super) left: usize,
 }
 
 impl Write for FailsAfter {
