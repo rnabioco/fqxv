@@ -56,6 +56,7 @@ sample.fqxv
 │ format         │ v1.0                         │
 │ whole-file crc │ a1b2c3d4                     │
 │ file size      │ 1.01 MB (1,058,497 bytes)    │
+│ encrypted      │ no                           │
 ╰────────────────┴──────────────────────────────╯
 ╭──────────┬───────────┬────────┬────────────╮
 │ stream   │     bytes │  share │ bytes/read │
@@ -70,8 +71,7 @@ sample.fqxv
 
 ## Machine-readable output
 
-`--tsv` emits a fixed header line plus one data line. The columns are stable
-(new fields are only ever appended), so it is safe to parse in scripts and the
+`--tsv` emits a fixed header line plus one data line. The column names are stable, so it is safe to parse in scripts and the
 benchmark harness. Note that `format_version` here is the numeric packing
 `(major << 8) | minor` — `256` for format 1.0 — not the `v1.0` string the human
 report prints:
@@ -81,17 +81,18 @@ fqxv info sample.fqxv --tsv
 ```
 
 ```text
-file_size	reads	blocks	group_size	seq_order	quality_binning	reordered	names_bytes	seq_bytes	qual_bytes	platform	format_version	whole_file_crc
-1058497	20000	1	2	11	0	0	76416	455180	526867	illumina	256	a1b2c3d4
+file_size	reads	blocks	group_size	seq_order	quality_binning	reordered	names_bytes	seq_bytes	qual_bytes	platform	format_version	whole_file_crc	encrypted	encrypted_bytes
+1058497	20000	1	2	11	0	0	76416	455180	526867	illumina	256	a1b2c3d4	0	
 ```
 
-With `--stats`, five more columns are appended
-(`bases min_len max_len gc_fraction mean_quality`), and `encrypted`/
-`encrypted_bytes` are always appended last (after `--stats`'s columns, so
-their position doesn't shift with or without `--stats`).
+`encrypted` and `encrypted_bytes` are always the last two columns; the second is empty
+unless the archive is encrypted. With `--stats`, five more columns
+(`bases min_len max_len gc_fraction mean_quality`) come before them, so look columns up
+by name rather than by position.
 
 `--json` emits a single object with the same facts plus derived fields
-(percentage shares, `bytes_per_read`, and human labels). `spots` and
+(percentage shares, `bytes_per_read`, and human labels). The shares and rates are
+rounded here; the real output has full precision. `spots` and
 `bytes_per_read` are omitted for single-end or empty archives:
 
 ```bash
@@ -114,6 +115,7 @@ fqxv info sample.fqxv --json
   "quality_binning": 0,
   "reordered": false,
   "read_order_preserved": true,
+  "grouped": false,
   "plus_normalized": true,
   "streams": {
     "names": { "bytes": 76416, "pct": 7.2, "per_read": 3.821 },
@@ -123,7 +125,8 @@ fqxv info sample.fqxv --json
   },
   "bytes_per_read": 52.92,
   "format_version": 256,
-  "whole_file_crc": "a1b2c3d4"
+  "whole_file_crc": "a1b2c3d4",
+  "encrypted": false
 }
 ```
 
@@ -167,9 +170,9 @@ fqxv info archives/ --tsv
 ```
 
 ```text
-file	file_size	reads	blocks	group_size	seq_order	quality_binning	reordered	names_bytes	seq_bytes	qual_bytes	platform	format_version	whole_file_crc
-archives/reads.fqxv	43564	400	1	1	11	0	0	6577	10492	26310	illumina	256	d27290bb
-archives/sample.fqxv	79192	800	1	2	11	0	0	7488	20669	50840	illumina	256	249666e0
+file	file_size	reads	blocks	group_size	seq_order	quality_binning	reordered	names_bytes	seq_bytes	qual_bytes	platform	format_version	whole_file_crc	encrypted	encrypted_bytes
+archives/reads.fqxv	43564	400	1	1	11	0	0	6577	10492	26310	illumina	256	d27290bb	0	
+archives/sample.fqxv	79192	800	1	2	11	0	0	7488	20669	50840	illumina	256	249666e0	0	
 ```
 
 `--json` emits an array of the same per-file objects.
@@ -185,7 +188,9 @@ archives/sample.fqxv	79192	800	1	2	11	0	0	7488	20669	50840	illumina	256	249666e0
 | `sequence order` | Order of the sequence context model. |
 | `quality` | `lossless` or the lossy binning level used. |
 | `reordered` | Whether reads were clustered/reordered for a better ratio. |
-| `read order` | For reordered archives, whether the original order is restored. |
+| `read order` | For reordered archives, whether the original order is restored; for grouped long reads, that it is. |
+| `shared reference` | For short reads coded against a [shared reference](../design/shared-reference.md), its compressed size, which is part of the sequence. |
+| `quality table` | For archives that hold a [fitted quality table](../design/static-quality.md) (experimental), its size and how many blocks use it. |
 | `plus line` | Whether the `+` line was normalized. |
 | `format` | On-disk container format version, `vMAJOR.MINOR` (currently `v1.0`). |
 | `whole-file crc` | Stored whole-file CRC-32C (hex); the value `verify` recomputes. Shown as `—` (and omitted from `--json`) for a globally reordered archive, which carries per-frame CRCs instead. |

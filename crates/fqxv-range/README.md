@@ -2,7 +2,7 @@
 
 A Subbotin carryless range coder plus an adaptive frequency model
 (`SimpleModel<N>`) — the serial entropy backend for context models such as the
-[`fqxv-fqzcomp`](https://crates.io/crates/fqxv-fqzcomp) quality coder.
+[`fqxv-fqzcomp`](https://github.com/rnabioco/fqxv/tree/main/crates/fqxv-fqzcomp) quality coder.
 
 Part of the [`fqxv`](https://github.com/rnabioco/fqxv) FASTQ-archiver workspace.
 

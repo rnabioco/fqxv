@@ -8,6 +8,10 @@
 > paired NovaSeq reads. [In the container](#in-the-container) has what was measured
 > on the code that is here, including two things that step 4 has to deal with.
 
+On this page `--max` is what it was up to 0.8: reads reordered into the clustered layout.
+That is now `--order any`; `--max` is a deprecated name for the default, which codes short
+reads against a [shared reference](shared-reference.md). "Default" here is now `--fast`.
+
 ## Summary
 
 - Today's quality coder adapts as it goes: every symbol updates the model the

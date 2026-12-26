@@ -42,8 +42,11 @@ verified round-trips, random access, integrity) that the others do not make.
     bit-reproducible output across thread counts.
 [^stream]: **Forward streaming** = decode as a single forward pass over a
     *non-seekable* pipe (e.g. `aws s3 cp s3://bkt/reads.fqxv - | fqxv decompress -`),
-    with no local copy and constant memory — the first records come out before the
-    last byte arrives. General byte compressors stream this way too, but cannot
+    with no local copy — the first records come out before the last byte arrives.
+    Memory does not grow with the file for `--fast` archives of short reads. Default
+    short-read archives keep the reference assembled so far in memory, and grouped
+    long-read archives keep reads back to restore their order, in a temporary file above
+    2 GiB (`--any-order` avoids that). General byte compressors stream this way too, but cannot
     project a FASTQ stream. `SPRING`/`CoLoRd` need scratch disk and multiple passes;
     `CRAM`/`SRA` are random-access database formats that require a *seekable* source
     (a full download or many Range seeks), so they cannot decode off a forward pipe.
@@ -89,17 +92,17 @@ Three guarantees in the matrix are `fqxv`'s alone among the FASTQ tools here:
   bug that produced CRC-valid but wrong bytes is caught at runtime.
 - **Remote access — both flavors — and integrity in the container.** `fqxv` is the
   only tool here that both *streams forward* off a non-seekable pipe (decode as bytes
-  arrive, `… | fqxv decompress -`, constant memory) and offers *seekable* per-stream
+  arrive, `… | fqxv decompress -`) and offers *seekable* per-stream
   random access (the footer row-group index + per-stream CRCs project a single stream
   with one range request). `CRAM` and `SRA` provide the seekable half only, and only
   from a seekable source; the rest offer neither. The per-payload CRC-32C plus
   `BLOCK_MAGIC` sync markers additionally detect, localize, and recover from corruption
   rather than failing the whole file.
 
-It also spans **both** short- and long-read levers in one format: read reordering
-for short-read cross-read redundancy (SPRING-class) and the `fqxv-lroverlap`
-overlap codec for long reads (CoLoRd-class), auto-selected per block, with the
-smaller of overlap-vs-order-*k* kept so a block never regresses.
+It also spans **both** short- and long-read levers in one format. Short reads are coded
+against a reference assembled from them, or reordered (SPRING-class). Long reads are
+grouped by overlap and coded against each other (CoLoRd-class). Each is kept only where
+it is smaller than coding reads on their own.
 
 ## Operating points
 
@@ -130,12 +133,10 @@ other, not against the lossless rows.
   `fqxv --order shuffle` is smaller on both benchmark sets under the same
   reorder+renumber rules, though SPRING still wins the hardest MGI/BGISEQ case in
   the wider matrix (`bench/RESULTS.md`).
-- **Long reads** → `CoLoRd` for the smallest archive on most data, `fqxv` for the
-  format properties above. CoLoRd's sequence coding is ahead on every long-read set
-  in the [benchmarks](benchmarks.md), far ahead on ordinary-coverage HiFi (Revio
-  WGS), and it is smaller overall there and on ONT. `fqxv`'s HiFi quality coder is
-  smaller than CoLoRd's, which puts `fqxv` narrowly ahead where quality is most of
-  the archive (the ~300× Sequel II set and a Revio amplicon set). See
+- **Long reads** → on PacBio HiFi `fqxv` was the smallest on every set measured, by 12%
+  on an ordinary-coverage Revio WGS run and narrowly on a ~300× Sequel II set and a
+  Revio amplicon set. On Nanopore `CoLoRd -p ratio` was about 3% smaller. `fqxv` adds the
+  format properties above. See the [benchmarks](benchmarks.md) and
   [Long-read support](design/longread.md).
 - **Aligned reads with a reference on hand** → `CRAM` is purpose-built for that and
   reference-based; `fqxv` is for the raw, reference-free FASTQ.

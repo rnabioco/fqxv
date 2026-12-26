@@ -106,8 +106,8 @@ ones. Build understanding bottom-up:
   never depends on it.
 - **`fqxv-shortref`** (→ bytes, dna, range, seq) — short-read coding against a shared
   reference: packed reference, sampled 24-mer index, mapping, coverage histogram,
-  the slice coder, and the `Encoder` that assembles the reference from the reads. The container uses it only when
-  `Params::shared_reference` is set (hidden `--shared-reference`); the plan is
+  the slice coder, and the `Encoder` that assembles the reference from the reads. The container uses it when
+  `Params::shared_reference` is set, which the CLI does by default; the design is
   `docs/design/shared-reference.md` (#342). Its decoders use no floating point,
   which the crate enforces with a clippy lint.
 - **`fqxv-qtable`** (→ rayon only) — static-table coding of qualities with at most four

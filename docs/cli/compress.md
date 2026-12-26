@@ -43,7 +43,7 @@ preserved for the split.
 | --- | --- |
 | `-l, --level <N>` | Effort 1–9 for `--fast` compression; implies `--fast`. Higher raises the sequence context order (up to order 11, reached at level 5) and the block size, and enables a hashed high-order tier at level 8+. `--fast` alone is level 5. |
 | `--block-reads <N>` | Reads per row group, overriding the size `--level` would pick. Decouples random-access granularity from effort: smaller groups give finer remote/parallel access and more parallelism at some ratio cost; larger groups the reverse. On long-read input, where a byte budget normally cuts blocks, an explicit N makes the read count alone govern the cut. Not used where reads are reordered (`--order any`), with a warning, nor where [grouping long reads](#grouping-long-reads) wins. See [Row-group sizing](#row-group-sizing). |
-| `--order <MODE>` | Read-order guarantee: `preserve` (default, restores original order), `any` (allows reordering for a better ratio; single-end order may change), or `shuffle` (like `any`, but discards order and regenerates purely positional names — reorder-lossy, single-end only, with a warning; grouped input and `--keep-order` fall back to `any`). `any` and `shuffle` hold the whole input in memory: at least twice the size of the uncompressed FASTQ, and often much more. |
+| `--order <MODE>` | Read-order guarantee: `preserve` (default, restores original order), `any` (allows reordering for a better ratio; single-end order may change), or `shuffle` (like `any`, but discards the original order and all original names, and numbers the reads instead; single-end only, with a warning; grouped input and `--keep-order` fall back to `any`). `any` and `shuffle` hold the whole input in memory: at least twice the size of the uncompressed FASTQ, and often much more. |
 | `--interleaved <N>` | Interleaving of a *single* input, in members per spot (1 = single-end, 2 = paired as from `sracha get -Z`). Auto-detected from read names by default. Ignored with multiple inputs. |
 | `--keep-order` | With `--order any`, force original read order to be restored (store a permutation, code names/quality in original order). Chosen automatically when it makes the archive smaller. Without `--order any` it does nothing, and warns. |
 | `--no-rescue` | With `--order any`, disable the adaptive assembly codecs (block-local literal-rescue and the whole-file global reference) and use the faster single-contig sequence codec only. Without reordering it does nothing, and warns. |
@@ -97,6 +97,13 @@ qualities, but does not group reads.
 `--order shuffle` can be smaller still for single-end reads, by discarding their names
 and order. It warns that it does so. Like `--order any`, it holds the whole input in
 memory; above about 1 GB of FASTQ, `compress` says how much that takes at least.
+
+!!! warning "Archives need this release or newer to read"
+
+    fqxv 0.8 and older refuse most archives this release writes, with an "upgrade fqxv"
+    error. Upgrade everywhere the archives will be read, or use `--fast` on short reads,
+    which 0.8 still decodes. All long-read archives need this release, with `--fast` too.
+    This release reads every archive that older ones wrote.
 
 !!! warning "`--max` is deprecated"
 

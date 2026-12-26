@@ -6,6 +6,9 @@ workspace. The numbers come from three throwaway probes (a Rust CPU kernel, a
 CUDA kernel, a PyTorch kernel) run against the prototype weights from the
 learned-model study (#344).
 
+Mode names are those of releases up to 0.8: "default" is now `--fast`, and `--max` is now
+the default.
+
 > **Recommendation: do not build GPU encoding.** On Revio, the one platform
 > where a pretrained network is worth shipping, a GPU can remove at most
 > **11%** of compress wall-clock at the default level and **7%** at `--max`,

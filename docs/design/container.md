@@ -441,8 +441,8 @@ Column projection returns a row group as stored; `Index::read_order_range` and
 
 ## Shared reference for short reads
 
-Behind the hidden `--shared-reference` flag, short-read sequence is coded as positions
-on a reference that is assembled from the reads and stored between the blocks
+With `Params::shared_reference`, which the CLI sets by default, short-read sequence is
+coded as positions on a reference that is assembled from the reads and stored between the blocks
 (`SHARED_REFERENCE` feature bit, sequence method 6). Reads keep their file order.
 [The design](shared-reference.md) has the algorithm and the reasons; this is the layout.
 
@@ -769,9 +769,9 @@ plausible-looking newer archive now stops at a clear error instead of being
 mis-read as valid.
 
 **On major bumps.** A major bump is a last resort. The extension mechanisms are
-sized so it should not be needed: 61 unused `required_features` bits, a TLV
+sized so it should not be needed: 58 unused `required_features` bits, a TLV
 extension region that can hold up to 64 KiB of skippable or critical header
-records, and 250 unused sequence method-byte values. Between them, foreseeable
+records, and 249 unused sequence method-byte values. Between them, foreseeable
 evolution — new codecs, new metadata, new whole-file structures — fits inside
 format 1. Today a differing major is refused unconditionally, with no legacy read
 path; if a major bump ever does happen, the reader will keep a read path for

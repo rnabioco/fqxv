@@ -17,7 +17,8 @@ Archives written today stay readable by later releases: a reader accepts its own
 format major version and tolerates newer minors, additions it can safely ignore
 (a skippable header record) it skips, and anything it cannot — a required feature
 bit or a codec it does not know — it refuses with an "upgrade fqxv" error rather
-than misreading. Compatibility fails loudly, never silently. Every archive is
+than misreading. Compatibility fails loudly, never silently. [Usage](#usage) says which
+archives older releases can read. Every archive is
 **deterministic** (byte-identical regardless of thread count), checksummed, and
 **verified lossless** on decode.
 
@@ -33,27 +34,27 @@ Best lossless ratio per platform, against the strongest alternative for that dat
 | Illumina GAIIx (full-range quality) | **11.6×** | SPRING 10.0× | 3.7× |
 | Illumina MiSeq (*E. coli* WGS) | **7.4×** | SPRING 7.3× | 2.9× |
 | PacBio HiFi (*E. coli*, Sequel II, ~300×) | **4.8×** | CoLoRd 4.7× | 2.3× |
-| PacBio HiFi (Revio WGS)[^main] | 19.6× | **CoLoRd 31.7×** | 9.3× |
+| PacBio HiFi (Revio WGS)[^main] | **36.3×** | CoLoRd 31.7× | 9.3× |
 | Oxford Nanopore (MinION) | 3.06× | **CoLoRd 3.15×** | 1.9× |
 
-[^main]: Measured on `main` after v0.8.1; released versions give 17.0×.
+[^main]: With [read grouping](docs/design/longread.md#grouping-reads-into-blocks), new
+    after v0.8.1, which gives 17.0×. The other fqxv figures were measured before the
+    latest changes to the default.
 
 The Illumina rows use `--order shuffle`, which reorders reads and renumbers names —
-the same trade SPRING's own mode makes, so the comparison is like-for-like; the
-long-read rows use the default mode, against CoLoRd's platform mode at its best-ratio
-preset (`-p ratio -q org`). Fully order-preserving and `--fast` numbers are in
+the same trade SPRING's own mode makes, so the comparison is like-for-like. The
+long-read rows keep order and names, and compare with CoLoRd's platform mode at its
+best-ratio preset (`-p ratio -q org`). Fully order-preserving and `--fast` numbers are in
 the [benchmarks](docs/benchmarks.md); those tables measure 4M-read subsets, so they
 report lower ratios than the whole-file runs above. The full per-dataset matrix is
 in [`bench/RESULTS.md`](bench/RESULTS.md), including the hardest MGI/BGISEQ case,
 where SPRING is still smaller.
 
-CoLoRd is the stronger long-read compressor on ratio. It is ahead on Nanopore and,
-by a wide margin, on a Revio WGS run at ordinary coverage, where its HiFi mode
-codes the sequence in a third of the space fqxv needs. fqxv is slightly ahead on
-two HiFi sets, the ~300× Sequel II *E. coli* run (4.77× vs 4.71×) and a Revio
-amplicon run (21.8× vs 21.5×), where quality is most of the archive: its HiFi
-quality coder is smaller than CoLoRd's, while CoLoRd still wins on sequence — see
-the [benchmarks](docs/benchmarks.md).
+On long reads, CoLoRd is slightly ahead on Nanopore and fqxv is ahead on PacBio HiFi:
+by 12% of the archive on a Revio WGS run at ordinary coverage, where grouping
+overlapping reads pays most, and slightly on the ~300× Sequel II *E. coli* run (4.77× vs
+4.71×) and a Revio amplicon run (21.8× vs 21.5×), where quality is most of the archive.
+See the [benchmarks](docs/benchmarks.md).
 
 Pure Rust, no external or C compressor.
 
@@ -143,6 +144,11 @@ are the long-read tables) and `--max-lossy` picks the coarsest for your
 platform. The default writes the smallest lossless archive; `--fast` needs much less
 time and memory, for a larger one. Add `--verify` to re-decode the new archive and confirm it round-trips before you trust
 it, or `--rm-source` to compare it with the source and then delete the source. Run `fqxv --help` for the full option set.
+
+**Reading archives with an older fqxv.** fqxv 0.8 and older refuse most archives this
+release writes, with an "upgrade fqxv" error. Upgrade everywhere the archives will be
+read, or use `--fast` on short reads, which 0.8 still decodes. All long-read archives need
+this release, with `--fast` too. This release reads every archive that older ones wrote.
 
 Long reads (ONT/PacBio) get a cross-read overlap sequence codec and long-read
 quality models automatically, based on the detected platform — see [long-read

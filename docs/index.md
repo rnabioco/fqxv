@@ -6,8 +6,8 @@
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/rnabioco/fqxv#license)
 
 A fast, reference-free **FASTQ archiver**, written in Rust. `fqxv` compresses each part of a FASTQ record with a codec
-tuned to it — a context model for quality, an order-k model for sequence, a
-positional tokenizer for names — and composes them into one parallel,
+tuned to it — a context model for quality, an order-k model or a reference assembled
+from the reads for sequence, a positional tokenizer for names — and composes them into one parallel,
 block-based container.
 
 !!! success "The on-disk format is stable at 1.0"
@@ -25,6 +25,13 @@ block-based container.
     carries per-block and per-stream checksums; `compress --verify` re-decodes a
     freshly written archive and confirms it round-trips before you trust it.
 
+!!! warning "Archives need this release or newer to read"
+
+    fqxv 0.8 and older refuse most archives this release writes, with an "upgrade fqxv"
+    error. Upgrade everywhere the archives will be read, or use `--fast` on short reads,
+    which 0.8 still decodes. All long-read archives need this release, with `--fast` too.
+    This release reads every archive that older ones wrote.
+
 ![fqxv compress and decompress demo](images/readme.gif)
 
 ## Why fqxv
@@ -39,8 +46,7 @@ block-based container.
   output is deterministic regardless of thread count.
 - **Paired & single-cell aware** — interleave R1/R2 (and 10x I1/I2) into one
   archive; split them back out, or stream interleaved to an aligner.
-- **One crate per algorithm** — every codec is an independently usable,
-  independently published Rust crate.
+- **One crate per algorithm** — every codec is an independently usable Rust crate.
 
 ## Install
 
@@ -76,7 +82,7 @@ A FASTQ record splits into three streams that compress very differently, and
 | Stream | Codec crate | Approach |
 | --- | --- | --- |
 | Quality scores | `fqxv-fqzcomp` | context model (prev-quals + position), range-coded |
-| Sequence | `fqxv-seq` | order-k adaptive base model over a 2-bit alphabet |
+| Sequence | `fqxv-seq`, `fqxv-shortref`, `fqxv-lroverlap` | order-k adaptive base model, or coding against other reads where that is smaller |
 | Read names | `fqxv-tokenizer` | positional tokens (match / delta / literal), rANS-coded |
 
 The entropy backends — `fqxv-rans` (rANS Nx16, with AVX2 and AVX-512 order-0
