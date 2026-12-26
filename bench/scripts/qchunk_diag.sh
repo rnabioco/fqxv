@@ -172,7 +172,7 @@ for ds in $DATASETS; do
   arc="$WORK/$ds.fqxv"
   fresh "$arc" "$in" "$FQXV_BIN" || {
     echo "== $ds: baseline compress"
-    "$FQXV_BIN" compress "$in" -o "$arc" --force --quiet --threads "$NPROC"
+    "$FQXV_BIN" compress "$in" -o "$arc" --fast --force --quiet --threads "$NPROC"
   }
   arch_bytes="$(stat -Lc %s "$arc")"
 
@@ -180,7 +180,7 @@ for ds in $DATASETS; do
   qlog="$WORK/$ds.qchunk.log"
   fresh "$qlog" "$arc" || {
     echo "== $ds: FQXV_DIAG_QCHUNK compress (the ~21x quality-encode sweep)"
-    FQXV_DIAG_QCHUNK=1 "$FQXV_BIN" compress "$in" -o "$arc.diag" --force --quiet \
+    FQXV_DIAG_QCHUNK=1 "$FQXV_BIN" compress "$in" -o "$arc.diag" --fast --force --quiet \
       --threads "$NPROC" 2> "$qlog.tmp"
     cmp "$arc" "$arc.diag" || {
       echo "!! $ds: FQXV_DIAG_QCHUNK changed the archive — probe is not a no-op" >&2
@@ -196,7 +196,7 @@ for ds in $DATASETS; do
     tlog="$WORK/$ds.tilechunk.log"
     fresh "$tlog" "$arc" || {
       echo "== $ds: FQXV_DIAG_TILECHUNK compress (2 extra tile encodes/block)"
-      FQXV_DIAG_TILECHUNK=1 "$FQXV_BIN" compress "$in" -o "$arc.tdiag" --force --quiet \
+      FQXV_DIAG_TILECHUNK=1 "$FQXV_BIN" compress "$in" -o "$arc.tdiag" --fast --force --quiet \
         --threads "$NPROC" 2> "$tlog.tmp"
       cmp "$arc" "$arc.tdiag" || {
         echo "!! $ds: FQXV_DIAG_TILECHUNK changed the archive — probe is not a no-op" >&2

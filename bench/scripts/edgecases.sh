@@ -48,9 +48,9 @@ digest_bin() {  # scheme file...
 }
 
 compress_args() { case "$1" in
-  default) echo "" ;; max) echo "--max" ;;
+  default) echo "--fast" ;; max) echo "" ;;
   maxkeep) echo "--order any --keep-order" ;;   # exercise the permutation / order-restore path
-  bin8) echo "--quality-bin bin8" ;; bin4) echo "--quality-bin bin4" ;; bin2) echo "--quality-bin bin2" ;;
+  bin8) echo "--fast --quality-bin bin8" ;; bin4) echo "--fast --quality-bin bin4" ;; bin2) echo "--fast --quality-bin bin2" ;;
   *) echo "" ;; esac; }
 # The bin table a mode applies (for the binned-expected round-trip digest).
 bin_of() { case "$1" in bin8|bin4|bin2) echo "$1" ;; *) echo "" ;; esac; }

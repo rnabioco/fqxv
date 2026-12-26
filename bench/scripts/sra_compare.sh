@@ -7,7 +7,7 @@
 #   * .sra size  — the native NCBI archive, from `sracha info --format tsv`
 #                  (metadata ONLY; the multi-GB .sra is never downloaded).
 #   * fqxv size  — `fqxv compress` of the same run's FASTQ, at several operating
-#                  points: --max (lossless, best ratio) and the lossy quality
+#                  points: the default (lossless, best ratio) and the lossy quality
 #                  bins bin8/bin4/bin2.
 # and reports fqxv/.sra per point (< 1.0 = fqxv is smaller). Emits TSV to
 # $RESULTS_DIR/sra_compare.tsv, rendered by report.py.
@@ -97,15 +97,15 @@ do_sizes() {
 }
 
 # ---- run phase: fqxv-compress each run, join against cached .sra sizes ---------
-# fqxv points. max = --max (lossless best ratio); binN = lossy quality binning.
+# fqxv points. max = the default (lossless best ratio); binN = lossy quality binning.
 # .sra Illumina quality is typically already 8-level, so bin8 is the like-for-like
 # fidelity match; bin4/bin2 trade more fidelity for size.
 fqxv_args() {  # point -> extra compress args
   case "$1" in
-    max)  echo "--max" ;;
-    bin8) echo "--quality-bin bin8" ;;
-    bin4) echo "--quality-bin bin4" ;;
-    bin2) echo "--quality-bin bin2" ;;
+    max)  echo "" ;;
+    bin8) echo "--fast --quality-bin bin8" ;;
+    bin4) echo "--fast --quality-bin bin4" ;;
+    bin2) echo "--fast --quality-bin bin2" ;;
     *) echo "unknown point $1" >&2; return 1 ;;
   esac
 }

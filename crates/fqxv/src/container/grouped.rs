@@ -417,7 +417,7 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
 ) -> Result<Stats> {
     if params.encrypt.is_some() {
         return Err(Error::Malformed(
-            "encryption is not supported with read grouping (--max) in this release",
+            "encryption is not supported with read grouping in this release",
         ));
     }
     let params = Params {

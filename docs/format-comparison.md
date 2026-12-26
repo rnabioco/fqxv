@@ -27,7 +27,7 @@ verified round-trips, random access, integrity) that the others do not make.
 
 | | Reference-free | Lossless seq+qual | Preserves order + names | Deterministic[^det] | Forward streaming[^stream] | Seekable random access[^ra] | Integrity + recovery[^crc] | Long-read overlap |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`fqxv`** | ✓ | ✓ | ✓ (default; `--max`) | **✓** | ✓ | ✓ | ✓ | ✓ |
+| **`fqxv`** | ✓ | ✓ | ✓ (default) | **✓** | ✓ | ✓ | ✓ | ✓ |
 | `gzip` (`.fastq.gz`) | ✓ | ✓[^blind] | ✓[^blind] | ✓ | ✓ | — | CRC only | — |
 | `zstd` / `xz` | ✓ | ✓[^blind] | ✓[^blind] | ✓ | ✓ | —[^xz] | checksum only | — |
 | `fqz_comp` | ✓ | configurable[^fqz] | ✓ | — | ✓ | — | — | — |
@@ -108,18 +108,18 @@ mode (see [Benchmarks](benchmarks.md) for numbers):
 
 | Preset | Ratio | Read order | Names | Guarantee |
 | --- | --- | --- | --- | --- |
-| `fqxv` (default) | fast, modest | preserved | preserved | fully lossless |
-| `--max` | best fully-lossless | preserved | preserved | fully lossless |
+| `fqxv` (default) | best fully-lossless | preserved | preserved | fully lossless |
+| `--fast` | fast, modest | preserved | preserved | fully lossless |
 | `--order shuffle` | smallest | renumbered | discarded | seq+qual multiset (the trade SPRING makes) |
 
 Lossy quality (`--quality-bin bin8|bin4|bin2` for short reads, `ont` / `hifi` for
-long reads) is a separate tier layered on any preset — compare those against each
+long reads, or `--max-lossy` to have it picked) is a separate tier layered on any preset — compare those against each
 other, not against the lossless rows.
 
 ## Choosing a format
 
 - **Reproducible, fully lossless archive you can seek into** → `fqxv` (default for
-  speed, `--max` for the best fully-lossless ratio). The only option here that is
+  the best fully-lossless ratio, `--fast` for speed). The only option here that is
   deterministic *and* offers per-stream random access.
 - **Stream or project straight from object storage (S3/HTTP)** → `fqxv`. It decodes
   off a pipe (`aws s3 cp … - | fqxv decompress -`) and can fetch a single stream with a

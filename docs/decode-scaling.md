@@ -1,5 +1,10 @@
 # Decode scaling
 
+!!! note "Mode names on this page"
+
+    These runs predate the change of default. What they call the **default** is now
+    `--fast`, and what they call **`--max`** is now the default.
+
 How fast does the archive turn back into FASTQ when you throw cores at it?
 
 The BINSEQ paper ([Teyssier & Dobin 2026, *PLOS Comput Biol*,

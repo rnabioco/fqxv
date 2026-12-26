@@ -84,7 +84,7 @@ not preserved.
 
 ## End to end, and the real-world caveats
 
-`fqxv compress --order any` turns on read reordering. (`--max` no longer does:
+`fqxv compress --order any` turns on read reordering. (The default does not:
 it uses a [shared reference](shared-reference.md), except for spots of more than
 four reads.) On single-end
 input the reads emerge clustered (order not preserved). On grouped (paired /

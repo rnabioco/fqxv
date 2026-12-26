@@ -142,7 +142,7 @@
 //!   [4] qual_len  (LE)  [ ] qual    (fqxv-fqzcomp, or fqxv-qtable from the
 //!                                    archive's quality table)
 //!
-//! Read reordering (`--order any` / `--order shuffle` / `--max` on the CLI) uses a
+//! Read reordering (`--order any` / `--order shuffle` on the CLI) uses a
 //! distinct whole-file, globally-clustered layout (flag bit3),
 //! SPRING-style: all reads are clustered in one pass, then the clustered sequence
 //! and the names/quality are each coded in independent moderate blocks that fan

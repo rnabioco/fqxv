@@ -1,8 +1,9 @@
 # Shared reference for short reads
 
 > **Status: steps 1 to 5 of the [plan](#implementation-plan) are implemented**
-> (#342). `--max` writes this layout for short reads. Step 6, the default level,
-> is not decided. The sizes and times on this page come from the prototype, unless
+> (#342). Step 6 is too: the default writes this layout for short reads, and what this
+> page calls the default level is now `--fast`. `--max` is the
+> default's old name. The sizes and times on this page come from the prototype, unless
 > they say otherwise.
 
 ## Summary

@@ -179,9 +179,8 @@ instead of it.
 
 The fqxv rows also print a per-stream breakdown (`names / seq / qual` bytes, from
 `fqxv info --tsv`) so you can see which stream to invest in. The matrix runs
-several fqxv points — `fqxv` (level 5), `fqxv9` (level 9), `fqxv-reorder`
-(`--order any`), `fqxv-max` (`--max`, i.e. `-l 9 --order any` — the advertised
-best-ratio preset combining the deepest sequence context *and* read reordering),
+several fqxv points — `fqxv` (`--fast`, level 5), `fqxv9` (level 9), `fqxv-reorder`
+(`--order any`), `fqxv-max` (fqxv's default mode, its best lossless ratio),
 and the lossy quality sweep `fqxv-bin8` / `fqxv-bin4`
 / `fqxv-bin2` — plus a `fqxv-paired` self-check that compresses R1+R2 as one
 spot-interleaved archive. For a **like-for-like** lossy comparison the matrix also
@@ -232,7 +231,7 @@ and `zstd` decoding the same FASTQ. Output goes through a pipe to `wc -c` (never
 `/dev/null`, never disk), and the byte count doubles as a correctness check
 across tools and thread counts. Compressed inputs are synthesized once per
 dataset (idempotent; `FQXV_REPREP=1` rebuilds): `.fqxv` and `.max.fqxv` from
-the current build (the default and `--max` operating points), `.fastq.gz` from
+the current build (the `--fast` and default operating points), `.fastq.gz` from
 `pigz -6`, `.fastq.zst` from `zstd -19 --long=27`.
 
 ```bash
@@ -361,7 +360,7 @@ For each accession, per compression **mode** it runs:
 - `compress --threads 1` → **byte-compare** against the many-threaded archive
   (the determinism invariant).
 
-Modes: `default` (`-l5` lossless), `max` (`-l9 --order any`), and `bin8`
+Modes: `default` (`--fast`), `max` (fqxv's default mode), and `bin8`
 (lossy Illumina 8-level, checked against the *binned-expected* content). Set
 `FQXV_MODES` to change. Outcomes: `PASS` / `FAIL_RT` / `FAIL_DET` /
 `FAIL_COMPRESS` / `FAIL_DECOMPRESS` / `ERROR_FETCH`.

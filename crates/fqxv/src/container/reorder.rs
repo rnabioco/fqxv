@@ -137,7 +137,7 @@ pub(crate) fn encode_reordered<W: Write>(
     // one.
     if params.encrypt.is_some() {
         return Err(Error::Malformed(
-            "encryption is not supported with read reordering (--order any/shuffle/--max) \
+            "encryption is not supported with read reordering (--order any/shuffle) \
              in this release; use --order preserve (the default)",
         ));
     }

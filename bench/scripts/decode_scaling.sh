@@ -22,7 +22,7 @@
 #   .fqxv      built by THIS build of fqxv (paired datasets as one
 #              spot-interleaved archive; decode streams interleaved FASTQ
 #              with -Z) — the default operating point
-#   .max.fqxv  the same, compressed with --max (the best-ratio preset; the
+#   .max.fqxv  the same, compressed by the default (the best-ratio preset; the
 #              same block-parallel decode path, so the scaling claim is
 #              measured on the archive people actually keep)
 #   .gz        pigz -6 (the harness's "gzip" baseline of record; pigz emits
@@ -179,7 +179,7 @@ for acc in $DATASETS; do
 
   arc="$WORK/$acc.fqxv" maxarc="$WORK/$acc.max.fqxv"
   gz="$WORK/$acc.fastq.gz" zst="$WORK/$acc.fastq.zst"
-  # fqxv_prep <archive> [--max] — the .fqxv must come from THIS binary (stale
+  # fqxv_prep <archive> [--fast] — the .fqxv must come from THIS binary (stale
   # archives on scratch predate the current container format), so the binary
   # itself is a dependency. Only the artifacts a selected tool needs are built.
   fqxv_prep() {
@@ -193,8 +193,8 @@ for acc in $DATASETS; do
     fi
   }
   has_tool() { [[ " $TOOLS " == *" $1 "* ]]; }
-  ! has_tool fqxv || fqxv_prep "$arc"
-  ! has_tool fqxv-max || fqxv_prep "$maxarc" --max
+  ! has_tool fqxv || fqxv_prep "$arc" --fast
+  ! has_tool fqxv-max || fqxv_prep "$maxarc"
   if has_tool gzip || has_tool pigz; then
     fresh "$gz" "$plain" || { echo "== $acc: pigz -6"; pigz -6 -p "$NPROC" -c "$plain" > "$gz"; }
   fi
