@@ -71,6 +71,27 @@ def full(archive):
     return list(fqxv.open(archive))
 
 
+def test_read_batch_keeps_the_records_before_a_failure(archive):
+    """A damaged block raises after the records before it, as iteration does."""
+    raw = bytearray(pathlib.Path(archive).read_bytes())
+    start, _ = fqxv.open_index(archive).stream_range(2, "sequence")
+    raw[start] ^= 0xFF
+    raw = bytes(raw)
+
+    by_next = []
+    with pytest.raises(fqxv.FqxvError):
+        for rec in fqxv.open(raw, threads=1):
+            by_next.append(rec.name)
+    assert by_next, "the blocks before the damaged one should decode"
+
+    reader = fqxv.open(raw, threads=1)
+    batch = reader.read_batch(1000)
+    assert [r.name for r in batch] == by_next
+    with pytest.raises(fqxv.FqxvError):
+        reader.read_batch(1000)
+    assert reader.read_batch(1000) == []
+
+
 # Every subset of the three streams, including empty (decode nothing).
 SELECTIONS = [
     sel

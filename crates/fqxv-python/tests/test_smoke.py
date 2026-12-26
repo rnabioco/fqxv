@@ -100,6 +100,35 @@ def test_break_does_not_hang(archive):
     del it  # early drop must not deadlock the decode thread
 
 
+@pytest.mark.parametrize("n", [1, 3, 10**6])
+def test_read_batch_matches_next(archive, n):
+    def fields(recs):
+        return [(r.name, r.sequence, r.quality) for r in recs]
+
+    want = fields(fqxv.open(archive))
+    reader = fqxv.open(archive)
+    got = []
+    while batch := reader.read_batch(n):
+        assert len(batch) == min(n, len(want) - len(got))
+        got += fields(batch)
+    assert got == want
+    assert reader.read_batch(n) == []
+    assert next(reader, None) is None
+
+
+def test_read_batch_mixes_with_iteration(archive):
+    want = [r.name for r in fqxv.open(archive)]
+    reader = fqxv.open(archive)
+    got = [next(reader).name] + [r.name for r in reader.read_batch(1)]
+    got += [r.name for r in reader]
+    assert got == want
+
+
+def test_read_batch_rejects_zero(archive):
+    with pytest.raises(ValueError):
+        fqxv.open(archive).read_batch(0)
+
+
 def test_inspect_matches_iteration(archive):
     info = fqxv.inspect(archive)
     n = sum(1 for _ in fqxv.open(archive))

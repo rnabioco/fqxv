@@ -30,8 +30,6 @@
 //! assert_eq!(out, names);
 //! ```
 
-use std::borrow::Cow;
-
 use fqxv_bytes::{ReaderError, unzigzag, write_varint, zigzag};
 use fqxv_rans::Order;
 use thiserror::Error;
@@ -74,14 +72,74 @@ const MAX_COL: usize = 63;
 const MAX_STREAM_EXPANSION: usize = 1 << 16;
 const MIN_STREAM_BOUND: usize = 1 << 20;
 
-/// One name token. On the encode path `bytes` borrows a slice of the input name
-/// (no per-token allocation for millions of names); on decode it owns rebuilt
-/// bytes. `Cow` lets one type serve both without copying on encode.
-#[derive(Clone)]
+/// One token of a name being encoded. `bytes` borrows a slice of the input name, so
+/// millions of names cost no per-token allocation.
 struct Tok<'a> {
     is_num: bool,
-    bytes: Cow<'a, [u8]>,
+    bytes: &'a [u8],
     value: i64,
+}
+
+/// One token of a decoded name: where it ends in the name (it starts where the one
+/// before it ends), and its value if it is numeric.
+#[derive(Clone, Copy)]
+struct DecTok {
+    end: usize,
+    num: Option<i64>,
+}
+
+/// The name being rebuilt and its tokens. Decoding keeps two, this record's and the
+/// last one's, and swaps them, so an unchanged token is a copy between two buffers
+/// that are already allocated.
+#[derive(Default)]
+struct DecName {
+    bytes: Vec<u8>,
+    toks: Vec<DecTok>,
+}
+
+impl DecName {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.toks.clear();
+    }
+
+    /// Close the token whose bytes were just appended.
+    fn end_token(&mut self, num: Option<i64>) {
+        let end = self.bytes.len();
+        self.toks.push(DecTok { end, num });
+    }
+
+    /// Token `i` and its bytes.
+    fn token(&self, i: usize) -> Option<(DecTok, &[u8])> {
+        let t = *self.toks.get(i)?;
+        let start = if i == 0 { 0 } else { self.toks[i - 1].end };
+        Some((t, &self.bytes[start..t.end]))
+    }
+
+    /// Append a numeric token, zero-padded to its original width.
+    fn push_num(&mut self, value: i64, width: usize) {
+        let mut buf = [0u8; 20]; // the digits of `i64::MIN`, and its sign
+        let mut at = buf.len();
+        let mut rest = value.unsigned_abs();
+        loop {
+            at -= 1;
+            buf[at] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        // Only a damaged stream has a negative value.
+        if value < 0 {
+            at -= 1;
+            buf[at] = b'-';
+        }
+        let digits = &buf[at..];
+        let pad = width.saturating_sub(digits.len());
+        self.bytes.resize(self.bytes.len() + pad, b'0');
+        self.bytes.extend_from_slice(digits);
+        self.end_token(Some(value));
+    }
 }
 
 /// Compress `stream` at both rANS orders and return the smaller encoding. The
@@ -425,7 +483,7 @@ pub fn detect_template(names: &[&[u8]]) -> Option<NameTemplate> {
             if t.is_num != c.is_num {
                 return None; // structure must be stable across all names
             }
-            if c.const_ok && t.bytes.as_ref() != c.first_bytes.as_slice() {
+            if c.const_ok && t.bytes != c.first_bytes.as_slice() {
                 c.const_ok = false;
             }
             if c.is_num && (c.nat_ok || c.fixed_ok) {
@@ -435,7 +493,7 @@ pub fn detect_template(names: &[&[u8]]) -> Option<NameTemplate> {
                     continue;
                 }
                 let s = t.value.to_string();
-                if t.bytes.as_ref() != s.as_bytes() {
+                if t.bytes != s.as_bytes() {
                     c.nat_ok = false;
                 }
                 if t.bytes.len() != c.width || s.len() > c.width {
@@ -443,7 +501,7 @@ pub fn detect_template(names: &[&[u8]]) -> Option<NameTemplate> {
                 } else if c.fixed_ok {
                     let mut b = vec![b'0'; c.width - s.len()];
                     b.extend_from_slice(s.as_bytes());
-                    if t.bytes.as_ref() != b.as_slice() {
+                    if t.bytes != b.as_slice() {
                         c.fixed_ok = false;
                     }
                 }
@@ -516,7 +574,7 @@ pub fn encode(names: &[&[u8]]) -> Result<Vec<u8>> {
             } else {
                 op_cols[col].push(STR);
                 write_varint(&mut str_lens, t.bytes.len() as u64);
-                str_data.extend_from_slice(&t.bytes);
+                str_data.extend_from_slice(t.bytes);
             }
         }
         write_varint(&mut counts, toks.len() as u64);
@@ -591,39 +649,36 @@ pub fn decode(src: &[u8]) -> Result<Vec<Vec<u8>>> {
     };
 
     let mut names = Vec::with_capacity(n_records.min(1 << 20));
-    let mut prev: Vec<Tok<'static>> = Vec::new();
-    let mut cur: Vec<Tok<'static>> = Vec::new();
+    let mut prev = DecName::default();
+    let mut cur = DecName::default();
 
     for _ in 0..n_records {
         let n_toks = c_counts.varint()? as usize;
-        for _ in 0..n_toks {
-            let col = cur.len().min(MAX_COL);
+        cur.clear();
+        for i in 0..n_toks {
+            let col = i.min(MAX_COL);
             let op = op_cursors[col].u8()?;
             match op {
                 MATCH => {
-                    let t = prev
-                        .get(cur.len())
-                        .ok_or(Error::Malformed("MATCH without prior token"))?
-                        .clone();
-                    cur.push(t);
+                    let (t, bytes) = prev
+                        .token(i)
+                        .ok_or(Error::Malformed("MATCH without prior token"))?;
+                    cur.bytes.extend_from_slice(bytes);
+                    cur.end_token(t.num);
                 }
                 STR => {
                     let len = c_str_lens.varint()? as usize;
                     let bytes = str_data
                         .get(str_pos..str_pos + len)
-                        .ok_or(Error::Malformed("string data underrun"))?
-                        .to_vec();
+                        .ok_or(Error::Malformed("string data underrun"))?;
                     str_pos += len;
-                    cur.push(Tok {
-                        is_num: false,
-                        bytes: Cow::Owned(bytes),
-                        value: 0,
-                    });
+                    cur.bytes.extend_from_slice(bytes);
+                    cur.end_token(None);
                 }
                 NUM => {
                     let value = c_num.varint()? as i64;
                     let width = natural_digits(value) + next_pad(&mut pad_pos)?;
-                    cur.push(num_tok(value, width));
+                    cur.push_num(value, width);
                 }
                 DELTA => {
                     let z = *delta_vals[col]
@@ -632,19 +687,19 @@ pub fn decode(src: &[u8]) -> Result<Vec<Vec<u8>>> {
                     delta_pos[col] += 1;
                     let d = unzigzag(z);
                     let p = prev
-                        .get(cur.len())
-                        .filter(|p| p.is_num)
+                        .toks
+                        .get(i)
+                        .and_then(|t| t.num)
                         .ok_or(Error::Malformed("DELTA without numeric prior"))?;
-                    let value = p.value + d;
+                    let value = p + d;
                     let width = natural_digits(value) + next_pad(&mut pad_pos)?;
-                    cur.push(num_tok(value, width));
+                    cur.push_num(value, width);
                 }
                 _ => return Err(Error::Malformed("unknown op")),
             }
         }
-        let name = cur.iter().flat_map(|t| t.bytes.iter().copied()).collect();
-        names.push(name);
-        prev = std::mem::take(&mut cur);
+        names.push(cur.bytes.clone());
+        std::mem::swap(&mut prev, &mut cur);
     }
     Ok(names)
 }
@@ -673,28 +728,11 @@ fn tokenize(name: &[u8]) -> Vec<Tok<'_>> {
         };
         toks.push(Tok {
             is_num,
-            bytes: Cow::Borrowed(bytes),
+            bytes,
             value,
         });
     }
     toks
-}
-
-/// Reconstruct a numeric token's bytes, zero-padded to its original width.
-fn num_tok(value: i64, width: usize) -> Tok<'static> {
-    let s = value.to_string();
-    let bytes = if s.len() >= width {
-        s.into_bytes()
-    } else {
-        let mut v = vec![b'0'; width - s.len()];
-        v.extend_from_slice(s.as_bytes());
-        v
-    };
-    Tok {
-        is_num: true,
-        bytes: Cow::Owned(bytes),
-        value,
-    }
 }
 
 /// Shared byte cursor specialized to this crate's [`Error`].

@@ -80,6 +80,17 @@ with fqxv.open("reads.fqxv") as reader:
             break        # no hang; the decoder is torn down on exit
 ```
 
+For long archives, take records in batches: `reader.read_batch(n)` returns the next `n`
+records as a list, and an empty list at the end. The records are the ones iteration
+gives, without the per-record cost of handing control back and forth to the decoder:
+
+```python
+reader = fqxv.open("reads.fqxv")
+while batch := reader.read_batch(4096):
+    for rec in batch:
+        ...
+```
+
 Pass `threads=` to control the decode pool (default `0` = all cores). Pass
 `password=` (`bytes` or `str`; a `str` is UTF-8-encoded, the same rule the CLI
 uses for its own passphrase sources) for an [encrypted](#reading-encrypted-archives)
@@ -405,6 +416,7 @@ except OSError as e:
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `open(source, *, threads=0, streams=None, password=None, any_order=False)` | `Reader` | Iterator of `Record`; every layout. `streams=` decodes a subset — deselected fields are `b""`, their streams skipped |
+| `Reader.read_batch(n)` | `list[Record]` | The next `n` records; fewer at the end, then `[]` |
 | `decompress_to_path(source, dest, *, threads=0, fasta=False, password=None, any_order=False)` | `int` | Read count; interleaved FASTQ, or single-line FASTA with `fasta=True` (quality skipped) |
 | `decompress_to_bytes(source, *, threads=0, fasta=False, password=None, any_order=False)` | `bytes` | Interleaved FASTQ, or single-line FASTA with `fasta=True` |
 | `inspect(source)` | `Info` | Header + footer metadata; no password needed, even for an encrypted archive |

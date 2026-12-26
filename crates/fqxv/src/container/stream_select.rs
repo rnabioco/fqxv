@@ -40,7 +40,6 @@
 //! selection skips that check too — a full decode ([`StreamSelection::ALL`])
 //! keeps every check, exactly as [`decompress`](super::decompress).
 
-use super::records::RecordSink;
 use super::*;
 use rayon::prelude::*;
 
@@ -187,9 +186,9 @@ pub fn decompress_fasta<R: Read, W: Write>(
 
 /// Shared driver behind every stream-selective entry point: dispatch on the
 /// archive layout and push [`Record`]s (deselected fields empty) into `emit`.
-/// A full selection delegates to the canonical [`decompress`] path so every
-/// integrity check (including the reorder layout's whole-output digest) stays
-/// exactly as strong there. `emit` errors abort the decode as [`Error::Io`].
+/// A full selection makes every integrity check that [`decompress`] makes, the
+/// reorder layout's whole-output digest included. `emit` errors abort the decode as
+/// [`Error::Io`].
 pub(crate) fn decompress_select<R: Read>(
     reader: R,
     opts: impl Into<DecodeOptions>,
@@ -197,19 +196,6 @@ pub(crate) fn decompress_select<R: Read>(
     mut emit: impl FnMut(Record) -> io::Result<()>,
 ) -> Result<Stats> {
     let opts = opts.into();
-    if sel == StreamSelection::ALL {
-        // Full selection: ride the canonical full-decode path (all layouts, all
-        // digest checks), reassembling records from its text output.
-        let mut field_bytes = 0u64;
-        let sink = RecordSink::new(|rec: Record| {
-            field_bytes += (rec.name.len() + rec.seq.len() + rec.qual.len()) as u64;
-            emit(rec)
-        });
-        let mut stats = decompress(reader, sink, opts)?;
-        stats.out_bytes = field_bytes;
-        return Ok(stats);
-    }
-
     let pool = build_pool(opts.threads)?;
     let mut r = BufReader::new(reader);
     let header = read_header(&mut r)?;
@@ -225,16 +211,35 @@ pub(crate) fn decompress_select<R: Read>(
             let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
             let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
             let qtable = read_quality_table(&mut r, &header)?;
-            stats = decode_reordered_select(
-                &mut r,
-                &pool,
-                keep_order,
-                has_reference,
-                qtable.as_ref(),
-                header.group_size,
-                sel,
-                &mut emit2,
-            )?;
+            // Only a full decode can check the digest over all three streams.
+            stats = if sel == StreamSelection::ALL {
+                decode_reordered_each(
+                    &mut r,
+                    &pool,
+                    keep_order,
+                    header.group_size,
+                    has_reference,
+                    qtable.as_ref(),
+                    |name, seq, qual| {
+                        emit2(Record {
+                            name: name.to_vec(),
+                            seq: seq.to_vec(),
+                            qual: qual.to_vec(),
+                        })
+                    },
+                )?
+            } else {
+                decode_reordered_select(
+                    &mut r,
+                    &pool,
+                    keep_order,
+                    has_reference,
+                    qtable.as_ref(),
+                    header.group_size,
+                    sel,
+                    &mut emit2,
+                )?
+            };
         } else {
             let cipher = cipher_for_header(&header, &opts)?;
             let qtable = read_quality_table(&mut r, &header)?;
