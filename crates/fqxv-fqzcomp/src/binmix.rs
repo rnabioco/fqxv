@@ -122,6 +122,12 @@ pub(crate) struct BinMixer {
     d: u32,
 }
 
+/// Size of the tables of a [`BinMixer`] for `k` symbols.
+pub(crate) fn model_bytes(k: usize) -> u64 {
+    let contexts = (1u64 << 16) + (1 << 18) + (1 << RICH_BITS);
+    contexts * k.max(2).next_power_of_two() as u64 * size_of::<u16>() as u64
+}
+
 impl BinMixer {
     pub(crate) fn new(k: usize) -> Self {
         let d = if k <= 1 {
@@ -758,6 +764,14 @@ mod tests {
             warm_adapt <= cold,
             "warm-clone chunk ({warm_adapt}) must not exceed the cold chunk ({cold})"
         );
+    }
+
+    #[test]
+    fn model_bytes_counts_the_tables() {
+        for k in [1, 2, 7, 50] {
+            let slots: usize = BinMixer::new(k).tiers.iter().map(|t| t.probs.len()).sum();
+            assert_eq!(model_bytes(k), 2 * slots as u64, "k={k}");
+        }
     }
 
     #[test]

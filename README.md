@@ -141,8 +141,8 @@ Paired-end and single-cell inputs interleave into one archive
 `--quality-bin {bin8,bin4,bin2,ont,hifi}` opts into lossy quality (`ont`/`hifi`
 are the long-read tables) and `--max-lossy` picks the coarsest for your
 platform. The default writes the smallest lossless archive; `--fast` needs much less
-time and memory, for a larger one. Add `--verify` to re-decode the new archive and confirm it round-trips before you trust (or delete)
-the source. Run `fqxv --help` for the full option set.
+time and memory, for a larger one. Add `--verify` to re-decode the new archive and confirm it round-trips before you trust
+it, or `--rm-source` to compare it with the source and then delete the source. Run `fqxv --help` for the full option set.
 
 Long reads (ONT/PacBio) get a cross-read overlap sequence codec and long-read
 quality models automatically, based on the detected platform — see [long-read

@@ -112,6 +112,10 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
         &["encrypted", "ext:0x81", "global_reference"],
     ),
     (
+        "encrypted_grouped",
+        &["encrypted", "ext:0x81", "grouped", "quality_feature"],
+    ),
+    (
         "encrypted_shared",
         &["encrypted", "ext:0x81", "ext:0x01", "shared_reference"],
     ),
@@ -255,6 +259,9 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
     }
     if features & 2 != 0 {
         out.insert("encrypted".to_string());
+        if features & 4 != 0 {
+            out.insert("grouped".to_string());
+        }
         return out;
     }
 

@@ -4,9 +4,10 @@ mod output;
 mod password;
 mod progress;
 mod report;
+mod sources;
 
 use std::fs::File;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -83,10 +84,10 @@ struct Cli {
 
     /// Number of worker threads (0 = all cores).
     ///
-    /// Capped at the number of cores that physically exist, so an explicit
-    /// value never oversubscribes. Governs both compression and the parallel
-    /// BGZF decode path.
-    #[arg(long, global = true, default_value_t = 16)]
+    /// Capped at the cores this process may use, so an explicit value never
+    /// oversubscribes. More threads take more memory. Governs both compression and
+    /// the parallel BGZF decode path.
+    #[arg(long, global = true, default_value_t = 0)]
     threads: usize,
 
     /// Increase log verbosity (repeatable: -v, -vv, -vvv).
@@ -97,10 +98,10 @@ struct Cli {
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     verbose: u8,
 
-    /// Silence all output except warnings and errors.
+    /// Silence all output except errors.
     ///
-    /// Suppresses the progress indicator and the end-of-run summary; only
-    /// warnings and errors reach stderr.
+    /// Suppresses the progress indicator, the end-of-run summary and warnings,
+    /// including those about discarded data.
     #[arg(short, long, global = true, conflicts_with = "verbose")]
     quiet: bool,
 }
@@ -197,12 +198,23 @@ enum Command {
         max: bool,
         /// Re-decode the archive after writing to confirm it round-trips.
         ///
-        /// Recommended before deleting the source FASTQ. Catches a codec or
+        /// Recommended before deleting the source FASTQ (or see `--rm-source`). Catches a codec or
         /// memory error that produced a CRC-valid-but-wrong archive. Adds a full
-        /// decode pass. On failure the archive is left in place and the
-        /// command exits non-zero.
+        /// decode pass. On failure the archive is kept under a temporary name
+        /// beside the output, and the command exits non-zero.
         #[arg(long, conflicts_with = "estimate")]
         verify: bool,
+        /// Delete the input files once the archive is known to hold them; implies
+        /// `--verify`.
+        ///
+        /// Goes further than `--verify`: decodes the archive and compares it with the
+        /// inputs, read again, byte for byte. Only then, with the archive flushed to
+        /// disk, are they deleted. After any error or interruption they are all still
+        /// there. Refused for stdin, symbolic links, an input that is also the output,
+        /// and options that do not keep everything (`--max-lossy`, `--quality-bin`,
+        /// `--order shuffle`, and `--order any` without `--keep-order`).
+        #[arg(long, conflicts_with_all = ["estimate", "max_lossy"])]
+        rm_source: bool,
         /// Estimate the ratio and archive size from a sample, then exit.
         ///
         /// Writes nothing, and does not code the data: it measures the empirical
@@ -236,7 +248,8 @@ enum Command {
         /// read reordering to exploit depth redundancy for a better ratio —
         /// single-end reads may come back in a different order; paired/grouped
         /// input still round-trips in order (the mate interleaving requires it),
-        /// it just costs a stored permutation.
+        /// it just costs a stored permutation. `any` and `shuffle` hold the whole
+        /// input in memory: at least twice the size of the uncompressed FASTQ.
         #[arg(long, value_enum, default_value_t = ReadOrder::Preserve, help_heading = "Advanced")]
         order: ReadOrder,
         /// With `--order any`, force original read order to be restored.
@@ -255,7 +268,7 @@ enum Command {
         /// a shared global reference nets a whole-file win, stores it once and
         /// codes reads as positions on it (never worse than block-local) —
         /// recovering reads the single-contig codec would strand as literals at
-        /// a higher encode cost. No effect without `--order any`.
+        /// a higher encode cost. No effect unless reads are reordered.
         #[arg(long = "no-rescue", help_heading = "Advanced")]
         no_rescue: bool,
         /// Reads per row group (block); overrides the level's block size.
@@ -268,7 +281,10 @@ enum Command {
         /// budget normally sets the block size, an explicit N makes the read
         /// count alone govern the cut — e.g. `--block-reads 2000` on ~14 kb
         /// nanopore reads yields ~28 MB blocks for more decode parallelism.
-        /// Ignored by the reorder path (`--order any`), which clusters globally.
+        /// Every block costs about 5 kB whatever it holds, so blocks of a few hundred
+        /// short reads or fewer make a much larger archive.
+        /// Ignored where reads are reordered (`--order any`), which clusters globally,
+        /// and where grouping long reads makes the archive smaller.
         #[arg(long, value_name = "N", help_heading = "Advanced")]
         block_reads: Option<usize>,
         /// Force single-input interleaving, in members per spot.
@@ -302,9 +318,9 @@ enum Command {
         /// environment variable, or (interactively, with confirmation) a hidden
         /// terminal prompt — in that order. There is no recovery without it:
         /// losing the passphrase means losing the archive. Not supported together
-        /// with --order any/shuffle in this release. Long reads are then not
-        /// grouped, and spots of more than four reads not reordered, so those
-        /// archives are larger.
+        /// with --order any/shuffle. Spots of more than four reads are then not
+        /// reordered, so those archives are larger. Reads that wait in a temporary
+        /// file are encrypted there too.
         #[arg(long, help_heading = "Encryption")]
         encrypt: bool,
         /// Read the passphrase from a file's contents (requires --encrypt).
@@ -624,10 +640,11 @@ fn level_to_block(level: u8) -> usize {
 /// The lower levels use 0 (auto): the library resolves it per platform, giving
 /// Nanopore smaller blocks so long-read archives decode block-parallel (measured
 /// 3.2× full-decode at 8 threads for +1.08% size on a 576 MB MinION file).
-/// Level 9, which the default uses, pins the budget to the hard cap instead — its contract is
-/// the smallest archive, so it keeps the old maximal blocks and buys that ~1%
-/// back at the price of the flat decode curve. Short-read input is unaffected
-/// either way (its read-count budget binds first).
+/// Level 9 pins the budget to the hard cap instead: it keeps maximal blocks and buys
+/// that ~1% back at the price of the flat decode curve. The default is otherwise level
+/// 9 but uses auto, which gives Nanopore the smaller blocks and every other platform
+/// the cap. Short-read input is unaffected either way (its read-count budget binds
+/// first).
 fn level_to_seq_budget(level: u8) -> usize {
     match level {
         0..=8 => 0,
@@ -649,15 +666,43 @@ fn spool_options(dir: Option<PathBuf>) -> fqxv::SpoolOptions {
 /// The lower levels use 0 (auto): the library codes long-read (Nanopore /
 /// PacBio) quality **chunked** — a serial warmup plus parallel segments — so
 /// the stream that is 92–98% of long-read decode time no longer serializes a
-/// block, for a measured ~0.2–0.4% of archive size. Level 9, which the default uses, pins the
-/// serial layout (1) instead: its contract is the smallest archive, so it buys
-/// those tenths of a percent back at the price of serial within-block quality,
-/// exactly as it pins the block byte budget. Short reads are unaffected either
+/// block, for a measured ~0.2–0.4% of archive size. Level 9 pins the serial layout (1)
+/// instead, buying those tenths of a percent back at the price of serial within-block
+/// quality, exactly as it pins the block byte budget. The default uses auto for
+/// Nanopore only (`Params::quality_chunks_nanopore_only`). Short reads are unaffected either
 /// way (their position-context quality is never chunked).
 fn level_to_quality_chunks(level: u8) -> usize {
     match level {
         0..=8 => 0,
         _ => 1,
+    }
+}
+
+/// How finely long reads are cut for parallel decoding, as `Params` takes it.
+#[derive(Debug, PartialEq, Eq)]
+struct LongReadLayout {
+    block_seq_bytes: usize,
+    quality_chunks: usize,
+    nanopore_only: bool,
+}
+
+/// The [`LongReadLayout`] of an explicit level, or of the default for `None`.
+///
+/// The default writes the smallest archive except on Nanopore, where it takes the
+/// parallel layout of the lower levels: the smallest one saves a percent or two but
+/// decodes no faster on 32 threads than on 2 (#273).
+fn long_read_layout(level: Option<u8>) -> LongReadLayout {
+    match level {
+        None => LongReadLayout {
+            block_seq_bytes: 0,
+            quality_chunks: 0,
+            nanopore_only: true,
+        },
+        Some(level) => LongReadLayout {
+            block_seq_bytes: level_to_seq_budget(level),
+            quality_chunks: level_to_quality_chunks(level),
+            nanopore_only: false,
+        },
     }
 }
 
@@ -737,6 +782,7 @@ fn main() -> anyhow::Result<()> {
             temp_dir,
             estimate,
             verify,
+            rm_source,
             encrypt,
             password_file,
             shared_reference,
@@ -759,6 +805,7 @@ fn main() -> anyhow::Result<()> {
             let best = max || !(fast || level.is_some() || static_quality);
             let level = if best { 9 } else { level.unwrap_or(5) };
             let order = if max { ReadOrder::Preserve } else { order };
+            let asked = order;
             let interleaved = interleaved.filter(|_| inputs.len() == 1);
             // The shared reference keeps read order. Spots wider than it takes reorder
             // instead and restore the order, which cannot be encrypted.
@@ -778,6 +825,34 @@ fn main() -> anyhow::Result<()> {
             if encrypt && reorders {
                 anyhow::bail!("--encrypt does not support --order any/shuffle");
             }
+            let output = match output {
+                Some(p) => Some(p),
+                // Nothing is written, so stdin needs no name.
+                None if estimate.is_some() => None,
+                None => Some(default_archive_name(&inputs[0])?),
+            };
+            // Before the inputs are first read, so that a later change is noticed.
+            let sources = match &output {
+                Some(output) if rm_source => {
+                    if quality_bin != QualityBin::Lossless {
+                        anyhow::bail!("--rm-source cannot be combined with lossy --quality-bin");
+                    }
+                    if asked == ReadOrder::Shuffle || asked == ReadOrder::Any && !keep_order {
+                        anyhow::bail!(
+                            "--rm-source needs read order and names kept: \
+                             use --order preserve (the default) or --order any --keep-order"
+                        );
+                    }
+                    let sources = sources::Sources::check(&inputs, output)?;
+                    for path in &inputs {
+                        sources::refuse_crlf(open_input(path)?, path)?;
+                    }
+                    Some(sources)
+                }
+                _ => None,
+            };
+            let verify = verify || rm_source;
+            warn_ineffective(asked, reorders, keep_order, no_rescue, block_reads);
             // With `--max-lossy`, picked from the first reads. Those of stdin cannot be
             // read twice, so they are kept to be put back in front of the rest.
             let mut head = None;
@@ -822,6 +897,7 @@ fn main() -> anyhow::Result<()> {
             // second prompt.
             let verify_password = encrypt_spec.as_ref().map(|s| s.passphrase.clone());
             let (tile_band, tile_max_refs) = level_to_tile(level);
+            let layout = long_read_layout((!best).then_some(level));
             let params = fqxv::Params {
                 seq_order: level_to_order(level),
                 seq_hash_order: level_to_hash(level).0,
@@ -837,16 +913,18 @@ fn main() -> anyhow::Result<()> {
                 // An explicit --block-reads keeps its historical semantics: the
                 // read count alone sets the block size (byte budget pinned to the
                 // hard cap). Otherwise the level decides: the lower levels take
-                // the library's platform auto — smaller long-read blocks for
+                // the library's platform auto — smaller Nanopore blocks for
                 // decode parallelism (#273) — and level 9 pins the cap for the
-                // last ~1% of ratio.
+                // last ~1% of ratio. The default takes auto too.
                 block_seq_bytes: match block_reads.filter(|&n| n > 0) {
                     Some(_) => usize::MAX,
-                    None => level_to_seq_budget(level),
+                    None => layout.block_seq_bytes,
                 },
                 // Long-read quality decodes (and encodes) chunk-parallel at the
-                // lower levels; level 9 keeps the serial smallest layout.
-                quality_chunks: level_to_quality_chunks(level),
+                // lower levels; level 9 keeps the serial smallest layout. The
+                // default is parallel on Nanopore and serial elsewhere.
+                quality_chunks: layout.quality_chunks,
+                quality_chunks_nanopore_only: layout.nanopore_only,
                 quality_binning,
                 reorder: reorders,
                 keep_order: keep_order && reorders,
@@ -854,9 +932,8 @@ fn main() -> anyhow::Result<()> {
                 regenerate_names: order == ReadOrder::Shuffle,
                 // The library compares the result with the ungrouped archive and
                 // keeps the smaller, at more than twice the time.
-                // Grouping cannot be encrypted.
-                group_reads: best && !encrypt,
-                spool: spool_options(temp_dir),
+                group_reads: best,
+                spool: spool_options(temp_dir.clone()),
                 threads: cli.threads,
                 platform: platform.map(Into::into),
                 tile_band,
@@ -868,6 +945,7 @@ fn main() -> anyhow::Result<()> {
                 encrypt: encrypt_spec,
                 shared_reference: (shared_reference || shares).then(fqxv::SharedReference::default),
                 static_quality,
+                memory: None,
             };
             warn_redundant_binning(&inputs, params.quality_binning);
             // `--estimate` samples the input and reports a projected ratio/size
@@ -876,10 +954,13 @@ fn main() -> anyhow::Result<()> {
             if let Some(fmt) = estimate {
                 return run_estimate(&inputs, params, best || reorders || shared_reference, fmt);
             }
-            let output = match output {
-                Some(p) => p,
-                None => default_archive_name(&inputs[0])?,
-            };
+            if asked == ReadOrder::Shuffle && !keep_order {
+                warn_shuffle(spot > 1);
+            }
+            if reorders {
+                warn_held_in_memory(&inputs);
+            }
+            let output = output.expect("named unless estimating");
             let in_size: u64 = inputs
                 .iter()
                 .filter_map(|p| std::fs::metadata(p).ok())
@@ -889,6 +970,11 @@ fn main() -> anyhow::Result<()> {
             // whole archive is on disk. An interrupted or failed run then never
             // leaves a footer-less, corrupt `.fqxv` at the destination path.
             let (archive, out) = output::AtomicOutput::create(&output, force)?;
+            // Kept to flush the archive through, once written.
+            let written = match &sources {
+                Some(_) => Some(out.try_clone().context("opening the output")?),
+                None => None,
+            };
 
             // The reorder path reads the whole input up front before its
             // single-threaded compute begins, so input-byte progress would stall
@@ -962,9 +1048,14 @@ fn main() -> anyhow::Result<()> {
                         let opts = fqxv::DecodeOptions {
                             threads: cli.threads,
                             password: verify_password.clone(),
+                            spool: spool_options(temp_dir),
                             ..Default::default()
                         };
-                        fqxv::verify_roundtrip(f, opts).context("verifying the archive")
+                        if sources.is_some() {
+                            verify_against(f, &inputs, opts)
+                        } else {
+                            fqxv::verify_roundtrip(f, opts).context("verifying the archive")
+                        }
                     });
                 match verified {
                     Ok(decoded) if decoded == stats.reads => sp.abandon(),
@@ -989,7 +1080,12 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             // Publish: atomically move the finished, verified archive into place.
-            archive.commit()?;
+            match &written {
+                Some(file) => archive
+                    .commit_durably(file)
+                    .context("--rm-source: no input was deleted")?,
+                None => archive.commit()?,
+            }
 
             // User-facing summary: printed to stderr, gated only on `--quiet` and
             // deliberately independent of the tracing log level. The structured
@@ -1001,7 +1097,23 @@ fn main() -> anyhow::Result<()> {
                     report::compress_summary(&names, &output, in_size, &stats, secs)
                 );
                 if verify {
-                    eprintln!("verified: archive fully decodes ({} reads)", stats.reads);
+                    let how = if sources.is_some() {
+                        "archive decodes to the input"
+                    } else {
+                        "archive fully decodes"
+                    };
+                    eprintln!("verified: {how} ({} reads)", stats.reads);
+                }
+            }
+            // Last, when nothing else can fail.
+            if let Some(sources) = sources {
+                let removed = sources.remove().with_context(|| {
+                    format!("--rm-source: the archive {} is complete", output.display())
+                })?;
+                if !cli.quiet {
+                    for path in removed {
+                        eprintln!("deleted: {}", path.display());
+                    }
                 }
             }
             tracing::debug!(
@@ -2338,6 +2450,119 @@ fn warn_redundant_binning(inputs: &[PathBuf], binning: fqxv::QualityBinning) {
     );
 }
 
+/// Warn about options that do nothing in this run. `asked` is the order that was asked
+/// for; `reorders` is whether reads are reordered, which wide spots are by default.
+///
+/// A warning and not an error: none of these leaves the archive short of what was asked,
+/// and scripts pass them.
+fn warn_ineffective(
+    asked: ReadOrder,
+    reorders: bool,
+    keep_order: bool,
+    no_rescue: bool,
+    block_reads: Option<usize>,
+) {
+    if keep_order {
+        match asked {
+            ReadOrder::Preserve => {
+                warn!("--keep-order has no effect: read order is kept unless --order any is given");
+            }
+            ReadOrder::Any => {}
+            ReadOrder::Shuffle => {
+                warn!("--keep-order overrides --order shuffle: read order and names are kept");
+            }
+        }
+    }
+    if no_rescue && !reorders {
+        warn!("--no-rescue has no effect: reads are not reordered without --order any");
+    }
+    if reorders && block_reads.is_some_and(|n| n > 0) {
+        warn!(
+            "--block-reads does not apply to reads that are reordered (--order any or shuffle, \
+             or more than four reads per spot); it is used only if this input turns out \
+             smaller without reordering"
+        );
+    }
+}
+
+/// Say what `--order shuffle` gives up. `grouped` is whether the input is known to hold
+/// more than one read per spot.
+fn warn_shuffle(grouped: bool) {
+    if grouped {
+        warn!(
+            "--order shuffle acts as --order any on input with several reads per spot: \
+             read order and names are kept"
+        );
+    } else {
+        warn!(
+            "--order shuffle discards the original read order, and replaces read names that \
+             only count (such as SRA's) with new numbers; neither can be recovered"
+        );
+    }
+}
+
+/// Check an archive's structure, then decode it and compare it with the inputs it was
+/// made of. Gives the number of reads.
+fn verify_against(
+    mut archive: File,
+    inputs: &[PathBuf],
+    opts: fqxv::DecodeOptions,
+) -> anyhow::Result<u64> {
+    fqxv::verify(&mut archive, opts.clone()).context("verifying the archive")?;
+    archive.rewind()?;
+    let readers = inputs
+        .iter()
+        .map(|p| open_input(p))
+        .collect::<anyhow::Result<_>>()?;
+    let mut compare = sources::Compare::new(readers);
+    fqxv::decompress(archive, &mut compare, opts)
+        .context("comparing the archive with the input")?;
+    compare
+        .finish()
+        .context("comparing the archive with the input")
+}
+
+/// Uncompressed FASTQ below which holding the input in memory is not worth a warning.
+const HELD_WARN_BYTES: u64 = 1 << 30;
+
+/// Warn that reordering holds the whole input in memory.
+///
+/// The least it takes is known: the library holds the text and the records parsed from
+/// it, or those of each file and of all of them interleaved, at the same time. Clustering
+/// adds to that by an amount that depends on the reads.
+fn warn_held_in_memory(inputs: &[PathBuf]) {
+    // Bytes of plain FASTQ, or `None` if any input is a pipe or gzipped.
+    let mut plain = Some(0u64);
+    let mut large = false;
+    for path in inputs {
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file());
+        let Some(meta) = meta.filter(|_| !is_stdin(path)) else {
+            (plain, large) = (None, true);
+            continue;
+        };
+        let mut magic = [0u8; 2];
+        let gzipped = File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok_and(|()| magic == [0x1f, 0x8b]);
+        if gzipped {
+            plain = None;
+            // FASTQ is rarely gzipped to less than a quarter.
+            large |= meta.len() >= HELD_WARN_BYTES / 4;
+        } else {
+            plain = plain.map(|n| n + meta.len());
+            large |= meta.len() >= HELD_WARN_BYTES;
+        }
+    }
+    if !large && plain.is_none_or(|n| n < HELD_WARN_BYTES) {
+        return;
+    }
+    let least = match plain {
+        Some(n) => format!("at least {}", report::format_size(n.saturating_mul(2))),
+        None => "at least twice the size of the uncompressed FASTQ".to_string(),
+    };
+    warn!("reordering reads holds the whole input in memory: {least}, and often much more");
+}
+
 fn open_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
     decode_input(raw_input(path)?)
 }
@@ -3096,6 +3321,19 @@ fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_cuts_only_nanopore_finely() {
+        let default = long_read_layout(None);
+        assert_eq!((default.block_seq_bytes, default.quality_chunks), (0, 0));
+        assert!(default.nanopore_only);
+        // `--fast` cuts every long-read platform, level 9 none.
+        let fast = long_read_layout(Some(5));
+        assert_eq!((fast.block_seq_bytes, fast.quality_chunks), (0, 0));
+        assert!(!fast.nanopore_only);
+        let nine = long_read_layout(Some(9));
+        assert_eq!((nine.block_seq_bytes, nine.quality_chunks), (usize::MAX, 1));
+    }
 
     /// A real 18-byte BGZF block header (from `bgzip`): gzip magic, deflate,
     /// FEXTRA, then the `BC` subfield carrying BSIZE.

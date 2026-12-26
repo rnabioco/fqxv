@@ -3,7 +3,9 @@
 !!! note "Mode names on this page"
 
     These runs predate the change of default. What they call the **default** is now
-    `--fast`, and what they call **`--max`** is now the default.
+    `--fast`, and what they call **`--max`** is now the default. On Nanopore the new
+    default gives up a percent or two of the size to decode in parallel, so its archives
+    are slightly larger than the `--max` layout.
 
 Field comparison against general-purpose and FASTQ-specific compressors on two
 real Illumina RNA-seq runs spanning both quality regimes. Produced by the

@@ -15,7 +15,7 @@ fqxv compress reads.fastq.gz            # writes reads.fqxv
 
 This writes the smallest lossless archive, which takes time and memory: about 60 GB
 for a 30x human genome. `--fast` needs much less of both, for a larger archive. Set
-threads with `--threads` (default 16, capped at available cores; 0 = all cores):
+threads with `--threads` (default: all available cores):
 
 ```bash
 fqxv compress reads.fastq.gz -o reads.fqxv --fast --threads 16

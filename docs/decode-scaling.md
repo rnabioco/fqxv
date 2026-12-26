@@ -5,6 +5,9 @@
     These runs predate the change of default. What they call the **default** is now
     `--fast`, and what they call **`--max`** is now the default.
 
+    Nanopore is the exception: the new default uses the parallel layout of `--fast`, so
+    the flat `--max` curve in the ONT table is what `--level 9` gives, not the default.
+
 How fast does the archive turn back into FASTQ when you throw cores at it?
 
 The BINSEQ paper ([Teyssier & Dobin 2026, *PLOS Comput Biol*,

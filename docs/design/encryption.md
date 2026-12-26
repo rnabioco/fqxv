@@ -99,7 +99,7 @@ archive can be opened. Its 42-byte payload:
                               distinct from an unrecognized *tag*)
 [16] salt                 -- Argon2id salt, random per archive
 [16] nonce_id             -- random per archive; seeds every block/footer/
-                              reference-frame nonce and AAD (see below)
+                              frame nonce and AAD (see below)
 [4]  argon2_m_cost_kib (LE u32)
 [4]  argon2_t_cost     (LE u32)
 [1]  argon2_p_cost      (u8)
@@ -183,16 +183,77 @@ covered by the footer tag.
 What stays visible is the number, kind and size of the frames, as the number and size of
 blocks does in every encrypted archive.
 
-### Reorder layout: out of scope
+### Grouped long reads: the read order sealed
 
-`FLAG_GLOBAL_REORDER` (`--order any`/`shuffle`) is a different,
-footer-less, many-small-frames shape (flip bitmap, permutation, name
-template, per-block sequence/names/quality frames, trailing output digest)
-that would need its own nonce/AAD and tail-truncation design — not a drop-in
-reuse of the plain layout's scheme. `encode_reordered` (the one choke point
-every reorder entry point passes through) rejects `Params { encrypt:
-Some(_), .. }` with a clear `Malformed` error before any I/O; see [Out of
-scope](#out-of-scope-for-this-release).
+A [grouped](container.md#grouped-long-reads) archive (`feature::GROUPED`) has a frame
+ahead of the first block that says which block each read is in. Its contents are sealed
+whole with `ArchiveCipher::seal_order_frame`, under the domain tag `FQXVORD1` and an
+index of its own. The CRC-32C in the frame, and the location, length and CRC in the
+footer, are those of the sealed bytes.
+
+**The frame cannot be taken away.** Which layout an archive has is said by a header bit,
+and the header's CRC can be recomputed by anyone. Someone who cleared the bit and cut the
+frame out would have an archive whose reads decode in the wrong order. So the blocks of a
+grouped archive are sealed under another domain tag, `FQXVGBK1` instead of `FQXVBLK1`
+(`ArchiveCipher::for_grouped_archive`). A reader that has been told there is no read order
+opens them as ordinary blocks, and that fails.
+
+**A lost tail is noticed without the footer.** The frame says how many blocks there are
+and how many reads each has. Every decoder checks that, so a grouped archive cut after a
+whole block and given a new terminator is refused also when it is streamed. No other
+encrypted layout has this.
+
+**No new feature bit.** Both bits were there, and each is refused by a release that does
+not know it. Released readers know `ENCRYPTED` but not `GROUPED`, and ask for an upgrade.
+
+**What stays visible** is what the footer of any encrypted archive shows: the size and
+read count of each block. The size of the read-order frame adds nothing to that, because
+it is coded with an order-0 model of the block numbers, whose size follows from those
+counts. But here the blocks were chosen by content. That an archive is grouped says that
+its reads overlap enough to be worth it, and uneven blocks say a little about how large
+the sets of overlapping reads are. `--fast` or `--level` avoid that.
+
+**Two archives are made and one is kept.** The encoder writes the grouped archive and the
+ungrouped one and compares them. Each has its own salt and `nonce_id`, and so its own
+key. Under a shared key the two would use the same nonces for different data.
+
+### Temporary files
+
+Grouping needs the whole input before the first block can be written, and restoring the
+order needs every block before the first read can be. More than 2 GiB of FASTQ
+(`SpoolOptions::memory`) waits in a temporary file, on both sides.
+
+**For an encrypted archive that file is encrypted too.** The text is sealed in chunks of
+64 KiB with `fqxv_crypt::SpoolCipher`: ChaCha20-Poly1305 under a random key made for that
+one file, which is in no other place than the process's memory. The file has no name on
+Unix and its space is freed however the process ends, but the freed blocks may stay
+readable on the disk, and a network file system or a snapshot may keep a copy. Without
+the key those are worthless. Unencrypted archives use a plain temporary file as before.
+
+This does not cover:
+
+- **memory**: the reads and the key are not locked, so the system may write them to swap;
+- the FASTQ given to `compress`, and what `decompress` writes, which are the caller's;
+- the size of the file, which is about that of the FASTQ.
+
+`decompress --any-order` needs no temporary file, nor do `--fast` and `--level`.
+
+### Reorder layout: not supported
+
+`--encrypt` is refused with `--order any` and `--order shuffle` (`FLAG_GLOBAL_REORDER`),
+before any I/O, in the one function that every way to that layout goes through
+(`encode_reordered`). This was a gap in the first release. It is now a decision (#293):
+
+- The layout has no footer and consists of many small frames: flip bitmap, permutation,
+  name template, reference, one frame per block of sequence, two more per block of names
+  and quality, and a digest. Three counts lie bare between them. Each would need a
+  domain and an index, the counts would need to be authenticated, and
+  it has decoders of its own to change. Nothing of the plain layout's scheme carries over as it is.
+- What it offered was a better ratio for short reads. The default now gets that from the
+  shared reference, which keeps the read order and can be encrypted.
+- What is left is `--order any` or `shuffle` for data where dropping the order is still
+  smaller. Whoever needs that can encrypt the finished archive with another tool. It has
+  no random access or recovery to lose by that.
 
 ## Nonce/AAD scheme, and what it does and does not defeat
 
@@ -212,11 +273,13 @@ archive's `nonce_id` and a position index — callers never construct one:
   | --- | --- |
   | `0 … 2^63 - 1` | blocks (a higher one is refused by an assertion) |
   | `2^63 … 2^63 + 2^32 - 1` | short-read reference frames |
+  | `2^64 - 3` | the read-order frame |
   | `2^64 - 2` | the long-read reference frame |
   | `2^64 - 1` | the footer tag |
 
 - `aad(domain, idx) = domain ‖ nonce_id ‖ LE64(idx)`, with distinct 8-byte
-  domain tags for blocks, the footer, and each kind of reference frame. This binds
+  domain tags for blocks, blocks of a grouped archive, the footer, the read-order frame
+  and each kind of reference frame. This binds
   three things: domain separation (a block ciphertext can't be replayed as a
   footer tag or reference frame even though all three share one key), archive
   identity (`nonce_id`), and — for blocks — *position*.
@@ -235,7 +298,7 @@ longer matches, so authentication fails before any bytes are trusted.
 blocks behind a forged terminator** — every surviving block still sits at its
 correct ordinal, so each still authenticates. `mac_footer`/`verify_footer`
 (above) closes that specific gap for any reader that checks the footer with a
-passphrase.
+passphrase. In a grouped archive the read-order frame closes it for every reader.
 
 **Marker-scan recovery (`decompress_recover`'s footer-unreadable fallback) is
 refused for encrypted archives — not merely out of scope, but actually
@@ -254,7 +317,10 @@ once the footer is confirmed unreadable, with a message directing the caller
 to recompress from source. **Footer-driven recovery is unaffected**: the
 footer's row-group index gives each block's *true* ordinal directly
 (`footer.groups.iter().enumerate()`), regardless of what corruption exists in
-the blocks themselves, so it remains the fully supported recovery path.
+the blocks themselves, so it remains the fully supported recovery path. It checks the
+footer's tag first: the tag lies under the footer's own CRC, so if that holds and the tag
+does not, the passphrase is wrong, and recovery says so instead of reporting every block
+as corrupt.
 
 ### Determinism
 
@@ -285,8 +351,7 @@ Two claims that don't conflict:
 - **Per-stream AEAD / preserving `fqxv.remote` column projection** on
   encrypted archives (scope decision 3) — `Index::read` refuses outright.
 - **Encrypting the `FLAG_GLOBAL_REORDER` layout** (`--order
-  any`/`shuffle`) — rejected at `encode_reordered`; needs its own
-  nonce/AAD/truncation design given that layout's different shape.
+  any`/`shuffle`): see [above](#reorder-layout-not-supported).
 - **CLI-tunable Argon2id cost.** `KdfParams::DEFAULT` is used
   unconditionally; the chosen params still travel per-archive, so a future
   release can both expose a CLI override and raise the shipped default
@@ -294,7 +359,8 @@ Two claims that don't conflict:
 - **Solving streaming-decode tail-truncation detection.** `fqxv decompress -`
   (piped, non-seekable) never reads the footer and so cannot detect a
   truncated tail regardless of encryption — a pre-existing limitation for
-  plaintext archives too, not something this feature regresses or resolves.
+  plaintext archives too, not something this feature regresses or resolves. A
+  [grouped](#grouped-long-reads-the-read-order-sealed) archive is the exception.
 - **Passphrase rotation without a full re-compress.** Changing the passphrase
   means re-running `compress --encrypt` with a new passphrase (fresh
   salt/nonce_id/key) — the same as re-encrypting from scratch.

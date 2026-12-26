@@ -852,10 +852,11 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         ));
     }
 
-    // Grouping is defined only for the plain single-end layout. A writer that
-    // combines it with anything else is newer than this build.
+    // Grouping is defined only for the plain single-end layout, encrypted or not. A
+    // writer that combines it with anything else is newer than this build.
+    let beside_grouping = crate::feature::QUALITY_CTXMIX | crate::feature::ENCRYPTED;
     if required_features & crate::feature::GROUPED != 0
-        && (required_features & !crate::feature::QUALITY_CTXMIX != crate::feature::GROUPED
+        && (required_features & !beside_grouping != crate::feature::GROUPED
             || prefix[16] != FLAG_PLUS_NORMALIZED
             || group_size != 1)
     {

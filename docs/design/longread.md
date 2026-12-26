@@ -6,6 +6,8 @@ a cross-read **overlap sequence codec** and **long-read quality tuning** —
 against the field (CoLoRd, NanoSpring, ENANO/RENANO).
 
 On this page `--max` is the CLI's default, by its old name, and "default" is `--fast`.
+One thing has changed: on Nanopore the default now takes `--fast`'s block budget and
+quality segments, to decode in parallel (#273). `--level 9` keeps the serial layout.
 
 Where each lever stands:
 
@@ -48,7 +50,7 @@ The container and codecs were hardened for long reads already:
   — a single read can be 4.29 Gbp; no truncation, no per-read overflow.
 - Blocks are cut by a **raw-sequence byte budget** — 64 MiB for Nanopore,
   256 MiB otherwise (`LONGREAD_BLOCK_SEQ_BYTES` / `MAX_BLOCK_SEQ_BYTES`,
-  overridable via `Params::block_seq_bytes`; `--max` pins the cap) — not just a
+  overridable via `Params::block_seq_bytes`; the CLI's `--level 9` pins the cap) — not just a
   read count, so a file of 14 kb reads does not collapse into one giant row
   group. The Nanopore budget is deliberately smaller: block count is the decode
   parallelism ceiling, and 256 MiB left typical single-flowcell ONT files at
@@ -399,6 +401,23 @@ ordinary-coverage HiFi. It loses where one consensus covers everything (300× Hi
 and on older, noisy Nanopore data, where few 20-mers survive the error rate. Memory in both
 directions is at most two bytes per base of the block. The decoder runs the same model
 as the encoder, so it is slower than the LZMA and tiling decoders.
+
+### Order-k as a floor
+
+Order-k is coded last, twice at level 8 and above: with the dense order-11 table alone,
+and with a hashed order-13 table of up to 400 MB on top. Each stops at the end of the
+read that takes it past the smallest other candidate (and past the shared-reference
+stream, where the block has one), because from there it cannot be kept. So the archive
+is what coding both in full gives, which skipping the hashed table outright could not
+promise: how often it wins on real long reads has not been measured. To measure it, run
+with `FQXV_DIAG_SEQ=1`, which codes everything in full and prints a line per block, and
+look for a `hashed` smaller than every other size on its line.
+
+On synthetic reads (64 Mbases at 5% error, 30 Mbases at 0.1%; not real data) both
+order-k streams lost every block. Stopping early cut the time they take by 58% and 84%
+on small genomes read many times over, and by 22% and by nothing on large repetitive
+ones at under 1x, where every candidate is of similar size. The two passes together
+took 2 to 3% of the CPU time of compressing the 64 Mbase sets.
 
 ### Grouping reads into blocks
 

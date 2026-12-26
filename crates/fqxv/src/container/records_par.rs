@@ -376,9 +376,8 @@ where
     let shared = Shared::new(reference.as_ref(), qtable.as_ref());
     // A grouped archive's reads are visited block by block like any other's, under
     // the index they had in the original file.
-    let order = read_order_frame(&mut r, header)?;
+    let order = read_order_frame(&mut r, header, cipher)?;
     let mut positions = order.as_ref().map(ReadOrder::positions);
-    let batch = pool.current_num_threads().max(1);
     let mut stats = Stats {
         group_size: header.group_size.max(1),
         ..Stats::default()
@@ -403,7 +402,7 @@ where
     decode_ordered(
         &mut r,
         pool,
-        batch,
+        opts.budget(sel),
         // Serial, in block order: open (decrypt, if encrypted) so the payload's
         // n_reads field is readable, and assign the block's record-index base.
         |i, raw| {

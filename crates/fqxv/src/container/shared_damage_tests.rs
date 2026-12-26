@@ -450,14 +450,21 @@ fn encrypted_archives_read_the_same_everywhere() {
     // Nothing is legible.
     let (_, mid, _) = pieces(&archive);
     let (_, open, _) = pieces(&plain);
+    let mut streams = std::collections::HashSet::new();
+    let mut long = 0;
     for (a, b) in mid.iter().zip(&open) {
         let (sealed, body) = (&a[payload_of(a)], &b[payload_of(b)]);
         assert_eq!(sealed.len(), body.len() + fqxv_crypt::TAG_LEN);
         // Some literal frames are shorter than this.
         if let Some(start) = body.first_chunk::<16>() {
             assert!(!sealed.windows(16).any(|w| w == start));
+            // Nor does a nonce repeat, between blocks and frames or among either.
+            let stream: Vec<u8> = sealed.iter().zip(start).map(|(a, b)| a ^ b).collect();
+            streams.insert(stream);
+            long += 1;
         }
     }
+    assert_eq!(streams.len(), long);
 }
 
 #[test]
