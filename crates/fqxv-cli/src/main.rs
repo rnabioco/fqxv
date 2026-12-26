@@ -83,10 +83,10 @@ struct Cli {
 
     /// Number of worker threads (0 = all cores).
     ///
-    /// Capped at the number of cores that physically exist, so an explicit
-    /// value never oversubscribes. Governs both compression and the parallel
-    /// BGZF decode path.
-    #[arg(long, global = true, default_value_t = 16)]
+    /// Capped at the cores this process may use, so an explicit value never
+    /// oversubscribes. More threads take more memory. Governs both compression and
+    /// the parallel BGZF decode path.
+    #[arg(long, global = true, default_value_t = 0)]
     threads: usize,
 
     /// Increase log verbosity (repeatable: -v, -vv, -vvv).
@@ -97,10 +97,10 @@ struct Cli {
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     verbose: u8,
 
-    /// Silence all output except warnings and errors.
+    /// Silence all output except errors.
     ///
-    /// Suppresses the progress indicator and the end-of-run summary; only
-    /// warnings and errors reach stderr.
+    /// Suppresses the progress indicator, the end-of-run summary and warnings,
+    /// including those about discarded data.
     #[arg(short, long, global = true, conflicts_with = "verbose")]
     quiet: bool,
 }
@@ -236,7 +236,8 @@ enum Command {
         /// read reordering to exploit depth redundancy for a better ratio —
         /// single-end reads may come back in a different order; paired/grouped
         /// input still round-trips in order (the mate interleaving requires it),
-        /// it just costs a stored permutation.
+        /// it just costs a stored permutation. `any` and `shuffle` hold the whole
+        /// input in memory: at least twice the size of the uncompressed FASTQ.
         #[arg(long, value_enum, default_value_t = ReadOrder::Preserve, help_heading = "Advanced")]
         order: ReadOrder,
         /// With `--order any`, force original read order to be restored.
@@ -255,7 +256,7 @@ enum Command {
         /// a shared global reference nets a whole-file win, stores it once and
         /// codes reads as positions on it (never worse than block-local) —
         /// recovering reads the single-contig codec would strand as literals at
-        /// a higher encode cost. No effect without `--order any`.
+        /// a higher encode cost. No effect unless reads are reordered.
         #[arg(long = "no-rescue", help_heading = "Advanced")]
         no_rescue: bool,
         /// Reads per row group (block); overrides the level's block size.
@@ -268,7 +269,8 @@ enum Command {
         /// budget normally sets the block size, an explicit N makes the read
         /// count alone govern the cut — e.g. `--block-reads 2000` on ~14 kb
         /// nanopore reads yields ~28 MB blocks for more decode parallelism.
-        /// Ignored by the reorder path (`--order any`), which clusters globally.
+        /// Ignored where reads are reordered (`--order any`), which clusters globally,
+        /// and where grouping long reads makes the archive smaller.
         #[arg(long, value_name = "N", help_heading = "Advanced")]
         block_reads: Option<usize>,
         /// Force single-input interleaving, in members per spot.
@@ -788,6 +790,7 @@ fn main() -> anyhow::Result<()> {
             let best = max || !(fast || level.is_some() || static_quality);
             let level = if best { 9 } else { level.unwrap_or(5) };
             let order = if max { ReadOrder::Preserve } else { order };
+            let asked = order;
             let interleaved = interleaved.filter(|_| inputs.len() == 1);
             // The shared reference keeps read order. Spots wider than it takes reorder
             // instead and restore the order, which cannot be encrypted.
@@ -807,6 +810,7 @@ fn main() -> anyhow::Result<()> {
             if encrypt && reorders {
                 anyhow::bail!("--encrypt does not support --order any/shuffle");
             }
+            warn_ineffective(asked, reorders, keep_order, no_rescue, block_reads);
             // With `--max-lossy`, picked from the first reads. Those of stdin cannot be
             // read twice, so they are kept to be put back in front of the rest.
             let mut head = None;
@@ -907,6 +911,12 @@ fn main() -> anyhow::Result<()> {
             // path (no output file is resolved or created).
             if let Some(fmt) = estimate {
                 return run_estimate(&inputs, params, best || reorders || shared_reference, fmt);
+            }
+            if asked == ReadOrder::Shuffle && !keep_order {
+                warn_shuffle(spot > 1);
+            }
+            if reorders {
+                warn_held_in_memory(&inputs);
             }
             let output = match output {
                 Some(p) => p,
@@ -2368,6 +2378,98 @@ fn warn_redundant_binning(inputs: &[PathBuf], binning: fqxv::QualityBinning) {
          targets {target_levels} and re-quantizes {pct:.0}% of sampled bases — this adds \
          distortion for little or no size gain.{hint}"
     );
+}
+
+/// Warn about options that do nothing in this run. `asked` is the order that was asked
+/// for; `reorders` is whether reads are reordered, which wide spots are by default.
+///
+/// A warning and not an error: none of these leaves the archive short of what was asked,
+/// and scripts pass them.
+fn warn_ineffective(
+    asked: ReadOrder,
+    reorders: bool,
+    keep_order: bool,
+    no_rescue: bool,
+    block_reads: Option<usize>,
+) {
+    if keep_order {
+        match asked {
+            ReadOrder::Preserve => {
+                warn!("--keep-order has no effect: read order is kept unless --order any is given");
+            }
+            ReadOrder::Any => {}
+            ReadOrder::Shuffle => {
+                warn!("--keep-order overrides --order shuffle: read order and names are kept");
+            }
+        }
+    }
+    if no_rescue && !reorders {
+        warn!("--no-rescue has no effect: reads are not reordered without --order any");
+    }
+    if reorders && block_reads.is_some_and(|n| n > 0) {
+        warn!(
+            "--block-reads does not apply to reads that are reordered (--order any or shuffle, \
+             or more than four reads per spot); it is used only if this input turns out \
+             smaller without reordering"
+        );
+    }
+}
+
+/// Say what `--order shuffle` gives up. `grouped` is whether the input is known to hold
+/// more than one read per spot.
+fn warn_shuffle(grouped: bool) {
+    if grouped {
+        warn!(
+            "--order shuffle acts as --order any on input with several reads per spot: \
+             read order and names are kept"
+        );
+    } else {
+        warn!(
+            "--order shuffle discards the original read order, and replaces read names that \
+             only count (such as SRA's) with new numbers; neither can be recovered"
+        );
+    }
+}
+
+/// Uncompressed FASTQ below which holding the input in memory is not worth a warning.
+const HELD_WARN_BYTES: u64 = 1 << 30;
+
+/// Warn that reordering holds the whole input in memory.
+///
+/// The least it takes is known: the library holds the text and the records parsed from
+/// it, or those of each file and of all of them interleaved, at the same time. Clustering
+/// adds to that by an amount that depends on the reads.
+fn warn_held_in_memory(inputs: &[PathBuf]) {
+    // Bytes of plain FASTQ, or `None` if any input is a pipe or gzipped.
+    let mut plain = Some(0u64);
+    let mut large = false;
+    for path in inputs {
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file());
+        let Some(meta) = meta.filter(|_| !is_stdin(path)) else {
+            (plain, large) = (None, true);
+            continue;
+        };
+        let mut magic = [0u8; 2];
+        let gzipped = File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok_and(|()| magic == [0x1f, 0x8b]);
+        if gzipped {
+            plain = None;
+            // FASTQ is rarely gzipped to less than a quarter.
+            large |= meta.len() >= HELD_WARN_BYTES / 4;
+        } else {
+            plain = plain.map(|n| n + meta.len());
+            large |= meta.len() >= HELD_WARN_BYTES;
+        }
+    }
+    if !large && plain.is_none_or(|n| n < HELD_WARN_BYTES) {
+        return;
+    }
+    let least = match plain {
+        Some(n) => format!("at least {}", report::format_size(n.saturating_mul(2))),
+        None => "at least twice the size of the uncompressed FASTQ".to_string(),
+    };
+    warn!("reordering reads holds the whole input in memory: {least}, and often much more");
 }
 
 fn open_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {

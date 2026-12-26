@@ -34,18 +34,18 @@ preserved for the split.
 | `--fast` | Compress quickly and in less memory, for a larger archive. Still lossless. The same as `--level 5`. See [Choosing a mode](#choosing-a-mode). |
 | `--max-lossy` | Smallest archive, at the cost of quality detail: **changes the data**. Rounds quality scores to the coarsest table for the platform (2 levels for short reads, 4 for Nanopore, 5 for PacBio) and otherwise compresses as the default does. See [Choosing a mode](#choosing-a-mode). |
 | `--estimate [<FORMAT>]` | Predict the archive size and compression ratio from a sample of the input, then exit **without writing anything**. Bare `--estimate` prints the human report; `--estimate tsv` prints a two-line table (`file`, `input_bytes`, `est_fqxv_bytes`, `ratio`). Conflicts with `--verify`. See [Estimating compression](#estimating-compression). |
-| `--threads <N>` | Worker threads (0 = all cores). |
+| `--threads <N>` | Worker threads (default 0 = all available cores). |
 
 ### Advanced options
 
 | Option | Description |
 | --- | --- |
 | `-l, --level <N>` | Effort 1–9 for `--fast` compression; implies `--fast`. Higher raises the sequence context order (up to order 11, reached at level 5) and the block size, and enables a hashed high-order tier at level 8+. `--fast` alone is level 5. |
-| `--block-reads <N>` | Reads per row group, overriding the size `--level` would pick. Decouples random-access granularity from effort: smaller groups give finer remote/parallel access and more parallelism at some ratio cost; larger groups the reverse. On long-read input, where a byte budget normally cuts blocks, an explicit N makes the read count alone govern the cut. Ignored by the reorder path (`--order any`). See [Row-group sizing](#row-group-sizing). |
-| `--order <MODE>` | Read-order guarantee: `preserve` (default, restores original order), `any` (allows reordering for a better ratio; single-end order may change), or `shuffle` (like `any`, but discards order and regenerates purely positional names — reorder-lossy, single-end only; grouped input and `--keep-order` fall back to `any`). |
+| `--block-reads <N>` | Reads per row group, overriding the size `--level` would pick. Decouples random-access granularity from effort: smaller groups give finer remote/parallel access and more parallelism at some ratio cost; larger groups the reverse. On long-read input, where a byte budget normally cuts blocks, an explicit N makes the read count alone govern the cut. Not used where reads are reordered (`--order any`), with a warning, nor where [grouping long reads](#grouping-long-reads) wins. See [Row-group sizing](#row-group-sizing). |
+| `--order <MODE>` | Read-order guarantee: `preserve` (default, restores original order), `any` (allows reordering for a better ratio; single-end order may change), or `shuffle` (like `any`, but discards order and regenerates purely positional names — reorder-lossy, single-end only, with a warning; grouped input and `--keep-order` fall back to `any`). `any` and `shuffle` hold the whole input in memory: at least twice the size of the uncompressed FASTQ, and often much more. |
 | `--interleaved <N>` | Interleaving of a *single* input, in members per spot (1 = single-end, 2 = paired as from `sracha get -Z`). Auto-detected from read names by default. Ignored with multiple inputs. |
-| `--keep-order` | With `--order any`, force original read order to be restored (store a permutation, code names/quality in original order). Chosen automatically when it makes the archive smaller. |
-| `--no-rescue` | With `--order any`, disable the adaptive assembly codecs (block-local literal-rescue and the whole-file global reference) and use the faster single-contig sequence codec only. |
+| `--keep-order` | With `--order any`, force original read order to be restored (store a permutation, code names/quality in original order). Chosen automatically when it makes the archive smaller. Without `--order any` it does nothing, and warns. |
+| `--no-rescue` | With `--order any`, disable the adaptive assembly codecs (block-local literal-rescue and the whole-file global reference) and use the faster single-contig sequence codec only. Without reordering it does nothing, and warns. |
 | `--quality-bin <MODE>` | `lossless` (default), or a lossy table: `bin8`, `bin4`, `bin2` (Illumina), `ont`, `hifi` (long read). See [Lossy quality binning](#lossy-quality-binning). |
 | `--platform <NAME>` | Sequencing platform to record: `illumina`, `nanopore`, `pacbio`, `mgi`. Auto-detected from read names by default; pass to override. |
 | `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system's). Used only on more than 2 GiB of long reads, and not with `--fast` or `--level`. |
@@ -89,7 +89,8 @@ than `--fast` and groups reads. `--level 9` writes the larger blocks and unsegme
 qualities, but does not group reads.
 
 `--order shuffle` can be smaller still for single-end reads, by discarding their names
-and order.
+and order. It warns that it does so. Like `--order any`, it holds the whole input in
+memory; above about 1 GB of FASTQ, `compress` says how much that takes at least.
 
 !!! warning "`--max` is deprecated"
 
@@ -248,7 +249,8 @@ The per-group and per-stream byte offsets recorded in the footer are what make
 this projection possible without reading whole blocks — see
 [Container format → Column projection](../design/container.md#footer-index-info-and-random-access).
 The reorder path (`--order any`) clusters globally and does not use this
-sizing, so `--block-reads` is ignored there.
+sizing, so `--block-reads` is not used there, unless the input comes out smaller
+without reordering.
 
 ## Grouping long reads
 
