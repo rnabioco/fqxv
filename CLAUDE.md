@@ -159,7 +159,7 @@ an archive with `feature::STATIC_QUALITY`; such a stream needs the block's read
 lengths and bases to decode). The exact byte layout is documented in the module doc
 comment at the top of `container/mod.rs` — read it before touching the format; the
 evolution policy (what warrants a minor bump vs a feature bit vs a major bump) is in
-`docs/design/container.md`. Under `--max`, long reads that overlap share a block
+`docs/design/container.md`. Without `--fast`, long reads that overlap share a block
 (`container/cluster.rs`, `container/grouped.rs`, `feature::GROUPED`), so code that
 walks blocks must not assume they are in file order.
 
@@ -175,8 +175,11 @@ walks blocks must not assume they are in file order.
 - **`+` normalization is intentional** — the optional repeated `+` header line is
   dropped (as SPRING/fqz_comp do); name, sequence, and quality are otherwise
   preserved exactly. This is the one documented deviation from byte-losslessness.
-- **CLI effort mapping.** `--level 1-9` maps to sequence context order and block
-  size via `level_to_order`/`level_to_block` in `fqxv-cli/src/main.rs`.
+- **CLI modes.** The default is the smallest lossless archive (level 9 plus the shared
+  reference or read grouping). `--fast` is `--level 5`; `--level 1-9` maps to sequence
+  context order and block size via `level_to_order`/`level_to_block` in
+  `fqxv-cli/src/main.rs`. `--max-lossy` adds quality binning. `--max` is a deprecated,
+  hidden name for the default and must stay lossless.
 - **Encryption stays per-block.** When `Params.encrypt`/an archive's
   `feature::ENCRYPTED` bit is set, sealing/opening must stay a per-block,
   order-free operation (`fqxv_crypt::ArchiveCipher`) — never a stream cipher

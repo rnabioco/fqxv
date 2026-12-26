@@ -23,14 +23,14 @@ maturin develop            # from crates/fqxv-python/
 `fqxv.open()` streams records in the order the archive stores them — the original
 file order for every order-preserving archive, which is the default and includes
 every paired archive. It works on **every** layout, including the
-globally-reordered ones (`--order any`, `--max`, `--order shuffle`), where
+globally-reordered ones (`--order any`, `--order shuffle`), where
 single-end reads come back clustered rather than in file order; check
 `fqxv.inspect(path).keep_order` if that matters. Decoding runs on a background
 thread behind a bounded channel, so a plain archive streams in constant memory;
 a globally-reordered archive has mutually dependent streams and is decoded
 whole-file, so it stays resident while you iterate.
 
-A long-read archive written with `--max` may store overlapping reads together
+A long-read archive written without `--fast` may store overlapping reads together
 (`fqxv.inspect(path).grouped`). Its records still come in their original order, which
 means decoding everything before the first one; more than 2 GiB of reads wait in a
 file under `$TMPDIR`. Pass `any_order=True` to `open()`, `decompress_to_path()` or
@@ -228,7 +228,7 @@ original order, `None` for every other archive.
 !!! note "Reordered archives"
 
     Projection and `open_index` require the plain (per-block) layout. A
-    globally-reordered archive (`--order any`, `--max`, `--order shuffle`) has no
+    globally-reordered archive (`--order any`, `--order shuffle`) has no
     footer index — its streams are mutually dependent — so these raise
     `fqxv.FqxvError`. Use `fqxv.open()` to iterate those (with `streams=` if you
     only need a subset). Check

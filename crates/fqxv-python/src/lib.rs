@@ -385,7 +385,7 @@ impl PyInfo {
         self.inner.required_features
     }
     /// Whether row groups hold overlapping reads instead of consecutive ones (long
-    /// reads under `--max`). Decoding still restores the original order.
+    /// reads, by the CLI's default). Decoding still restores the original order.
     #[getter]
     fn grouped(&self) -> bool {
         self.inner.grouped
@@ -862,7 +862,7 @@ fn to_bytes_list<'py>(py: Python<'py>, items: Vec<Vec<u8>>) -> Vec<Bound<'py, Py
 /// check), and on long-read archives quality is coded against the bases, so
 /// selecting quality still decodes the sequence stream internally.
 ///
-/// Records come in their original order. A long-read archive written with `--max`
+/// Records come in their original order. A long-read archive written without `--fast`
 /// may store overlapping reads together (`inspect(...).grouped`); restoring the order
 /// then decodes everything before the first record, holding more than 2 GiB of reads
 /// in a file under `$TMPDIR`. `any_order=True` yields them as stored instead, at once.

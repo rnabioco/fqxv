@@ -19,8 +19,8 @@ DATA_DIR="${FQXV_DATA_DIR:-${SCRATCH:-$HOME/scratch}/fqxv/data}"
 RESULTS_DIR="${FQXV_RESULTS_DIR:-${SCRATCH:-$HOME/scratch}/fqxv/results}"
 THREADS="${FQXV_THREADS:-$(nproc)}"
 INPUT_MODE="${FQXV_INPUT:-r1}"
-# fqxv, fqxv9 (level 9), fqxv-reorder (--order any), fqxv-max (--max, i.e.
-# `-l 9 --order any` — the advertised best-ratio preset), and the lossy quality
+# fqxv (--fast), fqxv9 (level 9), fqxv-reorder (--order any), fqxv-max (the default mode,
+# the advertised best-ratio preset), and the lossy quality
 # points fqxv-bin8/bin4/bin2 all share one binary; the rest are external
 # baselines. spring-illbin (`-q ill_bin`, Illumina 8-level) and spring-binary
 # (`-q binary`, 2-level) are SPRING's lossy quality modes — the only field tools
@@ -164,26 +164,25 @@ is_name_lossy() { [[ "$1" == *shuffle* ]]; }
 compress() {  # tool input out_prefix
   local tool="$1" in="$2" pfx="$3"
   case "$tool" in
-    fqxv)          COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --threads "$THREADS" ;;
+    fqxv)          COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --fast --threads "$THREADS" ;;
     fqxv9)         COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force -l 9 --threads "$THREADS" ;;
     fqxv-reorder)  COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --order any --threads "$THREADS" ;;
-    # fqxv-max: the advertised best-ratio preset (`--max` == `-l 9 --order any`):
-    # deepest sequence context AND read reordering together.
-    fqxv-max)      COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --max --threads "$THREADS" ;;
+    # fqxv-max: the advertised best-ratio preset, fqxv's default mode.
+    fqxv-max)      COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --threads "$THREADS" ;;
     # fqxv-shuffle: best-ratio RENUMBER preset (`-l 9 --order shuffle`) — the
     # apples-to-apples point vs SPRING, which also renumbers/reorders. Reads come
     # back as a seq+qual multiset with fresh names (name-lossy); verified below
     # with a `--no-names` digest, as SPRING's own reordering is verified by a
     # (order-independent) multiset digest.
     fqxv-shuffle)  COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force -l 9 --order shuffle --threads "$THREADS" ;;
-    fqxv-bin8)     COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --quality-bin bin8 --threads "$THREADS" ;;
-    fqxv-bin4)     COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --quality-bin bin4 --threads "$THREADS" ;;
-    fqxv-bin2)     COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --quality-bin bin2 --threads "$THREADS" ;;
+    fqxv-bin8)     COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --fast --quality-bin bin8 --threads "$THREADS" ;;
+    fqxv-bin4)     COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --fast --quality-bin bin4 --threads "$THREADS" ;;
+    fqxv-bin2)     COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --fast --quality-bin bin2 --threads "$THREADS" ;;
     # Long-read lossy quality bins (CoLoRd-matched cutpoints). Like-for-like vs
     # colord-lossy below. bin_scheme -> none, so rt verifies names+bases only
     # plus quality-distortion metrics (as for spring-*), not the exact table.
-    fqxv-binont)   COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --quality-bin ont --threads "$THREADS" ;;
-    fqxv-binhifi)  COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --quality-bin hifi --threads "$THREADS" ;;
+    fqxv-binont)   COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --fast --quality-bin ont --threads "$THREADS" ;;
+    fqxv-binhifi)  COMP="$pfx.fqxv"; measure "$FQXV_BIN" compress "$in" $PLAT_FLAG -o "$COMP" --force --fast --quality-bin hifi --threads "$THREADS" ;;
     # reorder + binning combined — the like-for-like rivals to SPRING's lossy
     # modes (spring-illbin vs fqxv-reorder-bin8, spring-binary vs -bin2), since
     # SPRING always reorders. The plain fqxv-bin* rows keep original order.

@@ -208,7 +208,7 @@ impl Index {
     }
 
     /// Where the read order is stored, for an archive whose row groups hold
-    /// overlapping reads instead of consecutive ones (long reads under `--max`).
+    /// overlapping reads instead of consecutive ones (long reads, by the CLI's default).
     /// Fetch it, check it with [`Index::verify_read_order`] and pass it to
     /// [`decode_read_order`]. `None` means the reads are in original order as they
     /// stand, group after group.

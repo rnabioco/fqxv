@@ -31,7 +31,8 @@ preserved for the split.
 | `-o, --output <PATH>` | Output `.fqxv` path. Defaults to the first input's name with the FASTQ/gzip extension replaced by `.fqxv` (`reads.fastq.gz` → `reads.fqxv`), alongside the input. Required when reading from stdin (`-`). |
 | `-f, --force` | Overwrite the output archive if it already exists. By default `compress` refuses to clobber an existing file and errors before doing any work. |
 | `--verify` | After writing the archive, re-read and fully decode it to confirm it round-trips before reporting success — recommended before deleting the source FASTQ. See [Verifying on write](#verifying-on-write). |
-| `--max` | Maximum-compression preset: deepest sequence context plus read reordering *where it helps* (applied to short reads, auto-skipped for long reads). Long reads instead have overlapping reads stored together when that is smaller; see [Long reads under `--max`](#long-reads-under-max). Overrides `--level`/`--order`. Single-end short reads may come back reordered; add `--keep-order` to keep the input order. |
+| `--fast` | Compress quickly and in less memory, for a larger archive. Still lossless. The same as `--level 5`. See [Choosing a mode](#choosing-a-mode). |
+| `--max-lossy` | Smallest archive, at the cost of quality detail: **changes the data**. Rounds quality scores to the coarsest table for the platform (2 levels for short reads, 4 for Nanopore, 5 for PacBio) and otherwise compresses as the default does. See [Choosing a mode](#choosing-a-mode). |
 | `--estimate [<FORMAT>]` | Predict the archive size and compression ratio from a sample of the input, then exit **without writing anything**. Bare `--estimate` prints the human report; `--estimate tsv` prints a two-line table (`file`, `input_bytes`, `est_fqxv_bytes`, `ratio`). Conflicts with `--verify`. See [Estimating compression](#estimating-compression). |
 | `--threads <N>` | Worker threads (0 = all cores). |
 
@@ -39,22 +40,53 @@ preserved for the split.
 
 | Option | Description |
 | --- | --- |
-| `-l, --level <N>` | Effort 1–9; higher raises the sequence context order (up to order 11, reached at level 5) and the block size, and enables a hashed high-order tier at level 8+. Default: 5. |
-| `--block-reads <N>` | Reads per row group, overriding the size `--level` would pick. Decouples random-access granularity from effort: smaller groups give finer remote/parallel access and more parallelism at some ratio cost; larger groups the reverse. On long-read input, where a byte budget normally cuts blocks, an explicit N makes the read count alone govern the cut. Sequence order still follows `--level`. Ignored by the reorder path (`--order any`/`--max`). See [Row-group sizing](#row-group-sizing). |
+| `-l, --level <N>` | Effort 1–9 for `--fast` compression; implies `--fast`. Higher raises the sequence context order (up to order 11, reached at level 5) and the block size, and enables a hashed high-order tier at level 8+. `--fast` alone is level 5. |
+| `--block-reads <N>` | Reads per row group, overriding the size `--level` would pick. Decouples random-access granularity from effort: smaller groups give finer remote/parallel access and more parallelism at some ratio cost; larger groups the reverse. On long-read input, where a byte budget normally cuts blocks, an explicit N makes the read count alone govern the cut. Ignored by the reorder path (`--order any`). See [Row-group sizing](#row-group-sizing). |
 | `--order <MODE>` | Read-order guarantee: `preserve` (default, restores original order), `any` (allows reordering for a better ratio; single-end order may change), or `shuffle` (like `any`, but discards order and regenerates purely positional names — reorder-lossy, single-end only; grouped input and `--keep-order` fall back to `any`). |
 | `--interleaved <N>` | Interleaving of a *single* input, in members per spot (1 = single-end, 2 = paired as from `sracha get -Z`). Auto-detected from read names by default. Ignored with multiple inputs. |
 | `--keep-order` | With `--order any`, force original read order to be restored (store a permutation, code names/quality in original order). Chosen automatically when it makes the archive smaller. |
 | `--no-rescue` | With `--order any`, disable the adaptive assembly codecs (block-local literal-rescue and the whole-file global reference) and use the faster single-contig sequence codec only. |
 | `--quality-bin <MODE>` | `lossless` (default), or a lossy table: `bin8`, `bin4`, `bin2` (Illumina), `ont`, `hifi` (long read). See [Lossy quality binning](#lossy-quality-binning). |
 | `--platform <NAME>` | Sequencing platform to record: `illumina`, `nanopore`, `pacbio`, `mgi`. Auto-detected from read names by default; pass to override. |
-| `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system's). Used only by `--max` on more than 2 GiB of long reads. |
+| `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system's). Used only on more than 2 GiB of long reads, and not with `--fast` or `--level`. |
 
 ### Encryption options
 
 | Option | Description |
 | --- | --- |
-| `--encrypt` | Encrypt the archive with a passphrase (ChaCha20-Poly1305, per-block AEAD). Not supported together with `--order any`/`shuffle` or `--max`. **There is no recovery without the passphrase** — losing it means losing the archive. See [Encryption](#encryption). |
+| `--encrypt` | Encrypt the archive with a passphrase (ChaCha20-Poly1305, per-block AEAD). Not supported together with `--order any`/`shuffle`. Long reads are then not grouped, nor spots of more than four reads reordered, so those archives are larger. **There is no recovery without the passphrase** — losing it means losing the archive. See [Encryption](#encryption). |
 | `--password-file <PATH>` | Read the passphrase from a file's contents (a single trailing newline is stripped). Requires `--encrypt`. |
+
+## Choosing a mode
+
+| | default | `--fast` | `--max-lossy` |
+| --- | --- | --- | --- |
+| Names, order, sequence | kept exactly | kept exactly | kept exactly |
+| Quality | kept exactly | kept exactly | rounded, cannot be recovered |
+| Looks for redundancy across reads | yes | no | yes |
+| Time and memory | most | least | as the default |
+
+**The default** writes the smallest archive that gives everything back. It codes
+short reads against a [reference assembled from them](../design/shared-reference.md)
+and [groups long reads that overlap](#grouping-long-reads), and keeps either only if
+it is smaller. A 30x human genome comes to 11.3 GB against 31.8 GB with `--fast`, but
+takes about 25 minutes and 60 GB of memory on 32 threads. Spots of more than four
+reads are [reordered](../design/reordering.md) instead, which holds the whole input
+in memory; their order is restored.
+
+**Use `--fast`** when time or memory is short, or when the archive must decode on
+many threads or be read at random: reading sequence from the middle of a default
+archive first decodes the reference up to there, and default Nanopore archives have
+few blocks to decode in parallel.
+
+`--order shuffle` can be smaller still for single-end reads, by discarding their names
+and order.
+
+!!! warning "`--max` is deprecated"
+
+    Maximum lossless compression used to need `--max`. It is now the default, and
+    `--max` still works, still lossless, with a warning. It does not mean
+    `--max-lossy`.
 
 ## Examples
 
@@ -62,8 +94,8 @@ preserved for the split.
 # single-end, gzipped input (-o defaults to reads.fqxv)
 fqxv compress reads.fastq.gz
 
-# paired-end at higher effort
-fqxv compress sample_R1.fq.gz sample_R2.fq.gz -o sample.fqxv --level 7 --threads 16
+# paired-end
+fqxv compress sample_R1.fq.gz sample_R2.fq.gz -o sample.fqxv --threads 16
 
 # 10x single-cell (R1 + R2 + I1 + I2)
 fqxv compress R1.fq R2.fq I1.fq I2.fq -o sample.fqxv
@@ -78,8 +110,11 @@ fqxv compress hifi_reads.fastq -o hifi_reads.fqxv --quality-bin hifi
 # finer row groups for remote/parallel access (smaller range fetches)
 fqxv compress reads.fastq.gz -o reads.fqxv --block-reads 65536
 
-# maximum compression (deepest context + read reordering where it helps)
-fqxv compress reads.fastq.gz --max
+# quickly and in less memory, for a larger archive
+fqxv compress reads.fastq.gz --fast
+
+# smallest archive, discarding quality detail
+fqxv compress reads.fastq.gz --max-lossy
 
 # verify the archive round-trips before trusting (or deleting) the source
 fqxv compress reads.fastq.gz --verify
@@ -115,8 +150,7 @@ is the check to run before deleting the source FASTQ.
 - On any failure — a decode error or a read-count mismatch — the archive is left
   in place for inspection and the command exits non-zero. A bad archive is never
   reported as done.
-- It adds a full decode pass, so expect roughly double the wall time (the
-  `--max` / reorder path is the heaviest).
+- It adds a full decode pass, so expect a longer run.
 - It validates the bytes the encoder emitted, not long-term on-disk durability;
   for the latter, re-run [`fqxv verify`](verify.md) against the stored file later.
 
@@ -162,20 +196,21 @@ reads.fastq.gz	62898962	39405273	1.5962
 
 **Accuracy.** Because blocks are coded independently and the models are per-block
 stationary, the sample's ratio is a faithful proxy for the whole file — in
-practice within ~1–2% of a real run (every projected figure is marked `~`). The
+practice within ~1–2% of a real `--fast` run (every projected figure is marked `~`). The
 projection scales the sample by the fraction of on-disk bytes it consumed, so it
 works for plain and gzipped inputs alike.
 
-**Reordering is a lower bound.** `--order any` / `--max` reordering is *not*
-modeled — its cross-read redundancy grows with read count, so a small sample
-can't capture it. With those flags the estimate is a **conservative lower bound**
-(the real archive comes out that size or smaller), and the report says so.
+**By default the estimate is an upper limit.** Redundancy across reads is *not*
+modeled: it grows with read count, so a small sample can't capture it. The estimate
+is what `--fast` would write. Without `--fast` or `--level` the real archive comes
+out that size or smaller, often by half or more on deeply sequenced short reads, and
+the report says so.
 
 ## Row-group sizing
 
 The archive is a run of independently-coded **row groups** (blocks); the row
 group is the unit of parallelism, of coarse random access, and of remote column
-projection. By default its size comes from `--level` — higher effort uses larger
+projection. Its size comes from `--level`, and the default uses the largest — higher effort uses larger
 groups, which train the sequence model on more reads for a better ratio. Pass
 `--block-reads <N>` to set it directly and decouple granularity from effort.
 
@@ -185,16 +220,15 @@ train on per group) and a slightly larger footer index. Larger groups compress
 better but make the smallest independently-fetchable unit coarser. When archiving
 to object storage where clients issue small `Range` reads — say, fetching just
 the read names, or just one row group — a smaller `--block-reads` makes those
-fetches cheaper; for a write-once/read-sequentially archive the `--level` default
-is the right call.
+fetches cheaper; for a write-once/read-sequentially archive leave it alone.
 
 **Long reads are sized in bytes, not reads.** A long-read file holds so few
 reads that the read count never binds; blocks are cut by a raw-sequence byte
-budget instead. For Nanopore input that budget defaults to **64 MiB** (other
+budget instead. For Nanopore input that budget is **64 MiB** with `--fast` (other
 platforms use the 256 MiB cap): on a 576 MB MinION file that is 5 blocks
 instead of 2, which took full decode from flat-at-any-thread-count to 3.2×
 faster at 8 threads, and `--fasta` from 4.6 s to 1.9 s, for +1.08% archive
-size. `--max` keeps maximal 256 MiB blocks — its contract is the smallest
+size. The default keeps maximal 256 MiB blocks — it is meant to be the smallest
 archive, and the last ~1% lives in the sequence codec's per-block coverage.
 To trade further in either direction pass `--block-reads`: with it the read
 count alone governs the cut (e.g. `--block-reads 2000` on ~14 kb reads is
@@ -204,16 +238,16 @@ blocks at any level).
 The per-group and per-stream byte offsets recorded in the footer are what make
 this projection possible without reading whole blocks — see
 [Container format → Column projection](../design/container.md#footer-index-info-and-random-access).
-The reorder path (`--order any`/`--max`) clusters globally and does not use this
+The reorder path (`--order any`) clusters globally and does not use this
 sizing, so `--block-reads` is ignored there.
 
-## Long reads under `--max`
+## Grouping long reads
 
-Long reads that overlap are usually far apart in the file. `--max` finds them and
+Long reads that overlap are usually far apart in the file. The default finds them and
 stores them in the same row group, which on ordinary-coverage PacBio HiFi makes the
 archive much smaller. The original order is recorded and restored by `decompress`.
-It is compared with the archive `--max` would otherwise write, and the smaller is
-kept.
+It is compared with the archive that would otherwise be written, and the smaller is
+kept. `--fast` and `--level` skip this.
 
 This needs the whole input before anything can be written, whether it comes from a
 file or a pipe. Up to 2 GiB of FASTQ is held in memory, and more goes to a temporary
@@ -237,6 +271,9 @@ are never touched, and a binned read still aligns exactly where the original did
 | `bin2` | 2 | custom, most aggressive |
 | `ont` | 4 | Oxford Nanopore (CoLoRd ONT cutpoints) |
 | `hifi` | 5 | PacBio HiFi (CoLoRd HiFi cutpoints; Q93 kept exact) |
+
+`--max-lossy` picks the coarsest table for the platform it detects: `bin2`, `ont` or
+`hifi`. Long reads whose platform is unclear get `hifi`.
 
 **Match the table to the platform.** The tables are not interchangeable: the
 Illumina bins are absolute-Phred cutpoints that collapse HiFi's narrow high-Q
@@ -283,8 +320,7 @@ no per-stream breakdown (that can't be known without decrypting every block);
 catches an archive whose trailing blocks were silently dropped — see
 [`fqxv verify`](verify.md#encryption).
 
-Not supported with `--order any`/`shuffle` or `--max` (which implies
-`--order any`) in this release — that layout needs its own encryption design,
+Not supported with `--order any`/`shuffle` in this release — that layout needs its own encryption design,
 distinct from the plain layout's per-block scheme. Column-projection random
 access (`fqxv.remote` in the Python bindings) is also not supported against an
 encrypted archive: whole-block encryption means a single stream can't be

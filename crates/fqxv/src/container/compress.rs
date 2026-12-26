@@ -163,8 +163,8 @@ pub struct Params {
     /// only). At ONT coverage many earlier reads overlap a span with independent
     /// error patterns; trying `tile_max_refs` of them and keeping the cheapest edit
     /// script is the dominant ONT sequence-ratio lever. Ratio/speed only. Default 1
-    /// (greedy single reference); the CLI raises it at the top effort levels, `--max`
-    /// to the best-ratio operating point.
+    /// (greedy single reference); the CLI raises it at the top effort levels and by
+    /// default.
     pub tile_max_refs: usize,
     /// Per-block raw-sequence byte budget; 0 (the default) means auto.
     ///
@@ -186,7 +186,7 @@ pub struct Params {
     /// it **chunked** ([`LONGREAD_QUALITY_CHUNKS`] segments: a serial warmup
     /// plus K−1 chunks that encode and decode in parallel), for a measured
     /// ~0.2–0.4% of archive size. `1` pins the serial (smallest) layout — the
-    /// CLI's `--max` does this, keeping its smallest-archive contract — and an
+    /// CLI's default does this, to write the smallest archive — and an
     /// explicit K ≥ 2 forces that segment count. Short-read platforms are
     /// always serial (their quality decodes block-parallel already); the coder
     /// also falls back to serial for blocks too small to be worth segmenting.
@@ -207,13 +207,13 @@ pub struct Params {
     /// Encrypt the archive with a passphrase (ChaCha20-Poly1305, per-block AEAD via
     /// `fqxv_crypt`). `None` (the default) writes a plain archive. See
     /// `docs/design/encryption.md`. Not supported together with [`Params::reorder`]
-    /// (`--order any`/`shuffle`/`--max`) in this release — [`encode_reordered`]
+    /// (`--order any`/`shuffle`) in this release — [`encode_reordered`]
     /// refuses that combination.
     pub encrypt: Option<EncryptSpec>,
     /// Code short-read sequence against a reference assembled from the reads, if that
     /// makes the archive smaller ([`crate::feature::SHARED_REFERENCE`]). Read order is
     /// kept. Ignored for long reads, for more than four reads per spot, and together with
-    /// [`Params::reorder`]. The CLI's `--max` sets it. Writing a human genome takes
+    /// [`Params::reorder`]. The CLI sets it by default. Writing a human genome takes
     /// about 35 GB of memory (60 GB at the CLI's top level), and reading it about 19 GB.
     pub shared_reference: Option<SharedReference>,
     /// Fit a table to the file's qualities and code from it every block whose quality

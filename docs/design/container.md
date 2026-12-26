@@ -350,7 +350,7 @@ parallelism — and 256 MiB left a typical single-flowcell ONT file at ~2 blocks
 with a decode curve flat in the thread count (issue #273). 64 MiB is the
 measured knee: +1.08% archive for 3.2× full decode at 8 threads on a 576 MB
 MinION file, the cost concentrated in the overlap codec's per-block coverage.
-The CLI's `--max` pins the cap back (smallest-archive contract), and an explicit
+The CLI's default pins the cap back (smallest-archive contract), and an explicit
 `--block-reads` also pins it so the read count alone governs. The budget is a
 pure function of input and parameters — platform comes from the caller or
 content/name detection, never the pool — so thread-count determinism survives.
@@ -375,8 +375,8 @@ the per-block best of the other methods, not order-k alone). See
 
 At ordinary coverage consecutive long reads almost never overlap, so a block of
 them has little to share: on a full Revio WGS run, coding the file as one block
-needs about a third of the sequence bytes that file-order blocks do. Under `--max`
-the container therefore chooses which reads share a block (`GROUPED` feature bit).
+needs about a third of the sequence bytes that file-order blocks do. By default
+the CLI therefore chooses which reads share a block (`GROUPED` feature bit).
 
 **Choosing.** Every read is sketched by its canonical 25-mers, one in 64 kept by
 hash. Reads sharing sampled k-mers are neighbours, weighted by how many; k-mers in
@@ -417,7 +417,7 @@ order skips all that: `fqxv decompress --any-order` emits block by block, and
 finish.
 
 **What does not combine.** Only single-end long reads are grouped. Paired and
-single-cell input, short reads and every level below `--max` are laid out as before.
+single-cell input, short reads and `--fast` archives are laid out as before.
 `GROUPED` together with encryption, a reference frame, reordering or `G > 1` is
 refused. `--recover` restores the order of the surviving reads as long as the order
 frame and the footer are intact, and otherwise emits them as stored and says so.

@@ -1,5 +1,10 @@
 # Benchmarks
 
+!!! note "Mode names on this page"
+
+    These runs predate the change of default. What they call the **default** is now
+    `--fast`, and what they call **`--max`** is now the default.
+
 Field comparison against general-purpose and FASTQ-specific compressors on two
 real Illumina RNA-seq runs spanning both quality regimes. Produced by the
 harness in `bench/`, 4M-read subsets, 44 threads per tool, single node.
@@ -40,7 +45,7 @@ regardless of thread count):
 
 ### What `--max` does now
 
-The `--max` figures on this page were measured with releases up to 0.8, where it
+The `--max` figures on this page (now the default) were measured with releases up to 0.8, where it
 reordered short reads and stored a permutation to restore their order. Since then
 it codes them against a [shared reference](design/shared-reference.md) instead,
 which keeps the order without a permutation. The short-read `--max` rows have not

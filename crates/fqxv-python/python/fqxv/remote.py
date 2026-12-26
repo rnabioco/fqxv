@@ -29,7 +29,7 @@ the shape). A short async example:
     index.verify_stream(0, "names", coded)
     names = fqxv.decode_names_bytes(coded)
 
-Long-read archives written with ``--max`` may store overlapping reads together. A whole
+Long-read archives written without ``--fast`` may store overlapping reads together. A whole
 column still comes back in the original read order (one more small range request), but
 the rows of selected ``groups`` come back as stored; a client driving the primitives
 itself finds the order with ``Index.read_order_range``.
@@ -296,7 +296,7 @@ def stream(
     """Iterate records from a remote archive without staging it to disk. The HTTP
     response feeds straight into the streaming decoder, so records flow out as
     blocks arrive. Yields fqxv ``Record`` objects in original order; see
-    :func:`fqxv.open` for ``any_order``, without which a ``--max`` long-read archive
+    :func:`fqxv.open` for ``any_order``, without which a grouped long-read archive
     may be decoded whole before the first record.
 
     ``streams`` selects which per-read streams to decode (see :func:`fqxv.open`):

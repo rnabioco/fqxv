@@ -5,6 +5,8 @@ reads (see "What already works" below); this note scopes the two ratio levers â€
 a cross-read **overlap sequence codec** and **long-read quality tuning** â€”
 against the field (CoLoRd, NanoSpring, ENANO/RENANO).
 
+On this page `--max` is the CLI's default, by its old name, and "default" is `--fast`.
+
 Where each lever stands:
 
 | Lever | Status |

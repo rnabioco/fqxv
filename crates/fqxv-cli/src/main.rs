@@ -42,8 +42,8 @@ Examples:
   # Paired-end: mates are interleaved per spot into one archive
   fqxv compress sample_R1.fastq.gz sample_R2.fastq.gz -o sample.fqxv
 
-  # Squeeze harder: top level plus read reordering (single-end order may change)
-  fqxv compress reads.fastq.gz -l 9 --order any
+  # Compress quickly and in less memory, for a larger archive
+  fqxv compress reads.fastq.gz --fast
 
   # Stream to stdout (-Z, always raw) and pipe straight into an aligner
   fqxv decompress sample.fqxv -Z | bwa mem -p ref.fa -
@@ -71,7 +71,7 @@ Examples:
 /// explains the release/development distinction.
 const VERSION: &str = env!("FQXV_VERSION");
 
-/// Most reads per spot the shared reference takes, so that `--max` can use it.
+/// Most reads per spot the shared reference takes, so that the default can use it.
 const MAX_SHARED_SPOT: usize = 4;
 
 /// Reference-free FASTQ archiver for short-read data.
@@ -172,24 +172,34 @@ enum Command {
         /// archive.
         #[arg(short = 'f', long)]
         force: bool,
-        /// Maximum-compression preset (overrides `--level`/`--order`).
+        /// Compress quickly and in less memory, for a larger archive.
         ///
-        /// The deepest sequence context, plus redundancy across reads *where it
-        /// helps*. Short reads are coded against a reference assembled from them,
-        /// which takes about 60 GB of memory for a human genome. Long reads
-        /// (nanopore/PacBio) instead have overlapping reads stored together; that
-        /// takes over twice the time, and an input of more than 2 GiB is held in a
-        /// temporary file (`--temp-dir`). Read order is kept, and names, sequence
-        /// and quality are preserved exactly. Spots of more than four reads are
-        /// reordered instead, and come back in their original order.
+        /// Skips the search for redundancy across short reads and grouping of long
+        /// reads that the default does. On deeply sequenced short reads the archive
+        /// is often two to three times the size. Still lossless. The same as
+        /// `--level 5`.
         #[arg(long)]
+        fast: bool,
+        /// Smallest archive, at the cost of quality detail (lossy).
+        ///
+        /// Changes the data. Compresses as the default does, and rounds quality
+        /// scores to the coarsest table for the platform: 2 levels for short reads,
+        /// 4 for Nanopore, 5 for PacBio. The original scores cannot be recovered.
+        /// Sequence, names and read order are kept exactly. `--quality-bin` picks a
+        /// gentler table.
+        #[arg(long, conflicts_with_all = ["fast", "level", "quality_bin", "max", "static_quality"])]
+        max_lossy: bool,
+        /// Deprecated: maximum lossless compression is now the default.
+        ///
+        /// Accepted so that existing scripts keep working, and lossless as before.
+        /// Overrides `--level` and `--order`, as it always did.
+        #[arg(long, hide = true, conflicts_with = "fast")]
         max: bool,
         /// Re-decode the archive after writing to confirm it round-trips.
         ///
         /// Recommended before deleting the source FASTQ. Catches a codec or
-        /// memory error that produced a CRC-valid-but-wrong archive. Roughly
-        /// doubles wall time (adds a decode pass; the reorder and `--max` paths
-        /// are the heaviest). On failure the archive is left in place and the
+        /// memory error that produced a CRC-valid-but-wrong archive. Adds a full
+        /// decode pass. On failure the archive is left in place and the
         /// command exits non-zero.
         #[arg(long, conflicts_with = "estimate")]
         verify: bool,
@@ -198,20 +208,21 @@ enum Command {
         /// Writes nothing, and does not code the data: it measures the empirical
         /// entropy of a bounded leading sample (names are the exception — those
         /// are coded with the real tokenizer) and projects the whole-file archive
-        /// from it, at a fraction of a real run's cost. Redundancy across reads
-        /// (`--order any`/`--max`) is not modeled, so with it the estimate is a
-        /// conservative lower bound — the real archive comes out this size or
-        /// smaller. Pass `tsv` for a two-line machine-readable table (`file`,
+        /// from it, at a fraction of a real run's cost. Redundancy across reads is
+        /// not modeled, so the estimate is close with `--fast` or `--level`, and an
+        /// upper limit otherwise: the real archive comes out this size or smaller,
+        /// often much smaller. Pass `tsv` for a two-line machine-readable table (`file`,
         /// `input_bytes`, `est_fqxv_bytes`, `ratio`) instead of the human report.
         #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "human", value_name = "FORMAT")]
         estimate: Option<EstimateFormat>,
-        /// Compression effort level (1-9); higher raises the sequence order.
+        /// Effort for `--fast` compression (1-9); implies `--fast`.
         ///
-        /// The primary effort knob when you aren't using `--max`. Higher levels
-        /// raise the sequence context order (and, at the top levels, enable a
-        /// hashed high-order model) for a better ratio at more time and memory.
-        #[arg(short, long, default_value_t = 5, help_heading = "Advanced")]
-        level: u8,
+        /// Higher levels raise the sequence context order (up to level 5) and the
+        /// block size, and from level 8 add a hashed high-order model, for a better
+        /// ratio at more time and memory. No level looks for redundancy across short
+        /// reads, so even 9 is usually larger than the default without `--level`.
+        #[arg(short, long, help_heading = "Advanced")]
+        level: Option<u8>,
         /// Opt-in lossy quality binning (default: lossless).
         ///
         /// Changes the data. Quantizes quality scores to a fixed set of levels
@@ -257,8 +268,7 @@ enum Command {
         /// budget normally sets the block size, an explicit N makes the read
         /// count alone govern the cut — e.g. `--block-reads 2000` on ~14 kb
         /// nanopore reads yields ~28 MB blocks for more decode parallelism.
-        /// Sequence order still follows `--level`. Ignored by the reorder path
-        /// (`--order any`/`--max`), which clusters globally.
+        /// Ignored by the reorder path (`--order any`), which clusters globally.
         #[arg(long, value_name = "N", help_heading = "Advanced")]
         block_reads: Option<usize>,
         /// Force single-input interleaving, in members per spot.
@@ -282,8 +292,8 @@ enum Command {
         platform: Option<Platform>,
         /// Directory for temporary files (default: `$TMPDIR`, or the system's).
         ///
-        /// Used only by `--max` on long reads, and only above 2 GiB of FASTQ. Needs
-        /// about as much space as the uncompressed FASTQ.
+        /// Used only on long reads, only above 2 GiB of FASTQ, and not with `--fast`
+        /// or `--level`. Needs about as much space as the uncompressed FASTQ.
         #[arg(long, value_name = "DIR", help_heading = "Advanced")]
         temp_dir: Option<PathBuf>,
         /// Encrypt the archive with a passphrase (ChaCha20-Poly1305, per-block AEAD).
@@ -292,8 +302,9 @@ enum Command {
         /// environment variable, or (interactively, with confirmation) a hidden
         /// terminal prompt — in that order. There is no recovery without it:
         /// losing the passphrase means losing the archive. Not supported together
-        /// with --order any/shuffle in this release. With --max, long reads are
-        /// not grouped, and spots of more than four reads are refused.
+        /// with --order any/shuffle in this release. Long reads are then not
+        /// grouped, and spots of more than four reads not reordered, so those
+        /// archives are larger.
         #[arg(long, help_heading = "Encryption")]
         encrypt: bool,
         /// Read the passphrase from a file's contents (requires --encrypt).
@@ -395,7 +406,7 @@ enum Command {
         fasta: bool,
         /// Let reads come out in the order they are stored.
         ///
-        /// Only matters for long-read archives written with `--max`, which may keep
+        /// Only matters for long-read archives written without `--fast`, which may keep
         /// overlapping reads together. Restoring the original order of those means
         /// decoding everything before the first read can be written; with this flag
         /// output starts at once and needs no temporary space.
@@ -403,7 +414,7 @@ enum Command {
         any_order: bool,
         /// Directory for temporary files (default: `$TMPDIR`, or the system's).
         ///
-        /// Used only while restoring the read order of a `--max` long-read archive
+        /// Used only while restoring the read order of a grouped long-read archive
         /// that decodes to more than 2 GiB. Needs about as much space as the FASTQ.
         #[arg(long, value_name = "DIR", help_heading = "Advanced")]
         temp_dir: Option<PathBuf>,
@@ -610,10 +621,10 @@ fn level_to_block(level: u8) -> usize {
 /// `Params::block_seq_bytes` — the block-granularity lever for long-read input,
 /// where the byte budget (not `block_reads`) is what cuts blocks (#273).
 ///
-/// The default levels use 0 (auto): the library resolves it per platform, giving
+/// The lower levels use 0 (auto): the library resolves it per platform, giving
 /// Nanopore smaller blocks so long-read archives decode block-parallel (measured
 /// 3.2× full-decode at 8 threads for +1.08% size on a 576 MB MinION file).
-/// `--max` (level 9) pins the budget to the hard cap instead — its contract is
+/// Level 9, which the default uses, pins the budget to the hard cap instead — its contract is
 /// the smallest archive, so it keeps the old maximal blocks and buys that ~1%
 /// back at the price of the flat decode curve. Short-read input is unaffected
 /// either way (its read-count budget binds first).
@@ -635,10 +646,10 @@ fn spool_options(dir: Option<PathBuf>) -> fqxv::SpoolOptions {
 /// Map a 1-9 effort level to `Params::quality_chunks` — the within-block
 /// quality-decode parallelism lever for long-read input (#278).
 ///
-/// The default levels use 0 (auto): the library codes long-read (Nanopore /
+/// The lower levels use 0 (auto): the library codes long-read (Nanopore /
 /// PacBio) quality **chunked** — a serial warmup plus parallel segments — so
 /// the stream that is 92–98% of long-read decode time no longer serializes a
-/// block, for a measured ~0.2–0.4% of archive size. `--max` (level 9) pins the
+/// block, for a measured ~0.2–0.4% of archive size. Level 9, which the default uses, pins the
 /// serial layout (1) instead: its contract is the smallest archive, so it buys
 /// those tenths of a percent back at the price of serial within-block quality,
 /// exactly as it pins the block byte budget. Short reads are unaffected either
@@ -653,9 +664,9 @@ fn level_to_quality_chunks(level: u8) -> usize {
 /// Map a 1-9 effort level to the multi-reference tiler's `(band, max_refs)`
 /// (Nanopore long reads only — the only path that runs the tiler). Best-of-N
 /// reference selection is the dominant ONT sequence-ratio lever, so it ramps with
-/// effort: the default levels keep the cheap single-reference cover (byte-identical
+/// effort: the lower levels keep the cheap single-reference cover (byte-identical
 /// to what ships without this knob), the upper levels turn on best-of-N, and
-/// `--max` (level 9) reaches the best-ratio operating point — measured
+/// level 9, which the default uses, reaches the best-ratio operating point — measured
 /// band 768 / best-of-4 = ~0.89 b/base on `ecoli_ont` (CoLoRd: 0.83 at its
 /// default priority, 0.75 at `-p ratio`), at ~6× the tiler's alignment time.
 /// Above AVX2 the alignment is already vectorised, so the cost is purely the
@@ -665,7 +676,7 @@ fn level_to_tile(level: u8) -> (usize, usize) {
         0..=6 => (256, 1), // codec default: single reference, current ONT speed
         7 => (256, 2),     // best-of-2: the cheap knee (~-14% for ~1.5× tiler time)
         8 => (256, 4),     // best-of-4 (~-19%)
-        _ => (768, 4),     // level 9 / --max: wide band + best-of-4
+        _ => (768, 4),     // level 9 and the default: wide band + best-of-4
     }
 }
 
@@ -714,6 +725,8 @@ fn main() -> anyhow::Result<()> {
             force,
             level,
             block_reads,
+            fast,
+            max_lossy,
             max,
             interleaved,
             order,
@@ -732,21 +745,30 @@ fn main() -> anyhow::Result<()> {
             if inputs.is_empty() {
                 anyhow::bail!("at least one input FASTQ is required");
             }
-            // `--max` is the best-ratio preset so users don't have to know the
-            // knobs: top effort level, plus whatever finds redundancy across reads.
-            // The library picks by the input — a shared reference for short reads,
-            // grouping for long ones — and keeps it only if it is smaller. Overrides
-            // `--level`/`--order`.
-            let level = if max { 9 } else { level };
+            if max {
+                warn!(
+                    "--max is deprecated: maximum lossless compression is now the default \
+                     (for the smallest lossy archive, see --max-lossy)"
+                );
+            }
+            // By default, use whatever finds redundancy across reads. The library
+            // picks by the input — a shared reference for short reads, grouping for
+            // long ones — and keeps it only if it is smaller. `--fast` and `--level`
+            // turn that off, as does `--static-quality`, which it cannot be combined
+            // with.
+            let best = max || !(fast || level.is_some() || static_quality);
+            let level = if best { 9 } else { level.unwrap_or(5) };
+            let order = if max { ReadOrder::Preserve } else { order };
             let interleaved = interleaved.filter(|_| inputs.len() == 1);
-            // The shared reference keeps read order. Spots wider than it takes, and
-            // `--static-quality`, which it cannot be combined with, reorder instead.
+            // The shared reference keeps read order. Spots wider than it takes reorder
+            // instead and restore the order, which cannot be encrypted.
             let spot = interleaved.map_or(inputs.len(), usize::from);
-            let max_shares = max && spot <= MAX_SHARED_SPOT && !static_quality;
-            let order = match (max, max_shares) {
-                (false, _) => order,
-                (true, true) => ReadOrder::Preserve,
-                (true, false) => ReadOrder::Any,
+            let keeps = best && order == ReadOrder::Preserve;
+            let shares = keeps && spot <= MAX_SHARED_SPOT && !static_quality;
+            let order = if keeps && !shares && !encrypt {
+                ReadOrder::Any
+            } else {
+                order
             };
             // `--order any`/`shuffle` turn on reordering; the library forces the
             // permutation (keep_order) back on for grouped input, so paired
@@ -754,11 +776,36 @@ fn main() -> anyhow::Result<()> {
             // opts into name regeneration (reorder-lossy) for single-end input.
             let reorders = order != ReadOrder::Preserve;
             if encrypt && reorders {
-                anyhow::bail!(
-                    "--encrypt does not support --order any/shuffle, or --max with more than \
-                     four reads per spot or --static-quality"
-                );
+                anyhow::bail!("--encrypt does not support --order any/shuffle");
             }
+            // With `--max-lossy`, picked from the first reads. Those of stdin cannot be
+            // read twice, so they are kept to be put back in front of the rest.
+            let mut head = None;
+            let quality_binning = if max_lossy {
+                let from_stdin = inputs.iter().any(|p| is_stdin(p));
+                if from_stdin && (estimate.is_some() || inputs.len() > 1) {
+                    anyhow::bail!(
+                        "--max-lossy cannot read `-` with --estimate or several inputs; \
+                         name a table with --quality-bin instead"
+                    );
+                }
+                let counter = Arc::new(AtomicU64::new(0));
+                let mut reader = open_input_with_counter(&inputs[0], Arc::clone(&counter))?;
+                let first = first_reads(&mut *reader)?;
+                let binning = coarsest_binning(&first, platform.map(Into::into))?;
+                if from_stdin {
+                    head = Some((first, reader, counter));
+                }
+                if !cli.quiet {
+                    eprintln!(
+                        "lossy: rounding quality scores to {} levels",
+                        binning_levels(binning).1
+                    );
+                }
+                binning
+            } else {
+                quality_bin.into()
+            };
             // Resolved before any output file is created, so a passphrase typo or
             // a cancelled prompt never leaves a partial archive behind.
             let encrypt_spec = if encrypt {
@@ -789,18 +836,18 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or(level_to_block(level)),
                 // An explicit --block-reads keeps its historical semantics: the
                 // read count alone sets the block size (byte budget pinned to the
-                // hard cap). Otherwise the level decides: the default levels take
+                // hard cap). Otherwise the level decides: the lower levels take
                 // the library's platform auto — smaller long-read blocks for
-                // decode parallelism (#273) — and `--max` pins the cap for the
+                // decode parallelism (#273) — and level 9 pins the cap for the
                 // last ~1% of ratio.
                 block_seq_bytes: match block_reads.filter(|&n| n > 0) {
                     Some(_) => usize::MAX,
                     None => level_to_seq_budget(level),
                 },
                 // Long-read quality decodes (and encodes) chunk-parallel at the
-                // default levels; `--max` keeps the serial smallest layout.
+                // lower levels; level 9 keeps the serial smallest layout.
                 quality_chunks: level_to_quality_chunks(level),
-                quality_binning: quality_bin.into(),
+                quality_binning,
                 reorder: reorders,
                 keep_order: keep_order && reorders,
                 rescue: !no_rescue && reorders,
@@ -808,7 +855,7 @@ fn main() -> anyhow::Result<()> {
                 // The library compares the result with the ungrouped archive and
                 // keeps the smaller, at more than twice the time.
                 // Grouping cannot be encrypted.
-                group_reads: max && !encrypt,
+                group_reads: best && !encrypt,
                 spool: spool_options(temp_dir),
                 threads: cli.threads,
                 platform: platform.map(Into::into),
@@ -819,8 +866,7 @@ fn main() -> anyhow::Result<()> {
                 // Empty unless every input yields a distinct slot token.
                 member_labels: member_labels_for(&inputs),
                 encrypt: encrypt_spec,
-                shared_reference: (shared_reference || max_shares)
-                    .then(fqxv::SharedReference::default),
+                shared_reference: (shared_reference || shares).then(fqxv::SharedReference::default),
                 static_quality,
             };
             warn_redundant_binning(&inputs, params.quality_binning);
@@ -828,7 +874,7 @@ fn main() -> anyhow::Result<()> {
             // without writing an archive, so it short-circuits the whole compress
             // path (no output file is resolved or created).
             if let Some(fmt) = estimate {
-                return run_estimate(&inputs, params, reorders || max_shares, fmt);
+                return run_estimate(&inputs, params, best || reorders || shared_reference, fmt);
             }
             let output = match output {
                 Some(p) => p,
@@ -862,9 +908,17 @@ fn main() -> anyhow::Result<()> {
                 // gzip-sniffing read — which blocks on a not-yet-ready stdin — is
                 // already counted and the indicator is live while we wait on the
                 // upstream producer (a pause reads as `0 B`, not a hang).
-                let counter = Arc::new(AtomicU64::new(0));
                 let total = single_input_len(&inputs[0], params.reorder);
-                let reader = open_input_with_counter(&inputs[0], Arc::clone(&counter))?;
+                let (reader, counter): (Box<dyn Read + Send>, _) = match head {
+                    Some((first, rest, counter)) => {
+                        (Box::new(io::Cursor::new(first).chain(rest)), counter)
+                    }
+                    None => {
+                        let counter = Arc::new(AtomicU64::new(0));
+                        let reader = open_input_with_counter(&inputs[0], Arc::clone(&counter))?;
+                        (reader, counter)
+                    }
+                };
                 let bar = progress::Bar::start(spin_msg, cli.quiet, counter, total);
                 let stats = match interleaved {
                     None => fqxv::compress_auto(reader, out, params)?,
@@ -2158,6 +2212,62 @@ fn is_bgzf(hdr: &[u8]) -> bool {
         && hdr[13] == b'C'
 }
 
+/// The first reads of `reader`, as FASTQ: enough to tell the platform from.
+fn first_reads(reader: &mut dyn Read) -> io::Result<Vec<u8>> {
+    /// The reads the library looks at, times the lines of each.
+    const LINES: usize = 4 * 16;
+    let (mut buf, mut lines) = (Vec::new(), 0);
+    let mut chunk = vec![0; 64 << 10];
+    while lines < LINES {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        lines += chunk[..n].iter().filter(|&&b| b == b'\n').count();
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+/// The coarsest quality table that suits reads like `first`, for `--max-lossy`.
+///
+/// Long reads of unknown origin get the HiFi table: it equals the Nanopore one below
+/// Q93, and the Illumina tables would flatten HiFi quality.
+fn coarsest_binning(
+    first: &[u8],
+    platform: Option<fqxv::Platform>,
+) -> anyhow::Result<fqxv::QualityBinning> {
+    /// Mean read length above which the library treats reads as long.
+    const LONG: u64 = 500;
+    let params = fqxv::Params {
+        platform,
+        ..Default::default()
+    };
+    let e = fqxv::estimate(first, params, 16).context("reading the first reads")?;
+    Ok(match e.platform {
+        fqxv::Platform::Nanopore => fqxv::QualityBinning::BinOnt,
+        fqxv::Platform::PacBio => fqxv::QualityBinning::BinHifi,
+        fqxv::Platform::Unknown if e.sample_bases > LONG * e.sample_reads => {
+            fqxv::QualityBinning::BinHifi
+        }
+        _ => fqxv::QualityBinning::Bin2,
+    })
+}
+
+/// A quality table's name on the command line, and how many levels it keeps.
+fn binning_levels(binning: fqxv::QualityBinning) -> (&'static str, usize) {
+    match binning {
+        fqxv::QualityBinning::Lossless => ("lossless", 256),
+        fqxv::QualityBinning::Bin8 => ("bin8", 8),
+        fqxv::QualityBinning::Bin4 => ("bin4", 4),
+        fqxv::QualityBinning::Bin2 => ("bin2", 2),
+        fqxv::QualityBinning::BinOnt => ("ont", 4),
+        fqxv::QualityBinning::BinHifi => ("hifi", 5),
+    }
+}
+
 /// Open a FASTQ input, transparently decoding gzip (detected by magic bytes).
 /// A path of `-` reads from stdin, so a downloader can pipe straight in.
 ///
@@ -2175,14 +2285,10 @@ fn is_bgzf(hdr: &[u8]) -> bool {
 /// case: `--quality-bin bin4` on already-4-level NovaSeq quality). Peeks the
 /// first input's quality; silent on stdin (can't rewind) or when inconclusive.
 fn warn_redundant_binning(inputs: &[PathBuf], binning: fqxv::QualityBinning) {
-    let (name, target_levels) = match binning {
-        fqxv::QualityBinning::Lossless => return,
-        fqxv::QualityBinning::Bin8 => ("bin8", 8usize),
-        fqxv::QualityBinning::Bin4 => ("bin4", 4),
-        fqxv::QualityBinning::Bin2 => ("bin2", 2),
-        fqxv::QualityBinning::BinOnt => ("ont", 4),
-        fqxv::QualityBinning::BinHifi => ("hifi", 5),
-    };
+    if binning == fqxv::QualityBinning::Lossless {
+        return;
+    }
+    let (name, target_levels) = binning_levels(binning);
     let Some(path) = inputs.first() else { return };
     if path.as_os_str() == "-" {
         return; // stdin: peeking would consume the stream the compressor needs.
@@ -2489,13 +2595,13 @@ struct InputEstimate {
 }
 
 /// Run `--estimate`: sample each input, code it with the real codecs, and print a
-/// projected ratio and archive size without writing an archive. `reorders` is the
-/// resolved `--order any`/`--max` flag; when set the estimate is a lower bound
-/// (reordering is not modeled — see the note in the report and `fqxv::estimate`).
+/// projected ratio and archive size without writing an archive. `crosses` says
+/// that the archive would use redundancy across reads. That is not modeled, so the report
+/// notes that the archive may come out smaller.
 fn run_estimate(
     inputs: &[PathBuf],
     params: fqxv::Params,
-    reorders: bool,
+    crosses: bool,
     fmt: EstimateFormat,
 ) -> anyhow::Result<()> {
     let g = inputs.len().max(1);
@@ -2778,11 +2884,11 @@ fn run_estimate(
         );
     }
 
-    if reorders {
+    if crosses {
         let _ = writeln!(
             out,
-            "\nnote: --order/--max is not modeled; the real archive will\n\
-             be this size or smaller."
+            "\nnote: this is what --fast would write. Redundancy across reads is\n\
+             not modeled, so the real archive will be this size or smaller."
         );
     }
 

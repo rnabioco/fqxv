@@ -19,7 +19,7 @@
 #   compress -> decompress -> order-independent content round-trip
 #   compress --threads 1 -> byte-compare with the many-threaded archive (det)
 # and classify: PASS / FAIL_RT / FAIL_DET / FAIL_COMPRESS / FAIL_DECOMPRESS /
-# ERROR_FETCH.  Modes: default (-l5 lossless), max (-l9 --order any), the Illumina
+# ERROR_FETCH.  Modes: default (--fast), max (fqxv's default), the Illumina
 # lossy bins (bin8/bin4/bin2), and the long-read lossy bins (ont, hifi).
 #
 # By default the accession list spans every platform fqxv compresses — Illumina,
@@ -112,13 +112,13 @@ inputs_for() {  # accession -> echoes space-separated paths (empty if none)
 
 compress_args() {  # mode -> echoes fqxv compress flags
   case "$1" in
-    default) echo "" ;;
-    max)     echo "--max" ;;
-    bin8)    echo "--quality-bin bin8" ;;
-    bin4)    echo "--quality-bin bin4" ;;
-    bin2)    echo "--quality-bin bin2" ;;
-    ont)     echo "--quality-bin ont" ;;    # Nanopore 4-level lossy
-    hifi)    echo "--quality-bin hifi" ;;    # PacBio HiFi 5-level lossy
+    default) echo "--fast" ;;
+    max)     echo "" ;;
+    bin8)    echo "--fast --quality-bin bin8" ;;
+    bin4)    echo "--fast --quality-bin bin4" ;;
+    bin2)    echo "--fast --quality-bin bin2" ;;
+    ont)     echo "--fast --quality-bin ont" ;;    # Nanopore 4-level lossy
+    hifi)    echo "--fast --quality-bin hifi" ;;    # PacBio HiFi 5-level lossy
     l9)      echo "-l 9" ;;
     reorder) echo "--order any" ;;
     *) echo "" ;;

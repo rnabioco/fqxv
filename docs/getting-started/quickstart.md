@@ -13,17 +13,19 @@ input's name with the FASTQ/gzip extension replaced by `.fqxv`:
 fqxv compress reads.fastq.gz            # writes reads.fqxv
 ```
 
-Tune effort with `--level` (1–9; higher raises the sequence context order — up to
-order 11, reached at level 5 — then the block size, and enables a hashed
-high-order tier at level 8+) and threads with `--threads` (default 16, capped at
-available cores; 0 = all cores):
+This writes the smallest lossless archive, which takes time and memory: about 60 GB
+for a 30x human genome. `--fast` needs much less of both, for a larger archive. Set
+threads with `--threads` (default 16, capped at available cores; 0 = all cores):
 
 ```bash
-fqxv compress reads.fastq.gz -o reads.fqxv --level 7 --threads 16
+fqxv compress reads.fastq.gz -o reads.fqxv --fast --threads 16
 ```
 
+See [Choosing a mode](../cli/compress.md#choosing-a-mode).
+
 Not sure how well your data will compress? Add `--estimate` to predict the
-archive size and ratio from a sample of the input, writing nothing:
+archive size and ratio from a sample of the input, writing nothing. The estimate is
+for `--fast`; the default comes out that size or smaller:
 
 ```bash
 fqxv compress reads.fastq.gz --estimate
@@ -109,9 +111,11 @@ fqxv decompress sample.fqxv -Z | bwa mem -p ref.fa -     # interleaved, raw, on 
 ## Lossy quality (optional)
 
 Quality is lossless by default. Opt into binning for smaller archives when you
-don't need exact quality:
+don't need exact quality. `--max-lossy` picks the coarsest table for your platform;
+`--quality-bin` names one:
 
 ```bash
+fqxv compress reads.fastq -o reads.fqxv --max-lossy
 fqxv compress reads.fastq -o reads.fqxv --quality-bin bin8   # or bin4 / bin2
 ```
 
