@@ -145,8 +145,11 @@ the batches in reverse and writes each stream backwards; it needs no list of
 decisions. Every state starts at 2^16 in the encoder, so a decoder ends there
 too, and refuses a stream that leaves a state anywhere else or a word unread.
 
-**7. Fitting.** Take 80,000 spots evenly spaced through the file. For each of
-the three decisions, cycle three times over the six tables; for one table at a
+**7. Fitting.** Take 80,000 spots, evenly spaced through what the compressor
+holds when the header is due. Where the input is read as it is compressed
+(single-end files, paired files) that is the first block. Where it is buffered
+(interleaved input, and the clustered layout of `--max` and `--order any`) it is
+the whole input. For each of the three decisions, cycle three times over the six tables; for one table at a
 time every row's update is an exact Newton step (rows of one table never occur
 together), with a ridge of 0.5. Round to bytes. The sample is cut into a fixed
 number of chunks whose sums are added in a fixed order, so the table does not
@@ -175,11 +178,60 @@ footer of the plain layout, after the row groups:
   [4] "FQXQ"   [8] offset of the first copy's table   [4] table length   [4] CRC-32C
 ```
 
-The table is `Table::to_bytes`: the quality values, one bit a row saying whether it
-is stored, and the three logits of each stored row. It was 19 to 42 KB on the 48
-runs below. The same frames follow the header of the clustered layout (`--max`,
-`--order any`), which has no footer. The byte-level layout is in
+The same frames follow the header of the clustered layout (`--max`, `--order any`),
+which has no footer. The rest of the container is in
 [the container format](container.md#quality-tables).
+
+**The reads-per-spot byte** of a stream has to equal the header's group size.
+Every reader that has the header refuses a stream that says otherwise. An index
+parsed from the archive's tail alone (`Index::from_suffix`) has not read the
+header: there the byte is taken as it stands, under the stream's CRC-32C in the
+footer.
+
+**The table**, all of it in bytes (`Table::to_bytes`). It was 19 to 42 KB on the 48
+runs below.
+
+```text
+[1]     n, how many quality values the file has (0 to 4)
+[n]     the values, strictly decreasing: roles 0, 1, ...
+[8157]  one bit for each of the 65,250 rows, row i at bit (i mod 8) of byte
+        (i / 8): set if the row is stored
+[3]     for each stored row, in row order: its three logits, signed bytes, for
+        "top?", "role 1?" and "role 2?"
+```
+
+One table has one byte form: a row is stored exactly when it is not all zero, a
+row that is not stored is all zero, the bits past the last row are zero, and
+nothing follows the last stored row. A reader refuses anything else. The rows are
+those of the six tables of [the algorithm](#algorithm), one after another, 6,250,
+7,500, 16,000, 27,000, 2,500 and 6,000 of them. With the roles `l1` to `r5` from 0
+to 4 (4 is "none"), bases as A, C, G, T = 0 to 3 in either case, anything else 4
+and "no base there" 5, `cyc = min(position / 4, 63)`, and the buckets counted
+from 0, a row's place in its table is:
+
+| table | row |
+| --- | --- |
+| 1 | `((((level*5 + l1)*5 + r1)*5 + l3)*5 + r3)*2 + mate` |
+| 2 | `((((level*5 + l1)*5 + r1)*6 + bucket)*5 + mate_role)*2 + mate` |
+| 3 | `(((level*64 + cyc)*2 + mate)*5 + l1)*5 + r1` |
+| 4 | `((((level*6 + base)*6 + base_before)*6 + base_after)*5 + l1)*5 + r1` |
+| 5 | `(((level*4 + mate_bucket)*5 + mate_role)*5 + l5)*5 + r5` |
+| 6 | `(((level*6 + bucket)*5 + l3)*5 + r3)*8 + cyc/8` |
+
+For read 1, and for a single read, `mate_role` is 4 and `mate_bucket` is 0.
+`mate_role` is also 4 where read 1 is too short to have the position.
+
+**The 16-lane stream**, little-endian throughout:
+
+```text
+[128]  32 rANS states, 4 bytes each: the sixteen lanes of set 0, then of set 1
+[4]    n0, the 16-bit words in set 0's stream     [4] n1, likewise for set 1
+[2*n0] set 0's words, in the order a decoder takes them
+[2*n1] set 1's words
+```
+
+The two word streams fill the rest of the stream exactly. A decoder starts from
+the stored states and has to end with every state at 2^16 and every word taken.
 
 What was decided, and why:
 
@@ -191,14 +243,15 @@ What was decided, and why:
 | Two copies, back to back | A reader takes the first copy whose marker, CRC and digest all hold, so a pipe can use the second as easily as a file. The price is that damage longer than a table can take both. `verify` reports one damaged copy as damage; decoding goes on. |
 | Every block names its table | A stream coded from the table carries the table's digest, and one that names another table is refused before a quality is decoded. Behind that are the coder's own end-of-stream checks and the block's digest of its decoded quality, so a table swapped in together with every digest that names it is still an error. |
 | The stream holds no read lengths | They and the bases come from the block's sequence stream. Decoding quality alone therefore decodes that block's sequence too, as it already does for long reads. |
-| Each block keeps the smaller stream | Both coders run on every block that the table can code, and a tie keeps today's. The table is written only if it pays for itself: in the first block of the plain layout, over all blocks of the clustered one, where everything is in memory. An archive made with the flag is then never larger than one made without, which is step 4's first acceptance test, at the cost of coding quality twice. |
+| Each block keeps the smaller stream | Both coders run on every block that the table can code, and a tie keeps today's. The table is written only if it pays for itself: in the first block of the plain layout, over all blocks of the clustered one, where everything is in memory. See [the first-block gate](#the-first-block-gate). An archive made with the flag is then never larger than one made without, which is step 4's first acceptance test, at the cost of coding quality twice. |
 | The table is fitted to the first block when streaming | A streaming compressor has to write the table before the second block is read. A buffered one (interleaved input, `--max`, `--order any`) fits it to an even sample of the whole input. See [Where the table comes from](#where-the-table-comes-from). |
 | Lossy binning comes first | `--quality-bin` is applied before the fit and before coding, so a binned file with four values or fewer qualifies. |
-| In the clustered layout, quality keeps the read's own direction | That layout stores some reads reverse-complemented and, today, their qualities reversed. A block coded from the table is coded forwards with the read's own bases, since the table knows cycles; the decoder turns the stored read back first. |
+| In the clustered layout, quality keeps the read's own direction | That layout stores some reads reverse-complemented and, today, their qualities reversed. A block coded from the table is coded forwards with the read's own bases, since the table knows cycles; the decoder turns the stored read back first. See [the clustered layout](#the-clustered-layout). |
 | A footer entry as well | A reader that sees only the archive's tail (`Index::from_suffix`) finds the table there, and one from before this change refuses the footer by its size. |
 
 Not combined with: encryption (the table would have to be sealed, which needs a
-reserved nonce in `fqxv-crypt`; the flag is ignored and the CLI refuses the pair),
+nonce index and a domain tag of its own in `fqxv-crypt`, as the shared reference's
+frames have; the flag is ignored and the CLI refuses the pair),
 more than two reads per spot, long reads (mean length over 500), and the long-read
 layouts. A block with a fifth quality value keeps today's coder. So does a whole
 file whose first block has more than four values. Blocks of long reads can share an
@@ -210,9 +263,71 @@ block has to pay for like any other.
 Asking for the [shared reference](shared-reference.md) as well is an error, from
 the library and the CLI. That layout codes quality without the bases on purpose,
 so that quality can be read without the reference, and a stream coded from the
-table needs its block's bases. It also has its own block writer and reader. Making
+table needs its block's bases. It also has its own block writer, and readers of its
+own for decoding, recovery and random access, none of which know the table. Making
 the two work together is a decision for whichever of them is turned on by default
 second, since quality is half of a shared-reference archive.
+
+### The clustered layout
+
+The clustered layout (`--max`, `--order any`) stores sequence and quality in
+separate runs of blocks, and a stream coded from the table carries neither a read
+count nor lengths. So:
+
+- **Quality block `j` holds as many reads as sequence block `j`,** and a reader
+  takes the count from there. With more or fewer quality blocks than sequence
+  blocks, the archive is refused.
+- **Without kept order,** those are the reads of sequence block `j` themselves, in
+  clustered order, one read a spot.
+- **With kept order** (always, for pairs), quality is in original order: block `j`
+  holds the reads at the same positions of the original order, a spot's reads next
+  to each other, and each is found among the clustered reads through the
+  permutation.
+- **A block coded from the table is stored forwards.** Each read's qualities lie in
+  the read's own direction and were coded beside its own bases, so a reader turns a
+  reverse-complemented read back before decoding. Without kept order, a block that
+  kept the adaptive coder is stored as before, with the qualities of a
+  reverse-complemented read reversed to lie along the stored bases. Both kinds can
+  be in one archive, and the stream's first byte says which a block is.
+- The flip bitmap has to hold one bit a read for a table-coded block to be decoded.
+
+### The first-block gate
+
+In the plain layout the table is kept only if **the first block's own saving** is
+more than the table costs (its two frames, the header record and the footer
+entry: 72 to 79 KB on DRR174812). This holds whether the input is read as it is
+compressed or buffered; the two differ only in what the table is fitted to. The
+later blocks are not asked, because a streaming compressor has not read them when
+the header is due.
+
+So with small row groups the flag does nothing but cost time. The DRR174812 pair
+(2 million spots, 2x150), at 32 threads on the Xeon Gold 6240R, by `--block-reads`:
+
+| reads in a row group | first block saves | table costs | table kept | archive, flag off | flag on |
+| --- | --- | --- | --- | --- | --- |
+| 100,000 | 47,859 | 74,857 | no | 173,081,958 | the same bytes |
+| 150,000 | 70,161 | 76,051 | no | 171,334,311 | the same bytes |
+| 160,000 | 74,823 | 77,377 | no | 170,968,070 | the same bytes |
+| 170,000 | 79,052 | 76,879 | yes | 170,734,841 | 168,986,697 (-1.02%) |
+| 200,000 | 92,448 | 78,553 | yes | 169,747,129 | 168,001,601 (-1.03%) |
+| 1,048,576 (default) | 465,802 | 75,061 | yes | 157,931,297 | 156,186,668 (-1.10%) |
+
+- **The break-even is between 160,000 and 170,000 reads a row group** for this
+  pair, about 83,000 spots of 2x150. As one interleaved file, where the table is
+  fitted to an even sample of everything, it is between 160,000 and 200,000 (not
+  kept at 160,000, kept at 200,000).
+- **Below it the archive is byte for byte the one written without the flag,** and
+  compression has still fitted a table and coded the first block twice: 39 s of
+  user time against 25 s at 160,000 reads, and 6.3 s against 6.2 s of wall time.
+- **What is given up there is most of the gain.** At 100,000 reads the first block
+  alone would save 48 KB and the file has 40 such blocks: about 1.9 MB, or 1.1% of
+  the archive, against a table of 75 KB.
+- The default row group is 2^20 reads, six times the break-even here. Levels 1 and
+  2 use smaller ones, and a table was kept at level 1 on SRR30762237 (62 blocks).
+- **Open for step 4,** which decides who gets this coder: the gate could weigh the
+  table against an estimate of the whole file's saving, and the buffered plain
+  path, which holds every block before it writes the header, could add up all of
+  them as the clustered layout does. Neither is done here.
 
 ## In the container
 
@@ -269,14 +384,14 @@ includes the table's two copies (about 70 KB).
 
 | input, mode | | archive | quality | compress | decompress | peak RSS, compress / decompress |
 | --- | --- | --- | --- | --- | --- | --- |
-| SRR30762237, default | off | 324,080,782 | 84,639,936 | 13.7 s | 9.4 s | 3.8 / 4.4 GB |
-| | on | 320,040,005 (-1.25%) | 80,599,124 (-4.77%) | 13.5 s | 10.3 s | 3.8 / 4.1 GB |
-| SRR30762237, `--max` | off | 148,149,656 | 84,659,493 | 24.5 s | 14.0 s | 8.3 / 4.9 GB |
-| | on | 144,078,710 (-2.75%) | 80,588,532 (-4.81%) | 26.6 s | 13.9 s | 8.3 / 5.7 GB |
-| DRR174812, default | off | 157,931,297 | 35,563,476 | 7.9 s | 7.4 s | 1.9 / 2.2 GB |
-| | on | 156,186,668 (-1.10%) | 33,818,812 (-4.91%) | 9.2 s | 8.5 s | 2.1 / 2.3 GB |
-| DRR174812, `--max` | off | 79,341,969 | 35,572,966 | 21.3 s | 8.5 s | 8.4 / 2.5 GB |
-| | on | 77,571,932 (-2.23%) | 33,802,914 (-4.98%) | 22.9 s | 8.5 s | 8.6 / 3.0 GB |
+| SRR30762237, default | off | 324,080,782 | 84,639,936 | 13.5 s | 9.8 s | 3.9 / 4.2 GB |
+| | on | 320,040,005 (-1.25%) | 80,599,124 (-4.77%) | 13.4 s | 10.4 s | 4.1 / 4.3 GB |
+| SRR30762237, `--max` | off | 148,149,656 | 84,659,493 | 24.0 s | 13.7 s | 8.4 / 4.9 GB |
+| | on | 144,078,710 (-2.75%) | 80,588,532 (-4.81%) | 25.6 s | 13.7 s | 8.4 / 5.8 GB |
+| DRR174812, default | off | 157,931,297 | 35,563,476 | 7.7 s | 7.5 s | 1.9 / 2.3 GB |
+| | on | 156,186,668 (-1.10%) | 33,818,812 (-4.91%) | 9.0 s | 8.5 s | 2.1 / 2.3 GB |
+| DRR174812, `--max` | off | 79,341,969 | 35,572,966 | 21.1 s | 8.6 s | 8.4 / 2.4 GB |
+| | on | 77,571,932 (-2.23%) | 33,802,914 (-4.98%) | 23.4 s | 8.7 s | 8.6 / 2.9 GB |
 
 Times are the better of two runs, memory the larger. Every block of every flagged
 archive was coded from the table: 8 and 4 blocks in default mode, 31 and 16 in the
@@ -287,16 +402,15 @@ clustered layout that `--max` chose.
 - **Compression costs CPU.** On SRR30762237 in default mode, user time goes from
   50 to 77 s: about 11 s is the table's coder, which runs on every block beside
   today's (18 s, as before, for a stream that is then dropped), and about 12 s is
-  fitting the table, once a file. With the comparison turned off (the
-  `FQXV_STATIC_NO_COMPARE` environment variable, for measurement only, since it
-  gives up the never-larger guarantee) it is 58 s.
-- **In wall time it costs 0 to 2 s.** A streaming compressor fits the table (1.7 s
+  fitting the table, once a file. A build that skipped the comparison, and with
+  it the guarantee that no block is larger, took 58 s; the code has no such switch.
+- **In wall time it costs 0 to 2.3 s.** A streaming compressor fits the table (1.7 s
   on 32 threads) and codes its first block both ways while the reader parses on,
-  so SRR30762237 takes the same time with the flag as without (12.8 to 13.8 s
-  against 13.5 to 13.7 s over six runs each; it was 17.2 s before the two were
+  so SRR30762237 takes the same time with the flag as without (12.8 to 14.0 s
+  against 13.5 to 13.8 s over eight runs each; it was 17.2 s before the two were
   overlapped). DRR174812 has four blocks and less reading to hide that behind,
   and takes 1.3 s more. Under `--max` the fit and the both-ways coding are not
-  overlapped with anything, and cost 1.6 to 2.1 s.
+  overlapped with anything, and cost 1.6 to 2.3 s.
 - **Decompression is not faster in wall time when there are more threads than
   blocks, and can be slower** (SRR30762237, 8 blocks, to `/dev/null` at 32
   threads: 9.3 s without the table, 10.2 s with it). A block's adaptive quality
@@ -305,7 +419,7 @@ clustered layout that `--max` chose.
   fewer threads the wall time follows, 13.2 to 12.9 s at 8 threads and 70.5 to
   54.4 s at one.
 - **The clustered layout's reader holds more.** Decompressing a `--max` archive
-  with a table peaked 0.5 to 0.8 GB higher, since the quality blocks need the
+  with a table peaked 0.5 to 0.9 GB higher, since the quality blocks need the
   decoded reads beside them.
 
 ### What was and was not checked
@@ -326,7 +440,7 @@ Checked, in the test suite unless a command is named:
 - with both copies damaged, `--recover` returns the blocks that do not need the
   table and no read from one that does;
 - archives written without the flag are the same bytes as those of `main` at
-  f082e3a, the commit this was built on: a generated corpus under nine option
+  2ac196e, the commit this was built on: a generated corpus under nine option
   sets (`--shared-reference` among them), single-end, paired, interleaved,
   Nanopore and HiFi inputs, in default mode and `--max`, and standard input (37
   cases, `fqxv` binaries compared);
@@ -334,7 +448,12 @@ Checked, in the test suite unless a command is named:
 - v0.8.1's binary refuses a flagged archive of either layout with the message
   above, and still reads archives written without the flag;
 - the container fuzz target, seeded with two fixtures that have a table, for
-  8 x 300 s.
+  8 x 300 s;
+- each of a table frame's three checks alone, the footer's agreement with the
+  header, both copies in `verify --quick`, the tie that keeps today's stream, a
+  stream whose method or reads-per-spot byte lies, a read longer than the vector
+  coders take, and a clustered quality block beside reads, a flip bitmap or a
+  permutation that do not fit it.
 
 Not checked: a whole run; NovaSeq X as a whole file (the 48 runs include it, as
 slices); ARM; `--estimate`, which does not model the table.
@@ -396,10 +515,12 @@ until step 4.
    whole files.
    *Accept:* never larger than today's quality stream on the 48-run corpus;
    decode no slower than today on a CPU without AVX2, or the method is not
-   chosen there. Step 3 leaves it three things to settle: whole runs whose
-   qualities drift away from the first block's table, whether to keep coding
-   every block twice, and decompression that is no faster in wall time when
-   cores are idle.
+   chosen there. Step 3 leaves it these to settle: whole runs whose qualities
+   drift away from the first block's table; [the first-block
+   gate](#the-first-block-gate), which gives the table up for small row groups
+   and could look at every block where the input is buffered; whether to keep
+   coding every block twice; and decompression that is no faster in wall time
+   when cores are idle.
 
 ## Decisions needed
 

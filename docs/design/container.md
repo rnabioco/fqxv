@@ -197,6 +197,10 @@ archive with the `STATIC_QUALITY` feature bit:
 [ ]  the coded qualities
 ```
 
+The reads-per-spot byte has to equal the header's group size; a reader that has
+the header refuses a stream that says otherwise, and `Index::from_suffix`, which
+never reads the header, takes the byte as it stands under the stream's CRC-32C.
+
 Such a stream holds no read lengths. It is decoded with the block's lengths and
 bases, so selecting quality alone decodes that block's sequence too, as it does for
 long reads. The table is in the two frames after the header, and a reader uses the
@@ -297,7 +301,12 @@ tail to refetch when the first suffix fell short of the footer). From it,
 `Index::byte_ranges(groups, stream)` yields the byte ranges to fetch,
 `Index::verify_stream` checks a fetched column against its CRC, and
 `decode_names` / `decode_sequence` / `decode_quality` (or `decode_block_contents`
-for a whole fetched block) turn the fetched bytes back into reads. The reordered
+for a whole fetched block) turn the fetched bytes back into reads. Quality coded
+from a [quality table](#quality-tables) (`quality_needs_table`) also needs the
+table, from either of `Index::quality_table_ranges` through
+`Index::decode_quality_table`, and the row group's sequence:
+`decode_quality_with_table`, or `decode_block_contents_with_table` for a whole
+block. The reordered
 layout has no footer index, so `Index::read` rejects it — its streams are
 mutually dependent and cannot be projected. Sequence that is coded against a [shared
 reference](#shared-reference-for-short-reads) (`Index::needs_reference`) takes a
@@ -555,6 +564,18 @@ CRC-guarded frames (each `[4] len · [4] CRC-32C · payload`):
      per block: names payload, quality payload
      output digest      (xxh3-64 over the reads in emit order)
 ```
+
+**Quality blocks.** Quality block `j` holds as many reads as sequence block `j`.
+Without keep-order they are that block's reads, in clustered order, and the
+adaptive coder's stream stores the qualities of a reverse-complemented read
+reversed, to lie along the stored bases. With keep-order they are the reads at the
+same positions of the original order, the reads of a spot next to each other. A
+block coded from the [quality table](#quality-tables) (first byte `0x40`) carries
+no count and no lengths: a reader takes the count from sequence block `j`, finds
+each read among the clustered ones (through the permutation, with keep-order),
+turns a reverse-complemented read back, and decodes the qualities in the read's
+own direction beside its own bases. Both kinds of block can be in one archive. The
+details are in [static-table quality](static-quality.md#the-clustered-layout).
 
 **Sequence codecs (chosen per block, smaller wins).** Each sequence block is
 differential-coded against the clustered order and tagged with a leading version
