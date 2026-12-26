@@ -384,14 +384,14 @@ includes the table's two copies (about 70 KB).
 
 | input, mode | | archive | quality | compress | decompress | peak RSS, compress / decompress |
 | --- | --- | --- | --- | --- | --- | --- |
-| SRR30762237, default | off | 324,080,782 | 84,639,936 | 13.5 s | 9.8 s | 3.9 / 4.2 GB |
-| | on | 320,040,005 (-1.25%) | 80,599,124 (-4.77%) | 13.4 s | 10.4 s | 4.1 / 4.3 GB |
-| SRR30762237, `--max` | off | 148,149,656 | 84,659,493 | 24.0 s | 13.7 s | 8.4 / 4.9 GB |
-| | on | 144,078,710 (-2.75%) | 80,588,532 (-4.81%) | 25.6 s | 13.7 s | 8.4 / 5.8 GB |
-| DRR174812, default | off | 157,931,297 | 35,563,476 | 7.7 s | 7.5 s | 1.9 / 2.3 GB |
-| | on | 156,186,668 (-1.10%) | 33,818,812 (-4.91%) | 9.0 s | 8.5 s | 2.1 / 2.3 GB |
-| DRR174812, `--max` | off | 79,341,969 | 35,572,966 | 21.1 s | 8.6 s | 8.4 / 2.4 GB |
-| | on | 77,571,932 (-2.23%) | 33,802,914 (-4.98%) | 23.4 s | 8.7 s | 8.6 / 2.9 GB |
+| SRR30762237, default | off | 324,080,782 | 84,639,936 | 13.3 s | 9.3 s | 3.9 / 4.5 GB |
+| | on | 320,040,005 (-1.25%) | 80,599,124 (-4.77%) | 13.3 s | 10.1 s | 4.1 / 4.0 GB |
+| SRR30762237, `--max` | off | 148,149,656 | 84,659,493 | 21.6 s | 13.4 s | 8.5 / 4.9 GB |
+| | on | 144,078,710 (-2.75%) | 80,588,532 (-4.81%) | 25.0 s | 13.4 s | 8.6 / 5.7 GB |
+| DRR174812, default | off | 157,931,297 | 35,563,476 | 7.6 s | 7.3 s | 2.0 / 2.3 GB |
+| | on | 156,186,668 (-1.10%) | 33,818,812 (-4.91%) | 9.0 s | 8.4 s | 2.1 / 2.3 GB |
+| DRR174812, `--max` | off | 79,341,969 | 35,572,966 | 20.5 s | 8.4 s | 8.7 / 2.5 GB |
+| | on | 77,571,932 (-2.23%) | 33,802,914 (-4.98%) | 22.1 s | 8.4 s | 8.7 / 2.9 GB |
 
 Times are the better of two runs, memory the larger. Every block of every flagged
 archive was coded from the table: 8 and 4 blocks in default mode, 31 and 16 in the
@@ -404,13 +404,13 @@ clustered layout that `--max` chose.
   today's (18 s, as before, for a stream that is then dropped), and about 12 s is
   fitting the table, once a file. A build that skipped the comparison, and with
   it the guarantee that no block is larger, took 58 s; the code has no such switch.
-- **In wall time it costs 0 to 2.3 s.** A streaming compressor fits the table (1.7 s
+- **In wall time it costs 0 to 3.4 s.** A streaming compressor fits the table (1.7 s
   on 32 threads) and codes its first block both ways while the reader parses on,
-  so SRR30762237 takes the same time with the flag as without (12.8 to 14.0 s
-  against 13.5 to 13.8 s over eight runs each; it was 17.2 s before the two were
+  so SRR30762237 takes the same time with the flag as without (12.7 to 14.0 s
+  against 13.4 to 13.8 s over twelve runs each; it was 17.2 s before the two were
   overlapped). DRR174812 has four blocks and less reading to hide that behind,
-  and takes 1.3 s more. Under `--max` the fit and the both-ways coding are not
-  overlapped with anything, and cost 1.6 to 2.3 s.
+  and takes 1.4 s more. Under `--max` the fit and the both-ways coding are not
+  overlapped with anything, and cost 1.6 to 3.4 s.
 - **Decompression is not faster in wall time when there are more threads than
   blocks, and can be slower** (SRR30762237, 8 blocks, to `/dev/null` at 32
   threads: 9.3 s without the table, 10.2 s with it). A block's adaptive quality
@@ -419,7 +419,7 @@ clustered layout that `--max` chose.
   fewer threads the wall time follows, 13.2 to 12.9 s at 8 threads and 70.5 to
   54.4 s at one.
 - **The clustered layout's reader holds more.** Decompressing a `--max` archive
-  with a table peaked 0.5 to 0.9 GB higher, since the quality blocks need the
+  with a table peaked 0.4 to 0.9 GB higher, since the quality blocks need the
   decoded reads beside them.
 
 ### What was and was not checked
