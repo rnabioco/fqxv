@@ -946,6 +946,7 @@ fn main() -> anyhow::Result<()> {
                 encrypt: encrypt_spec,
                 shared_reference: (shared_reference || shares).then(fqxv::SharedReference::default),
                 static_quality,
+                memory: None,
             };
             warn_redundant_binning(&inputs, params.quality_binning);
             // `--estimate` samples the input and reports a projected ratio/size

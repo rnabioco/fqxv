@@ -80,6 +80,11 @@ many threads or be read at random: reading sequence from the middle of a default
 short-read archive first decodes the reference up to there, and default PacBio
 archives have few blocks to decode in parallel.
 
+**Long reads take memory by the thread**, up to a few gigabytes each. On Linux fqxv codes
+fewer blocks at once when the machine or its Slurm job does not have that much left,
+which is slower but gives the same archive. To use less than what is available, lower
+`--threads`.
+
 **Nanopore is an exception to "smallest".** By default its archives are laid out as
 `--fast` lays them out, in 64 MiB blocks whose qualities are coded in eight segments,
 so that they decode on many threads. On a 0.6 GB run that layout cost 1.6% of the

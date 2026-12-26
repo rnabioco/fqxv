@@ -211,7 +211,6 @@ pub(crate) fn decompress_select<R: Read>(
     }
 
     let pool = build_pool(opts.threads)?;
-    let batch = pool.current_num_threads().max(1);
     let mut r = BufReader::new(reader);
     let header = read_header(&mut r)?;
 
@@ -253,7 +252,7 @@ pub(crate) fn decompress_select<R: Read>(
             let order = read_order_frame(&mut r, &header)?;
             if let Some(order) = order.as_ref().filter(|_| !opts.stored_order) {
                 let mut stats =
-                    decode_grouped(&mut r, &pool, order, sel, &opts.spool, |name, seq, qual| {
+                    decode_grouped(&mut r, &pool, order, sel, &opts, |name, seq, qual| {
                         emit2(Record {
                             name: name.to_vec(),
                             seq: seq.to_vec(),
@@ -292,7 +291,7 @@ pub(crate) fn decompress_select<R: Read>(
                 decode_ordered(
                     &mut r,
                     &pool,
-                    batch,
+                    opts.budget(sel),
                     |i, raw| Ok((i, raw)),
                     |(i, raw)| {
                         let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;

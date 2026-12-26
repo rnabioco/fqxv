@@ -1637,6 +1637,108 @@ fn random_reads(n: usize, len: usize) -> (Vec<u32>, Vec<u8>) {
 }
 
 #[test]
+fn a_memory_limit_does_not_change_archives_or_what_they_decode_to() {
+    let input = deep_longread_fastq(300, 2000, 60, 12_000, 100);
+    let decoded = |archive: &[u8], memory| {
+        let opts = DecodeOptions {
+            threads: 4,
+            memory,
+            ..DecodeOptions::default()
+        };
+        let mut out = Vec::new();
+        decompress(archive, &mut out, opts).unwrap();
+        out
+    };
+    // Coded as it is read, grouped, and buffered for a shared reference.
+    for (platform, group_reads) in [
+        (Platform::Nanopore, false),
+        (Platform::Nanopore, true),
+        (Platform::PacBio, true),
+        (Platform::PacBio, false),
+    ] {
+        let archive = |threads, memory| {
+            let params = Params {
+                platform: Some(platform),
+                group_reads,
+                block_seq_bytes: 60_000,
+                threads,
+                memory,
+                ..Params::default()
+            };
+            let mut out = Vec::new();
+            let stats = compress_auto(&input[..], &mut out, params).unwrap();
+            assert!(stats.blocks > 4, "{} blocks", stats.blocks);
+            out
+        };
+        let unlimited = archive(4, Some(u64::MAX));
+        // One block at a time, a few, and what this machine has.
+        for memory in [Some(0), Some(200 << 20), None] {
+            assert!(
+                archive(4, memory) == unlimited,
+                "{platform:?}, grouped {group_reads}, {memory:?}"
+            );
+            assert!(decoded(&unlimited, memory) == input, "{memory:?}");
+        }
+        assert!(archive(1, Some(0)) == unlimited);
+    }
+}
+
+#[test]
+fn a_decoder_reads_the_cost_of_long_read_blocks_only() {
+    let params = Params {
+        platform: Some(Platform::Nanopore),
+        ..Params::default()
+    };
+    let first_block = |input: &[u8]| {
+        let archive = compress_bytes(input, params.clone());
+        let mut r = io::Cursor::new(&archive[..]);
+        read_header(&mut r).unwrap();
+        read_block(&mut r, 0).unwrap().unwrap()
+    };
+    let budget = Budget::new(Some(0));
+    let long = first_block(&deep_longread_fastq(20, 2000, 60, 12_000, 100));
+    assert_eq!(budget.blocks_to_decode(&long, 8, 8), 1);
+    assert_eq!(budget.blocks_to_decode(&long[..40], 8, 8), 8, "damaged");
+    let short = first_block(&deep_longread_fastq(200, 100, 60, 12_000, 100));
+    assert_eq!(budget.blocks_to_decode(&short, 8, 8), 8);
+}
+
+#[test]
+fn a_cap_that_falls_holds_back_later_items() {
+    use std::cell::Cell;
+    let pool = build_pool(4).unwrap();
+    let (cap, out, most) = (Cell::new(4), Cell::new(0usize), Cell::new(0));
+    let mut items = 0..50usize;
+    let mut seen = Vec::new();
+    map_ordered(
+        &pool,
+        || cap.get(),
+        || {
+            let item = items.next();
+            if let Some(i) = item {
+                if i == 10 {
+                    cap.set(0);
+                }
+                out.set(out.get() + 1);
+                if i > 14 {
+                    most.set(most.get().max(out.get()));
+                }
+            }
+            Ok(item)
+        },
+        Ok,
+        |i| {
+            seen.push(i);
+            out.set(out.get() - 1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(seen, (0..50).collect::<Vec<_>>());
+    assert_eq!(most.get(), 1, "a cap of 0 still lets one through");
+}
+
+#[test]
 fn order_k_is_dropped_only_when_it_cannot_be_kept() {
     // #305. What a limit drops must be what the comparison would have dropped.
     let (lens, seq) = deep_longread_seq(200, 1200, 30, 3000, 100);

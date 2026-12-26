@@ -834,7 +834,7 @@ where
         let budget = Arc::new(Budget::default());
         let done = in_order(
             pool,
-            cap,
+            || cap,
             |scope| loop {
                 let payload = match read_item(r, blocks, chain.frames, skip)? {
                     None => return Ok(None),

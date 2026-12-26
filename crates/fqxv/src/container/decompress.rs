@@ -29,6 +29,23 @@ pub struct DecodeOptions {
     /// twice that at times. An archive that needs more is refused before the memory is
     /// taken, naming the length it needs. `None` is the format's limit, 2^32.
     pub max_reference: Option<u64>,
+    /// Memory, in bytes, that blocks of long reads may take together: fewer are decoded
+    /// at once if they would need more, but always one. `None` allows three quarters of
+    /// what the machine and its control groups leave the process, read once at the
+    /// start (Linux only; no limit elsewhere). Blocks of an
+    /// encrypted archive are not limited.
+    pub memory: Option<u64>,
+}
+
+impl DecodeOptions {
+    /// The [`Budget`] for decoding the streams `sel`. Only quality needs a large model.
+    pub(crate) fn budget(&self, sel: StreamSelection) -> Budget {
+        if sel.quality {
+            Budget::new(self.memory)
+        } else {
+            Budget::UNLIMITED
+        }
+    }
 }
 
 impl From<usize> for DecodeOptions {
@@ -65,15 +82,16 @@ pub(crate) fn decode_grouped<R: Read>(
     pool: &rayon::ThreadPool,
     order: &ReadOrder,
     sel: StreamSelection,
-    spool: &SpoolOptions,
+    opts: &DecodeOptions,
     emit: impl FnMut(&[u8], &[u8], &[u8]) -> Result<()>,
 ) -> Result<Stats> {
     let mut stats = Stats::default();
-    let mut restorer = Restorer::new(spool);
+    let mut restorer = Restorer::new(&opts.spool);
     decode_ordered(
         r,
         pool,
-        pool.current_num_threads(),
+        // The decoded reads wait in memory up to here.
+        opts.budget(sel).less(opts.spool.memory as u64),
         |_, raw| Ok(raw),
         |raw| {
             frame_records(
@@ -167,7 +185,7 @@ pub fn decompress<R: Read, W: Write>(
             &pool,
             order,
             StreamSelection::ALL,
-            &opts.spool,
+            &opts,
             |name, seq, qual| {
                 bytes += write_fastq(&mut w, name, seq, qual)?;
                 Ok(())
@@ -207,7 +225,7 @@ pub fn decompress<R: Read, W: Write>(
         decode_ordered(
             &mut r,
             &pool,
-            batch,
+            opts.budget(StreamSelection::ALL),
             |i, raw| Ok((i, raw)),
             |(i, raw)| {
                 let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
@@ -383,7 +401,7 @@ pub fn decompress_split<R: Read, W: Write>(
             &pool,
             &order,
             StreamSelection::ALL,
-            &opts.spool,
+            &opts,
             |name, seq, qual| {
                 bytes += write_fastq(&mut w, name, seq, qual)?;
                 Ok(())
@@ -428,7 +446,7 @@ pub fn decompress_split<R: Read, W: Write>(
         decode_ordered(
             &mut r,
             &pool,
-            batch,
+            opts.budget(StreamSelection::ALL),
             |i, raw| Ok((i, raw)),
             |(i, raw)| {
                 let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;

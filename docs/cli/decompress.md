@@ -107,6 +107,10 @@ their original order, but the first can only be written once the last block is
 decoded. Up to 2 GiB of FASTQ waits in memory, and more goes to a temporary file
 about as large as the output, in `--temp-dir`. That holds for stdin input too.
 
+Long-read archives also take up to a few gigabytes of memory per thread to decode. On
+Linux fewer blocks are decoded at once when that much is not available; `--threads`
+lowers the use further.
+
 If order does not matter, `--any-order` starts writing at once and uses no temporary
 space:
 

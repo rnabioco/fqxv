@@ -1302,10 +1302,10 @@ pub(crate) fn join_block_payload(
 ///
 /// Mirrors the compress side's `drive`: blocks are read serially from `r` on the
 /// calling thread, handed to `pool` for decoding, and their results are handed
-/// to `sink` strictly in block order on the calling thread. At most `cap` blocks
-/// are in flight (read, decoding, or decoded and waiting for the sink) at once,
-/// so resident decoded text is bounded by `cap` blocks rather than a whole
-/// batch, and the sink's writes overlap the decoding of the following blocks
+/// to `sink` strictly in block order on the calling thread. At most one block a
+/// thread is in flight (read, decoding, or decoded and waiting for the sink), and
+/// fewer if the largest long-read block so far says that `budget` holds fewer. So
+/// resident decoded text is bounded by that rather than a whole batch, and the sink's writes overlap the decoding of the following blocks
 /// instead of idling every worker.
 ///
 /// `prep(index, raw)` runs serially on the calling thread, in block order (the
@@ -1315,11 +1315,11 @@ pub(crate) fn join_block_payload(
 ///
 /// A read error is reported only after every block read before it has been
 /// decoded and delivered to `sink`. A decode or sink error returns immediately;
-/// blocks already in flight finish (they are bounded by `cap`) and are dropped.
+/// blocks already in flight finish and are dropped.
 pub(crate) fn decode_ordered<R, P, T, Pr, D, S>(
     r: &mut R,
     pool: &rayon::ThreadPool,
-    cap: usize,
+    budget: Budget,
     mut prep: Pr,
     decode: D,
     sink: S,
@@ -1333,24 +1333,27 @@ where
     S: FnMut(T) -> Result<()>,
 {
     let mut index = 0u64;
+    let threads = pool.current_num_threads().max(1);
+    let cap = std::cell::Cell::new(threads);
     let next = || {
         let Some(raw) = read_block(r, index)? else {
             return Ok(None);
         };
+        cap.set(budget.blocks_to_decode(&raw, cap.get(), threads));
         let p = prep(index, raw)?;
         index += 1;
         Ok(Some(p))
     };
-    map_ordered(pool, cap, next, decode, sink)
+    map_ordered(pool, || cap.get(), next, decode, sink)
 }
 
 /// Pull items from `next` until it returns `None`, run `work` on them on `pool`, and
 /// hand the results to `sink` in order. `next` and `sink` run on the calling thread,
-/// and at most `cap` items are in flight. This is the pipeline behind
+/// and at most `cap()` items are in flight, which is asked again for each. This is the pipeline behind
 /// [`decode_ordered`], which documents how errors are ordered.
 pub(crate) fn map_ordered<P, T, N, W, S>(
     pool: &rayon::ThreadPool,
-    cap: usize,
+    cap: impl Fn() -> usize,
     mut next: N,
     work: W,
     sink: S,
@@ -1384,7 +1387,7 @@ where
 /// its result will arrive, or `None` after the last.
 pub(crate) fn in_order<'s, T, N, S>(
     pool: &rayon::ThreadPool,
-    cap: usize,
+    cap: impl Fn() -> usize,
     mut start: N,
     mut sink: S,
 ) -> Result<()>
@@ -1393,13 +1396,12 @@ where
     S: FnMut(T) -> Result<()>,
 {
     use std::collections::VecDeque;
-    let cap = cap.max(1);
     pool.in_place_scope(|scope| {
-        let mut inflight: VecDeque<mpsc::Receiver<Result<T>>> = VecDeque::with_capacity(cap);
+        let mut inflight: VecDeque<mpsc::Receiver<Result<T>>> = VecDeque::new();
         let mut next_err: Option<Error> = None;
         let mut done = false;
         loop {
-            while !done && inflight.len() < cap {
+            while !done && inflight.len() < cap().max(1) {
                 match start(scope) {
                     Ok(Some(rx)) => inflight.push_back(rx),
                     Ok(None) => done = true,

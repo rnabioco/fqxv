@@ -577,6 +577,9 @@ fn write_grouped<W: Write>(
 
     // The first block decides whether the consensus codec is worth trying on the rest.
     let first = input.block(&blocks[0])?;
+    let threads = pool.current_num_threads().max(1);
+    let cost = BlockCost::to_encode(&first, params, platform);
+    let at_once = Budget::new(params.memory).blocks(cost, threads, threads);
     let (seq, consensus) =
         pool.install(|| encode_sequence_stream_probe(&first.lens, &first.seq, params, platform))?;
     let quality = QualityPlan::adaptive(ctxmix);
@@ -590,11 +593,10 @@ fn write_grouped<W: Write>(
         None,
     )?;
 
-    let threads = pool.current_num_threads().max(1);
     let mut rest = blocks[1..].iter();
     map_ordered(
         pool,
-        threads,
+        || at_once,
         || Ok(rest.next()),
         |reads| {
             let blk = input.block(reads)?;

@@ -2104,6 +2104,73 @@ pub fn decode_seq_bounded(src: &[u8], seq: &[u8], max_quals: usize) -> Result<(V
     Ok((lens, quals))
 }
 
+/// Size of the model that codes long reads whose qualities take `symbols` values, in
+/// bytes. [`encode_seq_chunked`] holds one, and a copy for each segment it is coding.
+#[must_use]
+pub fn long_read_model_bytes(symbols: usize) -> u64 {
+    let tree = if symbols <= RANKED_SYMBOLS {
+        ctxmix::Tree::Ranked
+    } else {
+        ctxmix::Tree::Balanced
+    };
+    ctxmix::model_bytes(symbols.clamp(1, QMAX), tree)
+}
+
+/// What decoding a long-read stream takes; see [`decode_memory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeMemory {
+    /// Qualities the stream declares.
+    pub bases: usize,
+    /// Size of its model in bytes.
+    pub model: u64,
+    /// Copies of the model [`decode_seq`] makes if it has a thread for each segment.
+    pub copies: usize,
+}
+
+/// Read from the header of a stream how much memory decoding it takes. `None` for a
+/// short-read stream, whose model is small, and for one that is damaged.
+#[must_use]
+pub fn decode_memory(src: &[u8]) -> Option<DecodeMemory> {
+    let mut r = ByteReader::new(src);
+    let [_version, _binning, mode, k] = *r.take(4).ok()?.first_chunk()?;
+    let k = usize::from(k);
+    if !(1..=QMAX).contains(&k) {
+        return None;
+    }
+    let syms = r.take(k).ok()?;
+    let mut tree = None;
+    match mode {
+        MODE_SEQ_BINMIX | MODE_SEQ_BINMIX_CHUNKED => {}
+        MODE_SEQ_BINMIX_Q | MODE_SEQ_BINMIX_CHUNKED_Q => {
+            r.take(2 * k).ok()?;
+        }
+        MODE_SEQ_CTXMIX => tree = Some(CtxmixTable::read(&mut r, syms).ok()?.tree),
+        _ => return None,
+    }
+    let copies = match mode {
+        MODE_SEQ_BINMIX | MODE_SEQ_BINMIX_Q => 0,
+        _ => {
+            let t = read_chunk_table(&mut r, 1).ok()?;
+            match t.variant {
+                CHUNK_VARIANT_WARM_CLONE => t.segments - 1,
+                _ => 0,
+            }
+        }
+    };
+    let lens = read_lens(&mut r).ok()?;
+    let bases = lens
+        .iter()
+        .try_fold(0usize, |n, &l| n.checked_add(l as usize))?;
+    Some(DecodeMemory {
+        bases,
+        model: match tree {
+            Some(tree) => ctxmix::model_bytes(k, tree),
+            None => binmix::model_bytes(k),
+        },
+        copies,
+    })
+}
+
 /// Parsed segment table of a chunked quality stream (see
 /// [`MODE_SEQ_BINMIX_CHUNKED`]): the variant tag, the total segment count `K`,
 /// the warmup boundary in bases, and the `K` segment byte lengths
@@ -3444,6 +3511,39 @@ mod tests {
             let (l, q) = p.install(|| decode_seq(&a, &seq).expect("decode"));
             assert!(l == lens && q == quals);
         }
+    }
+
+    #[test]
+    fn decode_memory_reads_what_the_encoder_wrote() {
+        let (lens, seq, qual) = longread_fixture(40, 2000);
+        let symbols = dense_alphabet(&qual).unwrap().0.len();
+        let model = long_read_model_bytes(symbols);
+        for (chunks, copies) in [
+            (None, 0),
+            (
+                Some(chunking(
+                    4,
+                    ChunkWarmup::Bases(8_000),
+                    ChunkVariant::WarmClone,
+                )),
+                3,
+            ),
+        ] {
+            let coded = encode_ctxmix_fixture(&lens, &seq, &qual, chunks);
+            let expected = DecodeMemory {
+                bases: qual.len(),
+                model,
+                copies,
+            };
+            assert_eq!(decode_memory(&coded), Some(expected));
+            // Damage is for the decoder to report.
+            for cut in 0..20 {
+                assert_eq!(decode_memory(&coded[..cut]), None, "cut at {cut}");
+            }
+        }
+        // Short reads have a small model.
+        let short = encode(&[100; 20], &[b'I'; 2000], QualityBinning::Lossless).unwrap();
+        assert_eq!(decode_memory(&short), None);
     }
 
     #[test]

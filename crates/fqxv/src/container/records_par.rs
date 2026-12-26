@@ -378,7 +378,6 @@ where
     // the index they had in the original file.
     let order = read_order_frame(&mut r, header)?;
     let mut positions = order.as_ref().map(ReadOrder::positions);
-    let batch = pool.current_num_threads().max(1);
     let mut stats = Stats {
         group_size: header.group_size.max(1),
         ..Stats::default()
@@ -403,7 +402,7 @@ where
     decode_ordered(
         &mut r,
         pool,
-        batch,
+        opts.budget(sel),
         // Serial, in block order: open (decrypt, if encrypted) so the payload's
         // n_reads field is readable, and assign the block's record-index base.
         |i, raw| {
