@@ -89,6 +89,37 @@ pub struct EncodedChunk {
     pub blocks: Vec<Vec<Vec<u8>>>,
 }
 
+/// A chunk the encoder has taken in and is done with, but whose sequence additions
+/// are not coded yet. [`PendingChunk::finish`] needs nothing from the [`Encoder`], so
+/// it can run while the next chunk is encoded.
+#[derive(Debug)]
+pub struct PendingChunk {
+    /// The head of [`EncodedChunk::extend`].
+    extend: Vec<u8>,
+    copies: copies::Parsed,
+    /// The tail of [`EncodedChunk::extend`].
+    histogram: Vec<u8>,
+    literals: ChunkBases,
+    blocks: Vec<Vec<Vec<u8>>>,
+}
+
+impl PendingChunk {
+    /// Code what is left.
+    ///
+    /// # Errors
+    /// If the sequence additions could not be coded.
+    pub fn finish(self) -> Result<EncodedChunk> {
+        let mut extend = self.extend;
+        self.copies.encode(&mut extend)?;
+        extend.extend_from_slice(&self.histogram);
+        Ok(EncodedChunk {
+            extend,
+            literals: self.literals,
+            blocks: self.blocks,
+        })
+    }
+}
+
 /// The bases of a chunk's literal reads, which its slices do not contain.
 #[derive(Debug, Default)]
 pub struct ChunkBases {
@@ -250,6 +281,20 @@ impl Encoder {
         errors: &[u32],
         blocks: &[usize],
     ) -> Result<EncodedChunk> {
+        self.begin_chunk(reads, errors, blocks)?.finish()
+    }
+
+    /// The part of [`Encoder::encode_chunk`] that changes the encoder. The chunk is
+    /// coded once the result is finished; chunks may be finished in any order.
+    ///
+    /// # Errors
+    /// As [`Encoder::encode_chunk`].
+    pub fn begin_chunk(
+        &mut self,
+        reads: &Reads,
+        errors: &[u32],
+        blocks: &[usize],
+    ) -> Result<PendingChunk> {
         if !(errors.is_empty() || errors.len() == reads.len())
             || blocks.iter().sum::<usize>() != reads.spots()
         {
@@ -268,20 +313,19 @@ impl Encoder {
         }
         patches.retain(|p| (p.0 as usize) < old_end);
 
-        let mut out = EncodedChunk::default();
+        let mut extend = Vec::new();
         let patches = patch::encode(&patches);
-        write_varint(&mut out.extend, patches.len() as u64);
-        out.extend.extend_from_slice(&patches);
+        write_varint(&mut extend, patches.len() as u64);
+        extend.extend_from_slice(&patches);
         let new = (old_end, self.rf.end());
-        write_varint(&mut out.extend, (new.1 - new.0) as u64);
+        write_varint(&mut extend, (new.1 - new.0) as u64);
         let source = Source::Before(&self.rf);
-        copies::encode(&self.rf.seq, new, source, &self.index, &mut out.extend)?;
+        let copies = copies::parse_all(&self.rf.seq, new, source, &self.index);
         let hist = Histogram::of(&self.rf, reads, &alignments);
-        out.extend.extend_from_slice(&hist.encode());
 
         let slices = slices_of(blocks);
-        out.literals = literals_of(reads, &alignments, &slices);
-        out.blocks = slices
+        let literals = literals_of(reads, &alignments, &slices);
+        let blocks = slices
             .into_par_iter()
             .map(|block| {
                 block
@@ -290,7 +334,13 @@ impl Encoder {
                     .collect()
             })
             .collect::<Result<_>>()?;
-        Ok(out)
+        Ok(PendingChunk {
+            extend,
+            copies,
+            histogram: hist.encode(),
+            literals,
+            blocks,
+        })
     }
 
     /// Add novel reads to the reference and place them again.
