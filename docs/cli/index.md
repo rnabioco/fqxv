@@ -12,7 +12,7 @@ The `fqxv` binary has four subcommands:
 `verify` and `info` also take several archives, or a directory scanned
 recursively for `*.fqxv`, and report one entry per archive.
 
-![fqxv --help](../images/help.gif)
+![fqxv -h](../images/help.gif)
 
 ## Global options
 

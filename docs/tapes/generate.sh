@@ -13,12 +13,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-# Prefer the pixi-built release binary; fall back to a plain cargo build so the
-# script also works outside pixi.
-if [[ ! -x target/release/fqxv ]]; then
-    cargo build --profile release
-fi
-export PATH="$PWD/target/release:$PATH"
+# Always build, so the tapes never record a stale binary (a no-op when fresh).
+cargo build --profile release
+root=$PWD
+export PATH="$root/target/release:$PATH"
 # Silence the library's info-level diagnostics (e.g. the "detected layout" span)
 # so the tapes show only the user-facing run summary. The summary is printed via
 # eprintln! and is independent of the log level, so it still appears. VHS's shell
@@ -26,6 +24,11 @@ export PATH="$PWD/target/release:$PATH"
 export RUST_LOG=warn
 
 mkdir -p docs/images
+
+# Everything the tapes read and write lives in a scratch directory that is new for
+# each tape, so no tape sees what another left behind (or what is in the repo).
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
 # --- self-contained demo fixture -------------------------------------------
 # A small synthetic FASTQ (30k reads x 100 bp) so the tapes render identically
@@ -58,27 +61,46 @@ awk 'BEGIN {
         }
         printf "@READ%d\n%s\n+\n%s\n", i, s, q;
     }
-}' | gzip > demo.fastq.gz
+}' | gzip > "$work/demo.fastq.gz"
 
-# Pre-build the archive so the info/decompress tapes have it before compress
-# runs (glob order is alphabetical, but don't depend on it).
-fqxv --quiet compress demo.fastq.gz -o demo.fqxv
+# The info and decompress tapes start from an existing archive.
+fqxv --quiet compress "$work/demo.fastq.gz" -o "$work/demo.fqxv"
+
+# A directory holding only what the named tape starts from.
+stage() {
+    local dir=$work/$1
+    rm -rf "$dir"
+    mkdir -p "$dir/docs/images"
+    cp "$work/demo.fastq.gz" "$dir/"
+    case "$1" in
+        decompress | info) cp "$work/demo.fqxv" "$dir/" ;;
+    esac
+}
 
 # --- render -----------------------------------------------------------------
-# compress.tape / readme.tape run `fqxv compress … -o demo.fqxv` live, so the
-# recorded gif shows a real run. The archive pre-built above (and left by an
-# earlier tape) would trip the no-clobber guard and make the demo error, so
-# clear it just before those producer tapes. Glob order is alphabetical, so the
-# consumers (decompress/info) still see the archive compress.tape leaves behind.
-for tape in docs/tapes/*.tape; do
-    case "$tape" in
-        */compress.tape | */readme.tape) rm -f demo.fqxv ;;
-    esac
-    echo "Generating: $tape"
-    vhs "$tape"
-done
+for tape in "$root"/docs/tapes/*.tape; do
+    name=$(basename "$tape" .tape)
+    # vhs records a failing command as happily as a working one, so run the
+    # tape's commands first and stop here if any of them fails.
+    stage "$name"
+    sed -n 's/^Type "\(.*\)"$/\1/p' "$tape" >"$work/$name.sh"
+    (cd "$work/$name" && bash -euo pipefail "$work/$name.sh" >/dev/null)
 
-# --- cleanup ----------------------------------------------------------------
-rm -f demo.fastq.gz demo.fqxv restored.fastq
+    echo "Generating: docs/tapes/$name.tape"
+    # vhs's headless browser sometimes drops its connection, and vhs can then
+    # exit 0 with nothing or half a recording, so check its output and retry.
+    for attempt in 1 2 3 4 5; do
+        stage "$name"
+        if (cd "$work/$name" && timeout 180 vhs "$tape") >"$work/vhs.log" 2>&1 &&
+            ! grep -qE '^error:|recording failed' "$work/vhs.log" &&
+            [[ -s $work/$name/docs/images/$name.gif ]]; then
+            break
+        fi
+        tail -n 3 "$work/vhs.log" >&2
+        [[ $attempt -lt 5 ]] || exit 1
+        echo "retrying $name ($attempt)" >&2
+    done
+    cp "$work/$name/docs/images/$name.gif" docs/images/
+done
 
 echo "Done — gifs are in docs/images/"
