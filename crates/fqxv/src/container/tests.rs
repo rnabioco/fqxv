@@ -4764,3 +4764,51 @@ fn quality_feature_bit_combines_with_grouping_and_encryption() {
         crate::feature::ENCRYPTED | crate::feature::QUALITY_CTXMIX
     );
 }
+
+/// A writer that takes `left` bytes and then fails, as a full disk does.
+struct FailsAfter {
+    left: usize,
+}
+
+impl Write for FailsAfter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.left {
+            return Err(io::Error::other("no space left on device"));
+        }
+        self.left -= buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A write error ends a streaming compression with that error. With more blocks still
+/// to read than the pipeline holds, the reader used to wait for room in a channel that
+/// nothing took from any more, and the call never returned.
+#[test]
+fn a_write_error_ends_a_streaming_compression() {
+    let input = make_reads("w", 4000);
+    for threads in [1, 4] {
+        let input = input.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let params = Params {
+                threads,
+                block_reads: 1,
+                ..Params::default()
+            };
+            let result = compress(&input[..], FailsAfter { left: 4096 }, params);
+            let _ = tx.send(result.map(|_| ()).map_err(|e| e.to_string()));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{threads} threads: no return after a write error"));
+        let message = result.expect_err("the writer failed");
+        assert!(
+            message.contains("no space left"),
+            "{threads} threads: {message}"
+        );
+    }
+}

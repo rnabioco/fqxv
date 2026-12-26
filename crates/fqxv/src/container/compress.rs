@@ -1743,9 +1743,13 @@ where
                 break;
             }
         }
-        // Drain any remaining messages so a worker blocked on `send` cannot
-        // deadlock the scope join after a write error.
+        // After a write error nothing takes finished blocks any more: dropping
+        // `done_rx` fails the workers' sends, and they stop.
         drop(done_rx);
+        // The reader may then be waiting for room in `work`, which only a worker
+        // could make. Give up this thread's hold on the receiver, so that it goes
+        // with the last worker and the reader's send fails instead of waiting.
+        drop(work_rx);
         // Reader errors (parse failures) take priority over a downstream error,
         // matching the buffered path, which sees the parse error first.
         match reader.join().expect("reader thread panicked") {
