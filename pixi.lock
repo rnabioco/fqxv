@@ -28,7 +28,7 @@ environments:
       - conda: https://conda.anaconda.org/bioconda/linux-64/samtools-1.24-h9dcdb79_1.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/seqkit-2.13.0-he881be0_0.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/spring-1.1.1-h4ac6f70_3.tar.bz2
-      - conda: https://conda.anaconda.org/bioconda/linux-64/sracha-0.3.11-h54198d6_0.conda
+      - conda: https://conda.anaconda.org/bioconda/linux-64/sracha-0.12.0-h54198d6_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/autoconf-2.72-pl5321hbb4ee43_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/automake-1.17-pl5321ha770c72_0.conda
@@ -513,16 +513,19 @@ packages:
   license: Free for non-commercial use
   size: 6815050
   timestamp: 1730317790018
-- conda: https://conda.anaconda.org/bioconda/linux-64/sracha-0.3.11-h54198d6_0.conda
-  sha256: 3d2afd00513bb756cf7ae10774125f2e5ccdecc9eb16e38b0eb8eb28b4b42beb
-  md5: 3c478007d246ca08bbe3dbc8bb082b31
+- conda: https://conda.anaconda.org/bioconda/linux-64/sracha-0.12.0-h54198d6_0.conda
+  sha256: 36cc582f9908fc2cb287b5f19cc92b07239e588d9f10c70025833c88cca31708
+  md5: 5aedfd300cbb1891f5875fb0a9053af4
   depends:
   - libgcc >=14
   constrains:
   - __glibc >=2.17
   license: MIT
-  size: 3025009
-  timestamp: 1783873616890
+  run_exports:
+    weak:
+    - sracha >=0.12.0,<0.13.0a0
+  size: 3210327
+  timestamp: 1797027566129
 - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
   build_number: 20
   sha256: 1dd3fffd892081df9726d7eb7e0dea6198962ba775bd88842135a4ddb4deb3c9
