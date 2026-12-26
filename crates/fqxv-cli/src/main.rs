@@ -7,9 +7,11 @@ mod report;
 
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Instant;
 
 use anyhow::Context;
@@ -2244,6 +2246,75 @@ fn is_stdin(input: &Path) -> bool {
     input.as_os_str() == "-"
 }
 
+/// Most inflate workers for one BGZF input.
+const BGZF_WORKERS: usize = 4;
+
+/// Bytes [`ReadAhead`] hands over at a time, and how many such chunks it may be
+/// ahead by.
+const AHEAD_CHUNK: usize = 1 << 20;
+const AHEAD_CHUNKS: usize = 8;
+
+/// Runs a reader on its own thread, a few chunks ahead of whoever takes from it.
+///
+/// Inflating a plain gzip stream cannot be split, but it need not share a thread
+/// with the parser, and the two files of a pair need not share one with each other.
+struct ReadAhead {
+    /// Chunks in order; an empty one marks the end of the input.
+    chunks: Receiver<io::Result<Vec<u8>>>,
+    chunk: Vec<u8>,
+    at: usize,
+    done: bool,
+}
+
+impl ReadAhead {
+    fn new(mut inner: impl Read + Send + 'static) -> io::Result<Self> {
+        let (tx, chunks) = sync_channel(AHEAD_CHUNKS);
+        std::thread::Builder::new()
+            .name("inflate".into())
+            .spawn(move || {
+                loop {
+                    let mut chunk = vec![0u8; AHEAD_CHUNK];
+                    let read = read_up_to(&mut inner, &mut chunk);
+                    let chunk = read.map(|n| {
+                        chunk.truncate(n);
+                        chunk
+                    });
+                    let last = !matches!(&chunk, Ok(c) if !c.is_empty());
+                    // A send fails when the reading side has gone.
+                    if tx.send(chunk).is_err() || last {
+                        return;
+                    }
+                }
+            })?;
+        Ok(ReadAhead {
+            chunks,
+            chunk: Vec::new(),
+            at: 0,
+            done: false,
+        })
+    }
+}
+
+impl Read for ReadAhead {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.at == self.chunk.len() {
+            if self.done {
+                return Ok(0);
+            }
+            // A thread that stopped without marking the end must not pass for one
+            // that reached it: that would cut the input short in silence.
+            let lost = || io::Error::other("the input thread stopped early");
+            self.chunk = self.chunks.recv().map_err(|_| lost())??;
+            self.at = 0;
+            self.done = self.chunk.is_empty();
+        }
+        let n = out.len().min(self.chunk.len() - self.at);
+        out[..n].copy_from_slice(&self.chunk[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
 /// The raw (still-compressed) input source: stdin for `-`, else the file.
 fn raw_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
     if path.as_os_str() == "-" {
@@ -2264,11 +2335,14 @@ fn decode_input(mut src: Box<dyn Read + Send>) -> anyhow::Result<Box<dyn Read + 
     let head = io::Cursor::new(magic[..n].to_vec());
     let chained = head.chain(src);
     if is_bgzf(&magic[..n]) {
-        Ok(Box::new(noodles_bgzf::io::MultithreadedReader::new(
-            chained,
-        )))
+        // A few workers keep ahead of the one thread that parses.
+        let workers = rayon::current_num_threads().clamp(1, BGZF_WORKERS);
+        let workers = NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN);
+        Ok(Box::new(
+            noodles_bgzf::io::MultithreadedReader::with_worker_count(workers, chained),
+        ))
     } else if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-        Ok(Box::new(MultiGzDecoder::new(chained)))
+        Ok(Box::new(ReadAhead::new(MultiGzDecoder::new(chained))?))
     } else {
         Ok(Box::new(chained))
     }
