@@ -32,7 +32,6 @@ graph TD
     REO --> RANGE
     REO --> SEQ
     REO --> DNA
-    LRO --> SEQ
     LRO --> RANS
     LRO --> RANGE
     LRO --> DNA

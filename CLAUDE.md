@@ -99,7 +99,7 @@ ones. Build understanding bottom-up:
   once the score passes a cap). Same unit-edit cost model, so distances agree —
   but the two pick different equal-cost paths, so their edit scripts are *not*
   byte-identical. No dependencies.
-- **`fqxv-lroverlap`** (→ align, dna, rans, range, seq) — long-read cross-read overlap codec
+- **`fqxv-lroverlap`** (→ align, dna, rans, range) — long-read cross-read overlap codec
   (minimizers → overlaps → layout → consensus → per-read banded edit script →
   rANS). `encode`/`decode` are the container's sequence path for long-read blocks
   (auto-selected, kept only when it beats order-k). Sibling of `fqxv-reorder`;
