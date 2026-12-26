@@ -402,6 +402,23 @@ and on older, noisy Nanopore data, where few 20-mers survive the error rate. Mem
 directions is at most two bytes per base of the block. The decoder runs the same model
 as the encoder, so it is slower than the LZMA and tiling decoders.
 
+### Order-k as a floor
+
+Order-k is coded last, twice at level 8 and above: with the dense order-11 table alone,
+and with a hashed order-13 table of up to 400 MB on top. Each stops at the end of the
+read that takes it past the smallest other candidate (and past the shared-reference
+stream, where the block has one), because from there it cannot be kept. So the archive
+is what coding both in full gives, which skipping the hashed table outright could not
+promise: how often it wins on real long reads has not been measured. To measure it, run
+with `FQXV_DIAG_SEQ=1`, which codes everything in full and prints a line per block, and
+look for a `hashed` smaller than every other size on its line.
+
+On synthetic reads (64 Mbases at 5% error, 30 Mbases at 0.1%; not real data) both
+order-k streams lost every block. Stopping early cut the time they take by 58% and 84%
+on small genomes read many times over, and by 22% and by nothing on large repetitive
+ones at under 1x, where every candidate is of similar size. The two passes together
+took 2 to 3% of the CPU time of compressing the 64 Mbase sets.
+
 ### Grouping reads into blocks
 
 A block can only save what its own reads have in common. On the full Revio WGS run

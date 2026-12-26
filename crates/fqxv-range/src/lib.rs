@@ -112,6 +112,14 @@ impl Encoder {
         }
     }
 
+    /// Bytes written so far. They are final, so [`Encoder::finish`] returns at least
+    /// this many: a caller can give up on a stream that has outgrown a limit.
+    #[inline]
+    #[must_use]
+    pub fn written(&self) -> usize {
+        self.out.len()
+    }
+
     /// Flush the coder and return the compressed bytes.
     #[must_use]
     pub fn finish(mut self) -> Vec<u8> {

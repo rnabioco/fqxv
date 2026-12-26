@@ -631,31 +631,63 @@ fn overlap_candidate(
     Ok(Some(out))
 }
 
+/// The order-k stream of a block, with no other candidate to beat.
 pub(crate) fn order_k_stream(lens: &[u32], seq: &[u8], params: &Params) -> Result<Vec<u8>> {
-    let plain = fqxv_seq::encode(lens, seq, params.seq_order as usize)?;
+    let coded = OrderK::encode(lens, seq, params, usize::MAX)?;
+    coded.stream.ok_or(Error::Malformed("no sequence stream"))
+}
 
-    // The hashed high-order tier (levels 8+, `seq_hash_order > seq_order`) adds an
-    // escape tier above order-k. It captures deep context on repetitive data but is
-    // not free: on a low-redundancy library its escapes cost more than they save,
-    // which made `-l9`/`--max` produce a *larger* archive than the default (#196).
-    // It is auto-detected from the stream on decode, so the tier-on and tier-off
-    // encodings decode identically — code both and keep the smaller, the same
-    // never-worse rule the overlap-vs-order-k choice already uses. `min(plain,
-    // hashed)` also floors this at the plain order-k cost, so enabling the tier can
-    // never regress a block.
-    let hashed_on = params.seq_hash_bits > 0
-        && usize::from(params.seq_hash_order) > usize::from(params.seq_order);
-    if !hashed_on {
-        return Ok(tag_orderk(plain));
+/// A block's order-k stream and what each way of coding it came to.
+pub(crate) struct OrderK {
+    /// The smaller of the two below, method-tagged. `None` if both outgrew the limit.
+    pub(crate) stream: Option<Vec<u8>>,
+    /// Size with the dense model alone.
+    pub(crate) plain: Option<usize>,
+    /// Size with the hashed tier above it, when `params` asks for one.
+    pub(crate) hashed: Option<usize>,
+}
+
+impl OrderK {
+    /// Code the block with and without the hashed tier, dropping either as soon as it
+    /// is longer than `limit`.
+    ///
+    /// The hashed high-order tier (levels 8+, `seq_hash_order > seq_order`) adds an
+    /// escape tier above order-k. It captures deep context on repetitive data but is
+    /// not free: on a low-redundancy library its escapes cost more than they save,
+    /// which made `-l9`/`--max` produce a *larger* archive than the default (#196).
+    /// It is auto-detected from the stream on decode, so the tier-on and tier-off
+    /// encodings decode identically: code both and keep the smaller.
+    ///
+    /// `limit` is the size of the candidate this one has to beat. Dropping a stream
+    /// that has outgrown it cannot change which candidate is kept, and saves most of
+    /// the work on long reads, where these streams are often several times the
+    /// winner's size (#305).
+    pub(crate) fn encode(lens: &[u32], seq: &[u8], params: &Params, limit: usize) -> Result<Self> {
+        let order = usize::from(params.seq_order);
+        let plain = fqxv_seq::encode_within(lens, seq, order, 0, 0, limit)?;
+        let hashed = if params.seq_hash_bits > 0 && params.seq_hash_order > params.seq_order {
+            fqxv_seq::encode_within(
+                lens,
+                seq,
+                order,
+                usize::from(params.seq_hash_order),
+                u32::from(params.seq_hash_bits),
+                limit,
+            )?
+        } else {
+            None
+        };
+        let (plain_len, hashed_len) = (plain.as_ref().map(Vec::len), hashed.as_ref().map(Vec::len));
+        let stream = match (hashed, plain) {
+            (Some(hashed), Some(plain)) => Some(keep_smaller(hashed, plain)),
+            (hashed, plain) => plain.or(hashed),
+        };
+        Ok(OrderK {
+            stream: stream.map(tag_orderk),
+            plain: plain_len,
+            hashed: hashed_len,
+        })
     }
-    let hashed = fqxv_seq::encode_hashed(
-        lens,
-        seq,
-        params.seq_order as usize,
-        params.seq_hash_order as usize,
-        u32::from(params.seq_hash_bits),
-    )?;
-    Ok(tag_orderk(keep_smaller(hashed, plain)))
 }
 
 /// Whether the consensus codecs (per-block overlap and the shared whole-file
@@ -702,12 +734,13 @@ pub(crate) fn consensus_verdict(against: usize, overlap: Option<usize>, best: us
 
 /// The self-contained candidates for one long-read block, coded but not yet
 /// reduced to a winner.
-struct PlainCandidates {
+pub(crate) struct PlainCandidates {
     /// The per-block overlap-consensus stream, when it was coded.
     overlap: Option<Vec<u8>>,
-    /// Order-k, the always-present floor. The shared-reference layout falls back
-    /// to it too, so it is kept apart from the others.
-    order_k: Vec<u8>,
+    /// Order-k, the floor: coded last, and absent only if it outgrew every stream it
+    /// could replace. The shared-reference layout falls back to it too, so it is kept
+    /// apart from the others.
+    pub(crate) order_k: OrderK,
     lzma: Option<Vec<u8>>,
     tile: Option<Vec<u8>>,
     matched: Option<Vec<u8>>,
@@ -719,24 +752,40 @@ impl PlainCandidates {
     /// Sequential, not a `rayon::join` fan, so the overlap assembly's working set,
     /// the LZMA `prev` array and the tiler's index are never resident at once. Each
     /// candidate parallelizes internally.
-    fn encode(
+    ///
+    /// `against` is the size of the block's shared-reference stream, if it has one:
+    /// order-k has to be coded as far as that one too.
+    pub(crate) fn encode(
         lens: &[u32],
         seq: &[u8],
         params: &Params,
         platform: Platform,
         consensus: Consensus,
+        against: Option<usize>,
     ) -> Result<Self> {
         let want_overlap = consensus == Consensus::Try && overlap_wanted(platform);
         let matched = match_candidate(lens, seq)?;
         let want_lzma = lzma_wanted(platform) && (matched.is_none() || seq.len() <= LZMA_MAX_BASES);
+        let overlap = overlap_candidate(lens, seq, platform, want_overlap)?;
+        let lzma = lzma_candidate(lens, seq, want_lzma)?;
+        let tile = tile_candidate(lens, seq, platform, tile_wanted(platform), params)?;
+        let diag = std::env::var_os("FQXV_DIAG_SEQ").is_some();
+        let limit = [&overlap, &lzma, &tile, &matched]
+            .into_iter()
+            .flatten()
+            .map(Vec::len)
+            .min()
+            // The report wants the size of a stream that loses, too.
+            .filter(|_| !diag)
+            .map_or(usize::MAX, |best| best.max(against.unwrap_or(0)));
         let c = Self {
-            overlap: overlap_candidate(lens, seq, platform, want_overlap)?,
-            order_k: order_k_stream(lens, seq, params)?,
-            lzma: lzma_candidate(lens, seq, want_lzma)?,
-            tile: tile_candidate(lens, seq, platform, tile_wanted(platform), params)?,
+            overlap,
+            order_k: OrderK::encode(lens, seq, params, limit)?,
+            lzma,
+            tile,
             matched,
         };
-        if std::env::var_os("FQXV_DIAG_SEQ").is_some() {
+        if diag {
             c.report(lens);
         }
         Ok(c)
@@ -747,36 +796,45 @@ impl PlainCandidates {
     /// outcome, not a proxy. A candidate that was not coded reports `-`.
     fn report(&self, lens: &[u32]) {
         let bases: u64 = lens.iter().map(|&l| u64::from(l)).sum::<u64>().max(1);
-        let show = |c: Option<&Vec<u8>>| {
+        let show = |c: Option<usize>| {
             c.map_or_else(
                 || "-".to_owned(),
-                |v| {
-                    format!(
-                        "{} B ({:.3} b/base)",
-                        v.len(),
-                        v.len() as f64 * 8.0 / bases as f64
-                    )
-                },
+                |n| format!("{n} B ({:.3} b/base)", n as f64 * 8.0 / bases as f64),
             )
         };
+        let len = |c: &Option<Vec<u8>>| c.as_ref().map(Vec::len);
         eprintln!(
-            "[diag seq] {} reads, {} bases | overlap {} | order-k {} | lzma {} | tile {} | match {}",
+            "[diag seq] {} reads, {} bases | overlap {} | order-k {} | hashed {} | lzma {} | tile {} | match {}",
             lens.len(),
             bases,
-            show(self.overlap.as_ref()),
-            show(Some(&self.order_k)),
-            show(self.lzma.as_ref()),
-            show(self.tile.as_ref()),
-            show(self.matched.as_ref()),
+            show(len(&self.overlap)),
+            show(self.order_k.plain),
+            show(self.order_k.hashed),
+            show(len(&self.lzma)),
+            show(len(&self.tile)),
+            show(len(&self.matched)),
         );
     }
 
-    /// The smallest candidate. Order-k is the floor; every other can only shrink it.
-    fn into_smallest(self) -> Vec<u8> {
-        [self.overlap, self.lzma, self.tile, self.matched]
-            .into_iter()
-            .flatten()
-            .fold(self.order_k, |best, c| keep_smaller(c, best))
+    /// The smallest candidate, the first of them on a tie. `None` only if order-k was
+    /// dropped for a candidate that has since been taken out.
+    fn smallest(self) -> Option<Vec<u8>> {
+        [
+            self.order_k.stream,
+            self.overlap,
+            self.lzma,
+            self.tile,
+            self.matched,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(|best, c| keep_smaller(c, best))
+    }
+
+    /// [`Self::smallest`] of a full set, which is never empty.
+    pub(crate) fn into_smallest(self) -> Result<Vec<u8>> {
+        self.smallest()
+            .ok_or(Error::Malformed("no sequence stream"))
     }
 }
 
@@ -794,11 +852,13 @@ pub(crate) fn encode_sequence_stream_probe(
         let s = encode_sequence_stream(lens, seq, params, platform, Consensus::Try)?;
         return Ok((s, Consensus::Try));
     }
-    let mut c = PlainCandidates::encode(lens, seq, params, platform, Consensus::Try)?;
-    let overlap = c.overlap.take();
-    let best = c.into_smallest();
-    let Some(overlap) = overlap else {
-        return Ok((best, Consensus::Try));
+    let mut c = PlainCandidates::encode(lens, seq, params, platform, Consensus::Try, None)?;
+    let Some(overlap) = c.overlap.take() else {
+        return Ok((c.into_smallest()?, Consensus::Try));
+    };
+    // Nothing else left: the overlap stream beat order-k, the only other one coded.
+    let Some(best) = c.smallest() else {
+        return Ok((overlap, Consensus::Try));
     };
     let verdict = consensus_verdict(overlap.len(), None, best.len());
     Ok((keep_smaller(overlap, best), verdict))
@@ -828,7 +888,7 @@ pub(crate) fn encode_sequence_stream(
     if !super::reorder::is_long_read(lens) {
         return order_k_stream(lens, seq, params);
     }
-    let candidates = PlainCandidates::encode(lens, seq, params, platform, consensus)?;
+    let candidates = PlainCandidates::encode(lens, seq, params, platform, consensus, None)?;
     // `FQXV_DIAG_TILECHUNK` prices the tiler's chunk-confined reference
     // selection — the encoder-side change a chunk-parallel `tile_decode` would
     // need (see `EncodeOpts::diag_confine_chunks`): re-encode the tiling
@@ -869,7 +929,7 @@ pub(crate) fn encode_sequence_stream(
             }
         }
     }
-    Ok(candidates.into_smallest())
+    candidates.into_smallest()
 }
 
 /// Code a block against the shared whole-file reference, method-tagged
@@ -902,8 +962,8 @@ fn shared_ref_stream(
 /// the shared reference wins by ~30x and the plain candidate never has a chance —
 /// is the bulk of compress time.
 ///
-/// Order-k is still coded, so a block whose reads do not place on the reference
-/// cannot regress below the context model.
+/// Order-k is still coded, as far as it stays smaller, so a block whose reads do not
+/// place on the reference cannot regress below the context model.
 pub(crate) fn encode_sequence_stream_shared_only(
     lens: &[u32],
     seq: &[u8],
@@ -914,8 +974,12 @@ pub(crate) fn encode_sequence_stream_shared_only(
     // Sequential: the reference assembly's working set is freed before order-k
     // allocates.
     let against = shared_ref_stream(lens, seq, platform, reference)?;
-    let order_k = order_k_stream(lens, seq, params)?;
-    Ok(keep_smaller(against, order_k))
+    let order_k = OrderK::encode(lens, seq, params, against.len())?.stream;
+    // On a tie order-k is kept.
+    Ok(match order_k {
+        Some(order_k) => keep_smaller(against, order_k),
+        None => against,
+    })
 }
 
 /// Code a long-read block's sequence **both ways** and return the two candidate
@@ -963,12 +1027,17 @@ pub(crate) fn encode_sequence_stream_shared(
             against.len() as f64 * 8.0 / bases as f64,
         );
     }
-    let candidates = PlainCandidates::encode(lens, seq, params, platform, Consensus::Try)?;
     let against_len = against.len();
+    let consensus = Consensus::Try;
+    let candidates =
+        PlainCandidates::encode(lens, seq, params, platform, consensus, Some(against_len))?;
     let overlap_len = candidates.overlap.as_ref().map(Vec::len);
     // Order-k feeds both sides, so it is cloned once.
-    let shared = keep_smaller(against, candidates.order_k.clone());
-    let plain = candidates.into_smallest();
+    let shared = match candidates.order_k.stream.clone() {
+        Some(order_k) => keep_smaller(against, order_k),
+        None => against,
+    };
+    let plain = candidates.into_smallest()?;
     let verdict = consensus_verdict(against_len, overlap_len, plain.len());
     Ok((shared, plain, verdict))
 }

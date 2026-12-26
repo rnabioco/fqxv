@@ -1637,6 +1637,48 @@ fn random_reads(n: usize, len: usize) -> (Vec<u32>, Vec<u8>) {
 }
 
 #[test]
+fn order_k_is_dropped_only_when_it_cannot_be_kept() {
+    // #305. What a limit drops must be what the comparison would have dropped.
+    let (lens, seq) = deep_longread_seq(200, 1200, 30, 3000, 100);
+    let params = Params {
+        seq_order: 11,
+        seq_hash_order: 13,
+        seq_hash_bits: 25,
+        ..Params::default()
+    };
+    let free = OrderK::encode(&lens, &seq, &params, usize::MAX).unwrap();
+    let (plain, hashed) = (free.plain.unwrap(), free.hashed.unwrap());
+    assert!(
+        hashed < plain,
+        "the fixture repeats itself: {hashed} vs {plain}"
+    );
+    // Between the two sizes only the hashed stream is left, and it is the winner.
+    for limit in [plain, hashed] {
+        let c = OrderK::encode(&lens, &seq, &params, limit).unwrap();
+        assert_eq!(c.stream, free.stream, "limit {limit}");
+    }
+    let c = OrderK::encode(&lens, &seq, &params, hashed - 1).unwrap();
+    assert!(c.stream.is_none() && c.plain.is_none() && c.hashed.is_none());
+
+    // A long-read block codes order-k as far as its best rival, and no further.
+    let c = PlainCandidates::encode(&lens, &seq, &params, Platform::PacBio, Consensus::Try, None)
+        .unwrap();
+    assert!(c.order_k.stream.is_none());
+    assert!(c.into_smallest().unwrap().len() < hashed);
+    // Its shared-reference stream has to be beaten too.
+    let c = PlainCandidates::encode(
+        &lens,
+        &seq,
+        &params,
+        Platform::PacBio,
+        Consensus::Try,
+        Some(plain),
+    )
+    .unwrap();
+    assert_eq!(c.order_k.stream, free.stream);
+}
+
+#[test]
 fn hashed_tier_never_enlarges_the_order_k_stream() {
     // #196, inversion (b): on a real low-redundancy library (BGISEQ-500) the
     // order-13 hashed tier (levels 8+) cost 280 KB *more* than plain order-k, so
