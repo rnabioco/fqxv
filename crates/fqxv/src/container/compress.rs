@@ -70,7 +70,8 @@ pub(crate) fn resolve_quality_chunking(
 ) -> Option<fqxv_fqzcomp::QualityChunking> {
     let segments = match params.quality_chunks {
         0 => match platform {
-            Platform::Nanopore | Platform::PacBio => LONGREAD_QUALITY_CHUNKS,
+            Platform::Nanopore => LONGREAD_QUALITY_CHUNKS,
+            Platform::PacBio if !params.quality_chunks_nanopore_only => LONGREAD_QUALITY_CHUNKS,
             _ => 1,
         },
         n => n,
@@ -186,11 +187,18 @@ pub struct Params {
     /// it **chunked** ([`LONGREAD_QUALITY_CHUNKS`] segments: a serial warmup
     /// plus K−1 chunks that encode and decode in parallel), for a measured
     /// ~0.2–0.4% of archive size. `1` pins the serial (smallest) layout — the
-    /// CLI's default does this, to write the smallest archive — and an
-    /// explicit K ≥ 2 forces that segment count. Short-read platforms are
+    /// CLI's `--level 9` does this — and an explicit K ≥ 2 forces that segment
+    /// count. Short-read platforms are
     /// always serial (their quality decodes block-parallel already); the coder
     /// also falls back to serial for blocks too small to be worth segmenting.
     pub quality_chunks: usize,
+    /// With [`Params::quality_chunks`] at 0 (auto), segment only Nanopore quality and
+    /// leave PacBio's serial. No effect with an explicit segment count.
+    ///
+    /// The CLI's default sets this: it writes the smallest archive, except on Nanopore,
+    /// where the smallest one decodes at the same low speed on any number of threads
+    /// (issue #273).
+    pub quality_chunks_nanopore_only: bool,
     /// Per-member slot labels recorded in the archive, one per interleaved member
     /// (`"R1"`, `"I1"`, `"2"`, …). Purely descriptive: nothing in decode depends on
     /// them, they exist so `decompress_split` can restore the *original* per-slot
@@ -225,6 +233,11 @@ pub struct Params {
     /// quality readable without the bases. Experimental: see
     /// `docs/design/static-quality.md`.
     pub static_quality: bool,
+    /// Memory, in bytes, that blocks of long reads may take together: fewer are coded
+    /// at once if they would need more, but always one. `None` allows three quarters of
+    /// what the machine and its control groups leave the process, read once at the
+    /// start (Linux only; no limit elsewhere). It does not change the archive.
+    pub memory: Option<u64>,
 }
 
 /// [`Params::encrypt`]'s payload: the passphrase (raw bytes — the caller decides
@@ -271,10 +284,12 @@ impl Default for Params {
             tile_max_refs: 1,
             block_seq_bytes: 0,
             quality_chunks: 0,
+            quality_chunks_nanopore_only: false,
             member_labels: Vec::new(),
             encrypt: None,
             shared_reference: None,
             static_quality: false,
+            memory: None,
         }
     }
 }
@@ -1136,7 +1151,7 @@ pub(crate) fn write_plain_layout<W: Write>(
     // `buf`. Each block is a pure function of its global index range, so lazy
     // per-batch building is byte-identical to building them all at once.
     let num_blocks = ranges.len();
-    let batch = pool.current_num_threads().max(1);
+    let batch = blocks_at_once(source, ranges, params, platform, pool, ctxmix);
     for batch_start in (0..num_blocks).step_by(batch) {
         let batch_end = (batch_start + batch).min(num_blocks);
         let (blocks, compressed): (Vec<RawBlock>, Vec<Result<Vec<u8>>>) = pool.install(|| {
@@ -1172,6 +1187,24 @@ pub(crate) fn write_plain_layout<W: Write>(
     w.flush()?;
     stats.out_bytes += header_len + footer_bytes;
     Ok(stats)
+}
+
+/// How many of the blocks `ranges` to code at once: one a thread, or as many as fit in
+/// memory if they hold long reads. The first stands for all; only the last is smaller.
+fn blocks_at_once(
+    source: &BlockSource<'_>,
+    ranges: &[(usize, usize)],
+    params: &Params,
+    platform: Platform,
+    pool: &rayon::ThreadPool,
+    long: bool,
+) -> usize {
+    let threads = pool.current_num_threads().max(1);
+    let cost = match ranges.first() {
+        Some(&(gs, ge)) if long => BlockCost::to_encode(&source.build(gs, ge), params, platform),
+        _ => None,
+    };
+    Budget::new(params.memory).blocks(cost, threads, threads)
 }
 
 /// Whole-file never-worse gate for the long-read shared reference.
@@ -1304,7 +1337,6 @@ fn compress_longread_shared_ref<W: Write>(
         g,
     );
     let num_blocks = ranges.len();
-    let batch = pool.current_num_threads().max(1);
 
     let source = BlockSource::Parsed {
         buf,
@@ -1351,6 +1383,14 @@ fn compress_longread_shared_ref<W: Write>(
     // Free the whole-file sequence buffer before the block passes allocate.
     drop(all_seq);
     drop(all_lens);
+    let ctxmix = source.any_takes_ctxmix(&ranges);
+    let batch = blocks_at_once(&source, &ranges, &params, platform, &pool, ctxmix);
+    // The passes below leave the order to the pool unless memory is short.
+    let group = if batch < pool.current_num_threads() {
+        batch
+    } else {
+        num_blocks.max(1)
+    };
 
     // No usable reference (no shared locus, e.g. amplicon-free or tiny input): the
     // shared layout can only add overhead, so use the plain per-block layout.
@@ -1401,17 +1441,19 @@ fn compress_longread_shared_ref<W: Write>(
         );
         let mut v = Vec::with_capacity(num_blocks);
         v.push(shared_0);
-        v.extend(pool.install(|| {
-            ranges[1..]
-                .par_iter()
-                .map(|&(gs, ge)| -> Result<Vec<u8>> {
-                    let blk = build_block(buf, &chunks, &gstart, gs, ge);
-                    encode_sequence_stream_shared_only(
-                        &blk.lens, &blk.seq, &params, platform, &reference,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()
-        })?);
+        for ranges in ranges[1..].chunks(group) {
+            v.extend(pool.install(|| {
+                ranges
+                    .par_iter()
+                    .map(|&(gs, ge)| -> Result<Vec<u8>> {
+                        let blk = build_block(buf, &chunks, &gstart, gs, ge);
+                        encode_sequence_stream_shared_only(
+                            &blk.lens, &blk.seq, &params, platform, &reference,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?);
+        }
         v
     } else {
         // Exact whole-file never-worse gate (issue #184): the reference frame plus
@@ -1423,18 +1465,21 @@ fn compress_longread_shared_ref<W: Write>(
         // to save 1.58 MB and was adopted anyway, inflating the archive by ~2.8 MB.
         // Both layouts are coded here, so the comparison is exact rather than
         // predicted; the loser's streams are simply dropped.
-        let rest: Vec<(Vec<u8>, Vec<u8>)> = pool.install(|| {
-            ranges[1..]
-                .par_iter()
-                .map(|&(gs, ge)| -> Result<(Vec<u8>, Vec<u8>)> {
-                    let blk = build_block(buf, &chunks, &gstart, gs, ge);
-                    let (shared, plain, _) = encode_sequence_stream_shared(
-                        &blk.lens, &blk.seq, &params, platform, &reference,
-                    )?;
-                    Ok((shared, plain))
-                })
-                .collect::<Result<_>>()
-        })?;
+        let mut rest: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(num_blocks);
+        for ranges in ranges[1..].chunks(group) {
+            rest.extend(pool.install(|| {
+                ranges
+                    .par_iter()
+                    .map(|&(gs, ge)| -> Result<(Vec<u8>, Vec<u8>)> {
+                        let blk = build_block(buf, &chunks, &gstart, gs, ge);
+                        let (shared, plain, _) = encode_sequence_stream_shared(
+                            &blk.lens, &blk.seq, &params, platform, &reference,
+                        )?;
+                        Ok((shared, plain))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?);
+        }
         let shared_total = shared_0.len() + rest.iter().map(|(s, _)| s.len()).sum::<usize>();
         let plain_total = plain_0.len() + rest.iter().map(|(_, p)| p.len()).sum::<usize>();
 
@@ -1476,7 +1521,6 @@ fn compress_longread_shared_ref<W: Write>(
     };
     let mut w = CrcWriter::new(BufWriter::new(writer));
     let flags = FLAG_PLUS_NORMALIZED | FLAG_GLOBAL_REFERENCE;
-    let ctxmix = source.any_takes_ctxmix(&ranges);
     let mut required_features = crate::feature::GLOBAL_REFERENCE | quality_feature(ctxmix);
     let mut ext = encode_member_labels(&params.member_labels, group_size);
     if let Some(enc) = enc_header {
@@ -1713,7 +1757,15 @@ where
     // Blocks dispatched and not yet written: one a thread, and some to take up
     // the slack while the writer waits for a slow one. With the one queued and the
     // one being parsed, this is what bounds the blocks held in memory.
-    let in_flight = nworkers + nworkers / 4;
+    // Long reads may get fewer, if memory is short. The first block stands for all:
+    // it is full, or the only one.
+    let in_flight = Budget::new(params.memory).blocks(
+        first
+            .as_ref()
+            .and_then(|b| BlockCost::to_encode(b, &params, platform)),
+        nworkers + nworkers / 4,
+        nworkers,
+    );
     let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<(usize, RawBlock)>(1);
 
     // Set if the header cannot be written, so that the reader stops parsing.

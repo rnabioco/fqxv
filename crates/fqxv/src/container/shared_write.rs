@@ -235,7 +235,7 @@ where
             let mut first_chunk = true;
             map_ordered(
                 pool,
-                pool.current_num_threads(),
+                || pool.current_num_threads(),
                 || Ok(raw_rx.recv().ok()),
                 |b| Part::code(b, params, platform, plain.load(Ordering::Relaxed)),
                 |mut part| {

@@ -54,6 +54,7 @@ back to another codec and pins nothing new.
 | `static_paired` | quality table (`required_features` bit 0x20, extension tag `0x82`, two table frames), quality coded from it and, in one block, by the adaptive coder |
 | `static_reorder` | the same table in the reorder layout, `G=2` |
 | `encrypted`, `encrypted_longread` | encryption envelope; sealed reference frame |
+| `encrypted_grouped` | sealed read order, and blocks sealed as those of a grouped archive; feature bits 0x16 |
 | `encrypted_shared` | sealed frames of a short-read reference; feature bits 0xA |
 
 The passphrase of the encrypted fixtures is `support::PASSPHRASE` in

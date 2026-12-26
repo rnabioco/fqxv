@@ -269,7 +269,7 @@ fn hash_check(ctx: u64) -> u32 {
 
 /// Encode per-read sequences with an order-`order` context model.
 pub fn encode(lens: &[u32], seq: &[u8], order: usize) -> Result<Vec<u8>> {
-    encode_impl(lens, seq, order, 0, 0)
+    encode_hashed(lens, seq, order, 0, 0)
 }
 
 /// Encode with an extra **hashed** high-order tier above the dense order-`order`
@@ -286,16 +286,23 @@ pub fn encode_hashed(
     hash_order: usize,
     hash_bits: u32,
 ) -> Result<Vec<u8>> {
-    encode_impl(lens, seq, order, hash_order, hash_bits)
+    let coded = encode_within(lens, seq, order, hash_order, hash_bits, usize::MAX)?;
+    Ok(coded.expect("no stream is longer than usize::MAX"))
 }
 
-fn encode_impl(
+/// [`encode_hashed`], or `None` if the stream would be longer than `limit` bytes.
+///
+/// For a caller that already has a `limit`-byte alternative: coding stops at the end of
+/// the read that takes the output past the limit, so a stream that loses badly costs
+/// only its share of the time. Whatever is returned is what [`encode_hashed`] returns.
+pub fn encode_within(
     lens: &[u32],
     seq: &[u8],
     order: usize,
     hash_order: usize,
     hash_bits: u32,
-) -> Result<Vec<u8>> {
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
     let total: usize = lens.iter().map(|&l| l as usize).sum();
     if total != seq.len() {
         return Err(Error::LengthMismatch {
@@ -428,6 +435,9 @@ fn encode_impl(
             }
             idx += 1;
         }
+        if enc.written() > limit {
+            return Ok(None);
+        }
     }
     let payload = enc.finish();
 
@@ -440,7 +450,7 @@ fn encode_impl(
     write_lens(&mut out, lens);
     write_exceptions(&mut out, &exceptions);
     out.extend_from_slice(&payload);
-    Ok(out)
+    Ok((out.len() <= limit).then_some(out))
 }
 
 /// Decode a stream produced by [`encode`], returning `(lengths, sequence)`.
@@ -875,6 +885,22 @@ mod tests {
         assert_eq!(encode_hashed(&lens, &seq, 11, 0, 0).expect("h0"), plain);
         assert_eq!(encode_hashed(&lens, &seq, 11, 13, 0).expect("hb0"), plain);
         assert_eq!(encode_hashed(&lens, &seq, 11, 11, 20).expect("h<=k"), plain);
+    }
+
+    #[test]
+    fn encode_within_gives_the_same_stream_or_none() {
+        let seq: Vec<u8> = (0..20_000u64)
+            .map(|i| b"ACGT"[(i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize & 3])
+            .collect();
+        let lens = [500; 40];
+        for (h, hb) in [(0, 0), (13, 12)] {
+            let full = encode_hashed(&lens, &seq, 11, h, hb).unwrap();
+            let within = |limit| encode_within(&lens, &seq, 11, h, hb, limit).unwrap();
+            assert_eq!(within(full.len()).as_ref(), Some(&full));
+            for limit in [0, 1, full.len() / 2, full.len() - 1] {
+                assert_eq!(within(limit), None, "limit {limit} of {}", full.len());
+            }
+        }
     }
 
     #[test]

@@ -18,9 +18,9 @@ recursively for `*.fqxv`, and report one entry per archive.
 
 | Option | Description |
 | --- | --- |
-| `--threads <N>` | Worker threads (0 = all available cores). Default: 16, capped at available cores. |
+| `--threads <N>` | Worker threads. Default: 0, meaning all available cores; a larger number than that is capped to it. Compression holds a block or more per thread, so more threads take more memory. |
 | `-v, --verbose` | Increase log verbosity, repeatable (`-v` info, `-vv` debug, `-vvv` trace with targets, thread ids, and span timing); overridden by `RUST_LOG`. Logs go to stderr, so piped FASTQ stays clean. |
-| `-q, --quiet` | Silence all output except warnings and errors (also suppresses the progress indicator and the summary). |
+| `-q, --quiet` | Silence all output except errors: no progress indicator, summary or warnings, including the warning that `--order shuffle` discards data. |
 | `-h, --help` | Print help (`-h` for the summary, `--help` for the long form). |
 | `-V, --version` | Print version. A build that is not a clean release tag also reports its git description (`0.8.0 (v0.8.0-5-gb2c6fee)`). |
 

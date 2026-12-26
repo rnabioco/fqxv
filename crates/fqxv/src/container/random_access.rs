@@ -150,8 +150,8 @@ impl Index {
     /// header, only the tail — so it has no way to know an archive is encrypted
     /// before parsing its footer, unlike [`Index::read`]. An encrypted archive's
     /// footer carries an extra 16-byte authentication tag this parser doesn't
-    /// know to expect, so its `footer_crc` check will (with overwhelming
-    /// probability) fail and this returns [`Error::Corrupt`] rather than the
+    /// know to expect, so its size matches no layout and this returns
+    /// [`Error::Malformed`] rather than the
     /// clearer [`Error::EncryptedArchiveNotSupported`] `Index::read` gives. This
     /// is a known, accepted rough edge of the suffix-only path; callers that can
     /// fetch the header first should use [`Index::read`] to get the precise error.

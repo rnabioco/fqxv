@@ -29,6 +29,23 @@ pub struct DecodeOptions {
     /// twice that at times. An archive that needs more is refused before the memory is
     /// taken, naming the length it needs. `None` is the format's limit, 2^32.
     pub max_reference: Option<u64>,
+    /// Memory, in bytes, that blocks of long reads may take together: fewer are decoded
+    /// at once if they would need more, but always one. `None` allows three quarters of
+    /// what the machine and its control groups leave the process, read once at the
+    /// start (Linux only; no limit elsewhere). Blocks of an
+    /// encrypted archive are not limited.
+    pub memory: Option<u64>,
+}
+
+impl DecodeOptions {
+    /// The [`Budget`] for decoding the streams `sel`. Only quality needs a large model.
+    pub(crate) fn budget(&self, sel: StreamSelection) -> Budget {
+        if sel.quality {
+            Budget::new(self.memory)
+        } else {
+            Budget::UNLIMITED
+        }
+    }
 }
 
 impl From<usize> for DecodeOptions {
@@ -42,14 +59,21 @@ impl From<usize> for DecodeOptions {
 
 /// Build the archive's [`fqxv_crypt::ArchiveCipher`] from `opts.password` and the
 /// header's recorded [`EncryptionHeader`] — `None` for a plain archive,
-/// [`Error::PasswordRequired`] for an encrypted one with no password supplied.
+/// [`Error::PasswordRequired`] for an encrypted one with no password supplied. The only
+/// way a reader should make one: how blocks are sealed depends on the layout.
 pub(crate) fn cipher_for_header(
     header: &Header,
     opts: &DecodeOptions,
 ) -> Result<Option<fqxv_crypt::ArchiveCipher>> {
     match &header.encryption {
         Some(enc) => match &opts.password {
-            Some(pw) => Ok(Some(open_encryption(pw, enc)?)),
+            Some(pw) => {
+                let cipher = open_encryption(pw, enc)?;
+                Ok(Some(match header.is_grouped() {
+                    true => cipher.for_grouped_archive(),
+                    false => cipher,
+                }))
+            }
             None => Err(Error::PasswordRequired),
         },
         None => Ok(None),
@@ -64,20 +88,23 @@ pub(crate) fn decode_grouped<R: Read>(
     r: &mut R,
     pool: &rayon::ThreadPool,
     order: &ReadOrder,
+    cipher: Option<&fqxv_crypt::ArchiveCipher>,
     sel: StreamSelection,
-    spool: &SpoolOptions,
+    opts: &DecodeOptions,
     emit: impl FnMut(&[u8], &[u8], &[u8]) -> Result<()>,
 ) -> Result<Stats> {
     let mut stats = Stats::default();
-    let mut restorer = Restorer::new(spool);
+    let mut restorer = Restorer::new(&opts.spool, cipher.is_some());
     decode_ordered(
         r,
         pool,
-        pool.current_num_threads(),
-        |_, raw| Ok(raw),
-        |raw| {
+        // The decoded reads wait in memory up to here.
+        opts.budget(sel).less(opts.spool.memory as u64),
+        |i, raw| Ok((i, raw)),
+        |(i, raw)| {
+            let buf = open_block_payload(&raw, cipher.map(|c| (c, i)))?;
             frame_records(
-                decode_block_parts_select(&raw, Shared::default(), sel)?,
+                decode_block_parts_select(&buf, Shared::default(), sel)?,
                 sel,
             )
         },
@@ -156,7 +183,7 @@ pub fn decompress<R: Read, W: Write>(
     let qtable = read_quality_table(&mut r, &header)?;
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
     let shared = Shared::new(reference.as_ref(), qtable.as_ref());
-    let order = read_order_frame(&mut r, &header)?;
+    let order = read_order_frame(&mut r, &header, cipher.as_ref())?;
     let mut w = BufWriter::new(writer);
 
     debug!(
@@ -171,8 +198,9 @@ pub fn decompress<R: Read, W: Write>(
             &mut r,
             &pool,
             order,
+            cipher.as_ref(),
             StreamSelection::ALL,
-            &opts.spool,
+            &opts,
             |name, seq, qual| {
                 bytes += write_fastq(&mut w, name, seq, qual)?;
                 Ok(())
@@ -212,7 +240,7 @@ pub fn decompress<R: Read, W: Write>(
         decode_ordered(
             &mut r,
             &pool,
-            batch,
+            opts.budget(StreamSelection::ALL),
             |i, raw| Ok((i, raw)),
             |(i, raw)| {
                 let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
@@ -380,15 +408,18 @@ pub fn decompress_split<R: Read, W: Write>(
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
     let shared = Shared::new(reference.as_ref(), qtable.as_ref());
     // A grouped archive is single-end (`read_header`), so there is nothing to split.
-    if let Some(order) = read_order_frame(&mut r, &header)?.filter(|_| !opts.stored_order) {
+    if let Some(order) =
+        read_order_frame(&mut r, &header, cipher.as_ref())?.filter(|_| !opts.stored_order)
+    {
         let mut w = BufWriter::new(&mut writers[0]);
         let mut bytes = 0;
         let mut stats = decode_grouped(
             &mut r,
             &pool,
             &order,
+            cipher.as_ref(),
             StreamSelection::ALL,
-            &opts.spool,
+            &opts,
             |name, seq, qual| {
                 bytes += write_fastq(&mut w, name, seq, qual)?;
                 Ok(())
@@ -433,7 +464,7 @@ pub fn decompress_split<R: Read, W: Write>(
         decode_ordered(
             &mut r,
             &pool,
-            batch,
+            opts.budget(StreamSelection::ALL),
             |i, raw| Ok((i, raw)),
             |(i, raw)| {
                 let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
@@ -511,6 +542,14 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
         ));
     }
     let cipher = cipher_for_header(&header, &opts)?;
+    let footer = read_footer(&mut r, &header);
+    // The footer's tag is under its CRC, so an intact footer that does not authenticate
+    // means the wrong passphrase (or tampering), not damage. Without this, every block
+    // would be reported as corrupt and an empty file written.
+    if let (Some(c), Ok(f)) = (&cipher, &footer) {
+        verify_footer_tag(c, f)?;
+    }
+    r.seek(SeekFrom::Start(header.header_len))?;
     // Read the whole-file shared reference frame (if any) before seeking around, so
     // reference-coded blocks can be recovered. A corrupt frame fails closed here —
     // its blocks then simply won't decode and are skipped like any other bad block.
@@ -523,7 +562,7 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     r.seek(SeekFrom::Start(header.frames_end()))?;
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
     let shared = Shared::new(reference.as_ref(), qtable.as_ref());
-    let order = read_order_frame(&mut r, &header).unwrap_or_else(|e| {
+    let order = read_order_frame(&mut r, &header, cipher.as_ref()).unwrap_or_else(|e| {
         warn!(error = %e, "read order is damaged; recovering reads in stored order");
         None
     });
@@ -544,7 +583,6 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     // corruption exists in the blocks themselves), so footer-driven recovery is
     // unaffected and remains the recommended path.
     let restore = order.as_ref().filter(|_| !opts.stored_order);
-    let footer = read_footer(&mut r, &header);
     if header.is_shared() && (footer.is_ok() || cipher.is_none()) {
         let (footer, cipher) = (footer.as_ref().ok(), cipher.as_ref());
         let rec = recover_shared(&mut r, &pool, &header, footer, writer, &opts, cipher)?;
@@ -563,7 +601,10 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
             if footer.groups.len() == restore.map_or(footer.groups.len(), ReadOrder::blocks) =>
         {
             let mut rec = match restore {
-                Some(o) => recover_grouped(&mut r, &pool, &footer, writer, o, &opts.spool)?,
+                Some(o) => {
+                    let cipher = cipher.as_ref();
+                    recover_grouped(&mut r, &pool, &footer, writer, o, &opts.spool, cipher)?
+                }
                 None => {
                     recover_via_footer(&mut r, &pool, &footer, writer, shared, cipher.as_ref())?
                 }
@@ -608,9 +649,10 @@ fn recover_grouped<R: Read + Seek, W: Write>(
     writer: W,
     order: &ReadOrder,
     spool: &SpoolOptions,
+    cipher: Option<&fqxv_crypt::ArchiveCipher>,
 ) -> Result<Recovery> {
     let mut rec = Recovery::default();
-    let mut restorer = Restorer::new(spool);
+    let mut restorer = Restorer::new(spool, cipher.is_some());
     for (i, &(off, read_count)) in footer.groups.iter().enumerate() {
         let i = i as u64;
         r.seek(SeekFrom::Start(off))?;
@@ -618,6 +660,7 @@ fn recover_grouped<R: Read + Seek, W: Write>(
             let payload = payload.ok_or(Error::Malformed(
                 "row-group offset points at the terminator",
             ))?;
+            let payload = open_block_payload(&payload, cipher.map(|c| (c, i)))?;
             let framed = pool.install(|| {
                 let parts = decode_block_parts(&payload, Shared::default())?;
                 frame_records(parts, StreamSelection::ALL)

@@ -416,7 +416,8 @@ pub struct Info {
     /// order.
     pub grouped: bool,
     /// Compressed bytes that record the original read order of a grouped archive.
-    /// Included in `seq_bytes`, as a reordered archive's permutation is.
+    /// Included in `seq_bytes`, as a reordered archive's permutation is, or in
+    /// `encrypted_bytes` if the archive is encrypted.
     pub order_bytes: u64,
     /// Whether sequence is coded against a reference stored between the blocks
     /// ([`crate::feature::SHARED_REFERENCE`]).
@@ -647,9 +648,8 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
             info.whole_file_crc = Some(footer.whole_file_crc);
             info.order_bytes = footer.order.map_or(0, |o| u64::from(o.len));
             info.reference_bytes = footer.frames.iter().flatten().map(|f| f.len).sum();
-            info.seq_bytes += info.order_bytes;
             if info.encrypted {
-                info.encrypted_bytes += info.reference_bytes;
+                info.encrypted_bytes += info.reference_bytes + info.order_bytes;
                 // All three StreamLoc entries point at the same whole-block
                 // ciphertext (see `block::write_blocks`) — sum just one of them
                 // rather than the per-stream split, which cannot be known
@@ -658,7 +658,7 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
                     info.encrypted_bytes += u64::from(streams[0].len);
                 }
             } else {
-                info.seq_bytes += info.reference_bytes;
+                info.seq_bytes += info.reference_bytes + info.order_bytes;
                 // Per-stream sizes are recorded in the footer index itself (v3),
                 // so summing them needs no per-block seeks — one footer read is
                 // the whole metadata cost. The three streams are names, sequence,
@@ -692,7 +692,10 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
                 first_block += 4 + CRC_LEN as u64 + len;
                 if header.is_grouped() {
                     info.order_bytes = len;
-                    info.seq_bytes += len;
+                    match info.encrypted {
+                        true => info.encrypted_bytes += len,
+                        false => info.seq_bytes += len,
+                    }
                 }
             }
             scan_blocks_sequentially(&mut r, first_block, &mut info)?;

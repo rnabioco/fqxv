@@ -51,7 +51,7 @@ the GLOBAL_REFERENCE feature bit are set):
                                 (one framed long-read consensus reference,
                                  assembled once over the whole file; the footer's
                                  block offsets start past it)
-read-order frame (present iff the GROUPED feature bit is set):
+read-order frame (present iff the GROUPED feature bit is set; sealed if ENCRYPTED):
   [4]  len (LE)  [4] CRC-32C  [len] order bytes
                                 (which block each read is in; see
                                  [Grouped long reads](#grouped-long-reads))
@@ -350,7 +350,7 @@ parallelism — and 256 MiB left a typical single-flowcell ONT file at ~2 blocks
 with a decode curve flat in the thread count (issue #273). 64 MiB is the
 measured knee: +1.08% archive for 3.2× full decode at 8 threads on a 576 MB
 MinION file, the cost concentrated in the overlap codec's per-block coverage.
-The CLI's default pins the cap back (smallest-archive contract), and an explicit
+The CLI's default takes this budget too; `--level 9` pins the cap back, and an explicit
 `--block-reads` also pins it so the read count alone governs. The budget is a
 pure function of input and parameters — platform comes from the caller or
 content/name detection, never the pool — so thread-count determinism survives.
@@ -416,10 +416,25 @@ order skips all that: `fqxv decompress --any-order` emits block by block, and
 `decompress_records_par` hands out records with their original index as blocks
 finish.
 
+**When memory is short.** One long-read block a thread is the most the plain layout
+keeps in memory (a quarter more when it codes blocks as it reads them). Both directions
+keep fewer if that many would need more than three quarters of what is available:
+`MemAvailable`, or the limit of a control group the process is in, less what it already
+uses. A block is taken to need 8 bytes a base to encode, or 5 to decode, plus its
+quality model of up to 500 MiB and a copy of that for each segment that can run at once.
+The model size and segment count are read from the block. Limiting whole blocks limits
+the copies with them and leaves nothing waiting for memory inside the thread pool. At
+least one block always goes ahead, so on many threads one block of segmented quality
+still takes up to about 5 GB. The limit decides when a block is coded and not how, so it
+cannot change the archive. The code is in `container/memory.rs`. Not covered: short
+reads, the reads held for a whole-file reference, and decoding an encrypted archive,
+whose blocks do not show their size before they are opened.
+
 **What does not combine.** Only single-end long reads are grouped. Paired and
 single-cell input, short reads and `--fast` archives are laid out as before.
-`GROUPED` together with encryption, a reference frame, reordering or `G > 1` is
-refused. `--recover` restores the order of the surviving reads as long as the order
+`GROUPED` together with a reference frame, reordering or `G > 1` is
+refused. Encryption is allowed: the order frame is sealed, and so are the temporary files
+([encryption.md](encryption.md#grouped-long-reads-the-read-order-sealed)). `--recover` restores the order of the surviving reads as long as the order
 frame and the footer are intact, and otherwise emits them as stored and says so.
 Column projection returns a row group as stored; `Index::read_order_range` and
 `decode_read_order` give a client what it needs to reorder whole columns.

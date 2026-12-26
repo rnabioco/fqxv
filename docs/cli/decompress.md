@@ -105,7 +105,12 @@ Long-read archives written without `--fast` may store overlapping reads together
 shows `read order: preserved (overlapping reads grouped)`). Reads still come out in
 their original order, but the first can only be written once the last block is
 decoded. Up to 2 GiB of FASTQ waits in memory, and more goes to a temporary file
-about as large as the output, in `--temp-dir`. That holds for stdin input too.
+about as large as the output, in `--temp-dir`. That holds for stdin input too. If the
+archive is encrypted, so is the temporary file.
+
+Long-read archives also take up to a few gigabytes of memory per thread to decode. On
+Linux fewer blocks are decoded at once when that much is not available; `--threads`
+lowers the use further.
 
 If order does not matter, `--any-order` starts writing at once and uses no temporary
 space:
@@ -207,13 +212,13 @@ Notes and limits:
   archive**, though: an encrypted block's decryption key is derived from its
   position in the archive, and marker-scanning cannot reliably recover that position
   once the footer (which records it directly) is gone — recovery on an encrypted
-  archive requires an intact footer, and errors otherwise rather than risk
+  archive requires an intact footer and the right passphrase, and errors otherwise rather than risk
   decrypting blocks under the wrong position. Recompress from source if both are
   lost.
 
-- An archive that codes short reads against a **shared reference** (written behind an
-  experimental flag so far) stores it in frames between the blocks. A frame with one
-  short run of damage is repaired. If one is lost, the blocks that need it are skipped,
+- An archive that codes short reads against a **shared reference** (the default for
+  short reads) stores it in frames between the blocks. A frame with one short run of
+  damage is repaired. If one is lost, the blocks that need it are skipped,
   which can be all that follow. Both are reported:
 
     ```text

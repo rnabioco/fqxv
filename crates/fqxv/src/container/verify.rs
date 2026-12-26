@@ -3,6 +3,14 @@
 use super::*;
 use rayon::prelude::*;
 
+/// Check an encrypted archive's footer against its authentication tag.
+pub(crate) fn verify_footer_tag(cipher: &fqxv_crypt::ArchiveCipher, footer: &Footer) -> Result<()> {
+    let tag = footer
+        .footer_tag
+        .ok_or(Error::Malformed("encrypted archive footer has no auth tag"))?;
+    Ok(cipher.verify_footer(&footer.body_bytes(), &tag)?)
+}
+
 /// Verify an archive's integrity without materializing the decoded FASTQ.
 ///
 /// For the plain layout this checks the footer's own CRC, then re-hashes the
@@ -49,12 +57,10 @@ pub fn verify<R: Read + Seek>(reader: R, opts: impl Into<DecodeOptions>) -> Resu
         return Ok(());
     }
     let footer = read_footer(&mut r, &header)?;
-    if let (Some(enc), Some(pw)) = (&header.encryption, &opts.password) {
-        let cipher = open_encryption(pw, enc)?;
-        let tag = footer
-            .footer_tag
-            .ok_or(Error::Malformed("encrypted archive footer has no auth tag"))?;
-        cipher.verify_footer(&footer.body_bytes(), &tag)?;
+    if opts.password.is_some()
+        && let Some(cipher) = cipher_for_header(&header, &opts)?
+    {
+        verify_footer_tag(&cipher, &footer)?;
     }
     r.seek(SeekFrom::Start(0))?;
     if verify_whole_file_crc(&mut r, footer.covered_len, opts.threads)? != footer.whole_file_crc {
@@ -226,10 +232,15 @@ pub fn verify_quick(file: &File, threads: usize) -> Result<()> {
     quick_check_blocks(file, &footer, threads)
 }
 
-/// Verify a grouped archive's read-order frame; a no-op for any other.
+/// Verify a grouped archive's read-order frame; a no-op for any other. Only its CRC if
+/// it is sealed: the footer's tag covers that CRC, and what the frame holds is checked
+/// by decoding.
 fn check_order_frame<R: Read + Seek>(r: &mut R, header: &Header) -> Result<()> {
     r.seek(SeekFrom::Start(header.header_len))?;
-    read_order_frame(r, header).map(drop)
+    if header.is_grouped() && header.encryption.is_some() {
+        return read_framed(r, "read order").map(drop);
+    }
+    read_order_frame(r, header, None).map(drop)
 }
 
 /// Verify each block's stored CRC in parallel via positioned reads (Unix).
@@ -438,15 +449,11 @@ pub fn verify_report(
         Err(e) => report.push("quality table", false, e.to_string()),
     }
 
-    if let Some(enc) = &header.encryption {
+    if header.encryption.is_some() {
         match &opts.password {
-            Some(pw) => {
-                let outcome = open_encryption(pw, enc).and_then(|cipher| {
-                    let tag = footer
-                        .footer_tag
-                        .ok_or(Error::Malformed("encrypted archive footer has no auth tag"))?;
-                    Ok(cipher.verify_footer(&footer.body_bytes(), &tag)?)
-                });
+            Some(_) => {
+                let outcome = cipher_for_header(&header, &opts)
+                    .and_then(|c| c.map_or(Ok(()), |c| verify_footer_tag(&c, &footer)));
                 match outcome {
                     Ok(()) => report.push(
                         "footer auth tag",

@@ -238,6 +238,12 @@ pub(crate) struct Model {
     tables: &'static Tables,
 }
 
+/// Size of the tables of a [`Model`] for `k` symbols, leaving out its small ones.
+pub(crate) fn model_bytes(k: usize, tree: Tree) -> u64 {
+    let rows: u64 = TIER_BITS.iter().map(|b| 1 << b).sum();
+    rows * Layout::new(k, tree).row as u64 * size_of::<u32>() as u64
+}
+
 /// The coding direction: codes one decision whose probability of 1 is `p / 4096`.
 trait BitCoder {
     /// Code `bit` (ignored when decoding) and return it.
@@ -706,6 +712,29 @@ fn decode_reads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_bytes_counts_the_tables() {
+        for (k, tree) in [
+            (1, Tree::Ranked),
+            (7, Tree::Ranked),
+            (9, Tree::Balanced),
+            (50, Tree::Balanced),
+        ] {
+            let lines: usize = Model::new(k, tree)
+                .tiers
+                .iter()
+                .map(|t| t.lines.len())
+                .sum();
+            assert_eq!(
+                model_bytes(k, tree),
+                (lines * size_of::<Line>()) as u64,
+                "k={k}"
+            );
+        }
+        // The largest alphabet there is.
+        assert!(model_bytes(94, Tree::Balanced) <= 512 << 20);
+    }
 
     #[test]
     fn layout_slots_are_distinct_and_in_row() {
