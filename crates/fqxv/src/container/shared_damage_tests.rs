@@ -637,6 +637,13 @@ fn random_access_checks_what_it_fetches() {
         // A failure does not stick.
         assert!(reader.sequence(last, server(&l.archive, &served)).unwrap() == good);
     }
+    for stream in [Stream::Names, Stream::Sequence, Stream::Quality] {
+        let mut bad = l.archive.clone();
+        bad[index.groups()[last].stream_range(stream).end as usize - 1] ^= 1;
+        let mut reader = SequenceReader::new(&l.archive[..], index.clone(), None).unwrap();
+        let got = reader.block(last, server(&bad, &served));
+        assert!(matches!(got, Err(Error::Corrupt { .. })), "{stream:?}");
+    }
     let limited = SequenceReader::new(&l.archive[..], index.clone(), Some(5000));
     let got = limited.unwrap().sequence(last, server(&l.archive, &served));
     assert!(matches!(got, Err(Error::Shortref(_))));

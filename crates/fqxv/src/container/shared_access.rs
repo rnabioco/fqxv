@@ -111,6 +111,19 @@ impl SequenceReader {
         let end = loc.stream_range(Stream::Quality).end.max(start);
         let payload = fetch(start..end)?;
         let view = BlockView::parse(&payload)?;
+        // Damaged quality can take minutes to decode to nothing of use.
+        for (stream, coded) in [
+            (Stream::Names, view.names),
+            (Stream::Sequence, view.seq),
+            (Stream::Quality, view.qual),
+        ] {
+            self.index.verify_stream(group, stream, coded)?;
+        }
+        if view.n_reads as u64 != u64::from(loc.read_count) {
+            return Err(Error::Malformed(
+                "footer and block disagree about the reads",
+            ));
+        }
         if view.seq.first() != Some(&SEQ_METHOD_SHARED) {
             return decode_block_contents(&payload);
         }
