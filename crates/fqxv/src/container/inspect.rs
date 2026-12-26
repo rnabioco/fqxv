@@ -422,7 +422,8 @@ pub struct Info {
     /// ([`crate::feature::SHARED_REFERENCE`]).
     pub shared_reference: bool,
     /// Compressed bytes of that reference and of the reads it does not cover. Included
-    /// in `seq_bytes`.
+    /// in `seq_bytes`, or in `encrypted_bytes` if the archive is encrypted. Does not
+    /// count the parity that protects it, about a 32nd on top.
     pub reference_bytes: u64,
 }
 
@@ -621,8 +622,9 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
             info.whole_file_crc = Some(footer.whole_file_crc);
             info.order_bytes = footer.order.map_or(0, |o| u64::from(o.len));
             info.reference_bytes = footer.frames.iter().flatten().map(|f| f.len).sum();
-            info.seq_bytes += info.order_bytes + info.reference_bytes;
+            info.seq_bytes += info.order_bytes;
             if info.encrypted {
+                info.encrypted_bytes += info.reference_bytes;
                 // All three StreamLoc entries point at the same whole-block
                 // ciphertext (see `block::write_blocks`) — sum just one of them
                 // rather than the per-stream split, which cannot be known
@@ -631,6 +633,7 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
                     info.encrypted_bytes += u64::from(streams[0].len);
                 }
             } else {
+                info.seq_bytes += info.reference_bytes;
                 // Per-stream sizes are recorded in the footer index itself (v3),
                 // so summing them needs no per-block seeks — one footer read is
                 // the whole metadata cost. The three streams are names, sequence,
@@ -706,7 +709,10 @@ pub(crate) fn scan_blocks_sequentially<R: Read + Seek>(
             && let Some((on_disk, payload)) = peek_frame(r)
         {
             info.reference_bytes += payload;
-            info.seq_bytes += payload;
+            match info.encrypted {
+                true => info.encrypted_bytes += payload,
+                false => info.seq_bytes += payload,
+            }
             off += on_disk;
             continue;
         }
@@ -722,6 +728,13 @@ pub(crate) fn scan_blocks_sequentially<R: Read + Seek>(
         let plen = u64::from_le_bytes(head[4..12].try_into().unwrap());
         if plen == 0 || plen > MAX_BLOCK_PAYLOAD {
             break; // terminator, or a length too large to be a real frame
+        }
+        if info.encrypted {
+            // The number of reads is sealed with the rest.
+            info.encrypted_bytes += plen;
+            info.blocks += 1;
+            off += FRAME_HEAD_LEN as u64 + plen;
+            continue;
         }
         r.seek(SeekFrom::Start(off + FRAME_HEAD_LEN as u64))?;
         let n = match scan_block_header(r, info.reordered, info) {

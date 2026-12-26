@@ -211,7 +211,7 @@ pub struct Params {
     /// Code short-read sequence against a reference assembled from the reads, if that
     /// makes the archive smaller ([`crate::feature::SHARED_REFERENCE`]). Read order is
     /// kept. Ignored for long reads, for more than four reads per spot, and together with
-    /// [`Params::reorder`] or [`Params::encrypt`]. Experimental: takes about 25 GB of
+    /// [`Params::reorder`]. Experimental: takes about 25 GB of
     /// memory for a human genome, and the reader about 4 GB.
     pub shared_reference: Option<SharedReference>,
 }

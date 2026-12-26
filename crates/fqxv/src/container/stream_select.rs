@@ -278,6 +278,7 @@ pub(crate) fn decompress_select<R: Read>(
                     &mut r,
                     &pool,
                     &header,
+                    cipher.as_ref(),
                     &opts,
                     sel,
                     |_, _| Ok(()),

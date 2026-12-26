@@ -354,8 +354,8 @@ pub(crate) const SEQ_METHOD_TILE: u8 = 4;
 /// platform, and kept only when it beats the other candidates.
 pub(crate) const SEQ_METHOD_MATCH: u8 = 5;
 /// Short reads placed on the shared reference that the archive builds up between its
-/// blocks ([`crate::feature::SHARED_REFERENCE`]). Only [`decode_shared`] can decode it,
-/// because it alone follows that reference.
+/// blocks ([`crate::feature::SHARED_REFERENCE`]). It takes a reader that follows
+/// that reference: [`decode_shared`], [`recover_shared`] or [`SequenceReader`].
 pub(crate) const SEQ_METHOD_SHARED: u8 = 6;
 
 /// Which index a sketch is being built for.
@@ -981,7 +981,8 @@ pub(crate) fn decode_sequence_stream(
             Ok(fqxv_lroverlap::decode_against(reference, rest)?)
         }
         SEQ_METHOD_SHARED => Err(Error::Malformed(
-            "this block's sequence needs the archive's shared reference; decode the whole archive",
+            "this block's sequence needs the archive's shared reference; use SequenceReader or decode \
+             the whole archive",
         )),
         method => Err(Error::UnsupportedMethod {
             stream: "sequence",

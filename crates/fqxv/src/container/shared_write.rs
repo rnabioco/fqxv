@@ -76,10 +76,7 @@ fn sample_bits_for(mean_len: u64) -> u32 {
 /// Whether `params` asks for the shared reference and nothing it cannot be combined
 /// with.
 pub(crate) fn shared_wanted(params: &Params, group: usize) -> bool {
-    params.shared_reference.is_some()
-        && !params.reorder
-        && params.encrypt.is_none()
-        && group <= fqxv_shortref::MAX_GROUP
+    params.shared_reference.is_some() && !params.reorder && group <= fqxv_shortref::MAX_GROUP
 }
 
 /// A block with its names and quality coded.
@@ -234,7 +231,7 @@ where
         read?;
         let mut w = written?;
         coded?;
-        let footer = write_footer(&mut w.out, &w.index, w.stats.reads, None)?;
+        let footer = write_footer(&mut w.out, &w.index, w.stats.reads, w.cipher.as_ref())?;
         w.out.flush()?;
         w.stats.out_bytes += footer;
         Ok(w.stats)
@@ -247,6 +244,8 @@ struct Archive<W: Write> {
     index: FooterIndex,
     stats: Stats,
     chain: Chain,
+    /// Seals every frame and block, if the archive is to be encrypted.
+    cipher: Option<fqxv_crypt::ArchiveCipher>,
 }
 
 impl<W: Write> Archive<W> {
@@ -259,20 +258,39 @@ impl<W: Write> Archive<W> {
         shared: bool,
     ) -> Result<Self> {
         let mut out = CrcWriter::new(BufWriter::new(writer));
+        let (cipher, encryption) = match &params.encrypt {
+            Some(e) => {
+                let (cipher, header) = setup_encryption(&e.passphrase, e.kdf)?;
+                (Some(cipher), Some(header))
+            }
+            None => (None, None),
+        };
         let header = if shared {
+            let mut required_features = crate::feature::SHARED_REFERENCE;
+            let mut ext = encode_member_labels(&params.member_labels, group_size);
+            if let Some(e) = &encryption {
+                required_features |= crate::feature::ENCRYPTED;
+                ext.extend_from_slice(&encode_encryption_ext(e));
+            }
             let prefix = HeaderPrefix {
                 seq_order: params.seq_order,
                 binning: binning_tag(params.quality_binning),
                 flags: FLAG_PLUS_NORMALIZED,
                 group_size,
                 platform,
-                required_features: crate::feature::SHARED_REFERENCE,
+                required_features,
             };
-            let ext = encode_member_labels(&params.member_labels, group_size);
             write_header_prefix(&mut out, &prefix, &ext)?
         } else {
             // Quality here is never coded by sequence, so never in mode 7.
-            write_header(&mut out, params, group_size, platform, None, false)?
+            write_header(
+                &mut out,
+                params,
+                group_size,
+                platform,
+                encryption.as_ref(),
+                false,
+            )?
         };
         Ok(Archive {
             out,
@@ -283,19 +301,21 @@ impl<W: Write> Archive<W> {
                 ..Stats::default()
             },
             chain: Chain::default(),
+            cipher,
         })
     }
 
     fn frame(&mut self, kind: FrameKind, body: &[u8]) -> Result<()> {
+        let (out, index, stats) = (&mut self.out, &mut self.index, &mut self.stats);
         self.chain
-            .write(&mut self.out, kind, body, &mut self.index, &mut self.stats)
+            .write(out, kind, body, self.cipher.as_ref(), index, stats)
     }
 
     fn block(&mut self, part: &Part, seq: &[u8]) -> Result<()> {
         let n = part.lens.len();
         let payload = join_block_payload(&part.digests, n, &part.names, seq, &part.qual)?;
         let (out, stats, index) = (&mut self.out, &mut self.stats, &mut self.index);
-        write_block(out, n, payload, stats, index, None)
+        write_block(out, n, payload, stats, index, self.cipher.as_ref())
     }
 }
 
@@ -467,8 +487,9 @@ impl Chunk {
     /// Bytes of sequence in the archive so far with the reference and without it, if
     /// every block was coded both ways.
     fn sizes(&self) -> (u64, u64) {
-        // The frame list's head, and for each frame its entry there and its own head.
-        const FRAMES: usize = 8 + 2 * (21 + FRAME_HEAD + 14);
+        // The head of the frame list. Encryption adds 32 bytes to that, which do not
+        // decide anything.
+        const FRAME_LIST: u64 = 8;
         let alone = |i: usize| self.alone[i].as_ref().map_or(0, Vec::len);
         let without: usize = (0..self.alone.len()).map(alone).sum();
         let blocks: usize = (0..self.alone.len())
@@ -477,8 +498,8 @@ impl Chunk {
                 false => 19 + self.slices[i].0.iter().map(|s| s.len() + 8).sum::<usize>(),
             })
             .sum();
-        let with = FRAMES + self.extend.len() + self.literals.len() + blocks;
-        (with as u64, without as u64)
+        let frames = frame_size(self.extend.len()) + frame_size(self.literals.len());
+        (FRAME_LIST + frames + blocks as u64, without as u64)
     }
 
     fn write<W: Write>(&self, ar: &mut Archive<W>, parts: &[Part]) -> Result<()> {

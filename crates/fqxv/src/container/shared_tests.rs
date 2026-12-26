@@ -4,21 +4,21 @@ use super::*;
 use fqxv_shortref::{Encoder, Reads};
 use std::io::Cursor as IoCursor;
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
 
-    fn bases(&mut self, n: usize) -> Vec<u8> {
+    pub(super) fn bases(&mut self, n: usize) -> Vec<u8> {
         (0..n).map(|_| b"ACGT"[self.below(4)]).collect()
     }
 }
@@ -32,7 +32,7 @@ fn settings() -> SharedReference {
     }
 }
 
-fn params() -> Params {
+pub(super) fn params() -> Params {
     Params {
         block_reads: 500,
         threads: 2,
@@ -43,7 +43,7 @@ fn params() -> Params {
 
 /// `g` files of `spots` reads each, from one genome. Lengths vary, some bases are
 /// unusual, and some reads are from nowhere.
-fn files(g: usize, spots: usize, seed: u64) -> Vec<Vec<u8>> {
+pub(super) fn files(g: usize, spots: usize, seed: u64) -> Vec<Vec<u8>> {
     let mut r = Rng(seed);
     let genome = r.bases(20_000 * g);
     let mut out = vec![Vec::new(); g];
@@ -71,7 +71,7 @@ fn files(g: usize, spots: usize, seed: u64) -> Vec<Vec<u8>> {
     out
 }
 
-fn interleaved(files: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn interleaved(files: &[Vec<u8>]) -> Vec<u8> {
     let records: Vec<Vec<&[u8]>> = files
         .iter()
         .map(|f| f.split_inclusive(|&b| b == b'\n').collect())
@@ -82,7 +82,7 @@ fn interleaved(files: &[Vec<u8>]) -> Vec<u8> {
         .collect()
 }
 
-fn pack(files: &[Vec<u8>], params: Params) -> Vec<u8> {
+pub(super) fn pack(files: &[Vec<u8>], params: Params) -> Vec<u8> {
     let mut out = Vec::new();
     let readers = files
         .iter()
@@ -93,29 +93,30 @@ fn pack(files: &[Vec<u8>], params: Params) -> Vec<u8> {
     out
 }
 
-fn unpack(archive: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn unpack(archive: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     decompress(archive, &mut out, 2)?;
     Ok(out)
 }
 
-fn is_shared(archive: &[u8]) -> bool {
+pub(super) fn is_shared(archive: &[u8]) -> bool {
     peek(archive).unwrap().shared_reference
 }
 
-fn footer_of(archive: &[u8]) -> Footer {
+pub(super) fn footer_of(archive: &[u8]) -> Footer {
     let mut r = IoCursor::new(archive);
     let header = read_header(&mut r).unwrap();
     read_footer(&mut r, &header).unwrap()
 }
 
 /// The archive's frames and blocks as they lie on disk, with what is before and after.
-fn pieces(archive: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
+pub(super) fn pieces(archive: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
     let footer = footer_of(archive);
     let mut starts: Vec<usize> = footer.groups.iter().map(|g| g.0 as usize).collect();
     starts.extend(footer.frames.iter().flatten().map(|f| f.offset as usize));
     starts.sort_unstable();
     let last = *starts.last().unwrap();
+    // The last one is a block.
     let len = u64::from_le_bytes(archive[last + 4..last + 12].try_into().unwrap());
     let end = last + FRAME_HEAD_LEN + len as usize;
     let first = starts[0];
@@ -125,11 +126,28 @@ fn pieces(archive: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
     (archive[..first].to_vec(), mid, archive[end..].to_vec())
 }
 
-fn is_frame(piece: &[u8]) -> bool {
+pub(super) fn is_frame(piece: &[u8]) -> bool {
     piece.starts_with(&FRAME_MAGIC)
 }
 
-fn join(head: &[u8], mid: &[Vec<u8>], tail: &[u8]) -> Vec<u8> {
+/// Where the payload of a frame or a block is in its piece.
+pub(super) fn payload_of(piece: &[u8]) -> std::ops::Range<usize> {
+    let start = if is_frame(piece) {
+        FRAME_HEAD
+    } else {
+        FRAME_HEAD_LEN
+    };
+    let len = u64::from_le_bytes(piece[4..12].try_into().unwrap());
+    start..start + len as usize
+}
+
+/// Make a piece's checksum right again.
+pub(super) fn fix_crc(piece: &mut [u8]) {
+    let crc = crc32c(&piece[payload_of(piece)]);
+    piece[12..16].copy_from_slice(&crc.to_le_bytes());
+}
+
+pub(super) fn join(head: &[u8], mid: &[Vec<u8>], tail: &[u8]) -> Vec<u8> {
     [head, &mid.concat(), tail].concat()
 }
 
@@ -257,7 +275,7 @@ fn input_it_does_not_help_gets_the_plain_layout() {
         assert!(archive == pack(std::slice::from_ref(&input), plain()));
         assert!(unpack(&archive).unwrap() == input);
     }
-    // Five reads per spot are too many, and encryption excludes it.
+    // Five reads per spot are too many.
     let wide = files(5, 400, 10);
     assert!(pack(&wide, params()) == pack(&wide, plain()));
 }
@@ -270,13 +288,25 @@ fn damage_is_an_error() {
     let (head, mid, tail) = pieces(&archive);
     assert!(join(&head, &mid, &tail) == archive);
 
+    let frames = footer_of(&archive).frames.unwrap();
+    let in_parity = |at: usize| {
+        frames.iter().any(|f| {
+            let start = f.offset + FRAME_HEAD as u64 + f.len;
+            (start..start + parity_len(f.len)).contains(&(at as u64))
+        })
+    };
     // One bit, anywhere in the block region.
     let mut r = Rng(12);
     let region = head.len()..archive.len() - tail.len();
     for _ in 0..150 {
         let mut bad = archive.clone();
-        bad[region.start + r.below(region.len())] ^= 1 << r.below(8);
-        assert!(unpack(&bad).is_err());
+        let at = region.start + r.below(region.len());
+        bad[at] ^= 1 << r.below(8);
+        // Decoding does not look at parity.
+        match unpack(&bad) {
+            Ok(got) => assert!(in_parity(at) && got == whole),
+            Err(_) => assert!(!in_parity(at)),
+        }
         assert!(verify(IoCursor::new(&bad), 1).is_err());
     }
     // Cut short.
@@ -314,20 +344,15 @@ fn damage_past_the_checksums_is_an_error_too() {
     for _ in 0..400 {
         let mut mid = mid.clone();
         let i = r.below(mid.len());
-        let start = if is_frame(&mid[i]) {
-            FRAME_HEAD
-        } else {
-            FRAME_HEAD_LEN
-        };
+        let payload = payload_of(&mid[i]);
         let p = &mut mid[i];
         // Half of the time near the front, where the lengths and counts are.
-        let span = p.len() - start;
+        let (start, span) = (payload.start, payload.len());
         let span = if r.below(2) == 0 { span.min(80) } else { span };
         for _ in 0..1 + r.below(3) {
             p[start + r.below(span)] = r.next() as u8;
         }
-        let crc = crc32c(&p[start..]).to_le_bytes();
-        p[12..16].copy_from_slice(&crc);
+        fix_crc(p);
         if let Ok(got) = unpack(&join(&head, &mid, &tail)) {
             assert!(got == whole, "piece {i} decoded wrong");
         }
@@ -355,13 +380,20 @@ fn a_frame_of_another_archive_is_refused() {
 }
 
 #[test]
-fn parity_is_skipped() {
+fn parity_of_any_length_is_skipped() {
     let input = files(1, 2500, 15);
     let archive = pack(&input, params());
     let (head, mut mid, tail) = pieces(&archive);
     for p in mid.iter_mut().filter(|p| is_frame(p)) {
+        p.truncate(payload_of(p).end);
         p[FRAME_HEAD - 4..FRAME_HEAD].copy_from_slice(&77u32.to_le_bytes());
         p.extend_from_slice(&[0xa5; 77]);
+    }
+    assert!(unpack(&join(&head, &mid, &tail)).unwrap() == input[0]);
+    // None, as written before there was any.
+    for p in mid.iter_mut().filter(|p| is_frame(p)) {
+        p.truncate(payload_of(p).end);
+        p[FRAME_HEAD - 4..FRAME_HEAD].fill(0);
     }
     assert!(unpack(&join(&head, &mid, &tail)).unwrap() == input[0]);
 }
@@ -373,8 +405,7 @@ fn unknown_frames_ask_for_an_upgrade() {
     for (at, value) in [(0, 9u8), (1, 2)] {
         let mut mid = mid.clone();
         mid[0][FRAME_HEAD + at] = value;
-        let crc = crc32c(&mid[0][FRAME_HEAD..]);
-        mid[0][12..16].copy_from_slice(&crc.to_le_bytes());
+        fix_crc(&mut mid[0]);
         let e = unpack(&join(&head, &mid, &tail)).unwrap_err();
         assert!(matches!(e, Error::UnsupportedMethod { .. }), "{e}");
         assert!(e.to_string().contains("upgrade fqxv"), "{e}");
@@ -460,14 +491,14 @@ fn literals_may_come_chunks_ahead() {
         let body = c.literals.encode(|_| false).unwrap();
         let (ix, st) = (&mut index, &mut stats);
         chain
-            .write(&mut out, FrameKind::Literals, &body, ix, st)
+            .write(&mut out, FrameKind::Literals, &body, None, ix, st)
             .unwrap();
         pieces.push((c.extend, c.blocks));
     }
     for (i, ((extend, slices), b)) in pieces.iter().zip(&blocks).enumerate() {
         let (ix, st) = (&mut index, &mut stats);
         chain
-            .write(&mut out, FrameKind::Extend, extend, ix, st)
+            .write(&mut out, FrameKind::Extend, extend, None, ix, st)
             .unwrap();
         let refs = BlockRefs {
             digest: chain.digest,
@@ -525,15 +556,4 @@ fn checks_that_skip_decoding_cover_the_frames() {
         bad[f.offset as usize + FRAME_HEAD + 9] ^= 1;
         assert_eq!(check(&bad), (false, false));
     }
-}
-
-#[test]
-fn what_is_not_supported_yet_says_so() {
-    let archive = pack(&files(1, 2500, 22), params());
-    let e = decompress_recover(IoCursor::new(&archive), io::sink(), 1).unwrap_err();
-    assert!(e.to_string().contains("shared-reference"), "{e}");
-    let (_, mid, _) = pieces(&archive);
-    let block = mid.iter().find(|p| !is_frame(p)).unwrap();
-    let e = decode_block_contents(&block[FRAME_HEAD_LEN..]).unwrap_err();
-    assert!(e.to_string().contains("whole archive"), "{e}");
 }

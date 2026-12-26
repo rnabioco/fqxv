@@ -29,6 +29,8 @@ overlap	806806	2478080078	per-block overlap-consensus long-read codec
 match_model	964800	1007938503	match-model long-read sequence codec, with non-ACGT runs
 grouped	964872	4094830037	overlapping long reads grouped into blocks, original order stored
 shared_paired	2971694	119887291	G=2 short reads against a shared reference: rewritten, extended, one block without it
+shared_parity	2971694	119887291	the same reads, with parity on every reference frame
+encrypted_shared	2971694	119887291	the same reads encrypted: sealed reference frames
 shared_single	825877	218776160	short single-end reads against a shared reference
 encrypted	71100	2344743086	encrypted plain layout (test passphrase)
 encrypted_longread	1613576	1668252839	encrypted archive with a sealed long-read reference frame

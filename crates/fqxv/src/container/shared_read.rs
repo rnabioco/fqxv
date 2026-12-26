@@ -23,13 +23,13 @@ use std::sync::{Arc, Condvar, Mutex};
 /// Sync marker of a reference frame.
 pub(crate) const FRAME_MAGIC: [u8; 4] = *b"FQXR";
 /// Frame overhead before the payload: marker, `[8]` payload length, `[4]` CRC-32C of
-/// the payload, `[4]` length of the parity that follows the payload. This build writes
-/// no parity and skips any it finds.
+/// the payload, `[4]` length of the parity that follows the payload (see [`parity_of`]).
+/// Decoding skips parity; only recovery uses it.
 pub(crate) const FRAME_HEAD: usize = FRAME_MAGIC.len() + 8 + CRC_LEN + 4;
 /// Payload bytes before the digest: kind, options, ordinal.
 const PAYLOAD_HEAD: usize = 6;
 /// Longest payload accepted. A chunk's literal bases take at most 2 GiB.
-const MAX_FRAME_PAYLOAD: u64 = 1 << 33;
+pub(crate) const MAX_FRAME_PAYLOAD: u64 = 1 << 33;
 /// The frame needs no earlier one: it applies to an empty reference.
 const OPTION_STANDALONE: u8 = 1;
 
@@ -37,7 +37,7 @@ const OPTION_STANDALONE: u8 = 1;
 pub(crate) const MAX_LITERALS_WAITING_BASES: u64 = 1 << 33;
 /// Most literal frames that may wait for their blocks. The writer has one at a time; the
 /// rest is room for one that puts them further ahead.
-const MAX_LITERALS_WAITING: usize = 16;
+pub(crate) const MAX_LITERALS_WAITING: usize = 16;
 /// Most bases of a block coded against the reference.
 pub(crate) const MAX_SHARED_BLOCK_BASES: u64 = 1 << 29;
 /// Most reads of one, since reads may be empty.
@@ -52,6 +52,8 @@ pub(crate) enum FrameKind {
     /// The bases of a chunk's reads that are not on the reference.
     Literals = 3,
 }
+
+const TOO_MANY_FRAMES: Error = Error::Malformed("too many reference frames");
 
 /// The digest of the reference's state after a frame: of the state before it, and of
 /// everything in the frame. It names the whole chain of frames up to here.
@@ -74,62 +76,20 @@ pub(crate) struct Chain {
     literals: VecDeque<(u32, u64)>,
 }
 
-/// A checked frame.
-struct Frame {
-    kind: FrameKind,
+/// A frame taken apart.
+pub(crate) struct Frame {
+    pub(crate) kind: FrameKind,
     standalone: bool,
-    ordinal: u32,
+    pub(crate) ordinal: u32,
+    /// The reference's state after it. Zero for literals.
+    digest: u64,
     payload: Vec<u8>,
     body: usize,
 }
 
 impl Frame {
-    fn body(&self) -> &[u8] {
-        &self.payload[self.body..]
-    }
-}
-
-impl Chain {
-    /// Write a frame, and note it for the footer.
-    pub(crate) fn write<W: Write>(
-        &mut self,
-        w: &mut W,
-        kind: FrameKind,
-        body: &[u8],
-        index: &mut FooterIndex,
-        stats: &mut Stats,
-    ) -> Result<()> {
-        let mut head = vec![kind as u8, 0];
-        head.extend_from_slice(&self.frames.to_le_bytes());
-        if kind != FrameKind::Literals {
-            self.digest = chain(self.digest, &head, body);
-            head.extend_from_slice(&self.digest.to_le_bytes());
-        }
-        self.frames += 1;
-        let len = (head.len() + body.len()) as u64;
-        if len > MAX_FRAME_PAYLOAD {
-            return Err(Error::Malformed("reference frame too long"));
-        }
-        let crc = crc32c_combine(crc32c(&head), crc32c(body), body.len() as u64);
-        w.write_all(&FRAME_MAGIC)?;
-        w.write_all(&len.to_le_bytes())?;
-        w.write_all(&crc.to_le_bytes())?;
-        w.write_all(&0u32.to_le_bytes())?;
-        w.write_all(&head)?;
-        w.write_all(body)?;
-        index.frames.get_or_insert_default().push(FrameLoc {
-            offset: index.offset,
-            len,
-            crc,
-            kind: kind as u8,
-        });
-        index.offset += FRAME_HEAD as u64 + len;
-        stats.out_bytes += FRAME_HEAD as u64 + len;
-        Ok(())
-    }
-
-    /// Check that a frame read back is the one that belongs here.
-    fn admit(&mut self, payload: Vec<u8>) -> Result<Frame> {
+    /// Take apart a payload that has been opened.
+    pub(crate) fn parse(payload: Vec<u8>) -> Result<Self> {
         let mut c = Cursor::new(&payload);
         let (kind, options, ordinal) = (c.u8()?, c.u8()?, c.u32()?);
         let kind = match kind {
@@ -149,39 +109,130 @@ impl Chain {
                 method: options,
             });
         }
-        if ordinal != self.frames {
+        let digest = match kind {
+            FrameKind::Literals => 0,
+            _ => c.u64()?,
+        };
+        let body = c.pos();
+        Ok(Frame {
+            kind,
+            standalone: options & OPTION_STANDALONE != 0,
+            ordinal,
+            digest,
+            payload,
+            body,
+        })
+    }
+
+    pub(crate) fn body(&self) -> &[u8] {
+        &self.payload[self.body..]
+    }
+
+    /// Check that it applies to the reference in state `before`, and return the state it
+    /// leads to.
+    fn follow(&self, before: u64) -> Result<u64> {
+        let before = if self.standalone { 0 } else { before };
+        if self.digest != chain(before, &self.payload[..PAYLOAD_HEAD], self.body()) {
+            return Err(Error::Malformed(
+                "reference frame does not follow from the ones before it",
+            ));
+        }
+        Ok(self.digest)
+    }
+
+    /// How many bases a frame of literals holds.
+    pub(crate) fn literal_bases(&self) -> Result<u64> {
+        let limit = usize::try_from(MAX_LITERALS_WAITING_BASES).unwrap_or(usize::MAX);
+        Ok(ChunkLiterals::count(self.body(), limit)? as u64)
+    }
+}
+
+/// What a frame with a body of this length adds to an archive, its entry in the footer
+/// included.
+pub(crate) fn frame_size(body: usize) -> u64 {
+    let len = (PAYLOAD_HEAD + 8 + body) as u64;
+    (FOOTER_FRAME_BYTES + FRAME_HEAD) as u64 + len + parity_len(len)
+}
+
+/// Decrypt the payload of frame `ordinal`, if the archive is encrypted.
+pub(crate) fn open_frame(
+    payload: Vec<u8>,
+    ordinal: u32,
+    cipher: Option<&fqxv_crypt::ArchiveCipher>,
+) -> Result<Vec<u8>> {
+    match cipher {
+        Some(c) => Ok(c.open_shared_frame(ordinal, &payload)?),
+        None => Ok(payload),
+    }
+}
+
+impl Chain {
+    /// Write a frame, and note it for the footer.
+    pub(crate) fn write<W: Write>(
+        &mut self,
+        w: &mut W,
+        kind: FrameKind,
+        body: &[u8],
+        cipher: Option<&fqxv_crypt::ArchiveCipher>,
+        index: &mut FooterIndex,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        let mut head = vec![kind as u8, 0];
+        head.extend_from_slice(&self.frames.to_le_bytes());
+        if kind != FrameKind::Literals {
+            self.digest = chain(self.digest, &head, body);
+            head.extend_from_slice(&self.digest.to_le_bytes());
+        }
+        let sealed = cipher.map(|c| c.seal_shared_frame(self.frames, &[&head, body].concat()));
+        let (head, body) = match &sealed {
+            Some(s) => (&s[..], &[][..]),
+            None => (&head[..], body),
+        };
+        self.frames = self.frames.checked_add(1).ok_or(TOO_MANY_FRAMES)?;
+        let len = (head.len() + body.len()) as u64;
+        if len > MAX_FRAME_PAYLOAD {
+            return Err(Error::Malformed("reference frame too long"));
+        }
+        let (parity, crc) = parity_of(head, body);
+        w.write_all(&FRAME_MAGIC)?;
+        w.write_all(&len.to_le_bytes())?;
+        w.write_all(&crc.to_le_bytes())?;
+        w.write_all(&(parity.len() as u32).to_le_bytes())?;
+        w.write_all(head)?;
+        w.write_all(body)?;
+        w.write_all(&parity)?;
+        index.frames.get_or_insert_default().push(FrameLoc {
+            offset: index.offset,
+            len,
+            crc,
+            kind: kind as u8,
+        });
+        let written = FRAME_HEAD as u64 + len + parity.len() as u64;
+        index.offset += written;
+        stats.out_bytes += written;
+        Ok(())
+    }
+
+    /// Check that a frame read back is the one that belongs here.
+    fn admit(&mut self, payload: Vec<u8>) -> Result<Frame> {
+        let frame = Frame::parse(payload)?;
+        if frame.ordinal != self.frames {
             return Err(Error::Malformed("reference frame missing or out of order"));
         }
-        let standalone = options & OPTION_STANDALONE != 0;
-        if kind == FrameKind::Literals {
-            let limit = usize::try_from(MAX_LITERALS_WAITING_BASES).unwrap_or(usize::MAX);
-            let bases = ChunkLiterals::count(c.rest(), limit)? as u64;
+        if frame.kind == FrameKind::Literals {
+            let bases = frame.literal_bases()?;
             let waiting: u64 = self.literals.iter().map(|l| l.1).sum();
             if self.literals.len() >= MAX_LITERALS_WAITING
                 || waiting + bases > MAX_LITERALS_WAITING_BASES
             {
                 return Err(Error::Malformed("too many literal bases without a block"));
             }
-            self.literals.push_back((ordinal, bases));
+            self.literals.push_back((frame.ordinal, bases));
         } else {
-            let before = if standalone { 0 } else { self.digest };
-            let stated = c.u64()?;
-            if stated != chain(before, &payload[..PAYLOAD_HEAD], c.rest()) {
-                return Err(Error::Malformed(
-                    "reference frame does not follow from the ones before it",
-                ));
-            }
-            self.digest = stated;
+            self.digest = frame.follow(self.digest)?;
         }
-        self.frames += 1;
-        let body = c.pos();
-        Ok(Frame {
-            kind,
-            standalone,
-            ordinal,
-            payload,
-            body,
-        })
+        self.frames = self.frames.checked_add(1).ok_or(TOO_MANY_FRAMES)?;
+        Ok(frame)
     }
 
     /// Check that a block's sequence can be decoded where it stands, and let go of the
@@ -248,7 +299,7 @@ impl BlockRefs {
     }
 
     /// Read a stream back into its slices, each with its number of bases.
-    fn parse(stream: &[u8]) -> Result<(Self, Vec<Slice<'_>>)> {
+    pub(crate) fn parse(stream: &[u8]) -> Result<(Self, Vec<Slice<'_>>)> {
         let mut c = Cursor::new(stream);
         c.u8()?;
         let refs = BlockRefs {
@@ -335,22 +386,66 @@ pub(crate) fn peek_frame<R: Read>(r: &mut R) -> Option<(u64, u64)> {
     (len <= MAX_FRAME_PAYLOAD).then_some((FRAME_HEAD as u64 + len + parity, len))
 }
 
-/// Which frames in the footer's list do not match their checksum.
-pub(crate) fn failed_frames<R: Read + Seek>(r: &mut R, frames: &[FrameLoc]) -> Vec<u64> {
-    let mut ok = |i: usize, f: &FrameLoc| -> Result<bool> {
-        r.seek(SeekFrom::Start(f.offset))?;
-        let item = read_item(r, 0, i as u32, false)?;
-        Ok(matches!(item, Some(Item::Frame(p)) if p.len() as u64 == f.len && crc32c(&p) == f.crc))
+/// The payload of a frame that the footer lists.
+pub(crate) enum Listed {
+    /// Nothing is wrong with the frame.
+    Intact(Vec<u8>),
+    /// Its head, its parity, or a part of the payload that has been rebuilt.
+    Repaired(Vec<u8>),
+}
+
+/// Read a frame the footer lists, and repair it if it is damaged. The footer knows its
+/// length and checksum, so its own head is not needed.
+pub(crate) fn read_listed_frame<R: Read + Seek>(r: &mut R, f: &FrameLoc) -> Result<Listed> {
+    if f.len > MAX_FRAME_PAYLOAD {
+        return Err(Error::Malformed("reference frame too long"));
+    }
+    r.seek(SeekFrom::Start(f.offset))?;
+    let mut head = [0u8; FRAME_HEAD];
+    r.read_exact(&mut head)?;
+    let mut payload = Vec::new();
+    r.by_ref().take(f.len).read_to_end(&mut payload)?;
+    if payload.len() as u64 != f.len {
+        return Err(Error::Truncated);
+    }
+    let mut parity = Vec::new();
+    r.by_ref()
+        .take(parity_len(f.len))
+        .read_to_end(&mut parity)?;
+    let whole = crc32c(&payload) == f.crc;
+    let head_is = |parity: usize| {
+        let len = f.len.to_le_bytes();
+        let sizes = (f.crc.to_le_bytes(), (parity as u32).to_le_bytes());
+        head == *[&FRAME_MAGIC[..], &len, &sizes.0, &sizes.1].concat()
     };
-    (0..frames.len())
-        .filter(|&i| !ok(i, &frames[i]).unwrap_or(false))
-        .map(|i| i as u64)
-        .collect()
+    // Archives from before there was parity say so in the head. Any other length is one
+    // this build cannot check.
+    if whole && (head_is(0) || head_is(parity.len()) && parity == parity_of(&payload, &[]).0) {
+        return Ok(Listed::Intact(payload));
+    }
+    if whole || repair(&mut payload, &parity, f.crc) {
+        return Ok(Listed::Repaired(payload));
+    }
+    Err(Error::Corrupt {
+        what: "reference frame".to_string(),
+    })
+}
+
+/// The damaged frames in the footer's list, and whether `--recover` can repair each.
+pub(crate) fn failed_frames<R: Read + Seek>(r: &mut R, frames: &[FrameLoc]) -> Vec<(u64, bool)> {
+    let state = |f| match read_listed_frame(r, f) {
+        Ok(Listed::Intact(_)) => None,
+        Ok(Listed::Repaired(_)) => Some(true),
+        Err(_) => Some(false),
+    };
+    let states: Vec<_> = frames.iter().map(state).collect();
+    let numbered = (0..).zip(states);
+    numbered.filter_map(|(i, s)| Some((i, s?))).collect()
 }
 
 // --- decoding ---------------------------------------------------------------------
 
-type SequenceHalf = Result<(Vec<u32>, Vec<u8>)>;
+pub(crate) type SequenceHalf = Result<(Vec<u32>, Vec<u8>)>;
 type OtherHalf = Result<(Vec<Vec<u8>>, (Vec<u32>, Vec<u8>))>;
 
 /// A block being decoded in two halves.
@@ -427,16 +522,13 @@ impl<F: Sync> Task<'_, F> {
         T: Send,
         F: Fn(P, BlockParts) -> Result<T> + Sync,
     {
-        let mut state = State {
-            reference: ReferenceDecoder::new(limit),
-            coverage: None,
-        };
+        let mut state = State::new(limit);
         let mut failure = None;
         let mut shelf = Shelf::default();
         let mut next = steps.recv().ok();
         while let Some(step) = next.take() {
             if let Step::Frame(f) = step {
-                if let Err(e) = self.pool.install(|| state.apply(&f, limit)) {
+                if let Err(e) = self.pool.install(|| state.apply(&f)) {
                     failure.get_or_insert(e);
                 }
                 next = steps.recv().ok();
@@ -472,7 +564,9 @@ impl<F: Sync> Task<'_, F> {
                         Ok((hist, literals)) => scope.spawn(move |_| {
                             let rf = state.reference.reference();
                             let l = &literals.0;
-                            let seq = decode_slices(&job.payload, rf, hist, l, self.group);
+                            let seq = BlockView::parse(&job.payload).and_then(|v| {
+                                decode_slices(v.seq, v.n_reads, rf, hist, l, self.group)
+                            });
                             drop(literals);
                             self.hand_in(&job, |w| w.sequence = Some(seq));
                         }),
@@ -496,18 +590,27 @@ enum Step<P, T> {
     Block(Arc<Job<P, T>>, u32),
 }
 
-struct State {
+pub(crate) struct State {
     reference: ReferenceDecoder,
     /// Coverage of the reference by the chunk that extended it last. `None` before the
     /// first one, after a rewrite, and once a frame was damaged.
     coverage: Option<Histogram>,
+    limit: usize,
 }
 
 impl State {
-    fn apply(&mut self, f: &Frame, limit: usize) -> Result<()> {
+    fn new(limit: usize) -> Self {
+        State {
+            reference: ReferenceDecoder::new(limit),
+            coverage: None,
+            limit,
+        }
+    }
+
+    fn apply(&mut self, f: &Frame) -> Result<()> {
         self.coverage = None;
         if f.standalone {
-            self.reference = ReferenceDecoder::new(limit);
+            self.reference = ReferenceDecoder::new(self.limit);
         }
         match f.kind {
             FrameKind::Extend => self.coverage = Some(self.reference.extend(f.body())?),
@@ -516,6 +619,50 @@ impl State {
         }
         Ok(())
     }
+}
+
+/// The reference as far as it has been followed by a reader that goes one frame at a
+/// time and may have to do without some of them.
+pub(crate) struct Follower {
+    state: State,
+    /// Digest of the state, or `None` after a frame that failed halfway.
+    digest: Option<u64>,
+}
+
+impl Follower {
+    /// Start from no reference, and build one of at most `limit` bases.
+    pub(crate) fn new(limit: Option<u64>) -> Self {
+        Follower {
+            state: State::new(reference_limit(limit)),
+            digest: Some(0),
+        }
+    }
+
+    /// Apply an extend or rewrite frame. One that does not belong here is refused and
+    /// changes nothing.
+    pub(crate) fn apply(&mut self, frame: &Frame) -> Result<()> {
+        let before = match self.digest {
+            Some(d) => d,
+            None if frame.standalone => 0,
+            None => return Err(Error::Malformed("an earlier reference frame was damaged")),
+        };
+        let after = frame.follow(before)?;
+        self.digest = None;
+        self.state.apply(frame)?;
+        self.digest = Some(after);
+        Ok(())
+    }
+
+    /// The reference and its coverage, if it is in the state that a block needs.
+    pub(crate) fn at(&self, digest: u64) -> Option<(&fqxv_shortref::Reference, &Histogram)> {
+        let coverage = self.state.coverage.as_ref()?;
+        (self.digest == Some(digest)).then(|| (self.state.reference.reference(), coverage))
+    }
+}
+
+/// [`DecodeOptions::max_reference`] as a count.
+fn reference_limit(max: Option<u64>) -> usize {
+    usize::try_from(max.unwrap_or(u64::MAX)).unwrap_or(usize::MAX)
 }
 
 /// Literal frames by ordinal.
@@ -583,21 +730,40 @@ impl Shelf {
     }
 }
 
+/// Decode a block whose reference and literals are at hand, and check it.
+pub(crate) fn decode_block_against(
+    view: &BlockView<'_>,
+    (reference, coverage): (&fqxv_shortref::Reference, &Histogram),
+    literals: &ChunkLiterals,
+    group: usize,
+) -> Result<BlockParts> {
+    let (seq, (names, qual)) = rayon::join(
+        || decode_slices(view.seq, view.n_reads, reference, coverage, literals, group),
+        || {
+            rayon::join(
+                || fqxv_tokenizer::decode(view.names),
+                || fqxv_fqzcomp::decode(view.qual),
+            )
+        },
+    );
+    view.finish(StreamSelection::ALL, true, names?, seq?, qual?)
+}
+
 /// Decode a block's sequence against the reference.
-fn decode_slices(
-    payload: &[u8],
+pub(crate) fn decode_slices(
+    seq: &[u8],
+    n_reads: usize,
     reference: &fqxv_shortref::Reference,
     coverage: &Histogram,
     literals: &ChunkLiterals,
     group: usize,
 ) -> SequenceHalf {
-    let view = BlockView::parse(payload)?;
-    let (refs, slices) = BlockRefs::parse(view.seq)?;
-    if view.n_reads > MAX_SHARED_BLOCK_READS {
+    let (refs, slices) = BlockRefs::parse(seq)?;
+    if n_reads > MAX_SHARED_BLOCK_READS {
         return Err(Error::Malformed("block states too many reads"));
     }
-    let spots = view.n_reads / group;
-    if !view.n_reads.is_multiple_of(group) || slices.len() != spots.div_ceil(SLICE_SPOTS) {
+    let spots = n_reads / group;
+    if !n_reads.is_multiple_of(group) || slices.len() != spots.div_ceil(SLICE_SPOTS) {
         return Err(Error::Malformed("block's slices do not match its reads"));
     }
     let parts: Vec<(Vec<u32>, Vec<u8>)> = slices
@@ -622,7 +788,8 @@ fn decode_slices(
     Ok((lens, seq))
 }
 
-/// [`decode_ordered`] for the shared-reference layout. `r` is just past the header.
+/// [`decode_ordered`] for the shared-reference layout. `r` is just past the header, and
+/// `cipher` opens an encrypted archive.
 ///
 /// `prep(index, reads)` runs on the calling thread in block order, `finish` on the pool
 /// with the decoded block, and `sink` on the calling thread, in order. At most `cap`
@@ -633,6 +800,7 @@ pub(crate) fn decode_shared<R, P, T, Pr, F, S>(
     r: &mut R,
     pool: &rayon::ThreadPool,
     header: &Header,
+    cipher: Option<&fqxv_crypt::ArchiveCipher>,
     opts: &DecodeOptions,
     sel: StreamSelection,
     mut prep: Pr,
@@ -647,8 +815,7 @@ where
     F: Fn(P, BlockParts) -> Result<T> + Sync,
     S: FnMut(T) -> Result<()>,
 {
-    let limit = opts.max_reference.unwrap_or(u64::MAX);
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let limit = reference_limit(opts.max_reference);
     let cap = pool.current_num_threads().max(1);
     let task = &Task {
         pool,
@@ -676,7 +843,7 @@ where
                         continue;
                     }
                     Some(Item::Frame(payload)) => {
-                        let frame = chain.admit(payload)?;
+                        let frame = chain.admit(open_frame(payload, chain.frames, cipher)?)?;
                         let step = if frame.kind == FrameKind::Literals {
                             let (tx, rx) = sync_channel(1);
                             let ordinal = frame.ordinal;
@@ -693,7 +860,11 @@ where
                         steps.send(step).map_err(stopped)?;
                         continue;
                     }
-                    Some(Item::Block(payload)) => payload,
+                    // Opened here because the lines below need what is inside.
+                    Some(Item::Block(payload)) => match cipher {
+                        Some(c) => c.open_block(blocks, &payload)?,
+                        None => payload,
+                    },
                 };
                 let view = BlockView::parse(&payload)?;
                 let refs = match view.seq.first() {

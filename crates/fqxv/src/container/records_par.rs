@@ -396,7 +396,7 @@ where
             Ok(at)
         };
         let finish = |at, parts| visit_parts(parts, &at, sel, states, visit);
-        decode_shared(&mut r, pool, header, opts, sel, prep, finish, sink)?;
+        decode_shared(&mut r, pool, header, cipher, opts, sel, prep, finish, sink)?;
         return Ok(stats);
     }
     decode_ordered(

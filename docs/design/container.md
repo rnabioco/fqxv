@@ -254,7 +254,9 @@ tail to refetch when the first suffix fell short of the footer). From it,
 `decode_names` / `decode_sequence` / `decode_quality` (or `decode_block_contents`
 for a whole fetched block) turn the fetched bytes back into reads. The reordered
 layout has no footer index, so `Index::read` rejects it — its streams are
-mutually dependent and cannot be projected.
+mutually dependent and cannot be projected. Sequence that is coded against a [shared
+reference](#shared-reference-for-short-reads) (`Index::needs_reference`) takes a
+`SequenceReader`, which asks for the ranges it needs.
 
 The Python `fqxv.remote` module surfaces this projection over HTTP `Range`
 requests: `RemoteArchive` fetches the footer tail with `parse_index_suffix`, then
@@ -382,7 +384,7 @@ optional rewrite frame, an extend frame, a literals frame, and then its blocks:
 [4]  "FQXR"
 [8]  payload length (LE)
 [4]  CRC-32C of the payload (LE)
-[4]  parity length (LE)     (written as 0; a reader skips the parity)
+[4]  parity length (LE)
 [ ]  payload:
        [1] kind             (1 extend, 2 rewrite, 3 literals)
        [1] options          (bit0: standalone, applies to an empty reference)
@@ -397,6 +399,25 @@ state: xxh3-64 of the previous digest (0 at the start or if standalone), the kin
 options and ordinal, and the contents. A missing, repeated or exchanged frame
 therefore breaks the ordinals or the chain, and is an error. An unknown kind or option
 asks for an upgrade.
+
+**Parity** rebuilds a frame with one short run of damage. The payload is cut into 64
+segments, segment `i` from byte `⌊i·n/64⌋` of its `n`, and the parity is
+
+```text
+[p]      XOR of segments 0, 2, 4, …     (p = ⌈n/64⌉; a shorter segment is
+[p]      XOR of segments 1, 3, 5, …      taken to end in a zero)
+[64 × 4] CRC-32C of each segment (LE)
+```
+
+A damaged run of up to `⌊n/64⌋` bytes touches at most two neighbouring segments, one of
+each half, wherever it is. The result is accepted only if the payload's CRC-32C then
+matches. That is `2p + 256` bytes, about 3% of a frame and never less than 258. The
+footer repeats a frame's length and CRC-32C, so damage to the 20 bytes before the
+payload does no harm as long as the footer is intact.
+
+Only `--recover` repairs. Everything else skips parity of any length, and fails on a
+damaged payload. An archive written before there was parity has length 0. `verify`
+takes any length but these two for damage.
 
 **Blocks.** A method 6 stream is
 
@@ -429,10 +450,24 @@ without the reference.
 reference does not make it smaller, the archive is the plain one, byte for byte. Later,
 only blocks that take more than 1.7 bits a base are tried both ways.
 
-**What does not combine.** The bit is refused together with any other feature bit,
-reordering, or more than four reads per spot. `--recover`, encryption and projecting
-sequence are not supported yet. `DecodeOptions::max_reference` limits the memory a
-reader will spend on the reference.
+**Recovery.** `--recover` repairs what parity can, and skips the blocks whose reference
+or literals are lost: after an extend or rewrite frame every later method 6 block up to a
+standalone frame, after a literals frame those of its chunk. Blocks with another method
+always decode. Without the footer it scans for `FQXR` as well as `FQXB`, and then needs
+the head of a damaged frame to repair it.
+
+**Random access.** Names and quality are projected as in any archive. For sequence,
+`SequenceReader` takes an `Index` and the header (for the reads per spot), and fetches
+the frames that a row group needs: all extend and rewrite frames before it, and one
+literals frame. It keeps the reference, so reading row groups in order fetches each
+frame once.
+
+**Encryption.** Each frame's whole payload is sealed as one ciphertext; length, CRC-32C
+and parity are over the sealed bytes. See [encryption.md](encryption.md).
+
+**What does not combine.** The bit is refused together with any other feature bit but
+`ENCRYPTED`, with reordering, and with more than four reads per spot.
+`DecodeOptions::max_reference` limits the memory a reader will spend on the reference.
 
 ## Grouping (paired-end and single-cell)
 

@@ -14,12 +14,12 @@
 //! # Scheme
 //!
 //! One passphrase-derived 256-bit key and one random 16-byte `nonce_id` cover
-//! a whole archive. Every block, the footer, and the optional whole-file
-//! reference frame are sealed independently under that one key, each with its
-//! own deterministic nonce/associated-data derived from `nonce_id` and a
-//! position index (see [`ArchiveCipher`]) — never a single stream cipher over
-//! the whole file, so sealing/opening a block stays an independent, order-free
-//! operation (the container's blocks are the unit of `rayon` parallelism).
+//! a whole archive. Every block, the footer, and any reference frames are
+//! sealed independently under that one key, each with its own deterministic
+//! nonce/associated-data derived from `nonce_id` and a position index (see
+//! [`ArchiveCipher`]) — never a single stream cipher over the whole file, so
+//! sealing/opening a block stays an independent, order-free operation (the
+//! container's blocks are the unit of `rayon` parallelism).
 //!
 //! `nonce_id` and the Argon2id salt are freshly random on every archive, even
 //! for identical input and passphrase: fixing them would let two archives'
@@ -74,6 +74,8 @@ const AAD_BLOCK: &[u8; 8] = b"FQXVBLK1";
 const AAD_FOOTER: &[u8; 8] = b"FQXVFTR1";
 /// See [`AAD_BLOCK`]; the whole-file reference frame's domain tag.
 const AAD_GREF: &[u8; 8] = b"FQXVGRF1";
+/// See [`AAD_BLOCK`]; the domain tag of the frames of a short-read shared reference.
+const AAD_SREF: &[u8; 8] = b"FQXVSRF1";
 
 /// Reserved block index for the footer's authentication tag. Real block
 /// indices are bounded by the container's per-block read/byte budgets, so
@@ -84,6 +86,10 @@ const FOOTER_INDEX: u64 = u64::MAX;
 /// Reserved block index for the whole-file reference frame; see
 /// [`FOOTER_INDEX`].
 const GREF_INDEX: u64 = u64::MAX - 1;
+/// Index of the first shared-reference frame; frame `n` has this plus `n`. Everything
+/// shares one key and the nonce depends on the index alone, so no block may have an index
+/// this high. `n` is 32 bits, which keeps frames clear of the two indices above.
+const SREF_BASE: u64 = 1 << 63;
 
 /// Errors from key derivation and authenticated encryption/decryption.
 ///
@@ -224,6 +230,7 @@ pub fn derive_key(pass: &Passphrase, salt: &[u8; SALT_LEN], kdf: KdfParams) -> R
 ///   archive (the property a stream cipher's nonce must have). A fully
 ///   random per-block nonce was not used because it would have to be stored
 ///   per block; this one is a pure function of position, free on disk.
+///   The footer and the reference frames have indexes no block can have.
 /// - `aad(domain, idx) = domain ‖ nonce_id ‖ LE64(idx)` binds three things:
 ///   domain separation (a block can't be replayed as a footer or reference
 ///   frame), archive identity (`nonce_id`), and *position* — a decoder
@@ -276,13 +283,13 @@ impl ArchiveCipher {
     /// authentication tag appended.
     ///
     /// # Panics
-    /// Panics if `block_index` collides with a reserved index ([`FOOTER_INDEX`]/
-    /// [`GREF_INDEX`]) — unreachable in practice, since real block counts are
-    /// bounded far below `u64::MAX - 1` by the container's per-block budgets.
+    /// Panics if `block_index` is 2^63 or more: those indices are reserved for the
+    /// footer and the reference frames, and sharing one would repeat a nonce. An archive
+    /// of that many blocks cannot exist.
     #[must_use]
     pub fn seal_block(&self, block_index: u64, plaintext: &[u8]) -> Vec<u8> {
-        debug_assert!(
-            block_index < GREF_INDEX,
+        assert!(
+            block_index < SREF_BASE,
             "block index collides with a reserved index"
         );
         let nonce = self.nonce_for(block_index);
@@ -394,6 +401,41 @@ impl ArchiveCipher {
                 Payload {
                     msg: ciphertext,
                     aad: &aad,
+                },
+            )
+            .map_err(|_| Error::Open)
+    }
+
+    /// Seal frame `ordinal` of a short-read shared reference. The frames of an archive
+    /// are counted from 0 in file order, whatever they hold, so each is bound to its
+    /// place among them.
+    #[must_use]
+    pub fn seal_shared_frame(&self, ordinal: u32, plaintext: &[u8]) -> Vec<u8> {
+        let index = SREF_BASE + u64::from(ordinal);
+        self.cipher
+            .encrypt(
+                &self.nonce_for(index),
+                Payload {
+                    msg: plaintext,
+                    aad: &self.aad_for(AAD_SREF, index),
+                },
+            )
+            .expect("ChaCha20Poly1305 seal cannot fail for in-bounds input")
+    }
+
+    /// Open frame `ordinal`, sealed by [`ArchiveCipher::seal_shared_frame`].
+    ///
+    /// # Errors
+    /// Returns [`Error::Open`] on authentication failure, also if the frame was sealed
+    /// as another one.
+    pub fn open_shared_frame(&self, ordinal: u32, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let index = SREF_BASE + u64::from(ordinal);
+        self.cipher
+            .decrypt(
+                &self.nonce_for(index),
+                Payload {
+                    msg: ciphertext,
+                    aad: &self.aad_for(AAD_SREF, index),
                 },
             )
             .map_err(|_| Error::Open)
@@ -529,6 +571,43 @@ mod tests {
     }
 
     #[test]
+    fn shared_frames_are_bound_to_their_place() {
+        let c = shared_cipher();
+        for n in [0, 1, u32::MAX] {
+            let ct = c.seal_shared_frame(n, b"contigs");
+            assert_eq!(c.open_shared_frame(n, &ct).unwrap(), b"contigs");
+            assert!(c.open_shared_frame(n ^ 1, &ct).is_err());
+            // Not even as a block that would have the same nonce.
+            assert!(c.open_block(SREF_BASE + u64::from(n), &ct).is_err());
+        }
+    }
+
+    #[test]
+    fn no_two_uses_share_a_nonce() {
+        let c = shared_cipher();
+        // The ends of each range, which do not overlap.
+        let frame = |n: u32| SREF_BASE + u64::from(n);
+        let used = [
+            0,
+            SREF_BASE - 1,
+            frame(0),
+            frame(u32::MAX),
+            GREF_INDEX,
+            FOOTER_INDEX,
+        ];
+        assert!(used.is_sorted_by(|a, b| a < b));
+        let nonces: std::collections::HashSet<_> =
+            used.iter().map(|&i| c.nonce_for(i).to_vec()).collect();
+        assert_eq!(nonces.len(), used.len());
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved index")]
+    fn a_block_cannot_take_the_index_of_a_frame() {
+        let _ = shared_cipher().seal_block(SREF_BASE, b"");
+    }
+
+    #[test]
     fn random_bytes32_is_not_constant() {
         // Not a statistical test — just a sanity check that two draws differ,
         // which would fail if this were ever wired to a fixed buffer by mistake.
@@ -540,7 +619,7 @@ mod tests {
     proptest! {
         #[test]
         fn seal_open_round_trips_arbitrary_plaintext(
-            index in any::<u64>().prop_filter("below reserved indices", |i| *i < GREF_INDEX),
+            index in 0..SREF_BASE,
             plaintext in proptest::collection::vec(any::<u8>(), 0..2048),
         ) {
             let cipher = shared_cipher();

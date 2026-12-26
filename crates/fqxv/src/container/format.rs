@@ -425,7 +425,7 @@ const FOOTER_ORDER_MAGIC: [u8; 4] = *b"FQXO";
 /// `[8 offset][8 length][4 crc][1 kind]`.
 const FOOTER_FRAMES_MAGIC: [u8; 4] = *b"FQXS";
 const FOOTER_FRAMES_HEAD: usize = 8;
-const FOOTER_FRAME_BYTES: usize = 21;
+pub(crate) const FOOTER_FRAME_BYTES: usize = 21;
 
 /// Where one reference frame is ([`crate::feature::SHARED_REFERENCE`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,24 +518,14 @@ pub(crate) fn write_footer<W: Write>(
             body.extend_from_slice(&s.crc.to_le_bytes());
         }
     }
-    if let Some(o) = &index.order {
-        body.extend_from_slice(&FOOTER_ORDER_MAGIC);
-        body.extend_from_slice(&o.offset.to_le_bytes());
-        body.extend_from_slice(&o.len.to_le_bytes());
-        body.extend_from_slice(&o.crc.to_le_bytes());
+    if index
+        .frames
+        .as_ref()
+        .is_some_and(|f| u32::try_from(f.len()).is_err())
+    {
+        return Err(Error::Malformed("too many reference frames"));
     }
-    if let Some(frames) = &index.frames {
-        let count = u32::try_from(frames.len())
-            .map_err(|_| Error::Malformed("too many reference frames"))?;
-        body.extend_from_slice(&FOOTER_FRAMES_MAGIC);
-        body.extend_from_slice(&count.to_le_bytes());
-        for f in frames {
-            body.extend_from_slice(&f.offset.to_le_bytes());
-            body.extend_from_slice(&f.len.to_le_bytes());
-            body.extend_from_slice(&f.crc.to_le_bytes());
-            body.push(f.kind);
-        }
-    }
+    push_extra_locs(&mut body, index.order, index.frames.as_deref());
     body.extend_from_slice(&total_reads.to_le_bytes());
     // Feed the body-so-far through the tee; the tee's CRC is now the digest of
     // everything preceding the whole_file_crc field — exactly what it records.
@@ -559,6 +549,26 @@ pub(crate) fn write_footer<W: Write>(
     w.write_all(&FOOTER_MAGIC)?;
     // body = n_groups..whole_file_crc[..tag]; +CRC_LEN footer_crc, + marker+len terminator.
     Ok((BLOCK_MAGIC.len() + 8) as u64 + body.len() as u64 + CRC_LEN as u64 + TRAILER_LEN as u64)
+}
+
+/// The part of the footer that only the grouped and the shared-reference layout have.
+fn push_extra_locs(body: &mut Vec<u8>, order: Option<StreamLoc>, frames: Option<&[FrameLoc]>) {
+    if let Some(o) = order {
+        body.extend_from_slice(&FOOTER_ORDER_MAGIC);
+        body.extend_from_slice(&o.offset.to_le_bytes());
+        body.extend_from_slice(&o.len.to_le_bytes());
+        body.extend_from_slice(&o.crc.to_le_bytes());
+    }
+    if let Some(frames) = frames {
+        body.extend_from_slice(&FOOTER_FRAMES_MAGIC);
+        body.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+        for f in frames {
+            body.extend_from_slice(&f.offset.to_le_bytes());
+            body.extend_from_slice(&f.len.to_le_bytes());
+            body.extend_from_slice(&f.crc.to_le_bytes());
+            body.push(f.kind);
+        }
+    }
 }
 
 /// Write `[u32 len][u32 crc32c][bytes]`.
@@ -767,9 +777,9 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     {
         return Err(Error::UnsupportedFeature(required_features));
     }
-    // Likewise a shared reference, for spots of up to four reads.
+    // Likewise a shared reference, for spots of up to four reads, encrypted or not.
     if required_features & crate::feature::SHARED_REFERENCE != 0
-        && (required_features != crate::feature::SHARED_REFERENCE
+        && (required_features & !crate::feature::ENCRYPTED != crate::feature::SHARED_REFERENCE
             || prefix[16] != FLAG_PLUS_NORMALIZED
             || usize::from(group_size) > fqxv_shortref::MAX_GROUP)
     {
@@ -925,6 +935,7 @@ impl Footer {
                 body.extend_from_slice(&s.crc.to_le_bytes());
             }
         }
+        push_extra_locs(&mut body, self.order, self.frames.as_deref());
         body.extend_from_slice(&self.total_reads.to_le_bytes());
         body.extend_from_slice(&self.whole_file_crc.to_le_bytes());
         body
