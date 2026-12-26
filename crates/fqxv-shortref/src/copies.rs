@@ -83,6 +83,7 @@ impl Copy {
     }
 }
 
+#[derive(Debug)]
 enum Token {
     /// One uncopied base, then `n` copied from where the last copy would be.
     Resume(usize),
@@ -90,7 +91,7 @@ enum Token {
     Fresh(usize, Copy),
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Segment {
     tokens: Vec<Token>,
     uncopied: Vec<u8>,
@@ -230,6 +231,39 @@ impl Models {
     }
 }
 
+/// The copies found in a stretch of new sequence, not yet coded.
+#[derive(Debug)]
+pub(crate) struct Parsed {
+    segments: Vec<Segment>,
+    /// The length of the reference copied from, which sets the width of a position.
+    limit: usize,
+}
+
+/// Find the copies in bases `from..to` of `new`, to be coded by [`Parsed::encode`]
+/// once `source` and `ix` are free to change.
+pub(crate) fn parse_all(
+    new: &PackedSeq,
+    (from, to): (usize, usize),
+    source: Source<'_>,
+    ix: &Index,
+) -> Parsed {
+    let starts: Vec<usize> = (from..to).step_by(SEGMENT).collect();
+    Parsed {
+        segments: starts
+            .par_iter()
+            .map(|&a| parse(new, a, (a + SEGMENT).min(to), source, ix))
+            .collect(),
+        limit: source.reference().len(),
+    }
+}
+
+impl Parsed {
+    /// Code them: the bytes [`encode`] would have written.
+    pub(crate) fn encode(self, out: &mut Vec<u8>) -> Result<()> {
+        encode_segments(self.limit, std::iter::once(self.segments), out)
+    }
+}
+
 /// Code bases `from..to` of `new`.
 pub(crate) fn encode(
     new: &PackedSeq,
@@ -238,17 +272,28 @@ pub(crate) fn encode(
     ix: &Index,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    let starts: Vec<usize> = (from..to).step_by(SEGMENT).collect();
+    let groups = starts.chunks(SEGMENTS_AT_ONCE).map(|group| {
+        group
+            .par_iter()
+            .map(|&a| parse(new, a, (a + SEGMENT).min(to), source, ix))
+            .collect()
+    });
+    encode_segments(source.reference().len(), groups, out)
+}
+
+/// Code parsed segments, in order, whatever groups they come in.
+fn encode_segments(
+    limit: usize,
+    groups: impl Iterator<Item = Vec<Segment>>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let mut e = Encoder::new();
-    let mut m = Models::new(source.reference().len());
+    let mut m = Models::new(limit);
     let mut uncopied = Vec::new();
     let mut parts = Vec::new();
     let mut total = 0u64;
-    let starts: Vec<usize> = (from..to).step_by(SEGMENT).collect();
-    for group in starts.chunks(SEGMENTS_AT_ONCE) {
-        let segments: Vec<Segment> = group
-            .par_iter()
-            .map(|&a| parse(new, a, (a + SEGMENT).min(to), source, ix))
-            .collect();
+    for segments in groups {
         for s in segments {
             e.raw(s.tokens.len() as u64, 32);
             e.raw(s.uncopied.len() as u64, 32);

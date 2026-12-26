@@ -611,3 +611,71 @@ fn long_reads_are_coded_as_under_reorder() {
         }
     }
 }
+
+/// From four threads up the first chunk's trial runs beside the pool, and chunks are
+/// finished while the next is encoded. Neither may show in the bytes, whichever
+/// layout wins.
+#[test]
+fn the_archive_does_not_depend_on_what_runs_beside_what() {
+    let genomic = files(2, 4000, 11);
+    // Reads from nowhere: no reference is worth storing, so the plain layout wins.
+    let mut r = Rng(12);
+    let scattered: Vec<u8> = (0..4000)
+        .flat_map(|i| {
+            let s = r.bases(100);
+            [
+                format!("@s:{i}\n").as_bytes(),
+                &s,
+                b"\n+\n",
+                &[b'I'; 100],
+                b"\n",
+            ]
+            .concat()
+        })
+        .collect();
+    for (input, shared) in [(genomic, true), (vec![scattered], false)] {
+        let with = |threads| {
+            pack(
+                &input,
+                Params {
+                    threads,
+                    ..params()
+                },
+            )
+        };
+        let first = with(1);
+        assert_eq!(is_shared(&first), shared);
+        for threads in [2, 4, 8, 32] {
+            assert!(with(threads) == first, "{threads} threads, shared {shared}");
+        }
+        assert!(unpack(&first).unwrap() == interleaved(&input));
+    }
+}
+
+/// A write error at any point of the archive ends compression with that error, with
+/// a thread encoding the next chunk and others behind it.
+#[test]
+fn a_write_error_ends_a_shared_compression() {
+    use super::tests::FailsAfter;
+    let input = interleaved(&files(1, 6000, 13));
+    let whole = pack(std::slice::from_ref(&input), params()).len();
+    for threads in [1, 8] {
+        for left in [0, whole / 4, whole / 2, whole * 9 / 10] {
+            let input = input.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let params = Params {
+                    threads,
+                    ..params()
+                };
+                let result = compress(&input[..], FailsAfter { left }, params);
+                let _ = tx.send(result.map(|_| ()).map_err(|e| e.to_string()));
+            });
+            let result = rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap_or_else(|_| panic!("{threads} threads, {left} bytes: no return"));
+            let message = result.expect_err("the writer failed");
+            assert!(message.contains("no space left"), "{message}");
+        }
+    }
+}
