@@ -52,7 +52,7 @@ use fqxv_dna::{base_of_sym, is_acgt, revcomp_acgt};
 use crate::anchorgap::{anchor_chain, anchorgap_build};
 use crate::codec::{
     OP_CTXS, REF_TAIL, SUB_SYMS, align_for_coding, base_code, compute_offs, encode_ops,
-    encode_subs, get_stream, put_stream,
+    encode_subs, get_stream, put_stream, stream_cap,
 };
 use crate::{
     ChainOpts, EncodeOpts, Error, Index, MAX_BASES_PER_BYTE, Op, Overlap, Repeat, Sketch,
@@ -747,16 +747,16 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     // block before it drives the `vec![0u8; total_bases]` output allocation — the
     // #142 "bound the aggregate allocation against the input" rule. Deliberately
     // loose (a real block decodes far below this), it only fails a hostile length.
-    if total_bases
-        > src
-            .len()
-            .saturating_mul(MAX_BASES_PER_BYTE)
-            .saturating_add(MAX_BASES_PER_BYTE)
-    {
+    let limit = src
+        .len()
+        .saturating_mul(MAX_BASES_PER_BYTE)
+        .saturating_add(MAX_BASES_PER_BYTE);
+    if n > limit || total_bases > limit {
         return Err(Error::Corrupt);
     }
 
-    let lens_raw = get_stream(src, &mut pos)?;
+    let max = stream_cap(n, total_bases);
+    let lens_raw = get_stream(src, &mut pos, max)?;
     let mut lp = 0usize;
     // `Vec::new`, not `with_capacity(n)`: `n` is an unvalidated header varint, so a
     // capacity hint would itself be the alloc bomb. The push loop is bounded by
@@ -769,11 +769,11 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let offs = compute_offs(&lens, total_bases)?;
 
     // Manifest.
-    let markers = get_stream(src, &mut pos)?;
-    let tile_lens = get_stream(src, &mut pos)?;
-    let strands = get_stream(src, &mut pos)?;
-    let rs_stream = get_stream(src, &mut pos)?;
-    let lit_lens = get_stream(src, &mut pos)?;
+    let markers = get_stream(src, &mut pos, max)?;
+    let tile_lens = get_stream(src, &mut pos, max)?;
+    let strands = get_stream(src, &mut pos, max)?;
+    let rs_stream = get_stream(src, &mut pos, max)?;
+    let lit_lens = get_stream(src, &mut pos, max)?;
 
     // Edit streams. The range-coded ones are decoded inline during reconstruction,
     // rebuilding their adaptive contexts exactly as encode did; the rest are raw.
@@ -783,7 +783,7 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let mut op_ctx = 0usize;
     let mut ops_seen = 0usize;
 
-    let runs = get_stream(src, &mut pos)?;
+    let runs = get_stream(src, &mut pos, max)?;
 
     let (subs_count, mut sub_dec) = take_range(src, &mut pos)?;
     let mut sub_models: [fqxv_range::SimpleModel<SUB_SYMS>; SUB_SYMS] =
@@ -795,10 +795,10 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
         std::array::from_fn(|_| fqxv_range::SimpleModel::new());
     let mut ins_seen = 0usize;
 
-    let indel_lens = get_stream(src, &mut pos)?;
-    let literals = get_stream(src, &mut pos)?;
-    let exc_pos = get_stream(src, &mut pos)?;
-    let exc_bytes = get_stream(src, &mut pos)?;
+    let indel_lens = get_stream(src, &mut pos, max)?;
+    let literals = get_stream(src, &mut pos, max)?;
+    let exc_pos = get_stream(src, &mut pos, max)?;
+    let exc_bytes = get_stream(src, &mut pos, max)?;
 
     let mut seq = vec![0u8; total_bases];
     // Cursors, advanced in the exact order `serialize` wrote each stream.
@@ -880,10 +880,12 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
                         let end = ref_pos.saturating_add(m).min(cs.len());
                         out_read.extend_from_slice(&cs[start..end]);
                         if m > 0 {
-                            last = cs.get(ref_pos + m - 1).map_or(4, |&x| base_code(x));
+                            last = cs
+                                .get(ref_pos.saturating_add(m) - 1)
+                                .map_or(4, |&x| base_code(x));
                         }
-                        tprod += m;
-                        ref_pos += m;
+                        tprod = tprod.saturating_add(m);
+                        ref_pos = ref_pos.saturating_add(m);
                     }
                     1 => {
                         let rc = cs.get(ref_pos).map_or(4, |&x| base_code(x)) as usize;
@@ -940,7 +942,7 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let mut gpos: u64 = 0;
     for &b in &exc_bytes {
         let delta = read_varint(&exc_pos, &mut ep).ok_or(Error::Corrupt)?;
-        gpos += delta;
+        gpos = gpos.saturating_add(delta);
         *seq.get_mut(gpos as usize).ok_or(Error::Corrupt)? = b;
     }
 
@@ -1370,5 +1372,19 @@ mod tests {
             prop_assert_eq!(dl, lens);
             prop_assert_eq!(ds, seq);
         }
+    }
+
+    /// A stream's declared length sizes its output before a byte of it is decoded,
+    /// and a few coded bytes can declare hundreds of gigabytes.
+    #[test]
+    fn a_stream_declaring_more_than_its_block_can_hold_is_refused() {
+        let mut src = TILE_MAGIC.to_vec();
+        src.push(TILE_VERSION);
+        fqxv_bytes::write_varint(&mut src, 1); // reads
+        fqxv_bytes::write_varint(&mut src, 100); // bases
+        fqxv_bytes::write_varint(&mut src, 1 << 38); // the first stream's length
+        fqxv_bytes::write_varint(&mut src, 4);
+        src.extend_from_slice(&[0; 4]);
+        assert!(matches!(tile_decode(&src), Err(Error::Corrupt)));
     }
 }

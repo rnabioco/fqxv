@@ -249,8 +249,11 @@ impl Reference {
             return Err(Error::Corrupt);
         }
         let n_contigs = read_varint(src, &mut pos).ok_or(Error::Corrupt)? as usize;
-        let ref_lens_raw = get_stream(src, &mut pos)?;
-        let ref_bytes = get_stream(src, &mut pos)?;
+        // No read counts here to bound by; the floor spares a small frame of very
+        // repetitive contigs.
+        let max = src.len().saturating_mul(MAX_BASES_PER_BYTE).max(1 << 26);
+        let ref_lens_raw = get_stream(src, &mut pos, max)?;
+        let ref_bytes = get_stream(src, &mut pos, max)?;
         // `n_contigs` is untrusted, so do NOT pre-reserve it (a crafted count is an
         // allocation bomb); each contig length costs at least one varint byte, so
         // the loop errors out of `ref_lens_raw` long before an absurd count is
@@ -270,6 +273,14 @@ impl Reference {
         }
         Ok(Reference { consensi })
     }
+}
+
+/// The most bytes any one stream of a block of `n` reads and `total_bases` bases
+/// can hold. The largest hold a varint or so per base or per read.
+pub(crate) fn stream_cap(n: usize, total_bases: usize) -> usize {
+    n.saturating_add(total_bases)
+        .saturating_mul(16)
+        .saturating_add(1024)
 }
 
 /// Strict 2-bit base code: `A C G T` → `0 1 2 3`, everything else → `4` (a
@@ -344,8 +355,12 @@ pub(crate) fn encode_ops(ops: &[u8]) -> Vec<u8> {
     enc.finish()
 }
 
-pub(crate) fn get_stream(src: &[u8], pos: &mut usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn get_stream(src: &[u8], pos: &mut usize, max: usize) -> Result<Vec<u8>, Error> {
     let raw_len = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
+    // The declared length sizes the output, and a few coded bytes can declare any.
+    if raw_len > max {
+        return Err(Error::Corrupt);
+    }
     if raw_len == 0 {
         return Ok(Vec::new());
     }
@@ -877,16 +892,15 @@ fn read_header(
     // far below this); it only fails a hostile length. In `decode_against`, `src`
     // excludes the shared reference, so bases/byte runs higher there, but the
     // constant keeps a wide margin over any real block.
-    if total_bases
-        > src
-            .len()
-            .saturating_mul(MAX_BASES_PER_BYTE)
-            .saturating_add(MAX_BASES_PER_BYTE)
-    {
+    let limit = src
+        .len()
+        .saturating_mul(MAX_BASES_PER_BYTE)
+        .saturating_add(MAX_BASES_PER_BYTE);
+    if n > limit || total_bases > limit {
         return Err(Error::Corrupt);
     }
 
-    let lens_raw = get_stream(src, pos)?;
+    let lens_raw = get_stream(src, pos, stream_cap(n, total_bases))?;
     let mut lp = 0usize;
     // `Vec::new`, not `with_capacity(n)`: `n` is an unvalidated header varint, so a
     // capacity hint would itself be the alloc bomb. The push loop is bounded by
@@ -918,17 +932,18 @@ fn reconstruct(
     let n_contigs = refs.len();
 
     // Groups + manifest + streams.
-    let counts_raw = get_stream(src, pos)?;
+    let max = stream_cap(n.max(n_contigs), total_bases);
+    let counts_raw = get_stream(src, pos, max)?;
     let mut cp = 0usize;
     let mut counts = Vec::with_capacity(n_contigs + 1);
     for _ in 0..n_contigs + 1 {
         counts.push(read_varint(&counts_raw, &mut cp).ok_or(Error::Corrupt)? as usize);
     }
 
-    let read_ids = get_stream(src, pos)?;
-    let kinds = get_stream(src, pos)?;
-    let flips = get_stream(src, pos)?;
-    let placements = get_stream(src, pos)?;
+    let read_ids = get_stream(src, pos, max)?;
+    let kinds = get_stream(src, pos, max)?;
+    let flips = get_stream(src, pos, max)?;
+    let placements = get_stream(src, pos, max)?;
     // ops: range-coded with an order-3 op-history context (see `encode_ops`).
     // Decoded inline during reconstruction; the rolling context is rebuilt from the
     // decoded ops exactly as on encode.
@@ -942,7 +957,7 @@ fn reconstruct(
         std::array::from_fn(|_| fqxv_range::SimpleModel::new());
     let mut op_ctx = 0usize;
     let mut ops_seen = 0usize;
-    let runs = get_stream(src, pos)?;
+    let runs = get_stream(src, pos, max)?;
     // subs: range-coded, conditioned on the reference base (see `encode_subs`).
     // Decoded inline during reconstruction — the consensus base at each substitution
     // selects the model, exactly as on encode.
@@ -966,10 +981,10 @@ fn reconstruct(
     let mut ins_models: [fqxv_range::SimpleModel<SUB_SYMS>; SUB_SYMS] =
         std::array::from_fn(|_| fqxv_range::SimpleModel::new());
     let mut ins_seen = 0usize;
-    let indel_lens = get_stream(src, pos)?;
-    let literals = get_stream(src, pos)?;
-    let exc_pos = get_stream(src, pos)?;
-    let exc_bytes = get_stream(src, pos)?;
+    let indel_lens = get_stream(src, pos, max)?;
+    let literals = get_stream(src, pos, max)?;
+    let exc_pos = get_stream(src, pos, max)?;
+    let exc_bytes = get_stream(src, pos, max)?;
 
     let mut seq = vec![0u8; total_bases];
     // Cursors into each stream, advanced in the exact order `serialize` wrote them.
@@ -1004,7 +1019,7 @@ fn reconstruct(
                 // Literal: `lens[r]` base codes, corrected later by exceptions.
                 let want = lens[r] as usize;
                 let bytes: Vec<u8> = literals
-                    .get(litp..litp + want)
+                    .get(litp..litp.saturating_add(want))
                     .ok_or(Error::Corrupt)?
                     .iter()
                     .map(|&c| base_of_sym(c))
@@ -1019,8 +1034,8 @@ fn reconstruct(
             let flip = *flips.get(fp).ok_or(Error::Corrupt)? != 0;
             fp += 1;
             let d = fqxv_bytes::unzigzag(read_varint(&placements, &mut pp).ok_or(Error::Corrupt)?);
-            let start = (prev_start + d) as usize;
-            prev_start += d;
+            let start = prev_start.wrapping_add(d) as usize;
+            prev_start = prev_start.wrapping_add(d);
             let cs = *refs.get(ci).ok_or(Error::Corrupt)?;
             let cs = cs.get(start..).ok_or(Error::Corrupt)?;
 
@@ -1040,10 +1055,12 @@ fn reconstruct(
                     0 => {
                         let m = read_varint(&runs, &mut rp).ok_or(Error::Corrupt)? as usize;
                         if m > 0 {
-                            last = cs.get(ref_pos + m - 1).map_or(4, |&x| base_code(x));
+                            last = cs
+                                .get(ref_pos.saturating_add(m) - 1)
+                                .map_or(4, |&x| base_code(x));
                         }
-                        produced += m;
-                        ref_pos += m;
+                        produced = produced.saturating_add(m);
+                        ref_pos = ref_pos.saturating_add(m);
                         read_ops.push(Op::Match(m as u32));
                     }
                     1 => {
@@ -1077,7 +1094,7 @@ fn reconstruct(
                     }
                     3 => {
                         let m = read_varint(&indel_lens, &mut dp).ok_or(Error::Corrupt)? as u32;
-                        ref_pos += m as usize;
+                        ref_pos = ref_pos.saturating_add(m as usize);
                         read_ops.push(Op::Del(m));
                     }
                     _ => return Err(Error::Corrupt),
@@ -1108,7 +1125,7 @@ fn reconstruct(
     let mut gpos: u64 = 0;
     for &b in &exc_bytes {
         let delta = read_varint(&exc_pos, &mut ep).ok_or(Error::Corrupt)?;
-        gpos += delta;
+        gpos = gpos.saturating_add(delta);
         let idx = gpos as usize;
         *seq.get_mut(idx).ok_or(Error::Corrupt)? = b;
         // The first delta is the absolute index; subsequent are gaps. Because
@@ -1127,8 +1144,9 @@ pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
 
     // References, stored inline in a `VERSION` block.
     let n_contigs = read_varint(src, &mut pos).ok_or(Error::Corrupt)? as usize;
-    let ref_lens_raw = get_stream(src, &mut pos)?;
-    let ref_bytes = get_stream(src, &mut pos)?;
+    let max = stream_cap(n, total_bases);
+    let ref_lens_raw = get_stream(src, &mut pos, max)?;
+    let ref_bytes = get_stream(src, &mut pos, max)?;
     let mut rlp = 0usize;
     // `n_contigs` is an untrusted header varint; do not pre-reserve (a crafted
     // count is an allocation bomb). The loop is bounded by `ref_lens_raw`

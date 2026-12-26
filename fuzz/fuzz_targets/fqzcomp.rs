@@ -8,13 +8,15 @@ use libfuzzer_sys::fuzz_target;
 static SEQ: [u8; 1 << 16] = [b'A'; 1 << 16];
 
 fuzz_target!(|data: &[u8]| {
-    let _ = fqxv_fqzcomp::decode(data);
+    // Bounded as the container bounds it: a few bytes can declare gigabytes.
+    let decode = |seq: &[u8]| fqxv_fqzcomp::decode_seq_bounded(data, seq, 1 << 20);
+    let _ = decode(&[]);
     // The sequence-conditioned modes (3-7) reject any decode whose sequence
     // length differs from the declared total, so the bare `decode` above never
     // reaches their payload paths — including the chunk-table parse and segment
     // fan of modes 5-7. Offer a few fixed sequence
     // lengths; the fuzzer learns length arrays summing to one of them.
     for n in [64usize, 4096, SEQ.len()] {
-        let _ = fqxv_fqzcomp::decode_seq(data, &SEQ[..n]);
+        let _ = decode(&SEQ[..n]);
     }
 });

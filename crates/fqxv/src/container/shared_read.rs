@@ -507,7 +507,7 @@ impl<F: Sync> Task<'_, F> {
                 true if fqxv_fqzcomp::needs_sequence(view.qual) => Err(Error::Malformed(
                     "quality in a shared-reference archive depends on sequence",
                 )),
-                true => Ok(fqxv_fqzcomp::decode(view.qual)?),
+                true => Ok(decode_block_quality(view.qual, &[])?),
                 false => Ok((Vec::new(), Vec::new())),
             },
         );
@@ -742,7 +742,7 @@ pub(crate) fn decode_block_against(
         || {
             rayon::join(
                 || fqxv_tokenizer::decode(view.names),
-                || fqxv_fqzcomp::decode(view.qual),
+                || decode_block_quality(view.qual, &[]),
             )
         },
     );

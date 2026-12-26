@@ -15,11 +15,6 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let _ = fqxv_lroverlap::tile_decode(data);
-    // NOTE: `fqxv_lroverlap::decode` (the consensus codec) is intentionally *not*
-    // fuzzed here yet. Adding this first lroverlap target surfaced that its
-    // `reconstruct`/`read_header` still size allocations (`vec![0u8; total_bases]`,
-    // `Vec::with_capacity(n_contigs)`, per-insertion `Vec::with_capacity(k)`) from
-    // unvalidated header varints — the #142 class of decode alloc bomb, but on a
-    // path that predates this codec and was never fuzzed. `tile_decode` bounds all
-    // of those; hardening the consensus decoder the same way is a tracked follow-up.
+    let _ = fqxv_lroverlap::decode(data);
+    let _ = fqxv_lroverlap::Reference::decode(data);
 });
