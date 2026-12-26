@@ -927,7 +927,9 @@ fn the_footer_has_to_agree_with_the_header_about_the_table() {
     let groups = u32::from_le_bytes(a[footer_at..footer_at + 4].try_into().unwrap()) as usize;
     let entry = footer_at + 4 + FOOTER_GROUP_BYTES * groups;
     assert_eq!(a[entry..entry + 4], FOOTER_TABLE_MAGIC);
-    read_footer(&mut IoCursor::new(&a), &h).expect("the footer as written");
+    let footer = read_footer(&mut IoCursor::new(&a), &h).expect("the footer as written");
+    // Written back out, the footer is the bytes it was read from, table entry included.
+    assert_eq!(footer.body_bytes(), a[footer_at..end - CRC_LEN]);
     // Each with the footer's own checksum made right again, so that only the
     // comparison with the header is left to refuse it.
     type Edit<'a> = &'a dyn Fn(&mut Vec<u8>);
