@@ -83,22 +83,22 @@ pub(crate) fn read_raw_record<R: BufRead>(
     def.clear();
     seq.clear();
     qual.clear();
-    let mut line = Vec::new();
-    if r.read_until(b'\n', &mut line)? == 0 {
+    // `qual` doubles as the line buffer until its own line is due, so that reading a
+    // record allocates nothing once the caller's buffers have grown.
+    if r.read_until(b'\n', qual)? == 0 {
         return Ok(false); // clean EOF at a record boundary
     }
-    let d = strip_eol(&line);
+    let d = strip_eol(qual);
     if d.first() != Some(&b'@') {
         return Err(Error::Malformed("expected '@' at FASTQ record start"));
     }
     def.extend_from_slice(&d[1..]);
 
-    line.clear();
-    r.read_until(b'\n', &mut line)?;
-    seq.extend_from_slice(strip_eol(&line));
+    r.read_until(b'\n', seq)?;
+    seq.truncate(strip_eol(seq).len());
 
-    line.clear();
-    r.read_until(b'\n', &mut line)?;
+    qual.clear();
+    r.read_until(b'\n', qual)?;
     // The '+' line's *content* is dropped ('+' normalization), but its presence is
     // the record's structural anchor and has to be checked, exactly as `parse_chunk`
     // does. Without this a header line followed by EOF ("@name\n") reads back as a
@@ -106,13 +106,13 @@ pub(crate) fn read_raw_record<R: BufRead>(
     // `seq.len() == qual.len()` holds at 0 — so a truncated file is silently
     // repaired into a valid archive rather than rejected. It also let a garbage
     // third line through, since only the pair of lengths was ever compared.
-    if line.first() != Some(&b'+') {
+    if qual.first() != Some(&b'+') {
         return Err(Error::Malformed("expected FASTQ '+' separator line"));
     }
 
-    line.clear();
-    r.read_until(b'\n', &mut line)?;
-    qual.extend_from_slice(strip_eol(&line));
+    qual.clear();
+    r.read_until(b'\n', qual)?;
+    qual.truncate(strip_eol(qual).len());
     // Same per-record invariant as the parallel parser (see `parse_chunk`).
     if seq.len() != qual.len() {
         return Err(Error::RecordLengthMismatch {
