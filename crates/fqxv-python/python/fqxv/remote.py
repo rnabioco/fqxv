@@ -231,7 +231,7 @@ class RemoteArchive:
             # sequence column decodes by itself here.
             if scoded is None:
                 scoded = self._column("sequence", group)
-            return _fqxv.decode_qualities_with_table_bytes(qcoded, scoded, self._quality_table())
+            return self.index.decode_qualities_with_table(qcoded, scoded, self._quality_table())
         if seqs is None:
             seqs = self._sequences(group)
         return _decode_column("quality", qcoded, b"".join(seqs))

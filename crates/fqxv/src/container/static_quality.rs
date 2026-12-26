@@ -40,14 +40,6 @@ pub(crate) fn log_quality_coders() {
     }
 }
 
-/// Whether to code a block from the table without also coding it the adaptive way.
-/// `FQXV_STATIC_NO_COMPARE` asks for that, to measure what the comparison costs. It
-/// gives up the guarantee that no block is larger than it would be without a table,
-/// and is not a mode to archive with. Zero-cost when unset.
-fn compare_disabled() -> bool {
-    std::env::var_os("FQXV_STATIC_NO_COMPARE").is_some()
-}
-
 /// First byte of a quality stream coded from the archive's table. Every other
 /// quality stream is `fqxv-fqzcomp`'s, which opens with its format version, 2.
 pub(crate) const QUAL_METHOD_STATIC: u8 = 0x40;
@@ -69,7 +61,7 @@ const SAMPLE_SPOTS: usize = 80_000;
 
 /// The table an archive's qualities are coded from, as read from one of its frames.
 /// Fetch a frame with [`Index::quality_table_ranges`] and read it with
-/// [`decode_quality_table`].
+/// [`Index::decode_quality_table`].
 #[derive(Clone)]
 pub struct QualityTable {
     table: Table,
@@ -77,6 +69,11 @@ pub struct QualityTable {
     bytes: Vec<u8>,
     /// xxh3-64 of `bytes`: what the header and every block coded from the table name.
     digest: u64,
+    /// Reads per spot of the archive the table belongs to, where that is known: a
+    /// stream coded from the table must name the same number. It is the header's
+    /// group size, so only a table read through an [`Index`] that was parsed from
+    /// the archive's tail alone, which never saw the header, lacks it.
+    group: Option<u8>,
 }
 
 impl std::fmt::Debug for QualityTable {
@@ -85,6 +82,7 @@ impl std::fmt::Debug for QualityTable {
             .field("values", &self.table.values())
             .field("bytes", &self.bytes.len())
             .field("digest", &format_args!("{:016x}", self.digest))
+            .field("reads_per_spot", &self.group)
             .finish()
     }
 }
@@ -97,7 +95,14 @@ impl QualityTable {
             table,
             bytes,
             digest,
+            group: None,
         }
+    }
+
+    /// The same table, for an archive of `group` reads per spot.
+    pub(crate) fn for_group(mut self, group: u8) -> Self {
+        self.group = Some(group);
+        self
     }
 
     /// Read a table from the bytes of one frame.
@@ -106,6 +111,7 @@ impl QualityTable {
             table: Table::from_bytes(bytes)?,
             bytes: bytes.to_vec(),
             digest: xxhash_rust::xxh3::xxh3_64(bytes),
+            group: None,
         })
     }
 
@@ -199,7 +205,8 @@ pub(crate) fn is_static(coded: &[u8]) -> bool {
 ///
 /// A block names the table it was coded from, so one decoded against any other table
 /// is an error here, before a quality is produced. `table` is `None` when the archive
-/// has no table: such a block cannot be decoded at all.
+/// has no table: such a block cannot be decoded at all. The stream's reads-per-spot
+/// byte has to be the archive's group size, which the table carries from the header.
 pub(crate) fn decode_static(
     coded: &[u8],
     table: Option<&QualityTable>,
@@ -219,6 +226,11 @@ pub(crate) fn decode_static(
         return Err(Error::Corrupt {
             what: "block quality (coded from another quality table)".to_string(),
         });
+    }
+    if table.group.is_some_and(|g| usize::from(g) != group) {
+        return Err(Error::Malformed(
+            "static-table quality stream's reads per spot differ from the archive's",
+        ));
     }
     Ok(fqxv_qtable::decode(
         &table.table,
@@ -260,9 +272,10 @@ pub(crate) fn read_quality_table<R: Read>(
         return Ok(None);
     };
     let (table, _) = read_table_frames(r, &h)?;
-    table.map(Some).ok_or(Error::Corrupt {
+    let table = table.ok_or(Error::Corrupt {
         what: "quality table (both copies)".to_string(),
-    })
+    })?;
+    Ok(Some(table.for_group(header.group_size)))
 }
 
 /// Read both table frames: the table of the first intact one, and how many are intact.
@@ -301,8 +314,9 @@ pub(crate) fn intact_table_copies<R: Read + Seek>(
     Ok(Some(read_table_frames(r, &h)?.1))
 }
 
-/// The table in one frame, if the frame is intact.
-fn check_table_frame(frame: &[u8], h: &QualityTableHeader) -> Option<QualityTable> {
+/// The table in one frame, if the frame is intact: its marker, its CRC-32C over the
+/// table's bytes, and the header's digest of them each have to hold.
+pub(crate) fn check_table_frame(frame: &[u8], h: &QualityTableHeader) -> Option<QualityTable> {
     let (head, bytes) = frame.split_at(TABLE_FRAME_HEAD);
     let (magic, crc) = head.split_at(TABLE_MAGIC.len());
     if magic != TABLE_MAGIC || crc != crc32c(bytes).to_le_bytes() {
@@ -357,7 +371,7 @@ fn fit(
         group,
     };
     match Table::fit(&reads) {
-        Ok(table) => Ok(Some(QualityTable::new(table))),
+        Ok(table) => Ok(Some(QualityTable::new(table).for_group(group as u8))),
         Err(fqxv_qtable::Error::TooManyValues) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -430,12 +444,6 @@ impl QualityPlan<'_> {
         let Some((table, group)) = self.table else {
             return Ok(fqz()?);
         };
-        if compare_disabled() {
-            return match code_static(table, b, group, binning)? {
-                Some(c) => Ok(c),
-                None => Ok(fqz()?),
-            };
-        }
         CODER_NANOS[2].fetch_add(1, Ordering::Relaxed);
         let (fqz, coded) = rayon::join(
             || timed(0, fqz),
@@ -461,9 +469,20 @@ fn code_static(
     table.encode(&b.lens, &b.seq, &apply_binning(&b.qual, binning), group)
 }
 
+/// What [`adopt_table`] decided, and the first block's quality stream, which it had
+/// to code to decide.
+pub(crate) struct FirstQuality {
+    /// The table, if the archive gets one.
+    pub(crate) table: Option<QualityTable>,
+    /// The first block's quality: coded from the table if the archive gets it, and
+    /// today's stream if not, so that neither is coded a second time.
+    pub(crate) coded: Vec<u8>,
+}
+
 /// Decide whether an archive whose first block is `first` gets `table`: only if that
 /// block's quality coded from it is smaller than `fqz`'s stream by more than the
-/// table adds to the archive. Returns the table with the block's quality stream.
+/// table adds to the archive. `None` if there was no table to decide on, and nothing
+/// was coded.
 ///
 /// Later blocks keep the smaller stream each, so with the table paid for by the
 /// first block the archive cannot come out larger than it would without.
@@ -473,7 +492,7 @@ pub(crate) fn adopt_table(
     group: usize,
     binning: QualityBinning,
     fqz: impl FnOnce() -> std::result::Result<Vec<u8>, fqxv_fqzcomp::Error> + Send,
-) -> Result<Option<(QualityTable, Vec<u8>)>> {
+) -> Result<Option<FirstQuality>> {
     let Some(table) = table else {
         return Ok(None);
     };
@@ -482,18 +501,26 @@ pub(crate) fn adopt_table(
         || timed(0, fqz),
         || timed(1, || code_static(&table, first, group, binning)),
     );
-    let (fqz, Some(coded)) = (fqz?, coded?) else {
-        return Ok(None);
-    };
-    let adopted = adopt_over(coded.len(), table.overhead(), fqz.len());
+    let (fqz, coded) = (fqz?, coded?);
+    let from_table = coded.as_ref().map_or(0, Vec::len);
+    let adopted = coded.filter(|c| adopt_over(c.len(), table.overhead(), fqz.len()));
     debug!(
         adaptive = fqz.len(),
-        table = coded.len(),
+        table = from_table,
         overhead = table.overhead(),
-        adopted,
+        adopted = adopted.is_some(),
         "first block's quality, both ways"
     );
-    Ok(adopted.then_some((table, coded)))
+    Ok(Some(match adopted {
+        Some(coded) => FirstQuality {
+            table: Some(table),
+            coded,
+        },
+        None => FirstQuality {
+            table: None,
+            coded: fqz,
+        },
+    }))
 }
 
 /// Fit a table to an even sample of the buffered reads the clustered layout holds.
@@ -540,6 +567,11 @@ pub(crate) fn decode_clustered_quality(
     }
     let n = cl_reads.len();
     if block_reads.len() != payloads.len() || block_reads.iter().sum::<usize>() != n {
+        return Err(Error::Malformed("reordered stream length disagreement"));
+    }
+    // A read's direction decides which bases its qualities were coded beside, so
+    // every read needs its bit: one bit a read, as the writer stores them.
+    if flip.len() != n.div_ceil(8) {
         return Err(Error::Malformed("reordered stream length disagreement"));
     }
     // Which clustered read each read of the quality order is.

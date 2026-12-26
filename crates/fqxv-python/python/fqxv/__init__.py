@@ -21,7 +21,6 @@ from ._fqxv import (
     decode_names_bytes,
     decode_read_order_bytes,
     decode_qualities_bytes,
-    decode_qualities_with_table_bytes,
     decode_sequences_bytes,
     decompress_to_bytes,
     decompress_to_path,
@@ -74,7 +73,6 @@ __all__ = [
     "decode_read_order_bytes",
     "decode_sequences_bytes",
     "decode_qualities_bytes",
-    "decode_qualities_with_table_bytes",
     "quality_needs_sequence_bytes",
     "quality_needs_table_bytes",
     # Remote (HTTP Range) reader

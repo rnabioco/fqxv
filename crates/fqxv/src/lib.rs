@@ -21,12 +21,11 @@ pub use container::{
     SequenceReader, SharedReference, SpoolOptions, Stats, Stream, StreamSelection, SuffixParse,
     VerifyCheck, VerifyReport, compress, compress_auto, compress_interleaved, compress_multi,
     content_stats, decode_block_contents, decode_block_contents_with_table, decode_names,
-    decode_quality, decode_quality_table, decode_quality_with_seq, decode_quality_with_table,
-    decode_read_order, decode_sequence, decompress, decompress_fasta, decompress_records,
-    decompress_records_par, decompress_records_par_select, decompress_records_select,
-    decompress_recover, decompress_split, estimate, expected_reads, inspect, peek,
-    quality_needs_sequence, quality_needs_table, verify, verify_quick, verify_report,
-    verify_roundtrip,
+    decode_quality, decode_quality_with_seq, decode_quality_with_table, decode_read_order,
+    decode_sequence, decompress, decompress_fasta, decompress_records, decompress_records_par,
+    decompress_records_par_select, decompress_records_select, decompress_recover, decompress_split,
+    estimate, expected_reads, inspect, peek, quality_needs_sequence, quality_needs_table, verify,
+    verify_quick, verify_report, verify_roundtrip,
 };
 pub use fqxv_crypt::KdfParams;
 pub use fqxv_fqzcomp::QualityBinning;

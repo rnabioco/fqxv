@@ -254,9 +254,8 @@ pub use grouped::decode_read_order;
 pub use inspect::{ContentStats, Info, Platform, QUAL_MAX, inspect, peek};
 pub use random_access::{
     BlockContents, GroupLoc, Index, Stream, SuffixParse, decode_block_contents,
-    decode_block_contents_with_table, decode_names, decode_quality, decode_quality_table,
-    decode_quality_with_seq, decode_quality_with_table, decode_sequence, quality_needs_sequence,
-    quality_needs_table,
+    decode_block_contents_with_table, decode_names, decode_quality, decode_quality_with_seq,
+    decode_quality_with_table, decode_sequence, quality_needs_sequence, quality_needs_table,
 };
 pub use records::{Record, RecordReader, decompress_records};
 pub use records_par::{RecordRef, decompress_records_par, decompress_records_par_select};

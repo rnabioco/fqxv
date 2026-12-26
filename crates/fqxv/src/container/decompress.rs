@@ -576,7 +576,7 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
                 ));
             }
             debug!(error = %footer_err, "footer unreadable; scanning for block markers");
-            let mut rec = recover_via_scan(&mut r, &pool, writer, shared, header.header_len)?;
+            let mut rec = recover_via_scan(&mut r, &pool, writer, shared, header.frames_end())?;
             // The scan cannot tell which block a frame was, so it cannot place reads.
             rec.order_lost = header.is_grouped();
             rec
@@ -703,12 +703,13 @@ fn recover_via_scan<R: Read + Seek, W: Write>(
     pool: &rayon::ThreadPool,
     writer: W,
     shared: Shared<'_>,
-    header_len: u64,
+    blocks_start: u64,
 ) -> Result<Recovery> {
-    // The archive's own header length, not the ext-empty constant: a header that
-    // carries an extension region is longer, and starting the scan short of the
-    // block region would put a stray header byte in front of the first frame.
-    r.seek(SeekFrom::Start(header_len))?;
+    // Past the archive's own header, not the ext-empty constant, and past the
+    // quality table's frames: a header that carries an extension region is longer,
+    // and starting the scan short of the block region would put stray bytes in
+    // front of the first frame, a table's among them.
+    r.seek(SeekFrom::Start(blocks_start))?;
     let mut region = Vec::new();
     r.read_to_end(&mut region)?;
 

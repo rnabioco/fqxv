@@ -85,6 +85,9 @@ pub struct Index {
     /// The frames of a shared reference.
     frames: Option<Vec<FrameLoc>>,
     quality_table: Option<StreamLoc>,
+    /// The header's group size. `None` from [`Index::from_suffix`], which reads
+    /// the archive's tail and never sees the header.
+    reads_per_spot: Option<u8>,
     total_reads: u64,
     whole_file_crc: u32,
 }
@@ -130,7 +133,9 @@ impl Index {
         if header.encryption.is_some() {
             return Err(Error::EncryptedArchiveNotSupported);
         }
-        Index::from_footer(read_footer(&mut reader, &header)?)
+        let mut index = Index::from_footer(read_footer(&mut reader, &header)?)?;
+        index.reads_per_spot = Some(header.group_size);
+        Ok(index)
     }
 
     /// Parse the index from a buffer holding the archive's *tail*, IO-free.
@@ -196,6 +201,7 @@ impl Index {
             order: footer.order,
             frames: footer.frames,
             quality_table: footer.quality_table,
+            reads_per_spot: None,
             total_reads: footer.total_reads,
             whole_file_crc: footer.whole_file_crc,
         })
@@ -232,10 +238,9 @@ impl Index {
     }
 
     /// Where the two copies of the quality table are, for an archive whose quality
-    /// streams may be coded from one ([`quality_needs_table`]). Fetch the first,
-    /// check it with [`Index::verify_quality_table`], and fall back to the second if
-    /// that fails; then read it with [`decode_quality_table`]. `None` means the
-    /// archive has no table and no such stream.
+    /// streams may be coded from one ([`quality_needs_table`]). Fetch the first and
+    /// read it with [`Index::decode_quality_table`], and fall back to the second if
+    /// that fails. `None` means the archive has no table and no such stream.
     pub fn quality_table_ranges(&self) -> Option<[Range<u64>; 2]> {
         self.quality_table.map(|t| {
             let second = t.offset + u64::from(t.len) + TABLE_FRAME_HEAD as u64;
@@ -246,14 +251,36 @@ impl Index {
         })
     }
 
-    /// Verify the bytes fetched for either of [`Index::quality_table_ranges`].
+    /// Verify the bytes fetched for either of [`Index::quality_table_ranges`]. An
+    /// archive without a table has no such bytes, so there it is an error.
     pub fn verify_quality_table(&self, bytes: &[u8]) -> Result<()> {
-        if self.quality_table.is_some_and(|t| t.crc != crc32c(bytes)) {
+        let table = self
+            .quality_table
+            .ok_or(Error::Malformed("the archive has no quality table"))?;
+        if table.crc != crc32c(bytes) {
             return Err(Error::Corrupt {
                 what: "quality table".to_string(),
             });
         }
         Ok(())
+    }
+
+    /// Read the quality table from the bytes fetched for either of
+    /// [`Index::quality_table_ranges`], after checking them as
+    /// [`Index::verify_quality_table`] does.
+    ///
+    /// The table remembers the archive's reads per spot, and a quality stream that
+    /// names another number is then refused ([`decode_quality_with_table`]). An index
+    /// from [`Index::from_suffix`] has not seen the header, which is where that
+    /// number is: there the stream's own byte is taken, under the CRC-32C that
+    /// [`Index::verify_stream`] checks.
+    pub fn decode_quality_table(&self, bytes: &[u8]) -> Result<QualityTable> {
+        self.verify_quality_table(bytes)?;
+        let table = QualityTable::from_bytes(bytes)?;
+        Ok(match self.reads_per_spot {
+            Some(group) => table.for_group(group),
+            None => table,
+        })
     }
 
     /// The row groups, in archive order.
@@ -359,15 +386,11 @@ pub fn quality_needs_table(coded: &[u8]) -> bool {
     is_static(coded)
 }
 
-/// Read the quality table from the bytes of one of [`Index::quality_table_ranges`].
-pub fn decode_quality_table(bytes: &[u8]) -> Result<QualityTable> {
-    QualityTable::from_bytes(bytes)
-}
-
 /// Decode a projected **quality** stream given the archive's quality table and the
 /// block's decoded sequence stream: `lens` and `seq` as [`decode_sequence`] returns
 /// them. Takes any quality stream; only one that [`quality_needs_table`] uses the
-/// table, and one coded from another table than `table` is an error.
+/// table. One coded from another table than `table` is an error, and so is one whose
+/// reads-per-spot byte is not the archive's ([`Index::decode_quality_table`]).
 pub fn decode_quality_with_table(
     coded: &[u8],
     lens: &[u32],

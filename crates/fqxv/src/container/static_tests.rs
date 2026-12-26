@@ -586,6 +586,7 @@ fn one_damaged_copy_of_the_table_is_survived() {
             let mut bad = a.clone();
             bad[at - TABLE_FRAME_HEAD + off] ^= 0x10;
             assert_eq!(unpack(&bad).unwrap(), interleaved(&f));
+            assert!(verify(IoCursor::new(&bad), 2).is_err(), "copy {copy}");
         }
     }
 }
@@ -643,8 +644,12 @@ fn another_files_table_is_an_error_not_wrong_qualities() {
         header(&a).quality_table.unwrap().digest,
         header(&b).quality_table.unwrap().digest
     );
-    // The frames alone: they are not the table the header names.
-    assert!(unpack(&with_table_of(&a, &b, false)).is_err());
+    // The frames alone: sound in themselves, and not the table the header names.
+    let err = unpack(&with_table_of(&a, &b, false)).unwrap_err();
+    assert!(
+        matches!(&err, Error::Corrupt { what } if what.contains("quality table (both copies)")),
+        "{err}"
+    );
     // The frames and the header's record: the table reads, and every block refuses
     // it, because each names the table it was coded from.
     let err = unpack(&with_table_of(&a, &b, true)).unwrap_err();
@@ -740,7 +745,20 @@ fn projection_reads_quality_with_the_table() {
     assert_eq!(fetch(&ranges[0]), fetch(&ranges[1]));
     index.verify_quality_table(fetch(&ranges[1])).unwrap();
     assert!(index.verify_quality_table(&fetch(&ranges[0])[1..]).is_err());
-    let table = decode_quality_table(fetch(&ranges[0])).unwrap();
+    assert!(index.decode_quality_table(&fetch(&ranges[0])[1..]).is_err());
+    let table = index.decode_quality_table(fetch(&ranges[0])).unwrap();
+    // An archive without a table has no bytes to verify as one.
+    let plain = pack(
+        &f,
+        Params {
+            static_quality: false,
+            ..params()
+        },
+    );
+    let no_table = Index::read(IoCursor::new(&plain)).unwrap();
+    assert!(no_table.quality_table_ranges().is_none());
+    assert!(no_table.verify_quality_table(fetch(&ranges[0])).is_err());
+    assert!(no_table.verify_quality_table(&[]).is_err());
 
     let mut quals = Vec::new();
     for g in index.groups() {
@@ -839,6 +857,452 @@ fn headers_that_do_not_add_up_are_refused() {
     assert!(matches!(long, Err(Error::Malformed(_))));
     // The release before this one knew two feature bits, and refuses the third.
     assert_eq!(h.required_features & 0b11, 0);
+}
+
+/// A table fitted to `spots` generated spots of `g` reads, and those reads.
+fn fitted(g: usize, spots: usize, seed: u64) -> (RawBlock, QualityTable) {
+    let f = files(Shape {
+        seed,
+        ..Shape::new(g, spots)
+    });
+    let b = buffer_records(&interleaved(&f)).unwrap();
+    let t = fit_block(&b, g, QualityBinning::Lossless).unwrap().unwrap();
+    (b, t)
+}
+
+/// A block of `b` as the container writes it, with `qual` as its quality stream.
+fn block_with(b: &RawBlock, qual: &[u8]) -> Vec<u8> {
+    let plan = QualityPlan {
+        precoded: Some(qual),
+        ..QualityPlan::default()
+    };
+    compress_block(
+        b,
+        &Params::default(),
+        Platform::Illumina,
+        Consensus::Try,
+        plan,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_table_frame_has_to_pass_each_of_its_checks() {
+    let ((_, t), (_, other)) = (fitted(2, 2000, 1), fitted(2, 2000, 2));
+    assert_ne!(t.digest(), other.digest());
+    let frame = |t: &QualityTable, crc: u32| {
+        let mut f = TABLE_MAGIC.to_vec();
+        f.extend_from_slice(&crc.to_le_bytes());
+        f.extend_from_slice(t.bytes());
+        f
+    };
+    let named = |len: &QualityTable, digest: &QualityTable| QualityTableHeader {
+        len: len.bytes().len() as u32,
+        digest: digest.digest(),
+    };
+    let good = frame(&t, crc32c(t.bytes()));
+    let read = check_table_frame(&good, &named(&t, &t)).expect("an intact frame");
+    assert_eq!(read.digest(), t.digest());
+    // The checksum alone: these are the bytes the header names, under a CRC that is
+    // not theirs.
+    let bad_crc = frame(&t, crc32c(t.bytes()) ^ 1);
+    assert!(check_table_frame(&bad_crc, &named(&t, &t)).is_none());
+    // The digest alone: a frame that is sound in itself, of a table the header does
+    // not name.
+    let sound = frame(&other, crc32c(other.bytes()));
+    assert!(check_table_frame(&sound, &named(&other, &other)).is_some());
+    assert!(check_table_frame(&sound, &named(&other, &t)).is_none());
+    // The marker alone.
+    let mut bad_marker = good.clone();
+    bad_marker[0] ^= 1;
+    assert!(check_table_frame(&bad_marker, &named(&t, &t)).is_none());
+}
+
+#[test]
+fn the_footer_has_to_agree_with_the_header_about_the_table() {
+    let (_, a) = tabled(2);
+    let h = header(&a);
+    let end = a.len() - TRAILER_LEN;
+    let footer_at = u64::from_le_bytes(a[end..end + 8].try_into().unwrap()) as usize;
+    let groups = u32::from_le_bytes(a[footer_at..footer_at + 4].try_into().unwrap()) as usize;
+    let entry = footer_at + 4 + FOOTER_GROUP_BYTES * groups;
+    assert_eq!(a[entry..entry + 4], FOOTER_TABLE_MAGIC);
+    read_footer(&mut IoCursor::new(&a), &h).expect("the footer as written");
+    // Each with the footer's own checksum made right again, so that only the
+    // comparison with the header is left to refuse it.
+    type Edit<'a> = &'a dyn Fn(&mut Vec<u8>);
+    let edits: [Edit; 3] = [
+        &|bad| bad[entry + 4] ^= 1,  // the table's offset
+        &|bad| bad[entry + 12] ^= 1, // its length
+        &|bad| drop(bad.drain(entry..entry + FOOTER_TABLE_BYTES)), // no entry at all
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut bad = a.clone();
+        edit(&mut bad);
+        let end = bad.len() - TRAILER_LEN;
+        let crc = crc32c(&bad[footer_at..end - CRC_LEN]);
+        bad[end - CRC_LEN..end].copy_from_slice(&crc.to_le_bytes());
+        let err = read_footer(&mut IoCursor::new(&bad), &h).unwrap_err();
+        assert!(
+            matches!(&err, Error::Malformed(m) if m.contains("disagree about the quality table")),
+            "edit {i}: {err}"
+        );
+        assert!(Index::read(IoCursor::new(&bad)).is_err(), "edit {i}");
+        assert!(verify(IoCursor::new(&bad), 2).is_err(), "edit {i}");
+    }
+}
+
+#[test]
+fn the_quick_check_wants_both_copies_of_the_table() {
+    let (_, a) = tabled(2);
+    let dir = tempfile::tempdir().unwrap();
+    let quick = |bytes: &[u8]| {
+        let path = dir.path().join("a.fqxv");
+        std::fs::write(&path, bytes).unwrap();
+        verify_quick(&std::fs::File::open(&path).unwrap(), 2)
+    };
+    quick(&a).expect("an intact archive");
+    for copy in 0..TABLE_COPIES {
+        let (at, len) = table_at(&a, copy);
+        // The table's bytes, then the frame's checksum.
+        for pos in [at + len / 2, at - 2] {
+            let mut bad = a.clone();
+            bad[pos] ^= 4;
+            let err = quick(&bad).unwrap_err();
+            assert!(
+                matches!(&err, Error::Corrupt { what } if what.contains("quality table")),
+                "copy {copy}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_block_keeps_the_table_stream_only_if_it_is_smaller() {
+    let (b, t) = fitted(2, 1500, 7);
+    let from_table = t.encode(&b.lens, &b.seq, &b.qual, 2).unwrap().unwrap();
+    let n = from_table.len();
+    // A stand-in for today's stream, of a chosen length.
+    let adaptive = |len: usize| vec![2u8; len];
+    let plan = QualityPlan {
+        table: Some((&t, 2)),
+        ..QualityPlan::default()
+    };
+    let kept = |len: usize| {
+        plan.code(&b, QualityBinning::Lossless, || Ok(adaptive(len)))
+            .unwrap()
+    };
+    assert_eq!(kept(n + 1), from_table, "one byte smaller: the table's");
+    assert_eq!(kept(n), adaptive(n), "a tie keeps today's");
+    assert_eq!(
+        kept(n - 1),
+        adaptive(n - 1),
+        "one byte larger keeps today's"
+    );
+
+    // The archive's decision: the first block has to save more than the table costs,
+    // and either way its stream comes back, coded once.
+    let cost = t.overhead();
+    let decided = |len: usize| {
+        adopt_table(Some(t.clone()), &b, 2, QualityBinning::Lossless, || {
+            Ok(adaptive(len))
+        })
+        .unwrap()
+        .expect("a table to decide on")
+    };
+    let d = decided(n + cost + 1);
+    assert!(d.table.is_some() && d.coded == from_table);
+    let d = decided(n + cost);
+    assert!(d.table.is_none() && d.coded == adaptive(n + cost));
+    let none = adopt_table(None, &b, 2, QualityBinning::Lossless, || Ok(adaptive(1)));
+    assert!(none.unwrap().is_none());
+}
+
+#[test]
+fn a_stream_that_lies_about_itself_is_refused() {
+    for g in [1usize, 2] {
+        let (b, t) = fitted(g, 1500, 5);
+        let qual = t.encode(&b.lens, &b.seq, &b.qual, g).unwrap().unwrap();
+        let shared = Shared::new(None, Some(&t));
+        let whole = |qual: &[u8]| decode_block_parts(&block_with(&b, qual), shared);
+        assert_eq!(whole(&qual).unwrap().4, b.qual);
+        // The reads-per-spot byte has to be the archive's, which the table carries
+        // from the header. A table read without the header cannot say, and the
+        // coder's own checks are what is left.
+        let bare = QualityTable::from_bytes(t.bytes()).unwrap();
+        let per_spot = |e: Error| matches!(e, Error::Malformed(m) if m.contains("reads per spot"));
+        for lie in [0u8, 1, 2, 3, 16, 255] {
+            if usize::from(lie) == g {
+                continue;
+            }
+            let mut q = qual.clone();
+            q[1 + DIGEST_LEN] = lie;
+            assert!(per_spot(whole(&q).unwrap_err()), "g={g} lie={lie}");
+            let alone = decode_quality_with_table(&q, &b.lens, &b.seq, &t);
+            assert!(per_spot(alone.unwrap_err()), "g={g} lie={lie}");
+            assert!(decode_quality_with_table(&q, &b.lens, &b.seq, &bare).is_err());
+        }
+        // The method byte turned into the adaptive coder's, and the reverse.
+        let mut q = qual.clone();
+        q[0] = 2;
+        assert!(whole(&q).is_err());
+        let fqz = fqz_quality(&b, &Params::default(), Platform::Illumina, false).unwrap();
+        assert_eq!(whole(&fqz).unwrap().4, b.qual);
+        let mut q = fqz.clone();
+        q[0] = QUAL_METHOD_STATIC;
+        assert!(whole(&q).is_err());
+        // A stream cut inside its head, or just past it.
+        for cut in 1..=12 {
+            assert!(whole(&qual[..cut]).is_err(), "cut {cut}");
+            assert!(decode_quality_with_table(&qual[..cut], &b.lens, &b.seq, &t).is_err());
+        }
+    }
+}
+
+#[test]
+fn every_reader_checks_reads_per_spot_against_the_header() {
+    // A paired archive whose header is made to say one read a spot. Its streams
+    // still say two, and would decode to the right qualities if nothing compared.
+    let reheaded = |a: &[u8]| {
+        let h = header(a);
+        let mut bad = a[..h.header_len as usize - CRC_LEN].to_vec();
+        assert_eq!(bad[17], 2);
+        bad[17] = 1;
+        let crc = crc32c(&bad);
+        bad.extend_from_slice(&crc.to_le_bytes());
+        bad.extend_from_slice(&a[h.header_len as usize..]);
+        bad
+    };
+    let (f, a) = tabled(2);
+    let bad = reheaded(&a);
+    assert_eq!(header(&bad).group_size, 1);
+    let err = unpack(&bad).unwrap_err();
+    assert!(
+        matches!(&err, Error::Malformed(m) if m.contains("reads per spot")),
+        "{err}"
+    );
+    assert!(decompress_records(&bad[..], 2, |_| ()).is_err());
+    let only = StreamSelection {
+        names: false,
+        sequence: false,
+        quality: true,
+    };
+    assert!(decompress_records_select(&bad[..], 2, only, |_| ()).is_err());
+    let counted = decompress_records_par(
+        &bad[..],
+        2,
+        || 0u64,
+        |n, _, _| {
+            *n += 1;
+            Ok(())
+        },
+        |a, b| a + b,
+    );
+    assert!(counted.is_err());
+    assert!(
+        RecordReader::new(IoCursor::new(bad.clone()), 2)
+            .collect::<Result<Vec<Record>>>()
+            .is_err()
+    );
+    // `verify` alone checks this layout's bytes and decodes nothing, and a header
+    // rewritten together with its own CRC leaves the whole-file CRC as it was. The
+    // check that decodes is the one that sees it.
+    assert!(verify_roundtrip(IoCursor::new(&bad), 2).is_err());
+    let mut out = Vec::new();
+    let rec = decompress_recover(IoCursor::new(&bad), &mut out, 2).unwrap();
+    assert_eq!((rec.blocks_recovered, out.len()), (0, 0));
+    // The projection API, when its index has read the header.
+    let index = Index::read(IoCursor::new(&bad)).unwrap();
+    let fetch = |r: std::ops::Range<u64>| &bad[r.start as usize..r.end as usize];
+    let ranges = index.quality_table_ranges().unwrap();
+    let table = index
+        .decode_quality_table(fetch(ranges[0].clone()))
+        .unwrap();
+    let g = index.groups()[0];
+    let (lens, seq) = decode_sequence(fetch(g.stream_range(Stream::Sequence))).unwrap();
+    let coded = fetch(g.stream_range(Stream::Quality));
+    assert!(decode_quality_with_table(coded, &lens, &seq, &table).is_err());
+    // The clustered layout, in both orders.
+    for keep_order in [true, false] {
+        let p = Params {
+            reorder: true,
+            keep_order,
+            ..params()
+        };
+        let a = pack_clustered(&f, p);
+        assert!(info(&a).static_quality_blocks > 0);
+        assert!(unpack(&a).is_ok());
+        let bad = reheaded(&a);
+        assert!(unpack(&bad).is_err(), "keep_order {keep_order}");
+        assert!(decompress_records_select(&bad[..], 2, only, |_| ()).is_err());
+    }
+}
+
+#[test]
+fn a_read_longer_than_the_vector_coders_take_round_trips() {
+    // 300 ordinary reads, so that the block is not a long-read block, and one of
+    // 20,000 bases: past the 16,384 the vector coders stop at.
+    let (mut b, _) = fitted(1, 300, 3);
+    let mut r = Rng(17);
+    let seq: Vec<u8> = (0..20_000).map(|_| b"ACGT"[r.below(4)]).collect();
+    let qual: Vec<u8> = seq
+        .iter()
+        .map(|&c| match (c, r.below(20)) {
+            (_, 0) => b'#',
+            (b'C', _) => b':',
+            (b'G', _) => b',',
+            _ => b'F',
+        })
+        .collect();
+    b.push_raw(b"long", &seq, &qual);
+    let t = fit_block(&b, 1, QualityBinning::Lossless).unwrap().unwrap();
+    let plan = QualityPlan {
+        table: Some((&t, 1)),
+        ..QualityPlan::default()
+    };
+    let coded = plan
+        .code(&b, QualityBinning::Lossless, || {
+            fqz_quality(&b, &Params::default(), Platform::Illumina, false)
+        })
+        .unwrap();
+    assert!(is_static(&coded), "the table's stream was not the smaller");
+    let got = decode_block_parts(&block_with(&b, &coded), Shared::new(None, Some(&t))).unwrap();
+    assert_eq!((got.2, got.3, got.4), (b.lens, b.seq, b.qual));
+}
+
+#[test]
+fn clustered_quality_refuses_neighbours_that_do_not_fit() {
+    let (b, t) = fitted(1, 3000, 4);
+    let mut reads: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0;
+    for &l in &b.lens {
+        reads.push(b.seq[at..at + l as usize].to_vec());
+        at += l as usize;
+    }
+    let q = t.encode(&b.lens, &b.seq, &b.qual, 1).unwrap().unwrap();
+    let pool = build_pool(2).unwrap();
+    let n = reads.len();
+    let unflipped = vec![0u8; n.div_ceil(8)];
+    type Out = Result<Vec<(Vec<u32>, Vec<u8>)>>;
+    let run = |payloads: &[Vec<u8>],
+               table: Option<&QualityTable>,
+               reads: &[Vec<u8>],
+               block_reads: &[usize],
+               flip: &[u8],
+               perm: &[u8],
+               keep: bool|
+     -> Out {
+        decode_clustered_quality(&pool, payloads, table, reads, block_reads, flip, perm, keep)
+    };
+    let one = [q.clone()];
+    let good = run(&one, Some(&t), &reads, &[n], &unflipped, &[], false).unwrap();
+    assert_eq!(good[0].1, b.qual);
+
+    let flipped = vec![0xffu8; n.div_ceil(8)];
+    let mut shorter = reads.clone();
+    shorter.pop();
+    let mut longer = reads.clone();
+    longer[7].push(b'A');
+    let empties = vec![Vec::new(); n];
+    let two = [q.clone(), Vec::new()];
+    let cut = [q[..10].to_vec()];
+    let cases: Vec<(&str, Out)> = vec![
+        (
+            "two block counts for one payload",
+            run(&one, Some(&t), &reads, &[n - 1, 1], &unflipped, &[], false),
+        ),
+        (
+            "a block count past the reads",
+            run(&one, Some(&t), &reads, &[n + 1], &unflipped, &[], false),
+        ),
+        (
+            "no flip bitmap",
+            run(&one, Some(&t), &reads, &[n], &[], &[], false),
+        ),
+        (
+            "a flip bitmap a byte short",
+            run(&one, Some(&t), &reads, &[n], &unflipped[1..], &[], false),
+        ),
+        (
+            "every read flipped",
+            run(&one, Some(&t), &reads, &[n], &flipped, &[], false),
+        ),
+        (
+            "one read missing",
+            run(
+                &one,
+                Some(&t),
+                &shorter,
+                &[n - 1],
+                &unflipped[..(n - 1).div_ceil(8)],
+                &[],
+                false,
+            ),
+        ),
+        (
+            "one read a base longer",
+            run(&one, Some(&t), &longer, &[n], &unflipped, &[], false),
+        ),
+        (
+            "all reads empty",
+            run(&one, Some(&t), &empties, &[n], &unflipped, &[], false),
+        ),
+        ("no reads", run(&one, Some(&t), &[], &[0], &[], &[], false)),
+        (
+            "original order, no permutation",
+            run(&one, Some(&t), &reads, &[n], &unflipped, &[], true),
+        ),
+        (
+            "original order, a permutation that is not one",
+            run(
+                &one,
+                Some(&t),
+                &reads,
+                &[n],
+                &unflipped,
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+                true,
+            ),
+        ),
+        (
+            "no table",
+            run(&one, None, &reads, &[n], &unflipped, &[], false),
+        ),
+        (
+            "a stream cut to its head",
+            run(&cut, Some(&t), &reads, &[n], &unflipped, &[], false),
+        ),
+        (
+            "a second, empty payload",
+            run(&two, Some(&t), &reads, &[n, 0], &unflipped, &[], false),
+        ),
+    ];
+    for (what, out) in cases {
+        assert!(out.is_err(), "{what}: decoded");
+    }
+}
+
+#[test]
+fn many_small_blocks_never_stall_the_streaming_compressor() {
+    // One read a block and one or two workers: every channel of the pipeline is
+    // full almost at once. The first block is not sent through one, so nothing
+    // here depends on which thread gets going first.
+    let f = files(Shape::new(1, 64));
+    for threads in [1, 2] {
+        for static_quality in [false, true] {
+            let p = Params {
+                block_reads: 1,
+                threads,
+                static_quality,
+                ..Params::default()
+            };
+            let first = pack(&f, p.clone());
+            assert_eq!(unpack(&first).unwrap(), f[0]);
+            for _ in 0..150 {
+                assert_eq!(pack(&f, p.clone()), first);
+            }
+        }
+    }
 }
 
 #[allow(clippy::type_complexity)]

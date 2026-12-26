@@ -491,7 +491,7 @@ pub(crate) struct FrameLoc {
 /// for the same two reasons: `[4 "FQXQ"][8 off][4 len][4 crc]`, locating the table
 /// bytes of the first frame. The second copy's are `len + 8` bytes further on.
 pub(crate) const FOOTER_TABLE_BYTES: usize = 20;
-const FOOTER_TABLE_MAGIC: [u8; 4] = *b"FQXQ";
+pub(crate) const FOOTER_TABLE_MAGIC: [u8; 4] = *b"FQXQ";
 
 /// Per-group footer bytes: `[8 off][4 read_count]` plus a `[8 off][4 len][4 crc]`
 /// triple for each of the three streams (names, sequence, quality).

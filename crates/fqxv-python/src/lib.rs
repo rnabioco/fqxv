@@ -27,10 +27,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
 
 use fqxv_core::{
-    Index, Params, Platform, QualityBinning, QualityTable, SequenceReader, Stream,
-    StreamSelection, SuffixParse, decode_block_contents_with_table, decode_names, decode_quality,
-    decode_quality_table, decode_quality_with_seq, decode_quality_with_table, decode_read_order,
-    decode_sequence, quality_needs_sequence, quality_needs_table,
+    Index, Params, Platform, QualityBinning, QualityTable, SequenceReader, Stream, StreamSelection,
+    SuffixParse, decode_block_contents_with_table, decode_names, decode_quality,
+    decode_quality_with_seq, decode_quality_with_table, decode_read_order, decode_sequence,
+    quality_needs_sequence, quality_needs_table,
 };
 
 /// Map a stream name (`"names"`, `"sequence"`, `"quality"`, plus the obvious
@@ -536,16 +536,40 @@ impl PyIndex {
     /// `(start, end)` of each of the two copies of the quality table, or `None`
     /// when the archive has none. Fetch the first, check it with
     /// `verify_quality_table`, and fall back to the second if that raises. See
-    /// `decode_qualities_with_table_bytes`.
+    /// `decode_qualities_with_table`.
     fn quality_table_ranges(&self) -> Option<Vec<(u64, u64)>> {
         let ranges = self.inner.quality_table_ranges()?;
         Some(ranges.iter().map(|r| (r.start, r.end)).collect())
     }
 
     /// Verify the bytes fetched for either of `quality_table_ranges`, raising on
-    /// corruption.
+    /// corruption, and on an archive that has no quality table.
     fn verify_quality_table(&self, table: &[u8]) -> PyResult<()> {
         self.inner.verify_quality_table(table).map_err(map_err)
+    }
+
+    /// Decode a fetched **quality** column that is coded from the archive's quality
+    /// table (`quality_needs_table_bytes`). `sequence` is the same row group's
+    /// fetched sequence column, still coded, and `table` the bytes of one of
+    /// `quality_table_ranges`, which are verified here too.
+    ///
+    /// An index from `open_index` knows the archive's reads per spot and refuses a
+    /// column that names another number. One from `index_from_suffix` has not read
+    /// the header and cannot make that check.
+    fn decode_qualities_with_table<'py>(
+        &self,
+        py: Python<'py>,
+        coded: &[u8],
+        sequence: &[u8],
+        table: &[u8],
+    ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        let table = self.inner.decode_quality_table(table).map_err(map_err)?;
+        let (lens, bases) = decode_sequence(sequence).map_err(map_err)?;
+        let (lens, qual) =
+            decode_quality_with_table(coded, &lens, &bases, &table).map_err(map_err)?;
+        let mut out = Vec::new();
+        slice_reads(&lens, &qual, &mut out);
+        Ok(to_bytes_list(py, out))
     }
 
     fn __repr__(&self) -> String {
@@ -646,10 +670,7 @@ fn read_quality_table(
         r.seek(SeekFrom::Start(range.start))?;
         let mut buf = vec![0u8; (range.end - range.start) as usize];
         r.read_exact(&mut buf)?;
-        match index
-            .verify_quality_table(&buf)
-            .and_then(|()| decode_quality_table(&buf))
-        {
+        match index.decode_quality_table(&buf) {
             Ok(table) => return Ok(Some(table)),
             Err(e) => last = Some(e),
         }
@@ -785,7 +806,19 @@ fn read_one_block(
     let len = u64::from_le_bytes(head[4..12].try_into().unwrap()) as usize;
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload)?;
-    let table = read_quality_table(&mut r, &index)?;
+    // The quality table is read only for a block whose quality is coded from it,
+    // so a block that is not stays readable whatever has happened to the table.
+    // The payload follows the 16-byte frame head, and the index says where in the
+    // archive the quality stream starts.
+    let quality_at = loc
+        .stream_range(Stream::Quality)
+        .start
+        .checked_sub(loc.block_offset + head.len() as u64)
+        .and_then(|at| payload.get(at as usize..));
+    let table = match quality_at {
+        Some(coded) if quality_needs_table(coded) => read_quality_table(&mut r, &index)?,
+        _ => None,
+    };
     Ok(records_of(decode_block_contents_with_table(
         &payload,
         table.as_ref(),
@@ -1031,28 +1064,10 @@ fn quality_needs_sequence_bytes(coded: &[u8]) -> bool {
 }
 
 /// Whether a fetched quality column is coded from the archive's quality table and
-/// so must be decoded with [`decode_qualities_with_table_bytes`].
+/// so must be decoded with `Index.decode_qualities_with_table`.
 #[pyfunction]
 fn quality_needs_table_bytes(coded: &[u8]) -> bool {
     quality_needs_table(coded)
-}
-
-/// Decode a fetched **quality** column that is coded from the archive's quality
-/// table. `sequence` is the same row group's fetched sequence column, still coded,
-/// and `table` the bytes of one of `Index.quality_table_ranges`.
-#[pyfunction]
-fn decode_qualities_with_table_bytes<'py>(
-    py: Python<'py>,
-    coded: &[u8],
-    sequence: &[u8],
-    table: &[u8],
-) -> PyResult<Vec<Bound<'py, PyBytes>>> {
-    let table = decode_quality_table(table).map_err(map_err)?;
-    let (lens, bases) = decode_sequence(sequence).map_err(map_err)?;
-    let (lens, qual) = decode_quality_with_table(coded, &lens, &bases, &table).map_err(map_err)?;
-    let mut out = Vec::new();
-    slice_reads(&lens, &qual, &mut out);
-    Ok(to_bytes_list(py, out))
 }
 
 /// Decode just the read names for the given row groups (or all). `list[bytes]`.
@@ -1420,6 +1435,5 @@ fn _fqxv(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_qualities_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(quality_needs_sequence_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(quality_needs_table_bytes, m)?)?;
-    m.add_function(wrap_pyfunction!(decode_qualities_with_table_bytes, m)?)?;
     Ok(())
 }
