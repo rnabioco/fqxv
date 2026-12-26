@@ -19,7 +19,7 @@
 //!
 //! Read lengths terminate each read's op run on decode (ops are consumed until
 //! the produced length equals `lens[r]`), so the format self-describes lengths
-//! the same way [`fqxv_seq`] does.
+//! the same way `fqxv-seq` does.
 //!
 //! ## Shared reference (whole-file)
 //!

@@ -13,7 +13,7 @@ categories.workspace = true
 [lints]
 workspace = true
 
-# Same dependency set as `fqxv-reorder` (a sibling in the DAG, never a parent):
+# `fqxv-reorder` is a sibling in the DAG, never a parent:
 # depending on it would drag the short-read clustering path — `plan`,
 # `min_canonical`, the v2/v3 codecs — into the long-read dependency and force its
 # internals into a public API they were not designed for.
@@ -23,7 +23,6 @@ fqxv-bytes.workspace = true
 fqxv-dna.workspace = true
 fqxv-rans.workspace = true
 fqxv-range.workspace = true
-fqxv-seq.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
 

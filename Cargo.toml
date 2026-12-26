@@ -41,7 +41,6 @@ noodles-fastq = "0.24"
 noodles-bgzf = "0.53"
 memchr = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-bitstream-io = "4"
 flate2 = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
