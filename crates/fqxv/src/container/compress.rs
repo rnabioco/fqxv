@@ -2,6 +2,8 @@
 
 use super::*;
 use rayon::prelude::*;
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, OnceLock};
 use tracing::{debug, info, instrument, warn};
 
 /// Default reads per block. Larger blocks populate the sequence model's contexts
@@ -1526,6 +1528,109 @@ fn compress_longread_shared_ref<W: Write>(
     Ok(stats)
 }
 
+/// A block's index, its reads, and its coded payload.
+type Finished = (usize, RawBlock, Result<Vec<u8>>);
+
+/// Where a finished block goes. Dropped without [`Report::send`], which only a
+/// panic in one of the block's tasks can cause, it says so, so that the writer
+/// does not wait for a block that will never come.
+struct Report {
+    idx: usize,
+    done: Option<SyncSender<Finished>>,
+}
+
+impl Report {
+    fn new(idx: usize, done: SyncSender<Finished>) -> Self {
+        Report {
+            idx,
+            done: Some(done),
+        }
+    }
+
+    fn send(mut self, block: RawBlock, payload: Result<Vec<u8>>) {
+        if let Some(done) = self.done.take() {
+            // The writer has gone if the send fails.
+            let _ = done.send((self.idx, block, payload));
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            let failed = Err(Error::Malformed("block worker terminated"));
+            let _ = done.send((self.idx, RawBlock::default(), failed));
+        }
+    }
+}
+
+/// A block being coded by three tasks. Each holds it through an [`Arc`], and the
+/// last to let go assembles the payload.
+struct BlockJob {
+    block: RawBlock,
+    names: OnceLock<fqxv_tokenizer::Result<Vec<u8>>>,
+    seq: OnceLock<Result<Vec<u8>>>,
+    qual: OnceLock<Result<Vec<u8>>>,
+    report: Report,
+}
+
+impl BlockJob {
+    /// Code `block` on `tasks`, and report the payload [`compress_block`] would
+    /// build with [`Consensus::Try`].
+    fn spawn<'s>(
+        tasks: &rayon::Scope<'s>,
+        block: RawBlock,
+        report: Report,
+        params: &'s Params,
+        platform: Platform,
+        quality: QualityPlan<'s>,
+    ) {
+        let job = Arc::new(BlockJob {
+            block,
+            names: OnceLock::new(),
+            seq: OnceLock::new(),
+            qual: OnceLock::new(),
+            report,
+        });
+        let seq_job = Arc::clone(&job);
+        tasks.spawn(move |_| {
+            let b = &seq_job.block;
+            let coded = encode_sequence_stream(&b.lens, &b.seq, params, platform, Consensus::Try);
+            let _ = seq_job.seq.set(coded);
+            BlockJob::finish(seq_job, params);
+        });
+        let qual_job = Arc::clone(&job);
+        tasks.spawn(move |_| {
+            let b = &qual_job.block;
+            let coded = quality.code(b, params.quality_binning, || {
+                fqz_quality(b, params, platform, quality.ctxmix)
+            });
+            let _ = qual_job.qual.set(coded);
+            BlockJob::finish(qual_job, params);
+        });
+        tasks.spawn(move |_| {
+            let coded = fqxv_tokenizer::encode(&job.block.header_refs());
+            let _ = job.names.set(coded);
+            BlockJob::finish(job, params);
+        });
+    }
+
+    fn finish(job: Arc<Self>, params: &Params) {
+        let Some(job) = Arc::into_inner(job) else {
+            return; // another task of this block is still running
+        };
+        let (Some(names), Some(seq), Some(qual)) = (
+            job.names.into_inner(),
+            job.seq.into_inner(),
+            job.qual.into_inner(),
+        ) else {
+            return; // a task panicked, and dropping the report says so
+        };
+        let payload = (|| assemble_block_payload(&job.block, &names?, &seq?, &qual?, params))();
+        job.report.send(job.block, payload);
+    }
+}
+
 /// Shared block driver: `fill` populates one [`RawBlock`] and returns the number
 /// of reads it added (0 at EOF). Blocks are compressed in parallel, written in
 /// order.
@@ -1585,47 +1690,43 @@ where
     let mut index = FooterIndex::new_at(0);
 
     // A true block-level pipeline, not a batch barrier. The reader parses blocks
-    // one at a time (the FASTQ stream is sequential) and streams them to a pool of
-    // `nworkers` compressors; a writer drains completed blocks in index order. So
-    // the reader parses block N+k while the workers compress N..N+k-1 and the
-    // writer emits everything before N — the serial parse overlaps the parallel
-    // compression instead of preceding it. The old code accumulated a whole batch
-    // before compressing any of it, which on a file of only a few blocks meant a
-    // serial parse phase with every core idle, then a compress phase.
+    // one at a time (the FASTQ stream is sequential), a dispatcher hands each to
+    // the pool as three tasks, one a stream, and this thread writes finished
+    // blocks in index order. So the reader parses block N+k while the pool codes
+    // N..N+k-1 and this thread emits everything before N.
     //
-    // Determinism is unaffected: blocks are compressed independently and the
-    // writer reorders by index, so the output is byte-identical regardless of how
-    // the workers interleave. Bound the channels by `nworkers` so at most ~2x that
-    // many blocks are ever resident.
+    // No task waits for another: whichever of a block's three finishes last
+    // assembles it. Joining them instead lets the waiting worker take up a whole
+    // other block and bury its own beneath it, so that early blocks finish late
+    // and every block behind them stays in memory.
+    //
+    // Determinism is unaffected: blocks are coded independently and the writer
+    // reorders by index, so the output is byte-identical however the tasks
+    // interleave.
+    let pool = build_pool(params.threads)?;
+    // Blocks dispatched and not yet written.
+    let in_flight = nworkers * 2;
     let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<(usize, RawBlock)>(nworkers);
-    let work_rx = std::sync::Arc::new(std::sync::Mutex::new(work_rx));
-    #[allow(clippy::type_complexity)]
-    let (done_tx, done_rx) =
-        std::sync::mpsc::sync_channel::<(usize, RawBlock, Result<Vec<u8>>)>(nworkers);
 
     // Set if the header cannot be written, so that the reader stops parsing.
     let stop = std::sync::atomic::AtomicBool::new(false);
-    // Where the first block waits for a worker, once the header is out.
-    let first_slot: std::sync::Mutex<Option<RawBlock>> = std::sync::Mutex::new(None);
     // Every place a thread can wait here, and what ends the wait. This thread
-    // never sends on a channel: it decides the table, writes, and takes from
-    // `done`, so nothing downstream of it can fill up and stop it.
+    // never waits to send on a full channel: it decides the table, writes, and
+    // takes from `done`.
     //
-    // - Reader, `work_tx.send`: waits for room. The workers make room for as long
-    //   as they run, and the header-error path below drains the channel itself.
-    //   After a *write* error the workers stop and nothing takes from `work`: a
-    //   reader with more than a channel's worth of blocks still to send then
-    //   waits for good, as it does on `main`. Left as it is here.
-    // - Worker, `work_rx.recv` (under the mutex, which a waiting worker holds; the
-    //   others queue behind it): ends when a block arrives or the reader, which
-    //   has the only sender, is done. The reader is done at the end of the input,
-    //   on a parse error, when a send fails, or when it sees `stop`.
-    // - Worker, `done_tx.send`: waits for room, which this thread makes in its
-    //   loop over `done_rx`; after a write error it drops `done_rx` and the send
-    //   fails at once.
-    // - This thread, `done_rx`: ends when every worker has gone, which the end
-    //   of the reader brings about. The first block is not in a channel at all:
-    //   it waits in `first_slot` for whichever worker starts first.
+    // - Reader, `work_tx.send`: waits for room, which the dispatcher makes. The
+    //   dispatcher drops `work_rx` when it stops, and the header-error path
+    //   drains it.
+    // - Dispatcher, `permit_tx.send`: waits while `in_flight` blocks are out. This
+    //   thread takes a permit back for each block it writes, and drops
+    //   `permit_rx` after a write error.
+    // - Dispatcher, `work_rx.recv`: ends when a block arrives or the reader, which
+    //   has the only sender, is done: at the end of the input, on a parse error,
+    //   when a send fails, or when it sees `stop`.
+    // - Tasks, `done_tx.send`: never waits, `done` having room for every block in
+    //   flight.
+    // - This thread, `done_rx`: ends when the dispatcher and every block have
+    //   gone. A block whose task panics still reports ([`Report`]).
     // - This thread, the drain of `work_rx` after a header error: ends when the
     //   reader goes, and the reader looks at `stop` before each block.
     std::thread::scope(|scope| -> Result<()> {
@@ -1651,20 +1752,18 @@ where
         // The table decision and the header, on this thread, beside the parse.
         let header = (|| -> Result<()> {
             let decided = match &first {
-                Some(b) if static_wanted(&params, g) => {
-                    build_pool(params.threads)?.install(|| {
-                        let started = std::time::Instant::now();
-                        let table = fit_block(b, g, params.quality_binning)?;
-                        debug!(
-                            ms = started.elapsed().as_millis() as u64,
-                            fitted = table.is_some(),
-                            "quality table fitted to the first block"
-                        );
-                        adopt_table(table, b, g, params.quality_binning, || {
-                            fqz_quality(b, &params, platform, ctxmix)
-                        })
-                    })?
-                }
+                Some(b) if static_wanted(&params, g) => pool.install(|| {
+                    let started = std::time::Instant::now();
+                    let table = fit_block(b, g, params.quality_binning)?;
+                    debug!(
+                        ms = started.elapsed().as_millis() as u64,
+                        fitted = table.is_some(),
+                        "quality table fitted to the first block"
+                    );
+                    adopt_table(table, b, g, params.quality_binning, || {
+                        fqz_quality(b, &params, platform, ctxmix)
+                    })
+                })?,
                 _ => None,
             };
             let table = statics
@@ -1687,88 +1786,68 @@ where
             // Nothing will take the reader's blocks: stop it, and let a send that is
             // waiting for room return.
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            while work_rx.lock().expect("work lock").recv().is_ok() {}
+            while work_rx.recv().is_ok() {}
             return match reader.join().expect("reader thread panicked") {
                 Err(parse) => Err(parse),
                 Ok(()) => Err(e),
             };
         }
 
-        // Workers: pull the next block under a short lock, compress, hand on. The
-        // block read ahead of the header is block 0, and the first worker to start
-        // takes it from its slot.
         let params_ref = &params;
         let decided = statics.get().and_then(Option::as_ref);
         let table = decided.and_then(|s| s.table.as_ref());
         let first_qual = decided.map(|s| &s.coded[..]);
-        *first_slot.lock().expect("first block lock") = first.take();
-        let first_slot = &first_slot;
-        for _ in 0..nworkers {
-            let work_rx = std::sync::Arc::clone(&work_rx);
-            let done_tx = done_tx.clone();
-            scope.spawn(move || {
-                // Compress one block and hand it on; false once the writer has gone.
-                let compress = |idx: usize, blk: RawBlock| {
-                    let quality = QualityPlan {
-                        table: table.map(|t| (t, g)),
-                        precoded: first_qual.filter(|_| idx == 0),
-                        ctxmix,
-                    };
-                    let payload =
-                        compress_block(&blk, params_ref, platform, Consensus::Try, quality);
-                    done_tx.send((idx, blk, payload)).is_ok()
-                };
-                let head = first_slot.lock().expect("first block lock").take();
-                if head.is_some_and(|blk| !compress(0, blk)) {
-                    return;
-                }
-                loop {
-                    let item = work_rx.lock().expect("work lock").recv();
-                    match item {
-                        Ok((idx, blk)) => {
-                            if !compress(idx, blk) {
-                                break; // writer gone
-                            }
+        let first = first.take();
+
+        let (permit_tx, permit_rx) = std::sync::mpsc::sync_channel::<()>(in_flight);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Finished>(in_flight);
+        let result: Result<()> = pool.in_place_scope(|tasks| {
+            std::thread::scope(|inner| {
+                // Dispatcher: the block read ahead of the header is block 0.
+                inner.spawn(move || {
+                    let head = first.map(|b| (0, b));
+                    for (idx, blk) in head.into_iter().chain(work_rx) {
+                        if permit_tx.send(()).is_err() {
+                            break; // writer gone
                         }
-                        Err(_) => break, // reader done and channel drained
+                        let quality = QualityPlan {
+                            table: table.map(|t| (t, g)),
+                            precoded: first_qual.filter(|_| idx == 0),
+                            ctxmix,
+                        };
+                        let report = Report::new(idx, done_tx.clone());
+                        BlockJob::spawn(tasks, blk, report, params_ref, platform, quality);
+                    }
+                });
+
+                // Writer: reorder completed blocks by index and emit contiguously.
+                // It owns both receivers, so that they are dropped before this
+                // scope joins the dispatcher.
+                let (finished, permits) = (done_rx, permit_rx);
+                let mut pending: std::collections::HashMap<usize, (RawBlock, Result<Vec<u8>>)> =
+                    std::collections::HashMap::new();
+                let mut next = 0usize;
+                for (idx, blk, payload) in &finished {
+                    pending.insert(idx, (blk, payload));
+                    while let Some((blk, payload)) = pending.remove(&next) {
+                        write_blocks(
+                            &mut w,
+                            &[blk],
+                            vec![payload],
+                            &mut stats,
+                            &mut index,
+                            cipher,
+                        )?;
+                        next += 1;
+                        // Let the dispatcher send another block out.
+                        let _ = permits.recv();
                     }
                 }
-            });
-        }
-        drop(done_tx); // so `done_rx` ends once every worker has finished
-
-        // Writer: reorder completed blocks by index and emit contiguously.
-        let mut result = Ok(());
-        let mut pending: std::collections::HashMap<usize, (RawBlock, Result<Vec<u8>>)> =
-            std::collections::HashMap::new();
-        let mut next = 0usize;
-        for (idx, blk, payload) in &done_rx {
-            pending.insert(idx, (blk, payload));
-            while let Some((blk, payload)) = pending.remove(&next) {
-                if let Err(e) = write_blocks(
-                    &mut w,
-                    &[blk],
-                    vec![payload],
-                    &mut stats,
-                    &mut index,
-                    cipher,
-                ) {
-                    result = Err(e);
-                    break;
-                }
-                next += 1;
-            }
-            if result.is_err() {
-                break;
-            }
-        }
-        // After a write error nothing takes finished blocks any more: dropping
-        // `done_rx` fails the workers' sends, and they stop.
-        drop(done_rx);
-        // The reader may then be waiting for room in `work`, which only a worker
-        // could make. Give up this thread's hold on the receiver, so that it goes
-        // with the last worker and the reader's send fails instead of waiting.
-        drop(work_rx);
+                Ok(())
+                // Returning drops `permits`, which stops the dispatcher, and with it
+                // the receiver of the reader's blocks.
+            })
+        });
         // Reader errors (parse failures) take priority over a downstream error,
         // matching the buffered path, which sees the parse error first.
         match reader.join().expect("reader thread panicked") {

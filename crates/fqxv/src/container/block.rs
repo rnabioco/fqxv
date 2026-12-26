@@ -1155,7 +1155,7 @@ pub(crate) fn takes_ctxmix(lens: impl IntoIterator<Item = u32>) -> bool {
 /// stream. Shared by the plain ([`compress_block`]) and shared-reference
 /// ([`compress_block_shared`]) block builders, which differ only in how they code
 /// the sequence stream.
-fn assemble_block_payload(
+pub(crate) fn assemble_block_payload(
     b: &RawBlock,
     names_c: &[u8],
     seq_c: &[u8],

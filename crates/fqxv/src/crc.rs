@@ -2,10 +2,11 @@
 //!
 //! Every coded payload carries a CRC-32C so a single flipped bit is detected
 //! and localized to one block rather than silently decoded into wrong bases or
-//! quality scores. CRC-32C is the same checksum BGZF/BAM and CRAM use, and it
-//! rides the SSE4.2 `crc32` instruction on hardware (a software table is used
-//! here as the portable reference — a per-block CRC is negligible next to the
-//! entropy coding either way).
+//! quality scores. CRC-32C is the same checksum BGZF/BAM and CRAM use.
+//!
+//! The SSE4.2 `crc32` instruction is used where the CPU has it, and tables
+//! elsewhere. Every archive byte passes through here more than once on the thread
+//! that writes, so the one-byte-a-step table was a serial bottleneck.
 //!
 //! Reflected polynomial `0x82F63B78`, init/xor-out `0xFFFF_FFFF` — the standard
 //! CRC-32C parameters (check value `0xE306_9283` over `b"123456789"`).
@@ -15,9 +16,10 @@ use std::io::{self, Write};
 /// Reflected CRC-32C generator polynomial (Castagnoli).
 const POLY: u32 = 0x82F6_3B78;
 
-/// Byte-wise lookup table, generated at compile time from [`POLY`].
-const TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// Slicing-by-8 tables, generated at compile time from [`POLY`]. `TABLES[0]` is
+/// the byte-wise table; `TABLES[k]` advances a byte `k` positions further.
+const TABLES: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -30,11 +32,70 @@ const TABLE: [u32; 256] = {
             };
             bit += 1;
         }
-        table[i] = crc;
+        t[0][i] = crc;
         i += 1;
     }
-    table
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            t[k][i] = (t[k - 1][i] >> 8) ^ t[0][(t[k - 1][i] & 0xFF) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    t
 };
+
+/// Advance a running CRC over `bytes` with the tables, eight bytes a step.
+fn update_table(mut state: u32, bytes: &[u8]) -> u32 {
+    let (words, tail) = bytes.as_chunks::<8>();
+    for &w in words {
+        let w = u64::from_le_bytes(w) ^ u64::from(state);
+        state = TABLES[7][(w & 0xFF) as usize]
+            ^ TABLES[6][((w >> 8) & 0xFF) as usize]
+            ^ TABLES[5][((w >> 16) & 0xFF) as usize]
+            ^ TABLES[4][((w >> 24) & 0xFF) as usize]
+            ^ TABLES[3][((w >> 32) & 0xFF) as usize]
+            ^ TABLES[2][((w >> 40) & 0xFF) as usize]
+            ^ TABLES[1][((w >> 48) & 0xFF) as usize]
+            ^ TABLES[0][(w >> 56) as usize];
+    }
+    for &b in tail {
+        state = TABLES[0][((state ^ u32::from(b)) & 0xFF) as usize] ^ (state >> 8);
+    }
+    state
+}
+
+/// [`update_table`] with the SSE4.2 instruction, which computes this polynomial.
+///
+/// # Safety
+/// The CPU must have SSE4.2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn update_sse42(state: u32, bytes: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    let (words, tail) = bytes.as_chunks::<8>();
+    let mut wide = u64::from(state);
+    for &w in words {
+        wide = _mm_crc32_u64(wide, u64::from_le_bytes(w));
+    }
+    let mut state = wide as u32;
+    for &b in tail {
+        state = _mm_crc32_u8(state, b);
+    }
+    state
+}
+
+/// Advance a running CRC over `bytes` by the fastest path this CPU has.
+fn update_state(state: u32, bytes: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: the CPU has the feature.
+        return unsafe { update_sse42(state, bytes) };
+    }
+    update_table(state, bytes)
+}
 
 /// Incremental CRC-32C accumulator. Holds the running (un-finalized) state so it
 /// can be fed in pieces; [`Hasher::finalize`] applies the final xor.
@@ -51,11 +112,7 @@ impl Hasher {
 
     /// Fold `bytes` into the running checksum.
     pub(crate) fn update(&mut self, bytes: &[u8]) {
-        let mut state = self.state;
-        for &b in bytes {
-            state = TABLE[((state ^ b as u32) & 0xFF) as usize] ^ (state >> 8);
-        }
-        self.state = state;
+        self.state = update_state(self.state, bytes);
     }
 
     /// The CRC-32C of everything fed so far.
@@ -248,7 +305,26 @@ mod tests {
         assert_eq!(crc32c_combine(a, crc32c(b""), 0), a);
     }
 
+    /// The one-bit-at-a-time definition, to hold both fast paths to.
+    fn bitwise(mut state: u32, bytes: &[u8]) -> u32 {
+        for &b in bytes {
+            state ^= u32::from(b);
+            for _ in 0..8 {
+                state = (state >> 1) ^ (POLY & 0u32.wrapping_sub(state & 1));
+            }
+        }
+        state
+    }
+
     proptest::proptest! {
+        // Every path advances any running state over any bytes as the definition does.
+        #[test]
+        fn paths_match_the_definition(state: u32, bytes: Vec<u8>) {
+            let expected = bitwise(state, &bytes);
+            proptest::prop_assert_eq!(update_table(state, &bytes), expected);
+            proptest::prop_assert_eq!(update_state(state, &bytes), expected);
+        }
+
         // Combining chunk CRCs must equal the CRC of the concatenation, for any
         // split point — this is what lets `verify` checksum chunks in parallel.
         #[test]
