@@ -621,6 +621,7 @@ dependencies = [
 name = "fqxv-align"
 version = "0.8.1"
 dependencies = [
+ "criterion",
  "proptest",
 ]
 
@@ -687,6 +688,7 @@ dependencies = [
 name = "fqxv-lroverlap"
 version = "0.8.1"
 dependencies = [
+ "criterion",
  "fqxv-align",
  "fqxv-bytes",
  "fqxv-dna",
@@ -711,6 +713,7 @@ dependencies = [
 name = "fqxv-qtable"
 version = "0.8.1"
 dependencies = [
+ "criterion",
  "proptest",
  "rayon",
  "thiserror",
@@ -764,6 +767,7 @@ dependencies = [
 name = "fqxv-shortref"
 version = "0.8.1"
 dependencies = [
+ "criterion",
  "fqxv-bytes",
  "fqxv-dna",
  "fqxv-range",
