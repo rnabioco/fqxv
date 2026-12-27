@@ -84,9 +84,11 @@ not preserved.
 
 ## End to end, and the real-world caveats
 
-`fqxv compress --order any` turns on read reordering. (The default does not:
-it uses a [shared reference](shared-reference.md), except for spots of more than
-four reads.) On single-end
+`fqxv compress --order any --no-rescue` turns on this read reordering. Without
+`--no-rescue`, `--order any` and `--order shuffle` use a [shared
+reference](shared-reference.md) for spots of up to four short reads, as the default does.
+Both still reorder reads that average less than 32 bases, and `shuffle` those for which
+the reference does not pay. On single-end
 input the reads emerge clustered (order not preserved). On grouped (paired /
 single-cell) input a permutation is stored so the mate interleaving is
 reconstructed on decompress and `--split` — grouped reorder is therefore always

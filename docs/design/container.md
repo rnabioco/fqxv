@@ -16,7 +16,7 @@ seek to any of them without scanning the file.
                                  GLOBAL_REFERENCE, bit1 ENCRYPTED,
                                  bit2 GROUPED, bit3 SHARED_REFERENCE,
                                  bit4 QUALITY_CTXMIX, bit5 STATIC_QUALITY,
-                                 bit6 COMPACT_NAMES)
+                                 bit6 COMPACT_NAMES, bit7 UNORDERED)
 [1]  sequence context order (k)
 [1]  quality binning tag        (0 lossless, 1 bin8, 2 bin4, 3 bin2,
                                  4 ont, 5 hifi)
@@ -477,7 +477,9 @@ Column projection returns a row group as stored; `Index::read_order_range` and
 
 With `Params::shared_reference`, which the CLI sets by default, short-read sequence is
 coded as positions on a reference that is assembled from the reads and stored between the blocks
-(`SHARED_REFERENCE` feature bit, sequence method 6). Reads keep their file order.
+(`SHARED_REFERENCE` feature bit, sequence method 6). Reads keep their file order, unless
+the `UNORDERED` bit is set as well: then the spots of each chunk are sorted by position
+and named anew, as `--order shuffle` has it.
 [The design](shared-reference.md) has the algorithm and the reasons; this is the layout.
 
 **Frames.** The writer works in chunks of several blocks. A chunk is written as an
@@ -571,7 +573,7 @@ frame once.
 and parity are over the sealed bytes. See [encryption.md](encryption.md).
 
 **What does not combine.** The bit is refused together with any other feature bit but
-`ENCRYPTED` and `STATIC_QUALITY`, with reordering, and with more than four reads per spot.
+`ENCRYPTED`, `STATIC_QUALITY` and `UNORDERED`, with the clustered layout, and with more than four reads per spot.
 `DecodeOptions::max_reference` limits the memory a reader will spend on the reference.
 
 ## Grouping (paired-end and single-cell)
@@ -587,7 +589,8 @@ restores the `G` separate files.
 
 ## Reordered archives
 
-`--order any` uses a distinct whole-file, globally-clustered layout (flag bit3,
+`--order any` and `--order shuffle` with `--no-rescue` use a distinct whole-file,
+globally-clustered layout (flag bit3,
 global-reorder) that is self-describing and carries no footer or terminator —
 decode dispatches on the flag before reading any block, so the footer index
 applies only to the plain layout. Both reorder modes share this one path: with
@@ -643,7 +646,7 @@ byte, so blocks may mix versions and decode dispatches on the byte:
   super-contigs) and stored once in the `global reference` frame.
 
 Exactly one block-local codec is coded per archive: v3 on the adaptive rescue path
-(the default under `--order any`) and v2 under `--no-rescue`, since v3 generalizes
+(the default where the clustered layout is used) and v2 under `--no-rescue`, since v3 generalizes
 v2 and degenerates to the same coding, making it the block-local floor on its own.
 v4 is a candidate only on the rescue path, coded per block alongside the
 block-local one; the smaller wins, and the whole-file layout is adopted only when
@@ -760,7 +763,8 @@ one question: *what must an old reader do when it meets this?*
   ask for an upgrade instead of reporting a malformed stream. `STATIC_QUALITY` gates
   both: an old reader would take the [quality table](#quality-tables)'s frames for
   the first block. `COMPACT_NAMES` gates a [name stream version](#name-stream-versions),
-  for the same reason as `QUALITY_CTXMIX`. (An unknown *flags* bit
+  for the same reason as `QUALITY_CTXMIX`. `UNORDERED` gates another coding of positions,
+  and tells a reader that order and names are not the original ones. (An unknown *flags* bit
   is refused the same way, as `UnsupportedFlags` — every flag changes how the
   archive is read, so a bit a reader does not act on must not be ignored — but the
   flags byte has only two free bits, so it is not an evolution mechanism. A new flag

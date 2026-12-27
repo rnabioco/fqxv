@@ -111,7 +111,9 @@ ones. Build understanding bottom-up:
   reference: packed reference, sampled 24-mer index, mapping, coverage histogram,
   the slice coder, and the `Encoder` that assembles the reference from the reads. The container uses it when
   `Params::shared_reference` is set, which the CLI does by default; the design is
-  `docs/design/shared-reference.md` (#342). Its decoders use no floating point,
+  `docs/design/shared-reference.md` (#342). With
+  `--order shuffle` spots are sorted by position and renamed
+  (`container/shared_unordered.rs`, `feature::UNORDERED`). Its decoders use no floating point,
   which the crate enforces with a clippy lint.
 - **`fqxv-qtable`** (→ rayon only) — static-table coding of qualities with at most four
   values: the table fit (integer Newton steps), the table's byte form, and the coder

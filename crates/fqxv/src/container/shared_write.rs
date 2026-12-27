@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tracing::info;
 
 /// Most bases a chunk takes, whatever its number of spots.
-const MAX_CHUNK_BASES: u64 = 1 << 33;
+pub(super) const MAX_CHUNK_BASES: u64 = 1 << 33;
 /// Most bases of one chunk stored as literals. The blocks past it are coded without the
 /// reference. Two chunks' worth is what a reader agrees to hold.
 const MAX_CHUNK_LITERALS: u64 = MAX_LITERALS_WAITING_BASES / 2;
@@ -34,7 +34,7 @@ pub struct SharedReference {
     /// order.
     pub rewrite_after: Vec<u64>,
     /// Build the reference from this many spots before coding any, if the input holds
-    /// more than one chunk. Reads then never meet a reference that is only begun, and
+    /// more than one chunk and spots keep their order. Reads then never meet a reference that is only begun, and
     /// it is stored once, merged. The spots are held in memory, bases at two bits each
     /// and the rest compressed. 0 codes each chunk as it comes.
     pub build_first_spots: u64,
@@ -66,7 +66,7 @@ impl Default for SharedReference {
 
 impl SharedReference {
     /// The codec's settings for reads of this mean length.
-    fn codec(&self, mean_len: u64) -> fqxv_shortref::Params {
+    pub(super) fn codec(&self, mean_len: u64) -> fqxv_shortref::Params {
         let bits = self.sample_bits.unwrap_or(sample_bits_for(mean_len));
         fqxv_shortref::Params {
             index_sample_bits: bits,
@@ -86,16 +86,29 @@ fn sample_bits_for(mean_len: u64) -> u32 {
 }
 
 /// Whether `params` asks for the shared reference and nothing it cannot be combined
-/// with.
+/// with. That includes an order that need not be kept ([`Params::reorder`]), unless the
+/// quick way of clustering is asked for.
 pub(crate) fn shared_wanted(params: &Params, group: usize) -> bool {
-    params.shared_reference.is_some() && !params.reorder && group <= fqxv_shortref::MAX_GROUP
+    params.shared_reference.is_some()
+        && (!params.reorder || params.rescue)
+        && group <= fqxv_shortref::MAX_GROUP
 }
 
+/// Whether to take the clustered layout, or at least try it.
+pub(crate) fn clusters(params: &Params, group: usize) -> bool {
+    params.reorder && !shared_wanted(params, group)
+}
+
+/// Reads shorter than this on average, as from small RNAs, hold few 24-mers or none, by
+/// which reads find their place. Clustering does better on them.
+const SHORTEST_TO_PLACE: u64 = 32;
+
 /// A block with its names and quality coded.
-struct Part {
+#[derive(Default)]
+pub(super) struct Part {
     digests: StreamDigests,
     names: Vec<u8>,
-    qual: EitherQuality,
+    pub(super) qual: EitherQuality,
     lens: Vec<u32>,
     /// Packed, because blocks wait here for the encoder, a long time if the reference is
     /// built first. Shared with the block's trial, while one runs.
@@ -116,8 +129,16 @@ struct Trial {
 }
 
 impl Part {
+    /// A block of which only the read lengths are known.
+    pub(super) fn of_lens(lens: Vec<u32>) -> Self {
+        Part {
+            lens,
+            ..Part::default()
+        }
+    }
+
     /// `table` is the quality table and the reads in a spot.
-    fn code(
+    pub(super) fn code(
         b: RawBlock,
         params: &Params,
         platform: Platform,
@@ -161,7 +182,7 @@ impl Part {
     }
 
     /// Drop what only the encoder needs.
-    fn forget_reads(&mut self) {
+    pub(super) fn forget_reads(&mut self) {
         self.seq = Arc::new(PackedBases::Raw(Vec::new()));
         self.errors = Vec::new();
     }
@@ -218,7 +239,12 @@ impl Part {
 const MAX_TRIALS: usize = 4;
 
 /// Code a block's sequence without the reference.
-fn alone(lens: &[u32], seq: &[u8], params: &Params, platform: Platform) -> Result<Vec<u8>> {
+pub(super) fn alone(
+    lens: &[u32],
+    seq: &[u8],
+    params: &Params,
+    platform: Platform,
+) -> Result<Vec<u8>> {
     encode_sequence_stream(lens, seq, params, platform, Contenders::ALL)
 }
 
@@ -246,12 +272,34 @@ where
         params.settle_names(|| b.head(NAMES_SAMPLE))?;
     }
     let long = first.as_ref().is_none_or(TextBlock::is_long);
+    let mean = first.as_ref().map_or(0, TextBlock::mean_len);
     let mut first = Some(first);
     let mut next = move || first.take().map_or_else(&mut next, Ok);
     let settings = match &params.shared_reference {
         Some(s) if !long => s.clone(),
-        _ => return drive(writer, params, group_size, platform, next),
+        _ => {
+            params.reorder = false;
+            return drive(writer, params, group_size, platform, next);
+        }
     };
+    if params.reorder {
+        let group = usize::from(group_size.max(1));
+        if params.encrypt.is_some() {
+            return Err(Error::Malformed(NO_ENCRYPTED_REORDER));
+        }
+        if group == 1 && mean < SHORTEST_TO_PLACE {
+            let mut all = RawBlock::default();
+            while let Some(b) = next()? {
+                all.append(b.parse());
+            }
+            return encode_reordered(all, writer, params, group_size);
+        }
+        if drops_order(&params) {
+            return compress_unordered(writer, params, &settings, group_size, platform, next);
+        }
+        // What is left is to keep the order, which allowing any does not rule out.
+        params.reorder = false;
+    }
 
     let pool = &build_pool(params.threads)?;
     let params = &params;
@@ -351,18 +399,15 @@ where
         let read = reader.join().unwrap_or_else(|_| Err(stopped()));
         // The cause comes before what it led to.
         read?;
-        let mut w = written?;
+        let w = written?;
         coded?;
         log_quality_coders();
-        let footer = write_footer(&mut w.out, &w.index, w.stats.reads, w.cipher.as_ref())?;
-        w.out.flush()?;
-        w.stats.out_bytes += footer;
-        Ok(w.stats)
+        w.finish()
     })
 }
 
 /// An archive being written.
-struct Archive<W: Write> {
+pub(super) struct Archive<W: Write> {
     out: CrcWriter<BufWriter<W>>,
     index: FooterIndex,
     stats: Stats,
@@ -372,13 +417,14 @@ struct Archive<W: Write> {
 }
 
 impl<W: Write> Archive<W> {
-    /// Write the header, and the quality table if there is one.
-    fn new(
+    /// Write the header, and the quality table if there is one. `shared` has the feature
+    /// bits of the shared reference, unless this is the plain layout.
+    pub(super) fn new(
         writer: W,
         params: &Params,
         group_size: u8,
         platform: Platform,
-        shared: bool,
+        shared: Option<u64>,
         table: Option<QualityTable>,
     ) -> Result<Self> {
         let mut out = CrcWriter::new(BufWriter::new(writer));
@@ -393,8 +439,8 @@ impl<W: Write> Archive<W> {
             Some(c) => table.map(|t| t.sealed(c)),
             None => table,
         };
-        let header = if shared {
-            let mut required_features = crate::feature::SHARED_REFERENCE | params.names_feature();
+        let header = if let Some(mut required_features) = shared {
+            required_features |= params.names_feature();
             let mut ext = encode_member_labels(&params.member_labels, group_size);
             if let Some(e) = &encryption {
                 required_features |= crate::feature::ENCRYPTED;
@@ -444,7 +490,7 @@ impl<W: Write> Archive<W> {
         })
     }
 
-    fn frame(&mut self, kind: FrameKind, body: &[u8]) -> Result<()> {
+    pub(super) fn frame(&mut self, kind: FrameKind, body: &[u8]) -> Result<()> {
         let (out, index, stats) = (&mut self.out, &mut self.index, &mut self.stats);
         self.chain
             .write(out, kind, body, self.cipher.as_ref(), index, stats)
@@ -455,6 +501,15 @@ impl<W: Write> Archive<W> {
         let payload = join_block_payload(&part.digests, n, &part.names, seq, &part.qual.coded)?;
         let (out, stats, index) = (&mut self.out, &mut self.stats, &mut self.index);
         write_block(out, n, payload, stats, index, self.cipher.as_ref())
+    }
+
+    /// Write the footer.
+    pub(super) fn finish(mut self) -> Result<Stats> {
+        let (index, reads) = (&self.index, self.stats.reads);
+        let footer = write_footer(&mut self.out, index, reads, self.cipher.as_ref())?;
+        self.out.flush()?;
+        self.stats.out_bytes += footer;
+        Ok(self.stats)
     }
 }
 
@@ -495,7 +550,8 @@ fn write_chunks<W: Write>(
     let shared = with < without;
     info!(with, without, shared, "tried a shared reference");
     let table = table.get().cloned().flatten();
-    let mut ar = Archive::new(writer, params, group_size, platform, shared, table)?;
+    let bit = shared.then_some(crate::feature::SHARED_REFERENCE);
+    let mut ar = Archive::new(writer, params, group_size, platform, bit, table)?;
     if !shared {
         plain.store(true, Ordering::Relaxed);
         drop(encoder);
@@ -605,7 +661,7 @@ fn write_chunks<W: Write>(
 type Encoded = (Option<Vec<u8>>, Pending, Vec<Part>);
 
 /// The coded sequence of a chunk.
-struct Chunk {
+pub(super) struct Chunk {
     extend: Vec<u8>,
     literals: Vec<u8>,
     /// Slices of each block, and the bases in each slice.
@@ -617,11 +673,11 @@ struct Chunk {
 }
 
 /// A chunk the encoder is done with, not yet fully coded.
-struct Pending {
-    reads: Reads,
-    coded: fqxv_shortref::PendingChunk,
+pub(super) struct Pending {
+    pub(super) reads: Arc<Reads>,
+    pub(super) coded: fqxv_shortref::PendingChunk,
     /// Spots of each block.
-    spots: Vec<usize>,
+    pub(super) spots: Vec<usize>,
 }
 
 /// The reads of `parts`, and the expected errors of each. Unpacked on `pool`, whose
@@ -657,14 +713,14 @@ impl Pending {
         let spots: Vec<usize> = parts.iter().map(|p| p.lens.len() / group).collect();
         let coded = pool.install(|| encoder.begin_chunk(&reads, &errors, &spots))?;
         Ok(Pending {
-            reads,
+            reads: Arc::new(reads),
             coded,
             spots,
         })
     }
 
     /// Code what is left. With `both`, code every block without the reference too.
-    fn finish(
+    pub(super) fn finish(
         self,
         parts: &mut [Part],
         group: usize,
@@ -711,7 +767,11 @@ impl Pending {
                     if let Some(coded) = p.coded.take() {
                         return Ok(Some(coded));
                     }
-                    let seq = reads.original(starts[i]..starts[i + 1]);
+                    let spots = starts[i]..starts[i + 1];
+                    let seq = match &coded.order {
+                        Some(order) => reads.gather(&order[spots]).0,
+                        None => reads.original(spots),
+                    };
                     return alone(&p.lens, &seq).map(Some);
                 }
                 Ok(None)
@@ -754,11 +814,16 @@ impl Chunk {
     /// Bytes of sequence in the archive so far with the reference and without it, if
     /// every block was coded both ways.
     fn sizes(&self) -> (u64, u64) {
+        let without: usize = self.alone.iter().flatten().map(Vec::len).sum();
+        (self.size(), without as u64)
+    }
+
+    /// Bytes of sequence in the archive if this is its first chunk.
+    pub(super) fn size(&self) -> u64 {
         // The head of the frame list. Encryption adds 32 bytes to that, which do not
         // decide anything.
         const FRAME_LIST: u64 = 8;
         let alone = |i: usize| self.alone[i].as_ref().map_or(0, Vec::len);
-        let without: usize = (0..self.alone.len()).map(alone).sum();
         let blocks: usize = (0..self.alone.len())
             .map(|i| match self.omit[i] {
                 true => alone(i),
@@ -766,10 +831,10 @@ impl Chunk {
             })
             .sum();
         let frames = frame_size(self.extend.len()) + frame_size(self.literals.len());
-        (FRAME_LIST + frames + blocks as u64, without as u64)
+        FRAME_LIST + frames + blocks as u64
     }
 
-    fn write<W: Write>(&self, ar: &mut Archive<W>, parts: &[Part]) -> Result<()> {
+    pub(super) fn write<W: Write>(&self, ar: &mut Archive<W>, parts: &[Part]) -> Result<()> {
         ar.frame(FrameKind::Extend, &self.extend)?;
         let mut refs = BlockRefs {
             digest: ar.chain.digest,

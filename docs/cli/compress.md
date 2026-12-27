@@ -42,11 +42,11 @@ preserved for the split.
 | Option | Description |
 | --- | --- |
 | `-l, --level <N>` | Effort 1–9 for `--fast` compression; implies `--fast`. Higher raises the sequence context order (up to order 11, reached at level 5) and the block size, and enables a hashed high-order tier at level 8+. `--fast` alone is level 5. |
-| `--block-reads <N>` | Reads per row group, overriding the size `--level` would pick. Decouples random-access granularity from effort: smaller groups give finer remote/parallel access and more parallelism at some ratio cost; larger groups the reverse. On long-read input, where a byte budget normally cuts blocks, an explicit N makes the read count alone govern the cut. Not used where reads are reordered (`--order any`), with a warning, nor where [grouping long reads](#grouping-long-reads) wins. See [Row-group sizing](#row-group-sizing). |
-| `--order <MODE>` | Read-order guarantee: `preserve` (default, restores original order), `any` (allows reordering for a better ratio; single-end order may change), or `shuffle` (like `any`, but discards the original order and all original names, and numbers the reads instead; single-end only, with a warning; grouped input and `--keep-order` fall back to `any`). `any` and `shuffle` hold the whole input in memory: at least twice the size of the uncompressed FASTQ, and often much more. |
+| `--block-reads <N>` | Reads per row group, overriding the size `--level` would pick. Decouples random-access granularity from effort: smaller groups give finer remote/parallel access and more parallelism at some ratio cost; larger groups the reverse. On long-read input, where a byte budget normally cuts blocks, an explicit N makes the read count alone govern the cut. Not used where reads are clustered (`--no-rescue`), with a warning, nor where [grouping long reads](#grouping-long-reads) wins. See [Row-group sizing](#row-group-sizing). |
+| `--order <MODE>` | Read-order guarantee: `preserve` (default, restores original order), `any` (single-end reads may come back in another order where that is smaller; for short reads it rarely is, because names cost more out of order than the order does, so the archive is mostly that of `preserve`), or `shuffle` (discards the original order and all original names, and numbers the reads instead, with a warning; see [below](#discarding-order-and-names)). |
 | `--interleaved <N>` | Interleaving of a *single* input, in members per spot (1 = single-end, 2 = paired as from `sracha get -Z`). Auto-detected from read names by default. Ignored with multiple inputs. |
 | `--keep-order` | With `--order any`, force original read order to be restored (store a permutation, code names/quality in original order). Chosen automatically when it makes the archive smaller. Without `--order any` it does nothing, and warns. |
-| `--no-rescue` | With `--order any`, disable the adaptive assembly codecs (block-local literal-rescue and the whole-file global reference) and use the faster single-contig sequence codec only. Without reordering it does nothing, and warns. |
+| `--no-rescue` | With `--order any` or `shuffle`, cluster the reads and use the faster single-contig sequence codec only, without a shared reference or the adaptive assembly codecs. Holds the whole input in memory: at least twice the size of the uncompressed FASTQ, and often much more. Without reordering it does nothing, and warns. |
 | `--quality-bin <MODE>` | `lossless` (default), or a lossy table: `bin8`, `bin4`, `bin2` (Illumina), `ont`, `hifi` (long read). See [Lossy quality binning](#lossy-quality-binning). |
 | `--platform <NAME>` | Sequencing platform to record: `illumina`, `nanopore`, `pacbio`, `mgi`. Auto-detected from read names by default; pass to override. |
 | `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system's). Used only on more than 2 GiB of long reads, and not with `--fast` or `--level`. |
@@ -94,9 +94,8 @@ larger than that of `--level 9`, and decoded in 22 s on 16 threads against 120 s
 than `--fast` and groups reads. `--level 9` writes the larger blocks and unsegmented
 qualities, but does not group reads.
 
-`--order shuffle` can be smaller still for single-end reads, by discarding their names
-and order. It warns that it does so. Like `--order any`, it holds the whole input in
-memory; above about 1 GB of FASTQ, `compress` says how much that takes at least.
+`--order shuffle` is [smaller still](#discarding-order-and-names) for short reads, by
+discarding their order and names.
 
 !!! warning "Archives need this release or newer to read"
 
@@ -307,9 +306,36 @@ blocks at any level).
 The per-group and per-stream byte offsets recorded in the footer are what make
 this projection possible without reading whole blocks — see
 [Container format → Column projection](../design/container.md#footer-index-info-and-random-access).
-The reorder path (`--order any`) clusters globally and does not use this
+The reorder path (`--order any --no-rescue`) clusters globally and does not use this
 sizing, so `--block-reads` is not used there, unless the input comes out smaller
 without reordering.
+
+## Discarding order and names
+
+`--order shuffle` makes archives of short reads smaller than the default: by 20 to 40% for
+single-end reads and 10 to 25% for pairs, on inputs of up to 22 million spots. It warns about what it gives up:
+
+| | with `--order shuffle` |
+| --- | --- |
+| Sequence and quality | kept exactly |
+| Mates, and the reads of a 10x spot | stay together, in their order (R1, R2, ...) |
+| Order of the reads or spots | **discarded** |
+| Names | **replaced by numbers**. Names that only count, as `@SRR1.1 1`, keep their form but land on other reads. All others become `1`, `2`, ...; the reads of a spot share a number |
+
+Neither order nor names can be recovered. It keeps both, however,
+
+- with `--keep-order`;
+- for spots of several reads with `--no-rescue`, or of more than four reads, with a warning;
+- for long reads, and for spots of several reads that overlap too little for the shared
+  reference to pay. The warning appears all the same, as this shows only during
+  compression; `fqxv info` on the archive says whether order was kept.
+
+Compression took 7 to 75% longer than the default. Memory ranged from 17% less to
+43% more, up to 47 GB for 40 million human pairs, because the qualities of the first 25
+million spots are held until their reads have been placed. On inputs of more than about 25
+million spots it saves less, because the default builds its reference before it codes any
+reads and this does not: 3% on those 40 million pairs. The whole input is held only for
+single-end reads that average less than 32 bases or do not overlap, which are clustered.
 
 ## Grouping long reads
 

@@ -41,6 +41,17 @@ impl RawBlock {
         self.qual.extend_from_slice(qual);
     }
 
+    /// Append another block's records.
+    pub(crate) fn append(&mut self, other: RawBlock) {
+        let at = self.header_buf.len() as u32;
+        let ends = other.header_ends.iter().map(|&e| at.wrapping_add(e));
+        self.header_ends.extend(ends);
+        self.header_buf.extend_from_slice(&other.header_buf);
+        self.lens.extend_from_slice(&other.lens);
+        self.seq.extend_from_slice(&other.seq);
+        self.qual.extend_from_slice(&other.qual);
+    }
+
     /// Number of records in the block.
     pub(crate) fn n_reads(&self) -> usize {
         self.header_ends.len()
@@ -284,6 +295,7 @@ pub(crate) fn open_block_payload<'a>(
 
 /// One xxh3-64 digest per decoded stream (names, sequence, quality) of a block's
 /// *decoded canonical form* — the exact bytes `decompress` reconstructs.
+#[derive(Default)]
 pub(crate) struct StreamDigests {
     pub(crate) names: u64,
     pub(crate) seq: u64,

@@ -128,12 +128,15 @@ pub struct Params {
     /// `reorder` is false. Decode dispatches the codec per block from a version
     /// byte, so blocks may mix versions.
     pub rescue: bool,
-    /// In single-end reorder mode, discard the original order and names, and
-    /// number the reads instead — no permutation, no name stream. **Reorder-lossy:
+    /// With [`Params::reorder`], discard the original order and names, and
+    /// number the reads instead — no permutation, no original names. **Reorder-lossy:
     /// neither can be recovered** (sequence/quality preserved exactly). Names that
     /// only count (e.g. SRA `@RUN.N N`) keep their form, from a stored template;
-    /// any others, such as instrument names, become `1..n`. Ignored for grouped
-    /// input and with [`Params::keep_order`]. Opt-in.
+    /// any others, such as instrument names, become `1..n`. The reads of a spot
+    /// stay together and in their order, and share its number. Order and names are
+    /// kept after all with [`Params::keep_order`], and for spots of several reads that
+    /// are clustered (more than four reads, or no [`Params::shared_reference`]) or
+    /// for which the shared reference does not pay. Opt-in.
     pub regenerate_names: bool,
     /// Put overlapping long reads in the same block, wherever they are in the file,
     /// if that makes the archive smaller ([`crate::feature::GROUPED`]). The original
@@ -215,8 +218,12 @@ pub struct Params {
     pub encrypt: Option<EncryptSpec>,
     /// Code short-read sequence against a reference assembled from the reads, if that
     /// makes the archive smaller ([`crate::feature::SHARED_REFERENCE`]). Read order is
-    /// kept. Ignored for long reads, for more than four reads per spot, and together with
-    /// [`Params::reorder`]. The CLI sets it by default. Writing a human genome takes
+    /// kept, unless [`Params::reorder`] and [`Params::regenerate_names`] ask for the
+    /// opposite: then spots are sorted by position, which stores their positions in far
+    /// less ([`crate::feature::UNORDERED`]). With only [`Params::reorder`] this layout
+    /// is taken in place of clustering, for reads of 32 bases or more. Ignored for long
+    /// reads, for more than four reads per spot, and where [`Params::reorder`] comes
+    /// without [`Params::rescue`]. The CLI sets it by default. Writing a human genome takes
     /// about 40 GB of memory, and reading it about 21 GB.
     pub shared_reference: Option<SharedReference>,
     /// Fit a table to the file's qualities and code from it every block whose quality
@@ -371,7 +378,7 @@ pub fn compress<'a, R: Read + Send + 'a, W: Write>(
     writer: W,
     params: Params,
 ) -> Result<Stats> {
-    if params.reorder {
+    if clusters(&params, 1) {
         return compress_reordered_whole(reader, writer, params, 1);
     }
     compress_multi(
@@ -593,7 +600,7 @@ pub fn compress_auto<'a, R: Read + Send + 'a, W: Write>(
     // path record and code it identically. Anything not classified Nanopore keeps
     // the buffered route.
     let stream_ok = auto_stream_ok(&prefix, long_read, &mut params);
-    if g == 1 && !params.reorder && stream_ok {
+    if g == 1 && !clusters(&params, 1) && stream_ok {
         return compress(prefix.as_slice().chain(reader), writer, params);
     }
     if g > 1 && !long_read && shared_wanted(&params, usize::from(g)) {
@@ -607,7 +614,7 @@ pub fn compress_auto<'a, R: Read + Send + 'a, W: Write>(
     if g > 1 {
         check_spot_coherence(&prefix, g as usize);
     }
-    if params.reorder {
+    if clusters(&params, usize::from(g)) {
         let all = buffer_records(&prefix)?;
         drop(prefix); // the whole input: not needed once its records are buffered
         return encode_reordered(all, writer, params, g);
@@ -771,7 +778,7 @@ pub fn compress_interleaved<R: Read + Send, W: Write>(
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf)?;
     check_spot_coherence(&buf, g as usize);
-    if params.reorder {
+    if clusters(&params, usize::from(g)) {
         let all = buffer_records(&buf)?;
         drop(buf); // the whole input: not needed once its records are buffered
         return encode_reordered(all, writer, params, g);
@@ -844,7 +851,7 @@ fn compress_streams<'a, W: Write>(
     // the counts equal but the spots misaligned (see `SpotCoherence`).
     let mut cohere = SpotCoherence::default();
 
-    if params.reorder {
+    if clusters(&params, g) {
         // Buffer every spot in interleaved order (m0₀, m1₀, …), then globally
         // cluster; the stored permutation restores this spot order on decode, so
         // grouped reorder is order-preserving and de-interleaves cleanly.
@@ -1014,15 +1021,17 @@ pub(crate) fn compress_buffered<W: Write>(
 pub(crate) fn compress_buffered_within<W: Write>(
     buf: &[u8],
     writer: W,
-    params: Params,
+    mut params: Params,
     group_size: u8,
     seq_limit: Option<u64>,
 ) -> Result<Option<Stats>> {
+    // Neither layout below reorders reads.
+    params.reorder = false;
     // Long reads carry cross-read redundancy the within-read model can't see; a
     // single whole-file consensus reference, coded against by every block, captures
     // it once instead of re-storing a reference per block. Short reads keep the
     // plain layout (the reference buys nothing and the streaming path is cheaper).
-    if !params.reorder && sample_mean_read_len(buf) > super::reorder::REORDER_MAX_MEAN_LEN {
+    if sample_mean_read_len(buf) > super::reorder::REORDER_MAX_MEAN_LEN {
         // The shared whole-file reference (#168) pays off on low-error long reads
         // (PacBio HiFi): a clean consensus is cheap to store once and cheap to code
         // against. On high-error Nanopore the consensus is noisy, so the reference
@@ -1816,7 +1825,7 @@ impl BlockJob {
 /// channel, so it overlaps the parallel compression of the previous batch
 /// instead of alternating with it — the parse phase was otherwise a serial
 /// stretch that left cores idle and capped utilization.
-pub(crate) fn drive<W, F>(
+pub(crate) fn drive<W, F, B>(
     writer: W,
     mut params: Params,
     group_size: u8,
@@ -1825,7 +1834,8 @@ pub(crate) fn drive<W, F>(
 ) -> Result<Stats>
 where
     W: Write,
-    F: FnMut() -> Result<Option<TextBlock>> + Send,
+    F: FnMut() -> Result<Option<B>> + Send,
+    B: Into<Cut> + Send,
 {
     let nworkers = resolve_threads(params.threads);
     debug!(
@@ -1844,7 +1854,7 @@ where
     // The header says whether blocks hold quality mode 7, and it goes out before
     // they are read. The first block decides: if its reads are short, long reads
     // that turn up later are coded in the older modes.
-    let mut first = next()?.map(TextBlock::parse);
+    let mut first = next()?.map(|b| b.into().parse());
     // So does the names' form.
     if let Some(b) = &first {
         params.settle_names_of(b)?;
@@ -1895,7 +1905,7 @@ where
         nworkers + nworkers / 4,
         nworkers,
     );
-    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<(usize, TextBlock)>(1);
+    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<(usize, B)>(1);
 
     // Set if the header cannot be written, so that the reader stops parsing.
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1998,7 +2008,7 @@ where
                 // Dispatcher: the block read ahead of the header is block 0.
                 inner.spawn(move || {
                     let head = first.map(|b| (0, Cut::Parsed(b)));
-                    let rest = work_rx.into_iter().map(|(i, b)| (i, Cut::Text(b)));
+                    let rest = work_rx.into_iter().map(|(i, b)| (i, b.into()));
                     let mut blocks = head.into_iter().chain(rest);
                     // The permit comes first, so that this thread holds no block
                     // while it waits for one. The send fails if the writer has gone.

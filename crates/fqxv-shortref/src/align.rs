@@ -116,6 +116,11 @@ impl Alignment {
             .chain(self.main().map(|p| (at, len, p)))
     }
 
+    /// Orders reads by where they are, whatever they cost.
+    pub(crate) fn sort_key(&self) -> (u32, u32, u16) {
+        (self.main, self.first, self.bits)
+    }
+
     /// The same placements with the cost cleared, for comparing reads by where they
     /// are.
     pub(crate) fn costless(&self) -> Self {

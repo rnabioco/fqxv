@@ -65,8 +65,15 @@ fn sequence(genome: &[u8], run: &Run) -> (Vec<u8>, Vec<u32>, Vec<u32>) {
 
 /// What the encoder produced, in order.
 enum Piece {
-    /// What it adds to the reference, its literals, its blocks and their sizes.
-    Chunk(Vec<u8>, Vec<u8>, Vec<Vec<Vec<u8>>>, Vec<usize>),
+    /// What it adds to the reference, its literals, its blocks and their sizes, and the
+    /// new order of its spots if they have one.
+    Chunk(
+        Vec<u8>,
+        Vec<u8>,
+        Vec<Vec<Vec<u8>>>,
+        Vec<usize>,
+        Option<Vec<u32>>,
+    ),
     Rewrite(Vec<u8>),
 }
 
@@ -117,7 +124,7 @@ fn encode_after_learning(
             .collect();
         let c = enc.encode_chunk(&reads, errors, &blocks).unwrap();
         let literals = c.literals.encode(|_| false).unwrap();
-        out.push(Piece::Chunk(c.extend, literals, c.blocks, blocks));
+        out.push(Piece::Chunk(c.extend, literals, c.blocks, blocks, c.order));
         out.extend(enc.rewrite().unwrap().map(Piece::Rewrite));
     }
     (out, enc.reference().len())
@@ -132,7 +139,7 @@ fn decode(pieces: &[Piece], group: usize, limit: usize) -> Result<(Vec<u8>, Vec<
         let ahead = |src: &[u8], rewrite| (i % 2 == 0).then(|| Ahead::decode(src, rewrite).ok());
         match p {
             Piece::Rewrite(r) => dec.rewrite_with(r, ahead(r, true).flatten())?,
-            Piece::Chunk(extend, literals, coded, blocks) => {
+            Piece::Chunk(extend, literals, coded, blocks, _) => {
                 let hist = dec.extend_with(extend, ahead(extend, false).flatten())?;
                 let literals = ChunkLiterals::decode(literals, MAX)?;
                 let mut k = 0;
@@ -157,7 +164,7 @@ fn bytes(pieces: &[Piece]) -> Vec<&[u8]> {
     for p in pieces {
         match p {
             Piece::Rewrite(r) => v.push(r),
-            Piece::Chunk(extend, literals, coded, _) => {
+            Piece::Chunk(extend, literals, coded, ..) => {
                 v.extend([&extend[..], literals]);
                 v.extend(coded.iter().flatten().map(Vec::as_slice));
             }
@@ -168,6 +175,26 @@ fn bytes(pieces: &[Piece]) -> Vec<&[u8]> {
 
 fn size(pieces: &[Piece]) -> usize {
     bytes(pieces).iter().map(|b| b.len()).sum()
+}
+
+/// The reads in the order that a sorted archive has them in.
+fn sorted(
+    (seq, lens, _): &(Vec<u8>, Vec<u32>, Vec<u32>),
+    group: usize,
+    pieces: &[Piece],
+) -> (Vec<u8>, Vec<u32>) {
+    let all = Reads::new(seq.clone(), lens, group).unwrap();
+    let mut spots = Vec::new();
+    for p in pieces {
+        if let Piece::Chunk(.., order) = p {
+            let from = spots.len() as u32;
+            spots.extend(order.as_ref().unwrap().iter().map(|i| from + i));
+        }
+    }
+    let mut seen = spots.clone();
+    seen.sort_unstable();
+    assert!(seen.into_iter().eq(0..all.spots() as u32));
+    all.gather(&spots)
 }
 
 /// Settings scaled down to match small tests.
@@ -229,7 +256,35 @@ proptest! {
         prop_assert!(reference <= limit);
         let (seq, lens) = decode(&pieces, group, limit).unwrap();
         prop_assert!(seq == reads.0 && lens == reads.1);
+
+        // The same with its spots sorted: all there, whole, in the order it says.
+        let params = Params { sort_spots: true, ..params };
+        let (pieces, _) = encode(&reads, group, &params, (chunk, block));
+        let decoded = decode(&pieces, group, limit).unwrap();
+        prop_assert!(decoded == sorted(&reads, group, &pieces));
     }
+}
+
+/// Without their order, spots at 30-fold coverage and more hardly need positions.
+#[test]
+fn sorted_spots_take_less() {
+    let genome = Rng(81).bases(20_000);
+    let run = Run {
+        group: 1,
+        ..paired(7, 12_000)
+    };
+    let reads = sequence(&genome, &run);
+    let kept = size(&encode(&reads, 1, &small(), (6000, 6000)).0);
+    let params = Params {
+        sort_spots: true,
+        ..small()
+    };
+    let (pieces, _) = encode(&reads, 1, &params, (6000, 6000));
+    assert!(decode(&pieces, 1, 1 << 20).unwrap() == sorted(&reads, 1, &pieces));
+    // log2(6000!) bits for each chunk is what the order holds.
+    let order = 2 * (6000.0 * (6000f64.log2() - std::f64::consts::LOG2_E) / 8.0) as usize;
+    let saved = kept - size(&pieces);
+    assert!(saved * 10 > order * 8, "{saved} of {order}");
 }
 
 #[test]

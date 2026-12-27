@@ -117,6 +117,10 @@ pub(crate) fn compress_clustered_forced<R: Read + Send, W: Write>(
     encode_reordered_clustered(all, writer, params, group_size)
 }
 
+/// Why encryption and [`Params::reorder`] are refused together.
+pub(crate) const NO_ENCRYPTED_REORDER: &str = "encryption is not supported with read reordering (--order any/shuffle) \
+     in this release; use --order preserve (the default)";
+
 /// Whole-file reorder entry point. Adapts to the input: long reads skip reorder
 /// (the deep-context path wins for far less cost), and short reads are coded both
 /// clustered and plain with the smaller kept, so `--order any`/`--max` is never a
@@ -137,10 +141,7 @@ pub(crate) fn encode_reordered<W: Write>(
     // through — rather than at each call site, so it can't be forgotten at a new
     // one.
     if params.encrypt.is_some() {
-        return Err(Error::Malformed(
-            "encryption is not supported with read reordering (--order any/shuffle) \
-             in this release; use --order preserve (the default)",
-        ));
+        return Err(Error::Malformed(NO_ENCRYPTED_REORDER));
     }
     // Whole spots only, same rule the plain layout enforces in `parse_chunks`. The
     // check belongs here rather than at the call sites: this is the one choke point

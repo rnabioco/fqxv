@@ -535,9 +535,10 @@ pub fn peek<R: Read>(reader: R) -> Result<Info> {
         quality_binning: header.quality_binning,
         plus_normalized: header.flags & FLAG_PLUS_NORMALIZED != 0,
         group_size: header.group_size,
-        reordered: header.flags & FLAG_REORDERED != 0,
-        keep_order: header.flags & FLAG_REORDERED == 0 || header.flags & FLAG_KEEP_ORDER != 0,
-        regenerated_names: header.flags & FLAG_REGEN_NAMES != 0,
+        reordered: header.flags & FLAG_REORDERED != 0 || header.is_unordered(),
+        keep_order: !header.is_unordered()
+            && (header.flags & FLAG_REORDERED == 0 || header.flags & FLAG_KEEP_ORDER != 0),
+        regenerated_names: header.flags & FLAG_REGEN_NAMES != 0 || header.is_unordered(),
         platform: Platform::from_code(header.platform),
         format_version: (u16::from(header.major) << 8) | u16::from(header.minor),
         required_features: header.required_features,
@@ -580,9 +581,10 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
         quality_binning: header.quality_binning,
         plus_normalized: header.flags & FLAG_PLUS_NORMALIZED != 0,
         group_size: header.group_size,
-        reordered: header.flags & FLAG_REORDERED != 0,
-        keep_order: header.flags & FLAG_REORDERED == 0 || header.flags & FLAG_KEEP_ORDER != 0,
-        regenerated_names: header.flags & FLAG_REGEN_NAMES != 0,
+        reordered: header.flags & FLAG_REORDERED != 0 || header.is_unordered(),
+        keep_order: !header.is_unordered()
+            && (header.flags & FLAG_REORDERED == 0 || header.flags & FLAG_KEEP_ORDER != 0),
+        regenerated_names: header.flags & FLAG_REGEN_NAMES != 0 || header.is_unordered(),
         platform: Platform::from_code(header.platform),
         format_version: (u16::from(header.major) << 8) | u16::from(header.minor),
         required_features: header.required_features,
@@ -791,7 +793,7 @@ pub(crate) fn scan_blocks_sequentially<R: Read + Seek>(
             continue;
         }
         r.seek(SeekFrom::Start(off + FRAME_HEAD_LEN as u64))?;
-        let n = match scan_block_header(r, info.reordered, info) {
+        let n = match scan_block_header(r, info.reordered && !info.shared_reference, info) {
             Ok(n) => n,
             Err(_) => break, // ran off the end of a truncated block
         };

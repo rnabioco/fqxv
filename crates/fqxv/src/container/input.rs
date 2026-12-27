@@ -272,6 +272,11 @@ impl TextBlock {
         is_long_read(&self.lens)
     }
 
+    /// Mean length of the first reads.
+    pub(crate) fn mean_len(&self) -> u64 {
+        mean_read_len(&self.lens)
+    }
+
     /// The first `n` reads, or all if there are fewer, as [`TextBlock::parse`] gives them.
     pub(crate) fn head(&self, n: usize) -> RawBlock {
         let mut b = RawBlock::default();
@@ -329,6 +334,18 @@ impl TextBlock {
 pub(crate) enum Cut {
     Text(TextBlock),
     Parsed(RawBlock),
+}
+
+impl From<TextBlock> for Cut {
+    fn from(b: TextBlock) -> Self {
+        Cut::Text(b)
+    }
+}
+
+impl From<RawBlock> for Cut {
+    fn from(b: RawBlock) -> Self {
+        Cut::Parsed(b)
+    }
 }
 
 impl Cut {

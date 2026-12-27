@@ -21,10 +21,9 @@ maturin develop            # from crates/fqxv-python/
 ## Iterating records
 
 `fqxv.open()` streams records in the order the archive stores them — the original
-file order for every order-preserving archive, which is the default and includes
-every paired archive. It works on **every** layout, including the
-globally-reordered ones (`--order any`, `--order shuffle`), where
-single-end reads come back clustered rather than in file order; check
+file order for every order-preserving archive, which is the default. It works on **every** layout, including the
+globally-reordered ones, where single-end reads may come back clustered rather than
+in file order, as they and pairs do from an `--order shuffle` archive (mates stay together); check
 `fqxv.inspect(path).keep_order` if that matters. Decoding runs on a background
 thread behind a bounded channel, so a plain archive streams in constant memory;
 a globally-reordered archive has mutually dependent streams and is decoded
@@ -240,11 +239,12 @@ original order, `None` for every other archive.
 !!! note "Reordered archives"
 
     Projection and `open_index` require the plain (per-block) layout. A
-    globally-reordered archive (`--order any`, `--order shuffle`) has no
-    footer index — its streams are mutually dependent — so these raise
+    globally-reordered archive (`--order any` or `shuffle` with `--no-rescue`, or
+    without it from release 0.8 or older, or for very short reads) has no footer index — its streams are mutually dependent — so these raise
     `fqxv.FqxvError`. Use `fqxv.open()` to iterate those (with `streams=` if you
     only need a subset). Check
-    `fqxv.inspect(path).reordered` if you need to branch. Compressing with a
+    `info = fqxv.inspect(path)` if you need to branch: it is one if `info.reordered`
+    and not `info.shared_reference`. Compressing with a
     smaller `--block-reads` makes projection finer-grained on the plain layout.
 
 !!! note "Encrypted archives"

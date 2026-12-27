@@ -88,6 +88,42 @@ struct Mate {
     imperfect: bool,
 }
 
+/// How spots in order of position are coded: the first free-standing position of each as
+/// the distance from the spot before.
+struct Sorted {
+    last: u32,
+    /// Moving average of the distance, times 16.
+    average: u64,
+    /// By the bit length of the average: coverage is uneven, but changes slowly.
+    gap: Vec<Number>,
+}
+
+/// Contexts of [`Sorted::gap`].
+const GAP_CONTEXTS: usize = 24;
+
+impl Sorted {
+    fn new() -> Self {
+        Sorted {
+            last: 0,
+            average: 0,
+            gap: vec![Number::new(); GAP_CONTEXTS],
+        }
+    }
+
+    /// Code a position. A decoded one may lie past the end of the reference.
+    fn code<C: Coder>(&mut self, c: &mut C, pos: u32) -> i64 {
+        let k = (u64::BITS - self.average.leading_zeros()) as usize;
+        let gap = u64::from(pos.wrapping_sub(self.last));
+        let gap = self.gap[k.min(GAP_CONTEXTS - 1)].code(c, gap);
+        // A damaged stream may give any number.
+        let gap = gap.min(1 << 32);
+        self.average = self.average - self.average / 4 + gap * 4;
+        let pos = i64::from(self.last) + gap as i64;
+        self.last = pos.min(i64::from(u32::MAX)) as u32;
+        pos
+    }
+}
+
 struct Models {
     repeat: Flag,
     repeat_distance: Tree,
@@ -185,6 +221,10 @@ struct Slice<'a, C> {
     /// The slice's literal bases. `None` when encoding, where they are collected
     /// separately.
     literals: Option<Literals<'a>>,
+    /// If the spots are in order of position.
+    sorted: Option<Sorted>,
+    /// Whether this spot's first free-standing position is still to come.
+    leads: bool,
     /// Scratch: the bases expected from the reference.
     expected: Vec<u8>,
 }
@@ -237,8 +277,11 @@ impl<C: Coder> Slice<'_, C> {
                 (i64::from(o.pos).wrapping_add(fqxv_bytes::unzigzag(d)), rc)
             }
             (Class::Free, ..) => {
-                let p = self.hist.code_position(c, a.pos);
-                (p as i64, m.free_rc.code(c, a.rc))
+                let p = match &mut self.sorted {
+                    Some(s) if std::mem::take(&mut self.leads) => s.code(c, a.pos),
+                    _ => self.hist.code_position(c, a.pos) as i64,
+                };
+                (p, m.free_rc.code(c, a.rc))
             }
             _ => return Err(Error::Malformed("placement refers to nothing")),
         };
@@ -413,6 +456,7 @@ impl<C: Coder> Slice<'_, C> {
             *w = l as usize;
         }
         let pair = mates(&widths[..lens.len()]);
+        self.leads = true;
         let mut first = None;
         let mut rest = seq;
         for j in 0..lens.len() {
@@ -439,8 +483,14 @@ fn fill(s: &mut [u8], from: &[u8]) {
 }
 
 /// Positions a chunk codes without reference to another placement, which is what its
-/// histogram should count.
-pub(crate) fn free_positions(reads: &Reads, alignments: &[Alignment], spot: usize) -> Vec<u32> {
+/// histogram should count. If the spots are to be `sorted`, that is without each one's
+/// first.
+pub(crate) fn free_positions(
+    reads: &Reads,
+    alignments: &[Alignment],
+    spot: usize,
+    sorted: bool,
+) -> Vec<u32> {
     let g = reads.group();
     let al = &alignments[spot * g..(spot + 1) * g];
     let mut lens = [0; MAX_GROUP];
@@ -463,7 +513,17 @@ pub(crate) fn free_positions(reads: &Reads, alignments: &[Alignment], spot: usiz
             out.push(f.pos);
         }
     }
+    if sorted && !out.is_empty() {
+        out.remove(0);
+    }
     out
+}
+
+/// The position that decides a spot's place when a chunk is sorted: that of its first
+/// placed read, which is what [`Sorted`] codes. Spots with none go last.
+pub(crate) fn sort_position(alignments: &[Alignment]) -> u32 {
+    let placed = alignments.iter().find_map(Alignment::main);
+    placed.map_or(u32::MAX, |p| p.pos)
 }
 
 /// Append the bases of the literal reads among `spots`, in order.
@@ -504,6 +564,8 @@ pub fn encode_slice(
         rf,
         hist,
         literals: None,
+        sorted: hist.sorted().then(Sorted::new),
+        leads: false,
         expected: Vec::new(),
     };
     let mut seen: HashMap<[Alignment; MAX_GROUP], usize> = HashMap::new();
@@ -511,6 +573,7 @@ pub fn encode_slice(
     let mut lens = [0u32; MAX_GROUP];
     let mut coded = [Alignment::LITERAL; MAX_GROUP];
     let mut seq = Vec::new();
+    let mut before = 0;
     for i in spots.clone() {
         let al = &alignments[i * g..(i + 1) * g];
         seq.clear();
@@ -518,6 +581,13 @@ pub fn encode_slice(
             let r = reads.read(i * g + j);
             lens[j] = r.len() as u32;
             seq.extend_from_slice(r);
+        }
+        if hist.sorted() {
+            let at = sort_position(al);
+            if at < before {
+                return Err(Error::Input("spots are not in order of position"));
+            }
+            before = at;
         }
         x.lengths(&mut lens[..g], &mut last)?;
         let mut back = 0;
@@ -585,6 +655,8 @@ pub fn decode_slice(
         rf,
         hist,
         literals: Some(literals),
+        sorted: hist.sorted().then(Sorted::new),
+        leads: false,
         expected: Vec::new(),
     };
     // The last spots, for repeats. Grows as they are decoded, never from `spots`.

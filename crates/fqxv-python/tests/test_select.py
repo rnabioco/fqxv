@@ -219,7 +219,7 @@ def test_longread_quality_selection_decodes_sequence_internally(longread_archive
 
 
 # --------------------------------------------------------------------------- #
-# Globally reordered archive (--order shuffle): the whole-file layout's
+# Globally reordered archive (--order shuffle --no-rescue): the whole-file layout's
 # selection paths (independent per-stream frames + flip bitmap).
 # --------------------------------------------------------------------------- #
 @pytest.fixture(scope="session")
@@ -239,7 +239,7 @@ def shuffle_archive(tmp_path_factory):
                 seq = seq.translate(comp)[::-1]
             qual = "".join(chr(35 + ((j + i) % 30)) for j in range(len(seq)))
             fh.write(f"@ov{i}\n{seq}\n+\n{qual}\n")
-    return _compress(fastq, d / "overlap.fqxv", "--order", "shuffle")
+    return _compress(fastq, d / "overlap.fqxv", "--order", "shuffle", "--no-rescue")
 
 
 def test_shuffle_selection_matches_full_decode(shuffle_archive):
