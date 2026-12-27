@@ -509,7 +509,9 @@ Three choices follow from the measurements:
   human pairs.
 - *The reference is not [built first](#building-the-reference-first).* Each chunk is
   coded as it comes, and rewrites are stored. So the lead over the default is smaller on
-  inputs of more than one chunk: 1,682 MB for 40 million human pairs, against 1,734.
+  inputs of more than one chunk: 1,682 MB for 40 million human pairs, against 1,716.
+  Building it first would make that sequence 104 to 113 MB smaller, by a run of the
+  encoder alone.
 
 If the first chunk is not smaller this way than without a reference, single reads are
 clustered as before and pairs get the plain layout, with their order and names.
