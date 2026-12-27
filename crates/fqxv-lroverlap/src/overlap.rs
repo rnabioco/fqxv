@@ -7,12 +7,11 @@
 use crate::{
     Index,
     chain::{Anchor, Chain, ChainOpts, Chainer},
-    radix::radix_sort_u128,
+    radix::group_by_high,
 };
 
 /// Pack an anchor's group-and-position key into one `u128` whose **ascending**
-/// order is exactly the tuple order `(target, strand-same, tpos, qpos)` the old
-/// `Vec<(u32, bool, Anchor)>` sort produced — `strand-same` false (`0`) before
+/// order is exactly the tuple order `(target, strand-same, tpos, qpos)` — `strand-same` false (`0`) before
 /// true (`1`), matching `bool`'s `Ord`. Losslessly invertible (see [`unpack`]),
 /// so the buckets need carry only the key. A read index fits 31 bits (`Occ`),
 /// leaving the top bit of the 32-bit `target` field clear; `qpos`/`tpos` are full
@@ -92,9 +91,8 @@ pub fn find_overlaps(
 
     // Group anchors by (target, same-orientation). Collected into a Vec and
     // sorted rather than a hash map, so iteration order is never a factor. The
-    // group-and-position key packs into one `u128` whose ascending order is the
-    // grouping order, so the sort is a radix sort, not a comparison sort — the
-    // hot per-query sort at high coverage (see [`radix_sort_u128`]).
+    // group packs into the upper half of a `u128`, so gathering the groups is a
+    // short radix sort (see [`group_by_high`]).
     let mut buckets: Vec<u128> = Vec::new();
     for m in &mins {
         // Cap the per-minimizer fan-out. A minimizer shared by every read (the
@@ -125,9 +123,7 @@ pub fn find_overlaps(
             buckets.push(pack(o.read(), same, tpos, m.pos));
         }
     }
-    // Total order: (target, orientation, tpos, qpos) — exactly the packed key's
-    // ascending order, so this radix sort matches the old comparison sort.
-    radix_sort_u128(&mut buckets);
+    group_by_high(&mut buckets);
 
     let mut out = Vec::new();
     // Reused across every group of this query: the per-group anchor list and the
@@ -139,15 +135,27 @@ pub fn find_overlaps(
         // Two keys share a (target, strand) group iff their top 33 bits match.
         let group = buckets[i] >> 64;
         let (target, same, _, _) = unpack(buckets[i]);
-        let mut j = i;
-        anchors.clear();
-        while j < buckets.len() && buckets[j] >> 64 == group {
-            let (_, _, tpos, qpos) = unpack(buckets[j]);
-            anchors.push(Anchor { tpos, qpos });
-            j += 1;
+        let len = buckets[i..]
+            .iter()
+            .take_while(|&&b| b >> 64 == group)
+            .count();
+        let j = i + len;
+        // Most groups at low coverage are a chance hit or two, too few for a chain.
+        if len < opts.min_anchors as usize {
+            i = j;
+            continue;
         }
-        // Anchors are already `(tpos, qpos)`-sorted (the group is a contiguous
-        // run of the sorted keys), so skip the chainer's redundant re-sort.
+        anchors.clear();
+        anchors.extend(buckets[i..j].iter().map(|&b| {
+            let (_, _, tpos, qpos) = unpack(b);
+            Anchor { tpos, qpos }
+        }));
+        // The chainer wants `(tpos, qpos)` order. The query's minimizers were taken in
+        // `qpos` order, and in a colinear group `tpos` rises with it, so nearly every
+        // group is sorted already.
+        if !anchors.is_sorted() {
+            anchors.sort_unstable();
+        }
         chainer.chain_presorted_into(&mut anchors, &mut chains);
         for c in &chains {
             out.push(Overlap {
