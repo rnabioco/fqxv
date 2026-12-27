@@ -51,13 +51,13 @@ use rayon::prelude::*;
 use fqxv_bytes::{read_varint, write_varint};
 use fqxv_dna::{base_of_sym, is_acgt, revcomp_acgt};
 
-use crate::anchorgap::{anchor_chain, anchorgap_build};
+use crate::anchorgap::{anchor_chain, anchorgap_build, gap_chainer};
 use crate::codec::{
     OP_CTXS, REF_TAIL, SUB_SYMS, align_for_coding, base_code, compute_offs, encode_ops,
     encode_subs, get_stream, put_stream, stream_cap,
 };
 use crate::{
-    ChainOpts, EncodeOpts, Error, Index, MAX_BASES_PER_BYTE, Op, Overlap, Repeat, Sketch,
+    ChainOpts, Chainer, EncodeOpts, Error, Index, MAX_BASES_PER_BYTE, Op, Overlap, Repeat, Sketch,
     find_overlaps,
 };
 
@@ -262,6 +262,8 @@ struct ReadCtx<'a> {
     /// The block's seeding sketch, used by the anchor-restricted coder to recover
     /// the collinear anchor chain between a query span and its reference window.
     sketch: Sketch,
+    /// Chains those anchors.
+    chainer: &'a Chainer,
     /// Which coding path each tile takes: the anchor-restricted coder, or the
     /// forced whole-window DP (`FQXV_TILE_NO_ANCHORGAP`).
     gate: GateCfg,
@@ -324,6 +326,7 @@ fn tile_one_read(
     seq: &[u8],
     offs: &[usize],
     idx: Option<&Index>,
+    chainer: &Chainer,
     band: usize,
     max_refs: usize,
     gate: GateCfg,
@@ -359,6 +362,7 @@ fn tile_one_read(
         read,
         band,
         sketch: idx.sketch(),
+        chainer,
         gate,
     };
     if max_refs <= 1 {
@@ -497,6 +501,7 @@ fn eval_candidate<'a>(ctx: &ReadCtx<'a>, o: &Overlap, pos: usize) -> Option<Cand
         read,
         band,
         sketch,
+        chainer,
         gate: GateCfg { anchorgap },
     } = ctx;
     let te = (o.q_end as usize).min(read.len());
@@ -519,7 +524,7 @@ fn eval_candidate<'a>(ctx: &ReadCtx<'a>, o: &Overlap, pos: usize) -> Option<Cand
     // with the banded DP (the always-correct baseline). The decoder just replays
     // whichever Op stream this produced.
     let mut ops = match anchorgap
-        .then(|| anchor_chain(&refwin, query, sketch))
+        .then(|| anchor_chain(&refwin, query, sketch, chainer))
         .flatten()
     {
         Some(chain) => anchorgap_build(&refwin, query, band, &chain, sketch.k as u32),
@@ -693,6 +698,7 @@ fn tile_encode_with(
         _ => vec![0usize; n],
     };
 
+    let chainer = gap_chainer(opts.sketch);
     // Tile each read in parallel; merge in id order for a thread-independent block.
     let parts: Vec<TileStreams> = (0..n)
         .into_par_iter()
@@ -702,6 +708,7 @@ fn tile_encode_with(
                 &norm,
                 &offs,
                 idx.as_ref(),
+                &chainer,
                 band,
                 max_refs,
                 gate,

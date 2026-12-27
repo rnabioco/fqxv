@@ -20,12 +20,19 @@
 //! `None` and the caller aligns the whole window with the DP — the anchor path
 //! never *loses* coverage, it only avoids re-proving matches the chain proved.
 
-use std::collections::HashMap;
-
 use crate::{
     Anchor, ChainOpts, Chainer, Op, ScriptOpts, Sketch, chain_span, codec::align_for_coding,
     script_from_chain,
 };
+
+/// The chainer [`anchor_chain`] needs for `sketch`. Build one per block: it holds a
+/// table that takes longer to compute than most pairs take to chain.
+pub(crate) fn gap_chainer(sketch: Sketch) -> Chainer {
+    Chainer::new(ChainOpts {
+        k: sketch.k as u32,
+        ..ChainOpts::default()
+    })
+}
 
 /// Recover the collinear exact-match anchor chain between two same-orientation
 /// slices.
@@ -40,30 +47,43 @@ use crate::{
 /// slices means the underlying k-mers are identical. That is
 /// [`script_from_chain`]'s "anchors are trusted" precondition, which its
 /// `debug_assert` also verifies.
-pub(crate) fn anchor_chain(refwin: &[u8], query: &[u8], sketch: Sketch) -> Option<Vec<Anchor>> {
+///
+/// `chainer` must have been built for the sketch's `k` (see [`gap_chainer`]).
+pub(crate) fn anchor_chain(
+    refwin: &[u8],
+    query: &[u8],
+    sketch: Sketch,
+    chainer: &Chainer,
+) -> Option<Vec<Anchor>> {
     let k = sketch.k as u32;
     if refwin.len() < sketch.k || query.len() < sketch.k {
         return None;
     }
 
-    // Ref hash -> its (pos, strand) occurrences. Only looked up by key, never
-    // iterated into output, so the HashMap does not affect determinism.
-    let mut ref_by_hash: HashMap<u64, Vec<(u32, bool)>> = HashMap::new();
-    for m in sketch.seeds(refwin) {
-        ref_by_hash
-            .entry(m.hash)
-            .or_default()
-            .push((m.pos, m.strand));
+    // The reference seeds in a hash table of linked lists. A seed's hash is already
+    // well mixed, so its low bits are the bucket.
+    let refs = sketch.seeds(refwin);
+    let buckets = (refs.len() * 2).next_power_of_two();
+    let bucket = |hash: u64| hash as usize & (buckets - 1);
+    const END: u32 = u32::MAX;
+    let mut head = vec![END; buckets];
+    let mut next = vec![END; refs.len()];
+    for (i, m) in refs.iter().enumerate() {
+        next[i] = std::mem::replace(&mut head[bucket(m.hash)], i as u32);
     }
-    // Anchor every query seed that hits a same-strand reference seed of equal hash.
+    // Anchor every query seed that hits a same-strand reference seed of equal hash. The
+    // order they come in does not matter: the chainer sorts them.
     let mut anchors: Vec<Anchor> = Vec::new();
     for m in sketch.seeds(query) {
-        if let Some(hits) = ref_by_hash.get(&m.hash) {
-            for &(tpos, tstrand) in hits {
-                if tstrand == m.strand {
-                    anchors.push(Anchor { tpos, qpos: m.pos });
-                }
+        let mut at = head[bucket(m.hash)];
+        while let Some(r) = refs.get(at as usize) {
+            if r.hash == m.hash && r.strand == m.strand {
+                anchors.push(Anchor {
+                    tpos: r.pos,
+                    qpos: m.pos,
+                });
             }
+            at = next[at as usize];
         }
     }
     if anchors.is_empty() {
@@ -71,11 +91,8 @@ pub(crate) fn anchor_chain(refwin: &[u8], query: &[u8], sketch: Sketch) -> Optio
     }
 
     // Chain, keep the best chain, and restrict to the anchors that lie on it.
-    let chains = Chainer::new(ChainOpts {
-        k,
-        ..ChainOpts::default()
-    })
-    .chain(&mut anchors);
+    debug_assert_eq!(chainer.opts().k, k);
+    let chains = chainer.chain(&mut anchors);
     let c = chains.first().copied()?;
     let mut span: Vec<Anchor> = anchors
         .iter()
