@@ -71,11 +71,12 @@ preserved for the split.
 short reads against a [reference assembled from them](../design/shared-reference.md)
 and [groups long reads that overlap](#grouping-long-reads), and keeps either only if
 it is smaller. A 30x human genome comes to 11.3 GB against 31.8 GB with `--fast`, but
-takes about 25 minutes and 60 GB of memory on 32 threads. Spots of more than four
+needed 42 GB of memory and about 20 minutes on 32 threads, where `--fast` needed 8 GB and
+about 5 minutes ([Benchmarks](../benchmarks.md#what-the-default-costs)). Spots of more than four
 reads are [reordered](../design/reordering.md) instead, which holds the whole input
 in memory; their order is restored.
 
-**Use `--fast`** when time or memory is short, or when the archive must decode on
+**Use `--fast`** on smaller machines, when time is short, or when the archive must decode on
 many threads or be read at random: reading sequence from the middle of a default
 short-read archive first decodes the reference up to there, and default PacBio
 archives have few blocks to decode in parallel.
@@ -87,10 +88,9 @@ which is slower but gives the same archive. To use less than what is available, 
 
 **Nanopore is an exception to "smallest".** By default its archives are laid out as
 `--fast` lays them out, in 64 MiB blocks whose qualities are coded in eight segments,
-so that they decode on many threads. On a 0.6 GB run that layout cost 1.6% of the
-archive at level 5 and decoded at 67 MB/s on 32 threads, where the smallest layout
-stays at 11 MB/s from two threads up ([Decode scaling](../decode-scaling.md), measured
-before 0.9's larger quality model). The default still searches harder for overlaps
+so that they decode on many threads. On a 0.6 GB run the default's archive was 1.4%
+larger than that of `--level 9`, and decoded in 22 s on 16 threads against 120 s
+([Decode scaling](../decode-scaling.md)). The default still searches harder for overlaps
 than `--fast` and groups reads. `--level 9` writes the larger blocks and unsegmented
 qualities, but does not group reads.
 
@@ -355,7 +355,7 @@ ONT data the `ont` and `hifi` tables are byte-identical, since ONT never reaches
 Q93.
 
 On the `ecoli_ont` benchmark, `--quality-bin ont` cuts the quality stream from
-165.2 MB to 47.0 MB (3.5×) — the whole archive from 2.96× to 7.05× — at mean
+157.7 MB to 43.7 MB (3.6×) — the whole archive, with `--fast`, from 3.08× to 7.33× — at mean
 |Δ| 3.35. Cutpoints should ultimately be
 judged by downstream fidelity, not raw ratio — see
 [Long-read support](../design/longread.md).

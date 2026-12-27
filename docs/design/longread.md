@@ -5,8 +5,9 @@ reads (see "What already works" below); this note scopes the two ratio levers �
 a cross-read **overlap sequence codec** and **long-read quality tuning** —
 against the field (CoLoRd, NanoSpring, ENANO/RENANO).
 
-On this page `--max` is the CLI's default, by its old name, and "default" is `--fast`.
-One thing has changed: on Nanopore the default now takes `--fast`'s block budget and
+In the analysis on this page `--max` is the CLI's default, by its old name, and "default"
+is `--fast`. The tables under [Where the bytes are](#where-the-bytes-are-measured) use the
+current names. One thing has changed: on Nanopore the default now takes `--fast`'s block budget and
 quality segments, to decode in parallel (#273). `--level 9` keeps the serial layout.
 
 Where each lever stands:
@@ -17,9 +18,9 @@ Where each lever stands:
 | Quality base-context (long-read) | **shipped** — sequence-conditioned context-mixing took HiFi quality *below* CoLoRd |
 | Overlap sequence codec (`fqxv-lroverlap`) | **shipped** — auto-selected for long-read blocks (not Nanopore, where tiling replaces it), kept only when it beats order-k; a shared whole-file reference codes the HiFi sequence stream ~10× smaller. See [Wiring](#wiring-and-the-per-block-coverage-cap). |
 | Raw-LZMA sequence method | **shipped** — ordinary-coverage long reads (Revio WGS: seq 1.39 → 0.68 bits/base, archive 9.7× → 17×). |
-| Multi-reference tiling + anchor-restricted coding (Nanopore, PacBio) | **shipped** — best-of-N references at `-l9`/`--max`, align only inter-anchor gaps (#231); ONT seq 1.15 → 0.89 bits/base, total level with CoLoRd's default and behind its `-p ratio`. On ordinary-coverage HiFi (Revio WGS) seq 0.68 → 0.56 bits/base (#301). |
+| Multi-reference tiling + anchor-restricted coding (Nanopore, PacBio) | **shipped** — best-of-N references at `-l9`/`--max`, align only inter-anchor gaps (#231); ONT seq 1.15 → 0.89 bits/base. On ordinary-coverage HiFi (Revio WGS) seq 0.68 → 0.56 bits/base (#301). |
 | Match model (`fqxv_seq::matchcm`) | **shipped** — a base-by-base coder that follows the best earlier match on either strand. Ordinary-coverage HiFi (Revio WGS) seq 0.56 → 0.46 bits/base; offered on every platform. See [The match model](#the-match-model). |
-| Grouping overlapping reads into blocks (`--max`) | **shipped** — Revio WGS seq 0.46 → 0.17 bits/base, archive 22.2× → 36.3×. See [Grouping reads into blocks](#grouping-reads-into-blocks). |
+| Grouping overlapping reads into blocks (`--max`) | **shipped** — Revio WGS seq 0.46 → 0.17 bits/base, archive 22.2× → 36.3×, now 38.5×. See [Grouping reads into blocks](#grouping-reads-into-blocks). |
 
 The rest of this note is the analysis that set those priorities; it is written
 against the pre-`lroverlap` baseline, so the "fqxv seq" rows below are the
@@ -85,8 +86,9 @@ wrong.
 
 | tool | total | seq | qual | seq bits/base |
 | --- | --- | --- | --- | --- |
-| CoLoRd `-p ratio` | **191.6M** | **28.2M** | **163.3M** | 0.750 |
-| fqxv `-l9` (tiling + anchor-gap) | 197.1M | 33.4M | 163.7M | 0.887 |
+| fqxv `-l 9` (tiling + anchor-gap) | **189.4M** | 33.4M | **156.0M** | 0.887 |
+| CoLoRd `-p ratio` | 191.6M | **28.2M** | 163.3M | 0.750 |
+| fqxv (default) | 192.2M | 34.4M | 157.6M | 0.915 |
 | CoLoRd (default) | 197.9M | 31.4M | 166.5M | 0.833 |
 
 **`ecoli_hifi`** (SRR11434954 subset, 1.55G bases, mean Q≈27, ~300× — narrow
@@ -94,33 +96,29 @@ high-Q, low error):
 
 | tool | total | seq | qual | seq bits/base |
 | --- | --- | --- | --- | --- |
-| fqxv `--max` (shared ref) | **649.5M** | 12.3M | **635.6M** | 0.064 |
+| fqxv (default) | **611.0M** | 10.2M | **600.5M** | 0.053 |
+| fqxv `--fast` (shared ref) | 614.8M | 12.3M | 601.0M | 0.064 |
 | CoLoRd `-p ratio` | 658.3M | **9.0M** | 649.0M | 0.046 |
 | CoLoRd (default) | 661.3M | 9.7M | 651.2M | 0.050 |
 
 The two Revio sets are in [Benchmarks](../benchmarks.md#long-reads-ont-pacbio).
 
-(The fqxv rows in both tables are the serial `-l9`/`--max` layout. Since
-v0.7.0 the *default* level codes long-read quality in parallel-decodable
-chunks — mode 5/6, `docs/design/parallel-decode.md` — for +0.19–0.36% of
-archive; `--max` pins the serial smallest layout.)
+Measured 2026-12-26 at `9fdda26`. `--fast`, and the default on Nanopore, code quality in
+chunks that decode in parallel (`docs/design/parallel-decode.md`); the other rows are serial.
 
 Where that leaves the two streams:
 
-1. **Quality: fqxv leads on HiFi, and is level on ONT.** The binary-decomposition
-   context-mixing coder is smaller than CoLoRd's on `ecoli_hifi` (635.6M vs
-   649.0M, ~2%) and on both Revio sets. On ONT it matches `-p ratio` (163.7M vs
-   163.3M).
-2. **Sequence: CoLoRd leads everywhere.** ONT 33.4M vs 28.2M, `ecoli_hifi` 12.3M
-   vs 9.0M, and on **ordinary-coverage HiFi** (Revio WGS) 93.4M vs 31.3M. The
-   shared reference, raw-LZMA and tiling levers below closed most of the original
-   gap, not all of it. Revio WGS is now the largest one.
+1. **Quality: fqxv leads everywhere.** The binary-decomposition
+   context-mixing coder is smaller than CoLoRd's on `ecoli_hifi` (600.5M vs
+   649.0M, 7.5%), on both Revio sets, and on ONT (156.0M vs 163.3M).
+2. **Sequence: CoLoRd leads except at ordinary HiFi coverage.** ONT 33.4M vs 28.2M,
+   `ecoli_hifi` 10.2M vs 9.0M. On Revio WGS, once the largest gap, fqxv is ahead since
+   reads are grouped (29.2M vs 31.3M).
 
 ### Quality contexts
 
-The tables above were measured with quality modes 3-6. Long reads are now coded as
-mode **7** (`fqxv-fqzcomp`'s `ctxmix`), whose quality stream is 4.6%
-smaller on ONT, 5.8% on Sequel II HiFi and 8.6% on Revio WGS (first 64 MiB of bases,
+Long reads are coded as mode **7** (`fqxv-fqzcomp`'s `ctxmix`), whose quality stream is 4.6%
+smaller than that of modes 3-6, which v0.8 wrote, on ONT, 5.8% on Sequel II HiFi and 8.6% on Revio WGS (first 64 MiB of bases,
 serial). It is the same kind of coder, a mixture of binary context models, with these differences:
 
 - **Homopolymers on both sides.** Error rate in a run depends on the whole run, and
@@ -149,12 +147,12 @@ Measured vs `colord-lossy` (CoLoRd's default lossy quality for the platform:
 | dataset | tool | total | ratio | seq | qual | Δqual mae |
 | --- | --- | --- | --- | --- | --- | --- |
 | ONT | colord-lossy | **76.8M** | 7.87 | 31.4M | 45.3M | 2.64 |
-| ONT | fqxv-binont | 85.7M | 7.05 | 38.6M (45%) | 47.0M (55%) | 3.35 |
-| HiFi | fqxv-binhifi | **119.1M** | 26.0 | 12.3M (10%) | 105.3M (88%) | 14.33 |
+| ONT | fqxv-binont | 82.3M | 7.33 | 38.6M (47%) | 43.7M (53%) | 3.35 |
+| HiFi | fqxv-binhifi | **107.3M** | 28.9 | 12.3M (11%) | 93.4M (87%) | 14.33 |
 | HiFi | colord-lossy | 132.1M | 23.5 | 9.7M (7%) | 122.1M (92%) | 6.27 |
 
 On ONT binning removes the stream fqxv is competitive on (quality) and leaves
-sequence relatively larger, so CoLoRd's lossy archive is ~10% smaller and also
+sequence relatively larger, so CoLoRd's lossy archive is ~7% smaller and also
 closer to the original qualities. The HiFi rows are **not at matched fidelity**:
 `binhifi` is smaller, but CoLoRd's default 5-level averaged table has less than
 half the mean error.
@@ -424,8 +422,9 @@ took 2 to 3% of the CPU time of compressing the 64 Mbase sets.
 A block can only save what its own reads have in common. On the full Revio WGS run
 (1.35 Gbase, 6 blocks) the match model takes 77.2 MB for the sequence in file-order
 blocks. `--max` picks the reads of each block by overlap instead and takes 29.2 MB,
-close to the 28.5 MB of the whole file as one block. The archive goes from 123.5 to
-75.6 MB, against 86.4 MB for CoLoRd's `-p ratio`. The original order costs a few
+close to the 28.5 MB of the whole file as one block. The archive went from 123.5 to
+75.6 MB when this was added, and is 71.3 MB with the current quality model, against
+86.4 MB for CoLoRd's `-p ratio`. The original order costs a few
 kilobytes. Names cost 0.1 MB more, because their counters no longer step by one.
 
 It pays less where one block already covers the genome many times: 0.2–0.5% of the
