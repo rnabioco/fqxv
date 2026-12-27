@@ -52,9 +52,6 @@
 //! is split into a fixed number of chunks combined in chunk order; and chain DP
 //! ties break on the smallest predecessor index.
 
-// `forbid` now that the alignment primitives live in `fqxv-align`: the AVX2
-// backend was the crate's only `unsafe`, and it moved with them. Nothing here
-// opts back in, so the stronger lint is the accurate one.
 #![forbid(unsafe_code)]
 
 mod anchorgap;

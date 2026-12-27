@@ -33,10 +33,10 @@ pub struct Alignment {
 }
 
 /// Upper bound on the number of DP cells a single [`align_banded`] call may
-/// allocate. Each cell costs 5 bytes (a `u32` cost and a `u8` traceback), so
-/// this caps one call at ~160 MB — independent of read length — keeping a full
-/// rayon pool of concurrent alignments to a few GB rather than an OOM. The band
-/// is narrowed to honour it (see [`align_banded`]); narrowing only costs ratio,
+/// allocate. Each cell costs two bits of traceback, so this caps one call at
+/// about 8 MB, independent of read length. It was set when a cell cost 5 bytes,
+/// and stays because it decides the band of very long reads: another value would
+/// change archives. The band is narrowed to honour it (see [`align_banded`]); narrowing only costs ratio,
 /// never correctness. Reads short enough for the requested band to fit are
 /// unaffected: at the default band this is every segment up to ~7.8 kb, and the
 /// budget shrinks the band only on the ultra-long tail that would otherwise
@@ -87,10 +87,8 @@ pub fn align_banded(refr: &[u8], query: &[u8], band: usize) -> Alignment {
     let need = n.abs_diff(m);
     let mut band = band.max(need) + 1;
 
-    // MEMORY CEILING. The DP below is `(n + 1) * (2*band + 1)` cells (a u32 and a
-    // u8 each), so on an ultra-long read a wide band is gigabytes in one call —
-    // measured at ~6 GB for a single 286 kb ONT read at band 2048, which times a
-    // rayon pool OOM-kills the whole compress. Bound the allocation to
+    // MEMORY CEILING. The DP below is `(n + 1) * (2*band + 1)` cells, so its
+    // memory and time grow with the read. Bound them to
     // [`MAX_DP_CELLS`] regardless of read length by *narrowing the band*. A
     // narrower band only ever costs ratio — any band `>= |n - m|` still reaches
     // the corner, so the alignment still round-trips exactly; it just degrades a

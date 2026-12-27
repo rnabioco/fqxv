@@ -96,8 +96,8 @@ They are omitted from some edges above to keep the graph legible.
   `fqxv-reorder`, `fqxv-fqzcomp`, and `fqxv-tokenizer` all read/write on disk; the
   single source of truth for those encodings.
 - **`fqxv-align`** — a zero-dependency leaf crate of edit-distance alignment
-  primitives under one unit-cost model: banded Needleman-Wunsch (with an AVX2
-  anti-diagonal backend) and clean-room WFA, whose work scales with the alignment
+  primitives under one unit-cost model: banded Needleman-Wunsch (bit-parallel,
+  64 cells at a time) and clean-room WFA, whose work scales with the alignment
   score rather than the sequence length. `fqxv-lroverlap` aligns the gaps between
   chained anchors with these and re-exports the names.
 

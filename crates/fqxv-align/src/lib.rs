@@ -6,8 +6,8 @@
 //! distance:
 //!
 //! - [`align_banded`] — banded Needleman-Wunsch. Work is `O(n · band)`
-//!   regardless of how similar the inputs are, with an AVX2 anti-diagonal
-//!   backend and a scalar fallback. Predictable cost, and the band is the
+//!   regardless of how similar the inputs are, computed 64 cells at a time in
+//!   `u64` bit vectors. Predictable cost, and the band is the
 //!   knob that bounds it.
 //! - [`wfa_align`] / [`wfa_align_opt`] — wavefront alignment (Marco-Sola et
 //!   al. 2021 recurrences, clean-room). Work scales with the alignment
@@ -30,10 +30,7 @@
 //! `fqxv-lroverlap` re-exports the same names, so nothing downstream of it
 //! needs to change.
 
-// `deny` rather than `forbid`: this crate is unsafe-free except for the AVX2
-// alignment backend in `align`, which opts back in at three narrowly annotated
-// sites (`#[allow(unsafe_code)]`) and is proptested byte-identical to scalar.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 mod align;
 mod wfa;
