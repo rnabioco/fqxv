@@ -689,7 +689,7 @@ fn a_block_that_claims_the_wrong_table_fails_its_checks() {
             &b1,
             &Params::default(),
             Platform::Illumina,
-            Consensus::Try,
+            Contenders::ALL,
             plan,
         )
         .unwrap()
@@ -880,7 +880,7 @@ fn block_with(b: &RawBlock, qual: &[u8]) -> Vec<u8> {
         b,
         &Params::default(),
         Platform::Illumina,
-        Consensus::Try,
+        Contenders::ALL,
         plan,
     )
     .unwrap()
@@ -1339,7 +1339,7 @@ proptest! {
         let qual = table.encode(&b.lens, &b.seq, &b.qual, group).unwrap().unwrap();
         let plan = QualityPlan { precoded: Some(&qual), ..QualityPlan::default() };
         let payload =
-            compress_block(&b, &Params::default(), Platform::Illumina, Consensus::Try, plan)
+            compress_block(&b, &Params::default(), Platform::Illumina, Contenders::ALL, plan)
                 .unwrap();
         let shared = Shared::new(None, Some(&table));
         let (n, _, lens, seq, got) = decode_block_parts(&payload, shared).unwrap();

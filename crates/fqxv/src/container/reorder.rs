@@ -237,7 +237,7 @@ pub(crate) fn encode_reordered<W: Write>(
                     &blk.seq,
                     &plain_params,
                     plain_platform,
-                    Consensus::Try,
+                    Contenders::ALL,
                 )?;
                 Ok((names_c, seq_c))
             })

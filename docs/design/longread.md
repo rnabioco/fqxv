@@ -373,15 +373,50 @@ cuts and the per-block codec are the same either way). Random-access single-stre
 projection of a shared-reference block fails closed: it has no access to the frame.
 See issues #168 and #211.
 
-**Block 0 can rule the consensus codecs out for the whole file.** On
-ordinary-coverage HiFi most reads do not place on a consensus at all, and coding
-every block against two of them costs more than all the other candidates together.
-So block 0 is coded with every candidate first. When its shared-reference stream
-(the frame not counted) *and* its per-block overlap stream are both at least 15%
-larger than the smallest other candidate, the plain layout is written and no later block codes
-either one. Both have to be measured, because the per-block stream does not predict
-the shared one: on SRR26131795 it is 4× the best other candidate while the shared
-reference, which draws on reads from the whole file, is 0.6× and wins the file.
+**Block 0 decides what the rest of the file is coded with.** The two consensus codecs
+and the tiler compare reads with each other, so they take most of the time, and on most
+files at least two of the three are coded only to be thrown away. Block 0 is a function
+of the input alone, so what follows from it is the same on any number of threads.
+
+- *A codec that is far behind is dropped.* When the per-block overlap stream or the
+  tiler's stream on block 0 is at least 15% larger than the smallest candidate, later
+  blocks do not code it. The shared reference (its frame not counted) is dropped, and
+  the plain layout written, only when it *and* the overlap stream are that far behind.
+  Both have to be measured, because the per-block stream does not predict the shared
+  one: on SRR26131795 it is 4× the best other candidate while the shared reference,
+  which draws on reads from the whole file, is 0.6× and wins the file.
+- *The shared reference can win at once.* Block 0 is coded against the reference and with
+  the match model first. If the match model is at least 15% larger, and the saving
+  over the whole file comes to at least 1.5 times the frame, the file goes to the
+  reference and the overlap codec and the tiler are not coded even once. Otherwise both
+  streams go into the full contest.
+- *A quarter of a deep block goes first.* The cost of the overlap codec and the tiler
+  grows with the square of the depth. In a block of more than 64 Mbases that the match
+  model takes below 0.1 bits per base, they are tried on the first quarter of the reads,
+  and only those within 15% of the best there are coded in full.
+
+These are predictions, not measurements: a file whose later blocks are unlike its first
+can come out larger than if every block had been coded every way. Order-k is still coded
+for every block, so none falls behind that. On the four files below the archives are
+byte for byte what full contests gave, except `ecoli_hifi` with `--fast`, which is 0.03%
+smaller because its layout is now thinned (next paragraph). On 300× HiFi that was the first thing to pay: the match model had closed in on the
+reference, and coding everything to confirm it took most of the time.
+
+Compress seconds before and after, with the thinning below and a faster chaining loop
+included (16 threads, Xeon Gold 6240R, one run each):
+
+| | `--fast` before | after | default before | after |
+| --- | ---: | ---: | ---: | ---: |
+| `ecoli_hifi` | 1,010 | 156 | 3,376 | 256 |
+| `hifi_revio_amplicon` | 530 | 86 | 1,049 | 183 |
+| `hifi_revio_wgs` | 311 | 240 | 715 | 412 |
+| `ecoli_ont` | 49 | 48 | 234 | 226 |
+
+**The layout is thinned by depth.** A layout needs about 40× of each locus and starves
+far above that, so the reference is built from every n-th read. The depth is how often
+minimizers occur: the value that half of all occurrences reach. It used to be
+estimated from the number of distinct minimizers, but at depth nearly all of those are
+sequencing errors seen once, so that 300× HiFi was not thinned at all.
 
 ### The match model
 
@@ -430,7 +465,10 @@ kilobytes. Names cost 0.1 MB more, because their counters no longer step by one.
 It pays less where one block already covers the genome many times: 0.2–0.5% of the
 archive on amplicon and bacterial HiFi, and 1.4% on a recent Nanopore run. On an
 older, noisier Nanopore run the grouped archive was larger, and the encoder, which
-always measures both, kept the other. How reads are chosen, the layout and the memory bounds are in
+tries both, kept the other. It codes the grouped archive first. The other one is given
+up once it is larger, or, on files small enough for the shared reference, as soon as its
+sequence alone is larger than the grouped one's by more than the read order and 0.1% of
+the names and qualities. That comes before the qualities are coded a second time. How reads are chosen, the layout and the memory bounds are in
 [Container format](container.md#grouped-long-reads).
 
 ### Cost / benefit

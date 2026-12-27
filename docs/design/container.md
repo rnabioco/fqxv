@@ -402,7 +402,10 @@ checked against every block and its place is recorded in the footer.
 
 **Never worse.** The encoder writes the grouped archive, then the archive it would
 have written without grouping, and keeps the smaller. The second stops as soon as it
-outgrows the first. Above 8 GiB of FASTQ the second does not try the whole-file
+outgrows the first, or before it codes any quality if its sequence alone is larger than
+the first one's by more than the read order and 0.1% of everything else. What each of
+the two is coded with is [decided on its first block](longread.md#wiring-and-the-per-block-coverage-cap),
+so this compares the two archives and not every way to code them. Above 8 GiB of FASTQ the second does not try the whole-file
 reference, which would need several times the input in memory.
 
 **Memory.** Both directions need the whole file before they can finish: the encoder

@@ -34,8 +34,6 @@
 //! against a frozen frame, so a read codes identically regardless of which block
 //! it lands in — no block-boundary penalty.
 
-use std::collections::HashSet;
-
 use rayon::prelude::*;
 
 use fqxv_bytes::{read_varint, write_varint};
@@ -98,17 +96,16 @@ const REF_VERSION: u8 = 1;
 /// ~40× and starves past it (see `layout.rs`); every read is then placed against
 /// the consensus it produces, so the reference is amortised over the whole
 /// block. Deriving the stride from this target keeps it out of the caller's API.
-const TARGET_LAYOUT_COVERAGE: u64 = 40;
+const TARGET_LAYOUT_COVERAGE: usize = 40;
 
 /// Hard ceiling on the layout subsample, independent of the coverage estimate.
 ///
 /// The subsample exists only to build reference consensi — a few tens of ×
 /// coverage of each locus is ample and the layout starves past ~40× anyway, so
 /// no locus needs more than this many reads. The estimate that sizes the stride
-/// (`derive_stride`) collapses on high-redundancy input — an amplicon block is
-/// one locus copied ~150k times, whose sequencing errors explode the
-/// distinct-minimizer genome estimate, so the estimated coverage floors and the
-/// stride falls to 1. Every read then enters the overlap→layout→consensus
+/// (`derive_stride`) can miss on high-redundancy input — an amplicon block is
+/// one locus copied ~150k times, and if its reads are noisy enough that half of
+/// their minimizers are unique, the stride is 1. Every read then enters the overlap→layout→consensus
 /// pipeline: the search runs for minutes and the fragmented layout's placement
 /// matrix OOM-kills the block (#139). This cap bounds the subsample regardless.
 /// It sits far above what any normal block subsamples to (target coverage of a
@@ -429,38 +426,33 @@ struct Coded {
     exc_bytes: Vec<u8>,
 }
 
-/// Estimate the block's fold coverage from its distinct-minimizer count
-/// (genome ≈ distinct × (w+1)/2, minimizer density 2/(w+1)) and turn it into a
-/// layout stride targeting [`TARGET_LAYOUT_COVERAGE`]. Repeats bias the genome
-/// estimate low and the stride high; both are bounded and only affect ratio.
-fn derive_stride(sketch: Sketch, reads: &[&[u8]], total_bases: u64) -> usize {
-    // The distinct minimizer count over every read — a full serial sketch plus a
-    // hash insert per minimizer, which dominated encode setup on deep blocks (a
-    // ~1-core stall of several seconds). Each read's minimizers are independent,
-    // so fold them into per-worker sets on the rayon pool and union the sets. Only
-    // the set *cardinality* feeds the stride, and set union is commutative, so the
-    // result is identical for any worker count — the derived stride, and thus the
-    // whole encoding, stays byte-identical regardless of thread count.
-    let distinct = reads
+/// The layout stride that thins `reads` to about [`TARGET_LAYOUT_COVERAGE`], from how
+/// often their minimizers occur.
+///
+/// Half of all minimizer occurrences are of minimizers at least as frequent as the one
+/// this measures, so that much of the input keeps its target coverage. The rest may be
+/// thinned below it, and then codes less well against the reference.
+/// Counting distinct minimizers instead, and calling that the genome, does not work at
+/// depth: every sequencing error adds up to `w` minimizers seen once, which on a 300x
+/// HiFi run outnumber the real ones many times over and hide most of the coverage.
+///
+/// Where half of the occurrences or more are unique (noisy reads, or low coverage)
+/// this is 1, no thinning.
+fn derive_stride(sketch: Sketch, reads: &[&[u8]]) -> usize {
+    let mut seeds: Vec<u64> = reads
         .par_iter()
-        .fold(HashSet::<u64>::new, |mut s, r| {
-            for m in sketch.seeds(r) {
-                s.insert(m.hash);
-            }
-            s
-        })
-        .reduce(HashSet::<u64>::new, |a, b| {
-            // Extend the larger set with the smaller to minimize rehashing.
-            let (mut big, small) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-            big.extend(small);
-            big
-        });
-    if distinct.is_empty() {
-        return 1;
-    }
-    let genome = (distinct.len() as u64 * (sketch.w as u64 + 1) / 2).max(1);
-    let coverage = total_bases / genome;
-    ((coverage / TARGET_LAYOUT_COVERAGE) as usize).max(1)
+        .flat_map_iter(|r| sketch.seeds(r).into_iter().map(|m| m.hash))
+        .collect();
+    // Sorted, so the result does not depend on the number of threads.
+    seeds.par_sort_unstable();
+    let mut counts: Vec<usize> = seeds.chunk_by(|a, b| a == b).map(<[u64]>::len).collect();
+    counts.par_sort_unstable();
+    let mut seen = 0;
+    let depth = counts.into_iter().find(|&c| {
+        seen += c;
+        2 * seen >= seeds.len()
+    });
+    (depth.unwrap_or(1) / TARGET_LAYOUT_COVERAGE).max(1)
 }
 
 /// Cumulative byte offsets into `seq` for reads of the given `lens`, validating
@@ -491,12 +483,11 @@ pub fn build_reference(lens: &[u32], seq: &[u8], opts: &EncodeOpts) -> Result<Re
     let offs = compute_offs(lens, seq.len())?;
     let read_at = |r: usize| &seq[offs[r]..offs[r + 1]];
     let all_refs: Vec<&[u8]> = (0..n).map(read_at).collect();
-    let total_bases: u64 = lens.iter().map(|&l| u64::from(l)).sum();
 
     // ---- subsample the layout ------------------------------------------
     let stride = match opts.stride {
         Some(s) => s.max(1),
-        None => derive_stride(sketch, &all_refs, total_bases),
+        None => derive_stride(sketch, &all_refs),
     };
     // Raise the stride if needed so the subsample cannot exceed the ceiling; a
     // stride of `ceil(n / cap)` yields at most `cap` subsampled reads (#139).
@@ -1190,6 +1181,51 @@ mod tests {
                 b"ACGT"[(s & 3) as usize]
             })
             .collect()
+    }
+
+    /// `n` reads of 2 kb spread evenly over a random genome, one base in `errors`
+    /// substituted.
+    fn reads_at_depth(genome: usize, depth: usize, errors: u64) -> Vec<Vec<u8>> {
+        let g = rand_seq(genome, 5);
+        let n = genome * depth / 2_000;
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        (0..n)
+            .map(|i| {
+                let at = i * (genome - 2_000) / n;
+                let mut r = g[at..at + 2_000].to_vec();
+                for b in &mut r {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    if x.is_multiple_of(errors) {
+                        *b = if *b == b'A' { b'C' } else { b'A' };
+                    }
+                }
+                r
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_layout_stride_follows_the_depth_and_not_the_errors() {
+        let stride = |reads: &[Vec<u8>]| {
+            let refs: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
+            derive_stride(Sketch::hifi(), &refs)
+        };
+        // 200x: clean, and with HiFi errors, which make most distinct minimizers.
+        for errors in [u64::MAX, 500] {
+            let s = stride(&reads_at_depth(20_000, 200, errors));
+            assert!((3..=5).contains(&s), "stride {s} at one error in {errors}");
+        }
+        // Nothing to thin at the target depth or below it, nor in noisy reads.
+        assert_eq!(stride(&reads_at_depth(20_000, 40, 500)), 1);
+        assert_eq!(stride(&reads_at_depth(20_000, 3, 500)), 1);
+        assert_eq!(stride(&reads_at_depth(20_000, 200, 10)), 1);
+        assert_eq!(stride(&[]), 1);
+        // A shallow majority is not thinned for the sake of a deep repeat.
+        let mut mixed = reads_at_depth(100_000, 30, 500);
+        mixed.extend(reads_at_depth(4_000, 500, 500));
+        assert_eq!(stride(&mixed), 1);
     }
 
     fn roundtrip(reads: &[Vec<u8>], opts: &EncodeOpts) {

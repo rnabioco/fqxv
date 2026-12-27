@@ -1345,7 +1345,7 @@ fn tile_candidate_is_never_worse_than_order_k_on_nanopore() {
         ..Params::default()
     };
     let gated =
-        encode_sequence_stream(&lens, &seq, &params, Platform::Nanopore, Consensus::Try).unwrap();
+        encode_sequence_stream(&lens, &seq, &params, Platform::Nanopore, Contenders::ALL).unwrap();
     let order_k = order_k_stream(&lens, &seq, &params).unwrap();
     assert!(
         gated.len() <= order_k.len(),
@@ -1418,7 +1418,7 @@ fn hifi_tiled_block_roundtrip() {
         ..Params::default()
     };
     let coded =
-        encode_sequence_stream(&lens, &seq, &params, Platform::PacBio, Consensus::Try).unwrap();
+        encode_sequence_stream(&lens, &seq, &params, Platform::PacBio, Contenders::ALL).unwrap();
     assert_eq!(coded[0], SEQ_METHOD_TILE);
     let decoded = decode_sequence_stream(&coded, None).expect("decode tiled HiFi block");
     assert_eq!(decoded, (lens, seq));
@@ -1434,7 +1434,7 @@ fn hifi_keep_smaller_never_worse() {
     for err_period in [1000u64, 300, 50] {
         let (lens, seq) = deep_longread_seq(120, 2000, 90, 20_000, err_period);
         let encode = || {
-            encode_sequence_stream(&lens, &seq, &params, Platform::PacBio, Consensus::Try).unwrap()
+            encode_sequence_stream(&lens, &seq, &params, Platform::PacBio, Contenders::ALL).unwrap()
         };
         let with = encode();
         // SAFETY: no other thread is live between encodes; nextest isolates tests.
@@ -1452,32 +1452,106 @@ fn hifi_keep_smaller_never_worse() {
     }
 }
 
+/// The contenders left: shared reference, overlap codec, tiler.
+fn contenders(reference: bool, overlap: bool, tile: bool) -> Contenders {
+    Contenders {
+        reference,
+        overlap,
+        tile,
+    }
+}
+
 #[test]
-fn consensus_verdict_needs_both_codecs_to_lose_clearly() {
-    // Block 0 of real runs: (shared-reference, per-block overlap, best other).
+fn block_0_drops_each_codec_that_loses_clearly() {
+    let all = Contenders::ALL;
+    // Block 0 of real runs: shared reference, per-block overlap, best candidate.
     // SRR36938642: the reads collapse onto neither consensus.
     assert_eq!(
-        consensus_verdict(45_250_465, Some(44_325_444), 16_746_995),
-        Consensus::Skip
+        all.after(Some(45_250_465), Some(44_325_444), None, 16_746_995),
+        contenders(false, false, true)
     );
     // SRR26131795: hopeless per block, but the whole-file reference wins the file.
     assert_eq!(
-        consensus_verdict(2_773_924, Some(18_348_080), 4_591_590),
-        Consensus::Try
+        all.after(Some(2_773_924), Some(18_348_080), None, 4_591_590),
+        contenders(true, false, true)
     );
     // SRR39457985: the per-block stream loses by 2.3x because of the reference it
     // stores, while the shared one is the smallest of all, frame aside.
     assert_eq!(
-        consensus_verdict(2_885_207, Some(7_527_807), 3_221_908),
-        Consensus::Try
+        all.after(Some(2_885_207), Some(7_527_807), None, 3_221_908),
+        contenders(true, false, true)
     );
     // SRR29405828: both lose to the match model, by less than on SRR36938642.
     assert_eq!(
-        consensus_verdict(63_702_081, Some(59_589_958), 49_648_346),
-        Consensus::Skip
+        all.after(Some(63_702_081), Some(59_589_958), None, 49_648_346),
+        contenders(false, false, true)
     );
-    // The per-block codec alone still in reach.
-    assert_eq!(consensus_verdict(300, Some(110), 100), Consensus::Try);
+    // SRR11434954 (ecoli_hifi): the tiler is far behind too.
+    assert_eq!(
+        all.after(Some(2_059_707), Some(3_224_127), Some(3_934_149), 2_546_480),
+        contenders(true, false, false)
+    );
+    // The per-block codec alone still in reach keeps the reference.
+    assert_eq!(all.after(Some(300), Some(110), None, 100), all);
+    // From 15% on a codec is out, and the winner itself never is.
+    assert_eq!(all.after(None, Some(114), Some(100), 100), all);
+    assert_eq!(
+        all.after(None, Some(115), Some(100), 100),
+        contenders(true, false, true)
+    );
+    // What was not coded is not judged, and what is out stays out.
+    assert_eq!(all.after(None, None, None, 100), all);
+    let some = contenders(false, false, true);
+    assert_eq!(some.after(Some(1), Some(1), Some(1), 1), some);
+}
+
+#[test]
+fn a_dropped_codec_is_not_coded() {
+    let (lens, seq) = deep_longread_seq(60, 2000, 200, 12_000, 300);
+    let encode = |c| {
+        PlainCandidates::encode(&lens, &seq, &Params::default(), Platform::PacBio, c, None).unwrap()
+    };
+    let all = encode(Contenders::ALL);
+    assert!(all.overlap.is_some() && all.tile.is_some());
+    let c = encode(contenders(true, false, true));
+    assert!(c.overlap.is_none() && c.tile == all.tile);
+    let c = encode(contenders(true, true, false));
+    assert!(c.overlap == all.overlap && c.tile.is_none());
+}
+
+#[test]
+fn a_quarter_of_a_deep_block_rules_codecs_out() {
+    // Many reads of a small genome: the overlap codec and the tiler lose to the match
+    // model on the whole block, and a quarter of it says so. What was already out is
+    // not brought back.
+    let params = Params::default();
+    let narrow = |lens: &[u32], seq: &[u8], c| {
+        narrow_by_sample(lens, seq, &params, Platform::PacBio, c).unwrap()
+    };
+    let (lens, seq) = deep_longread_seq(400, 2000, 7, 4000, 300);
+    let size = |c: Option<Vec<u8>>| c.unwrap().len();
+    let c = PlainCandidates::encode(
+        &lens,
+        &seq,
+        &params,
+        Platform::PacBio,
+        Contenders::ALL,
+        None,
+    )
+    .unwrap();
+    let (overlap, tile, matched) = (size(c.overlap), size(c.tile), size(c.matched));
+    assert!(hopeless(overlap, matched) && hopeless(tile, matched));
+    assert_eq!(
+        narrow(&lens, &seq, Contenders::ALL),
+        contenders(true, false, false)
+    );
+    let none = contenders(true, false, false);
+    assert_eq!(narrow(&lens, &seq, none), none);
+    // Too few reads for a sample of any size: nothing is decided.
+    assert_eq!(
+        narrow(&lens[..3], &seq[..6000], Contenders::ALL),
+        Contenders::ALL
+    );
 }
 
 #[test]
@@ -1502,15 +1576,17 @@ fn hopeless_consensus_is_skipped_after_block_0() {
         ..Params::default()
     };
     let (lens, seq) = deep_longread_seq(40, 2000, 20, 4000, 300);
-    let (_, _, verdict) = encode_sequence_stream_shared(
+    let (_, _, left) = encode_sequence_stream_shared(
         &lens,
         &seq,
         &params(1),
         Platform::PacBio,
         &whole_file_reference(120),
+        Contenders::ALL,
     )
     .unwrap();
-    assert_eq!(verdict, Consensus::Skip);
+    // The tiler is as far behind, and goes for a reason of its own.
+    assert_eq!(left, contenders(false, false, false));
 
     let mut plain = Vec::new();
     compress_buffered_plain(&input, &mut plain, params(4), 1).expect("plain layout");
@@ -1763,8 +1839,15 @@ fn order_k_is_dropped_only_when_it_cannot_be_kept() {
     assert!(c.stream.is_none() && c.plain.is_none() && c.hashed.is_none());
 
     // A long-read block codes order-k as far as its best rival, and no further.
-    let c = PlainCandidates::encode(&lens, &seq, &params, Platform::PacBio, Consensus::Try, None)
-        .unwrap();
+    let c = PlainCandidates::encode(
+        &lens,
+        &seq,
+        &params,
+        Platform::PacBio,
+        Contenders::ALL,
+        None,
+    )
+    .unwrap();
     assert!(c.order_k.stream.is_none());
     assert!(c.into_smallest().unwrap().len() < hashed);
     // Its shared-reference stream has to be beaten too.
@@ -1773,7 +1856,7 @@ fn order_k_is_dropped_only_when_it_cannot_be_kept() {
         &seq,
         &params,
         Platform::PacBio,
-        Consensus::Try,
+        Contenders::ALL,
         Some(plain),
     )
     .unwrap();
@@ -1906,9 +1989,9 @@ fn lzma_candidate_is_gated_off_on_nanopore_platform() {
         ..Params::default()
     };
     let coded =
-        encode_sequence_stream(&lens, &seq, &params, Platform::Unknown, Consensus::Try).unwrap();
+        encode_sequence_stream(&lens, &seq, &params, Platform::Unknown, Contenders::ALL).unwrap();
     let gated =
-        encode_sequence_stream(&lens, &seq, &params, Platform::Nanopore, Consensus::Try).unwrap();
+        encode_sequence_stream(&lens, &seq, &params, Platform::Nanopore, Contenders::ALL).unwrap();
 
     assert_eq!(
         coded[0], SEQ_METHOD_LZMA,
@@ -1966,6 +2049,152 @@ fn reorder_falls_back_to_plain_and_round_trips_on_low_redundancy() {
     let mut out = Vec::new();
     decompress(&reordered[..], &mut out, 4).expect("decompress");
     assert_eq!(out, input, "reorder fallback must round-trip byte-exact");
+}
+
+#[test]
+fn the_reference_wins_outright_only_far_ahead_of_the_match_model() {
+    // Block 0 of ecoli_hifi, whose whole archive is smallest with the reference. The
+    // match model is much closer to it than the overlap codec, so the older shortcut,
+    // which waits for 3x the frame, does not see it.
+    let (against, matched, bases_0, bases, frame) = (
+        2_059_707,
+        2_546_480,
+        268_442_087,
+        1_547_316_945,
+        1_337_533usize,
+    );
+    assert!(reference_wins_outright(
+        against, matched, bases_0, bases, frame
+    ));
+    assert!(!shortcut_to_shared_layout(
+        against, matched, bases_0, bases, frame
+    ));
+    // Not when the saving predicted for the file is under 1.5 times the frame.
+    assert!(!reference_wins_outright(
+        against,
+        matched,
+        bases_0,
+        bases,
+        frame * 3 / 2
+    ));
+    // Nor when the match model is close, however small the frame.
+    assert!(!reference_wins_outright(100, 114, 10, 1_000_000, 1));
+    assert!(reference_wins_outright(100, 115, 10, 1_000_000, 1));
+    // SRR36938642: the reference loses.
+    assert!(!reference_wins_outright(
+        45_250_465,
+        16_746_995,
+        268_442_087,
+        1_346_000_000,
+        1
+    ));
+    assert!(!reference_wins_outright(10, 20, 0, 100, 1));
+}
+
+/// Reads whose every block covers the same genome about four times, so that only the
+/// whole-file reference holds the genome once, and the options to split them that way.
+fn reference_wins_fixture() -> (Vec<u8>, impl Fn(usize) -> Params) {
+    let input = deep_longread_fastq(240, 5000, 1009, 45_000, 1000);
+    let params = |threads| Params {
+        threads,
+        block_reads: 40,
+        platform: Some(Platform::PacBio),
+        ..Params::default()
+    };
+    (input, params)
+}
+
+#[test]
+fn a_file_the_reference_wins_outright_is_the_same_on_any_number_of_threads() {
+    let (input, params) = reference_wins_fixture();
+    let (lens, seq) = deep_longread_seq(240, 5000, 1009, 45_000, 1000);
+    let opts = fqxv_lroverlap::EncodeOpts {
+        sketch: sketch_for(Platform::PacBio, SeedContext::WholeFile),
+        ..Default::default()
+    };
+    let reference = fqxv_lroverlap::build_reference(&lens, &seq, &opts).unwrap();
+    let (lens_0, seq_0) = (&lens[..40], &seq[..200_000]);
+    let probe = SharedProbe::encode(lens_0, seq_0, Platform::PacBio, &reference).unwrap();
+    assert!(
+        reference_wins_outright(
+            probe.against.len(),
+            probe.matched.as_ref().unwrap().len(),
+            200_000,
+            1_200_000,
+            reference.encode().unwrap().len(),
+        ),
+        "the fixture must take the short way: {} against, {:?} matched, {} frame",
+        probe.against.len(),
+        probe.matched.as_ref().map(Vec::len),
+        reference.encode().unwrap().len()
+    );
+    // Taking it codes the block as the blocks after it are coded.
+    let p = params(1);
+    let blind = encode_sequence_stream_shared_only(lens_0, seq_0, &p, Platform::PacBio, &reference);
+    assert!(probe.into_shared(lens_0, seq_0, &p).unwrap() == blind.unwrap());
+
+    let compress = |threads| {
+        let mut out = Vec::new();
+        compress_auto(&input[..], &mut out, params(threads)).unwrap();
+        out
+    };
+    let archive = compress(1);
+    let header = read_header(&mut &archive[..]).unwrap();
+    assert!(header.flags & FLAG_GLOBAL_REFERENCE != 0);
+    assert!(compress(4) == archive);
+    let mut out = Vec::new();
+    decompress(&archive[..], &mut out, 4).unwrap();
+    assert!(out == input);
+}
+
+#[test]
+fn the_full_contest_reuses_the_probed_streams() {
+    // Two streams that cannot come from the reads: they are kept, so not coded again.
+    let (lens, seq) = deep_longread_seq(40, 2000, 100, 6000, 300);
+    let probe = SharedProbe {
+        against: vec![SEQ_METHOD_OVERLAP_REF, 7],
+        matched: Some(vec![SEQ_METHOD_MATCH, 9, 9]),
+    };
+    let params = Params::default();
+    let (shared, plain, _) = probe
+        .into_both(&lens, &seq, &params, Platform::PacBio, Contenders::ALL)
+        .unwrap();
+    assert_eq!(shared, [SEQ_METHOD_OVERLAP_REF, 7]);
+    assert_eq!(plain, [SEQ_METHOD_MATCH, 9, 9]);
+}
+
+#[test]
+fn an_archive_past_its_sequence_limit_is_given_up() {
+    let within = |input: &[u8], params: Params, limit| {
+        let mut out = Vec::new();
+        let stats = compress_buffered_within(input, &mut out, params, 1, limit).unwrap();
+        assert_eq!(
+            stats.map(|s| s.out_bytes),
+            (!out.is_empty()).then_some(out.len() as u64)
+        );
+        out
+    };
+    // One file that takes the shared reference, one whose block 0 rules it out.
+    let (shared, params) = reference_wins_fixture();
+    let plain = deep_longread_fastq(120, 2000, 20, 4000, 300);
+    for (input, adopts) in [(shared, true), (plain, false)] {
+        let archive = within(&input, params(2), None);
+        let header = read_header(&mut &archive[..]).unwrap();
+        assert_eq!(header.flags & FLAG_GLOBAL_REFERENCE != 0, adopts);
+        // The limit is on what the sequence takes, together with the reference frame.
+        let footer = footer_of(&archive);
+        let seq: u64 = footer.stream_locs.iter().map(|s| u64::from(s[1].len)).sum();
+        let mut r = io::Cursor::new(&archive);
+        read_header(&mut r).unwrap();
+        let frame = if adopts {
+            footer.groups[0].0 - r.position() - 8
+        } else {
+            0
+        };
+        assert!(within(&input, params(2), Some(seq + frame)) == archive);
+        assert!(within(&input, params(2), Some(seq + frame - 1)).is_empty());
+        assert!(within(&input, params(2), Some(0)).is_empty());
+    }
 }
 
 #[test]

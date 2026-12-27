@@ -428,8 +428,10 @@ impl SpooledInput {
 /// exactly what [`Params::group_reads`] off would have written.
 ///
 /// The second is a real archive too, written until it is complete or has outgrown the
-/// first, so the choice is measured. Above [`SHARED_REFERENCE_MAX_TEXT`] it is the
-/// plain layout without a whole-file reference.
+/// first, so the choice is measured, but for one shortcut: it is also given up when its
+/// sequence alone is so large that the other streams cannot make up for it
+/// ([`ungrouped_seq_limit`]). Above [`SHARED_REFERENCE_MAX_TEXT`] it is the plain layout
+/// without a whole-file reference, and that shortcut is not taken.
 ///
 /// Under [`Params::encrypt`] both are encrypted, each with a salt, and so a key, of its
 /// own: two archives under one key would use every nonce twice. The input is encrypted
@@ -457,11 +459,12 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
         _ => None,
     };
     let (Some(blocks), Some(order)) = (blocks, order) else {
-        return compress_ungrouped(input, &lens, budget, writer, params, platform, &pool);
+        return compress_ungrouped(input, &lens, budget, writer, params, platform, &pool, None)?
+            .ok_or(Error::Malformed("no archive written"));
     };
 
     let mut grouped = SpoolWriter::new(&params.spool);
-    let stats = write_grouped(
+    let (stats, seq_bytes) = write_grouped(
         &mut grouped,
         &input,
         &blocks,
@@ -478,17 +481,28 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
         limit: grouped.len(),
         outgrown: false,
     };
-    let plain = compress_ungrouped(input, &lens, budget, &mut capped, params, platform, &pool);
+    let limit = Some(ungrouped_seq_limit(grouped.len(), seq_bytes, order.len()));
+    let plain = compress_ungrouped(
+        input,
+        &lens,
+        budget,
+        &mut capped,
+        params,
+        platform,
+        &pool,
+        limit,
+    );
+    // Stopped by either limit, or a complete archive.
+    let ungrouped = match plain {
+        _ if capped.outgrown => None,
+        plain => plain?,
+    };
     info!(
         grouped = grouped.len(),
-        ungrouped = if capped.outgrown {
-            None
-        } else {
-            Some(capped.inner.len())
-        },
+        ungrouped = ungrouped.as_ref().map(|_| capped.inner.len()),
         "comparing grouped and ungrouped archives"
     );
-    if capped.outgrown {
+    let Some(stats) = ungrouped else {
         if largest > block_reads {
             warn!(
                 "grouping overlapping reads made the archive smaller, with up to {largest} reads \
@@ -499,11 +513,20 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
         grouped.finish()?.copy_to(&mut writer)?;
         writer.flush()?;
         return Ok(stats);
-    }
-    let stats = plain?;
+    };
     capped.inner.finish()?.copy_to(&mut writer)?;
     writer.flush()?;
     Ok(stats)
+}
+
+/// The sequence bytes at which an ungrouped archive is given up for a grouped one of
+/// `grouped` bytes, `seq` of them sequence and `order` the read order.
+///
+/// The grouped archive also pays for the order. For the rest, names and qualities,
+/// grouping changes little: the names cost more grouped, and the qualities are the same
+/// ones in other blocks. A thousandth of it is allowed for what they may save ungrouped.
+fn ungrouped_seq_limit(grouped: u64, seq: u64, order: usize) -> u64 {
+    seq + order as u64 + grouped.saturating_sub(seq) / 1000
 }
 
 /// Fails once more than `limit` bytes are written.
@@ -536,21 +559,24 @@ fn compress_ungrouped<W: Write>(
     params: Params,
     platform: Platform,
     pool: &rayon::ThreadPool,
-) -> Result<Stats> {
+    seq_limit: Option<u64>,
+) -> Result<Option<Stats>> {
     if input.text_len <= SHARED_REFERENCE_MAX_TEXT {
         drop(input.records);
-        return compress_buffered(&input.text.into_memory()?, writer, params, 1);
+        let text = input.text.into_memory()?;
+        return compress_buffered_within(&text, writer, params, 1, seq_limit);
     }
     let blocks: Vec<Vec<u32>> =
         block_ranges_from_lens(lens.iter().copied(), params.block_reads.max(1), budget, 1)
             .into_iter()
             .map(|(s, e)| (s as u32..e as u32).collect())
             .collect();
-    write_grouped(writer, &input, &blocks, None, &params, platform, pool)
+    let (stats, _) = write_grouped(writer, &input, &blocks, None, &params, platform, pool)?;
+    Ok(Some(stats))
 }
 
 /// Write the plain layout with the given reads in each block, behind the read-order
-/// frame when there is one.
+/// frame when there is one. Also returns how many of the bytes are sequence.
 fn write_grouped<W: Write>(
     writer: W,
     input: &SpooledInput,
@@ -559,7 +585,7 @@ fn write_grouped<W: Write>(
     params: &Params,
     platform: Platform,
     pool: &rayon::ThreadPool,
-) -> Result<Stats> {
+) -> Result<(Stats, u64)> {
     let ctxmix = blocks
         .iter()
         .any(|reads| takes_ctxmix(reads.iter().map(|&i| input.records[i as usize].seq)));
@@ -614,32 +640,33 @@ fn write_grouped<W: Write>(
         ..Stats::default()
     };
 
-    // The first block decides whether the consensus codec is worth trying on the rest.
+    // The first block decides which of the expensive codecs are worth trying on the rest.
     let first = input.block(&blocks[0])?;
     let threads = pool.current_num_threads().max(1);
     let cost = BlockCost::to_encode(&first, params, platform);
     let at_once = Budget::new(params.memory).blocks(cost, threads, threads);
-    let (seq, consensus) =
+    let (seq, contenders) =
         pool.install(|| encode_sequence_stream_probe(&first.lens, &first.seq, params, platform))?;
     let quality = QualityPlan::adaptive(ctxmix);
-    let payload = pool.install(|| compress_block_with_seq(&first, params, platform, &seq, quality));
-    write_blocks(
-        &mut w,
-        &[first],
-        vec![payload],
-        &mut stats,
-        &mut index,
-        cipher,
-    )?;
-
-    let mut rest = blocks[1..].iter();
+    // Its names and qualities are coded alongside the other blocks.
+    let mut first = Some((first, seq));
+    let mut todo = blocks.iter();
     map_ordered(
         pool,
         || at_once,
-        || Ok(rest.next()),
-        |reads| {
-            let blk = input.block(reads)?;
-            let payload = compress_block(&blk, params, platform, consensus, quality)?;
+        || Ok(todo.next().map(|reads| (reads, first.take()))),
+        |(reads, probed)| {
+            let (blk, payload) = match probed {
+                Some((blk, seq)) => {
+                    let payload = compress_block_with_seq(&blk, params, platform, &seq, quality)?;
+                    (blk, payload)
+                }
+                None => {
+                    let blk = input.block(reads)?;
+                    let payload = compress_block(&blk, params, platform, contenders, quality)?;
+                    (blk, payload)
+                }
+            };
             // Only the read count is needed from here on.
             let counted = RawBlock {
                 header_ends: blk.header_ends,
@@ -661,7 +688,8 @@ fn write_grouped<W: Write>(
     let footer_bytes = write_footer(&mut w, &index, stats.reads, cipher)?;
     w.flush()?;
     stats.out_bytes += footer_bytes;
-    Ok(stats)
+    let seq_bytes = index.streams.iter().map(|s| u64::from(s[1].len)).sum();
+    Ok((stats, seq_bytes))
 }
 
 #[cfg(test)]
@@ -688,6 +716,12 @@ mod tests {
                 assert!(reads.iter().all(|&r| usize::from(o.block[r as usize]) == b));
             }
         }
+    }
+
+    #[test]
+    fn the_ungrouped_attempt_gets_the_order_and_a_thousandth_of_the_rest() {
+        assert_eq!(ungrouped_seq_limit(1_000_000, 200_000, 50), 200_850);
+        assert_eq!(ungrouped_seq_limit(10, 10, 0), 10);
     }
 
     #[test]
