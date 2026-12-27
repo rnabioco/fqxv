@@ -7,6 +7,9 @@
 //! the table is only written when the first block's saving pays for it. An archive
 //! made with [`Params::static_quality`] is therefore never larger than one made
 //! without. `docs/design/static-quality.md` has the design and the measurements.
+//!
+//! The shared-reference writer has more to go on than the first block, because it holds
+//! a whole chunk before it writes the header: see [`TableGate`].
 
 use super::*;
 use fqxv_qtable::{Reads, Table};
@@ -51,6 +54,8 @@ pub(crate) const TABLE_MAGIC: [u8; 4] = *b"FQXT";
 pub(crate) const TABLE_FRAME_HEAD: usize = TABLE_MAGIC.len() + CRC_LEN;
 /// Copies of the table an archive stores, back to back.
 pub(crate) const TABLE_COPIES: usize = 2;
+/// Longest a table can be as stored: sealed ([`MAX_TABLE_BYTES`] otherwise).
+pub(crate) const MAX_STORED_TABLE: usize = MAX_TABLE_BYTES + fqxv_crypt::TAG_LEN;
 /// Longest a table's byte form can be: four values and every row stored.
 pub(crate) const MAX_TABLE_BYTES: usize = 5 + fqxv_qtable::ROWS.div_ceil(8) + 3 * fqxv_qtable::ROWS;
 /// Most reads per spot the coder takes. A wider archive keeps today's coder.
@@ -65,9 +70,13 @@ const SAMPLE_SPOTS: usize = 80_000;
 #[derive(Clone)]
 pub struct QualityTable {
     table: Table,
-    /// The table as stored. One table has one byte form.
+    /// The table as stored: its byte form, of which a table has only one, or that
+    /// sealed in an encrypted archive.
     bytes: Vec<u8>,
-    /// xxh3-64 of `bytes`: what the header and every block coded from the table name.
+    /// xxh3-64 of the byte form, never of the sealed one: what every block coded from
+    /// the table names. The header names the stored bytes instead
+    /// ([`QualityTable::stored_digest`]), so that it can be checked without the
+    /// passphrase and tells nothing about the table.
     digest: u64,
     /// Reads per spot of the archive the table belongs to, where that is known: a
     /// stream coded from the table must name the same number. It is the header's
@@ -105,7 +114,13 @@ impl QualityTable {
         self
     }
 
-    /// Read a table from the bytes of one frame.
+    /// The same table as an encrypted archive stores it.
+    pub(crate) fn sealed(mut self, cipher: &fqxv_crypt::ArchiveCipher) -> Self {
+        self.bytes = cipher.seal_quality_table(&self.table.to_bytes());
+        self
+    }
+
+    /// Read a table from its byte form.
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
         Ok(QualityTable {
             table: Table::from_bytes(bytes)?,
@@ -120,9 +135,9 @@ impl QualityTable {
         &self.bytes
     }
 
-    /// What ties a block to this table.
-    pub(crate) fn digest(&self) -> u64 {
-        self.digest
+    /// What ties the header to the stored bytes.
+    pub(crate) fn stored_digest(&self) -> u64 {
+        xxhash_rust::xxh3::xxh3_64(&self.bytes)
     }
 
     /// Bytes both frames take in an archive.
@@ -241,7 +256,7 @@ pub(crate) fn decode_static(
     )?)
 }
 
-/// The table's place in a header: its length as stored and its digest
+/// The table's place in a header: its length and digest, both of the bytes as stored
 /// ([`EXT_TAG_QUALITY_TABLE`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QualityTableHeader {
@@ -261,28 +276,35 @@ impl QualityTableHeader {
 /// `None` without the feature bit, where there are no frames.
 ///
 /// A copy is intact when its marker, its CRC-32C and the header's digest all agree
-/// with its bytes, and those bytes are a table. Both copies are always read, so the
+/// with its bytes. Both copies are always read, so the
 /// reader ends up past them whichever is used. With no intact copy the archive's
-/// static-table quality cannot be decoded, and this is an error.
+/// static-table quality cannot be decoded, and this is an error. `cipher` opens the
+/// table of an encrypted archive.
 pub(crate) fn read_quality_table<R: Read>(
     r: &mut R,
     header: &Header,
+    cipher: Option<&fqxv_crypt::ArchiveCipher>,
 ) -> Result<Option<QualityTable>> {
     let Some(h) = header.quality_table else {
         return Ok(None);
     };
-    let (table, _) = read_table_frames(r, &h)?;
-    let table = table.ok_or(Error::Corrupt {
+    let (stored, _) = read_table_frames(r, &h)?;
+    let stored = stored.ok_or(Error::Corrupt {
         what: "quality table (both copies)".to_string(),
     })?;
+    let table = match cipher {
+        Some(c) => QualityTable::from_bytes(&c.open_quality_table(&stored)?)?,
+        None => QualityTable::from_bytes(&stored)?,
+    };
     Ok(Some(table.for_group(header.group_size)))
 }
 
-/// Read both table frames: the table of the first intact one, and how many are intact.
+/// Read both table frames: the contents of the first intact one, and how many are
+/// intact.
 fn read_table_frames<R: Read>(
     r: &mut R,
     h: &QualityTableHeader,
-) -> Result<(Option<QualityTable>, usize)> {
+) -> Result<(Option<Vec<u8>>, usize)> {
     let mut frame = vec![0u8; TABLE_FRAME_HEAD + h.len as usize];
     let (mut table, mut intact) = (None, 0);
     for _ in 0..TABLE_COPIES {
@@ -295,7 +317,7 @@ fn read_table_frames<R: Read>(
         })?;
         if let Some(t) = check_table_frame(&frame, h) {
             intact += 1;
-            table.get_or_insert(t);
+            table.get_or_insert_with(|| t.to_vec());
         }
     }
     Ok((table, intact))
@@ -314,40 +336,21 @@ pub(crate) fn intact_table_copies<R: Read + Seek>(
     Ok(Some(read_table_frames(r, &h)?.1))
 }
 
-/// The table in one frame, if the frame is intact: its marker, its CRC-32C over the
-/// table's bytes, and the header's digest of them each have to hold.
-pub(crate) fn check_table_frame(frame: &[u8], h: &QualityTableHeader) -> Option<QualityTable> {
+/// The table in one frame, as stored, if the frame is intact: its marker, its CRC-32C
+/// over the table's bytes, and the header's digest of them each have to hold.
+pub(crate) fn check_table_frame<'a>(frame: &'a [u8], h: &QualityTableHeader) -> Option<&'a [u8]> {
     let (head, bytes) = frame.split_at(TABLE_FRAME_HEAD);
     let (magic, crc) = head.split_at(TABLE_MAGIC.len());
     if magic != TABLE_MAGIC || crc != crc32c(bytes).to_le_bytes() {
         return None;
     }
-    QualityTable::from_bytes(bytes)
-        .ok()
-        .filter(|t| t.digest == h.digest)
-}
-
-/// Refuse the one pair of options that cannot be written together: a quality table
-/// and the short-read shared reference ([`Params::shared_reference`]).
-///
-/// That layout keeps quality readable without the reference, and a quality stream
-/// coded from the table needs its block's bases, which there need the reference. It
-/// also has a block writer and a reader of its own that know nothing of the table.
-/// Asking for both is an error, not something to settle silently for one of them.
-pub(crate) fn check_static_alone(params: &Params) -> Result<()> {
-    if params.static_quality && params.shared_reference.is_some() {
-        return Err(Error::Malformed(
-            "static-table quality is not supported together with the shared reference \
-             (--static-quality with --shared-reference); use one of them",
-        ));
-    }
-    Ok(())
+    (xxhash_rust::xxh3::xxh3_64(bytes) == h.digest).then_some(bytes)
 }
 
 /// Whether `params` asks for static-table quality and the archive can carry it: it
-/// is not combined with encryption, nor with more than two reads per spot.
+/// is not combined with more than two reads per spot.
 pub(crate) fn static_wanted(params: &Params, group: usize) -> bool {
-    params.static_quality && params.encrypt.is_none() && (1..=MAX_STATIC_GROUP).contains(&group)
+    params.static_quality && (1..=MAX_STATIC_GROUP).contains(&group)
 }
 
 /// Fit a table to reads, which are whole spots of `group`. `None` if the coder does
@@ -467,6 +470,114 @@ fn code_static(
         return Ok(None);
     }
     table.encode(&b.lens, &b.seq, &apply_binning(&b.qual, binning), group)
+}
+
+/// A block's quality stream, and today's coder's where that is not the same one.
+pub(crate) struct EitherQuality {
+    pub(crate) coded: Vec<u8>,
+    /// Set if `coded` is from a table: what the block has without the table.
+    pub(crate) adaptive: Option<Vec<u8>>,
+}
+
+/// Code a block's quality with `fqz`, and from `table` if there is one. The smaller is
+/// the block's, and a tie keeps today's. One after the other, for callers whose blocks
+/// already keep every thread busy.
+pub(crate) fn code_either(
+    table: Option<&QualityTable>,
+    b: &RawBlock,
+    group: usize,
+    binning: QualityBinning,
+    fqz: impl FnOnce() -> std::result::Result<Vec<u8>, fqxv_fqzcomp::Error>,
+) -> Result<EitherQuality> {
+    let Some(table) = table else {
+        return Ok(EitherQuality {
+            coded: fqz()?,
+            adaptive: None,
+        });
+    };
+    CODER_NANOS[2].fetch_add(1, Ordering::Relaxed);
+    let adaptive = timed(0, fqz)?;
+    let coded = timed(1, || code_static(table, b, group, binning))?;
+    Ok(match coded.filter(|c| c.len() < adaptive.len()) {
+        Some(coded) => EitherQuality {
+            coded,
+            adaptive: Some(adaptive),
+        },
+        None => EitherQuality {
+            coded: adaptive,
+            adaptive: None,
+        },
+    })
+}
+
+/// Decides whether a shared-reference archive gets its quality table: once the blocks of
+/// the first chunk have together saved more than the table adds. The header is not due
+/// before that chunk is complete, so unlike [`adopt_table`] this need not have the first
+/// block pay for the table alone. Later blocks keep the smaller stream each, so the
+/// archive is never larger than without the table.
+///
+/// Blocks pass through in file order, so the decision is the same on any number of
+/// threads.
+pub(crate) struct TableGate {
+    /// What the table adds to the archive. `None` once there is nothing to decide.
+    overhead: Option<u64>,
+    saved: u64,
+    /// Whether the table is in the archive, once that is certain.
+    kept: bool,
+}
+
+impl TableGate {
+    /// For `table`, which is to be sealed if `encrypted`.
+    pub(crate) fn new(table: Option<&QualityTable>, encrypted: bool) -> Self {
+        let seals = if encrypted {
+            TABLE_COPIES * fqxv_crypt::TAG_LEN
+        } else {
+            0
+        };
+        TableGate {
+            overhead: table.map(|t| (t.overhead() + seals) as u64),
+            saved: 0,
+            kept: false,
+        }
+    }
+
+    /// Take the next block into account. It holds both streams only as long as either
+    /// may be needed.
+    pub(crate) fn pass(&mut self, q: &mut EitherQuality) {
+        if let (Some(overhead), Some(adaptive)) = (self.overhead, &q.adaptive) {
+            self.saved += (adaptive.len() - q.coded.len()) as u64;
+            if self.saved > overhead {
+                self.overhead = None;
+                self.kept = true;
+            }
+        }
+        if self.overhead.is_none() {
+            self.settle(q);
+        }
+    }
+
+    /// The first chunk is complete: whether the archive gets the table. Its
+    /// blocks are to be [settled](Self::settle) then. If there is no table, they and any
+    /// that pass later go back to today's coder.
+    pub(crate) fn close(&mut self) -> bool {
+        debug!(
+            saved = self.saved,
+            overhead = self.overhead,
+            kept = self.kept,
+            "quality table weighed against the first chunk"
+        );
+        self.overhead = None;
+        self.kept
+    }
+
+    /// Settle a block that passed before the first chunk was complete.
+    pub(crate) fn settle(&self, q: &mut EitherQuality) {
+        if let Some(adaptive) = q.adaptive.take()
+            && !self.kept
+        {
+            q.coded = adaptive;
+        }
+    }
 }
 
 /// What [`adopt_table`] decided, and the first block's quality stream, which it had

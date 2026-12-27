@@ -13,8 +13,8 @@
 //! specification of the stream, and the only coder off x86-64; the vector coders
 //! write and read the same bytes, for damaged streams too, and are tested
 //! against it. The design, and the measurements behind it, are in
-//! `docs/design/static-quality.md`. The `fqxv` container uses this crate behind its
-//! experimental `static_quality` option.
+//! `docs/design/static-quality.md`. The `fqxv` container uses this crate where
+//! `Params::static_quality` is set, as the command line does by default.
 //!
 //! The table fit, the scalar coder and every decoder use no floating point, so
 //! that neither the table nor the coded bytes can differ between platforms. The

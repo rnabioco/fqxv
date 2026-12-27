@@ -587,8 +587,9 @@ impl PyIndex {
     }
 
     /// Decode a fetched **quality** column that is coded from the archive's quality
-    /// table (`quality_needs_table_bytes`). `sequence` is the same row group's
-    /// fetched sequence column, still coded, and `table` the bytes of one of
+    /// table (`quality_needs_table_bytes`). `sequences` are the same row group's reads,
+    /// from `decode_sequences_bytes` or, with `needs_reference`, from
+    /// `SequenceReader.sequences`, and `table` the bytes of one of
     /// `quality_table_ranges`, which are verified here too.
     ///
     /// An index from `open_index` knows the archive's reads per spot and refuses a
@@ -598,11 +599,16 @@ impl PyIndex {
         &self,
         py: Python<'py>,
         coded: &[u8],
-        sequence: &[u8],
+        sequences: Vec<Bound<'py, PyBytes>>,
         table: &[u8],
     ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
         let table = self.inner.decode_quality_table(table).map_err(map_err)?;
-        let (lens, bases) = decode_sequence(sequence).map_err(map_err)?;
+        let mut lens = Vec::with_capacity(sequences.len());
+        let mut bases = Vec::new();
+        for s in &sequences {
+            lens.push(s.as_bytes().len() as u32);
+            bases.extend_from_slice(s.as_bytes());
+        }
         let (lens, qual) =
             decode_quality_with_table(coded, &lens, &bases, &table).map_err(map_err)?;
         let mut out = Vec::new();
@@ -736,6 +742,9 @@ fn project(
         }
         return Ok(out);
     }
+    // For quality that needs its group's sequence, where that needs a reference. One
+    // reader for all groups, so that it follows the reference once.
+    let mut with_reference: Option<SequenceReader> = None;
     // The quality table, read the first time a group's quality needs it.
     let mut table: Option<QualityTable> = None;
     for (&g, range) in selected.iter().zip(ranges) {
@@ -754,16 +763,26 @@ fn project(
                 // can't be projected alone — fetch and decode this group's
                 // sequence first, then hand it to the quality decoder.
                 let (lens, qual) = if quality_needs_sequence(&buf) {
-                    let srange = index.byte_ranges(&[g], Stream::Sequence)?;
-                    let srange = srange
-                        .into_iter()
-                        .next()
-                        .ok_or(fqxv_core::Error::Malformed("row-group index out of range"))?;
-                    r.seek(SeekFrom::Start(srange.start))?;
-                    let mut sbuf = vec![0u8; (srange.end - srange.start) as usize];
-                    r.read_exact(&mut sbuf)?;
-                    index.verify_stream(g, Stream::Sequence, &sbuf)?;
-                    let (slens, bases) = decode_sequence(&sbuf)?;
+                    let (slens, bases) = if index.needs_reference() {
+                        if with_reference.is_none() {
+                            r.seek(SeekFrom::Start(0))?;
+                            let reader = SequenceReader::new(&mut r, index.clone(), None)?;
+                            with_reference = Some(reader);
+                        }
+                        let reader = with_reference.as_mut().expect("just set");
+                        reader.sequence(g, fetch_from(&mut r))?
+                    } else {
+                        let srange = index.byte_ranges(&[g], Stream::Sequence)?;
+                        let srange = srange
+                            .into_iter()
+                            .next()
+                            .ok_or(fqxv_core::Error::Malformed("row-group index out of range"))?;
+                        r.seek(SeekFrom::Start(srange.start))?;
+                        let mut sbuf = vec![0u8; (srange.end - srange.start) as usize];
+                        r.read_exact(&mut sbuf)?;
+                        index.verify_stream(g, Stream::Sequence, &sbuf)?;
+                        decode_sequence(&sbuf)?
+                    };
                     if quality_needs_table(&buf) {
                         if table.is_none() {
                             table = read_quality_table(&mut r, &index)?;

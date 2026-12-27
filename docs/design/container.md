@@ -72,13 +72,13 @@ footer:
                    [8] stream_offset (LE)   (absolute offset of the coded bytes)
                    [4] stream_len    (LE)   (coded length)
                    [4] stream_crc32c (LE)   (over exactly those coded bytes)
+  only with STATIC_QUALITY: [4] "FQXQ"  [8] offset  [4] len  [4] CRC-32C (LE)
+                                        (of the first copy's table bytes)
   only with GROUPED: [4] "FQXO"  [8] offset  [4] len  [4] CRC-32C (LE)
                                         (of the order bytes)
   only with SHARED_REFERENCE: [4] "FQXS"  [4] frame count (LE)
     per reference frame: [8] offset of its marker  [8] payload length
                          [4] CRC-32C  [1] kind
-  only with STATIC_QUALITY: [4] "FQXQ"  [8] offset  [4] len  [4] CRC-32C (LE)
-                                        (of the first copy's table bytes)
   [8]  total_reads (LE)
   [4]  whole_file_crc (LE)              (CRC-32C of byte 0 .. total_reads)
   [4]  footer_crc (LE)                  (CRC-32C of the footer body above)
@@ -215,11 +215,13 @@ know it do not need the bit. `STATIC_QUALITY` is required of every reader, becau
 of the frames: one that does not expect them would read the first as a block. The
 bit is set exactly when the archive has a table. Where the input is read as it is
 compressed, the first block decides that as well: the table is fitted to it, and
-kept if it pays for itself there. A table is never
-combined with encryption, with more than two reads per spot, with the long-read
-layouts (`GLOBAL_REFERENCE` in the plain layout, `GROUPED`), or with the
-[shared reference](#shared-reference-for-short-reads), whose layout keeps quality
-readable without the bases. The design and its
+kept if it pays for itself there; an encoder that tries the [shared
+reference](#shared-reference-for-short-reads) asks its whole first chunk. With
+`ENCRYPTED` the frames hold the sealed table: the header's length and digest, the
+frames' CRC-32C and the footer entry are those of the sealed bytes, and the digest a
+stream names is that of the table itself. A table is never combined with more than
+two reads per spot or with the long-read layouts (`GLOBAL_REFERENCE` in the plain
+layout, `GROUPED`). The design and its
 measurements are in [static-table quality](static-quality.md).
 
 ## Streaming vs. seeking
@@ -515,8 +517,9 @@ is serial, catches up. This matters because literals are the slowest part of a g
 that has outgrown the reference limit. The reader looks as many blocks ahead as it has
 threads.
 
-**Quality** is always coded without sequence here, so names and quality can be read
-without the reference.
+**Quality** may be coded from a [quality table](#quality-tables), which stands before the
+first frame. Such a block's quality needs its bases and so the reference. Names never do,
+nor does any other quality.
 
 **Never larger, on the first chunk.** The first chunk is also coded with order-k. If the
 reference does not make it smaller, the archive is the plain one, byte for byte. Later,
@@ -528,7 +531,8 @@ standalone frame, after a literals frame those of its chunk. Blocks with another
 always decode. Without the footer it scans for `FQXR` as well as `FQXB`, and then needs
 the head of a damaged frame to repair it.
 
-**Random access.** Names and quality are projected as in any archive. For sequence,
+**Random access.** Names, and quality not coded from a table, are projected as in any
+archive. For sequence, and for quality coded from a table,
 `SequenceReader` takes an `Index` and the header (for the reads per spot), and fetches
 the frames that a row group needs: all extend and rewrite frames before it, and one
 literals frame. It keeps the reference, so reading row groups in order fetches each
@@ -538,7 +542,7 @@ frame once.
 and parity are over the sealed bytes. See [encryption.md](encryption.md).
 
 **What does not combine.** The bit is refused together with any other feature bit but
-`ENCRYPTED`, with reordering, and with more than four reads per spot.
+`ENCRYPTED` and `STATIC_QUALITY`, with reordering, and with more than four reads per spot.
 `DecodeOptions::max_reference` limits the memory a reader will spend on the reference.
 
 ## Grouping (paired-end and single-cell)

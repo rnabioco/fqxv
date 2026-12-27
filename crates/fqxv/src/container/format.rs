@@ -327,7 +327,7 @@ pub(crate) fn encode_quality_table_ext(table: &QualityTable) -> Vec<u8> {
     out.push(EXT_TAG_QUALITY_TABLE);
     out.extend_from_slice(&(QUALITY_TABLE_EXT_LEN as u16).to_le_bytes());
     out.extend_from_slice(&(table.bytes().len() as u32).to_le_bytes());
-    out.extend_from_slice(&table.digest().to_le_bytes());
+    out.extend_from_slice(&table.stored_digest().to_le_bytes());
     out
 }
 
@@ -340,7 +340,7 @@ fn decode_quality_table_ext(payload: &[u8]) -> Result<QualityTableHeader> {
         len: c.u32()?,
         digest: c.u64()?,
     };
-    if !c.rest().is_empty() || h.len as usize > MAX_TABLE_BYTES {
+    if !c.rest().is_empty() || h.len as usize > MAX_STORED_TABLE {
         return Err(Error::Malformed(
             "quality table header extension has the wrong length",
         ));
@@ -614,7 +614,8 @@ pub(crate) fn write_footer<W: Write>(
 }
 
 /// The part of the footer that only the grouped layout, the shared-reference layout
-/// and an archive with a quality table have. An archive has at most one of the three.
+/// and an archive with a quality table have. The table's comes first, and may stand
+/// before the shared reference's or alone.
 fn push_extra_locs(
     body: &mut Vec<u8>,
     order: Option<StreamLoc>,
@@ -862,9 +863,11 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     {
         return Err(Error::UnsupportedFeature(required_features));
     }
-    // Likewise a shared reference, for spots of up to four reads, encrypted or not.
+    // Likewise a shared reference, for spots of up to four reads, encrypted or not, with
+    // or without a quality table.
+    let beside_shared = crate::feature::ENCRYPTED | crate::feature::STATIC_QUALITY;
     if required_features & crate::feature::SHARED_REFERENCE != 0
-        && (required_features & !crate::feature::ENCRYPTED != crate::feature::SHARED_REFERENCE
+        && (required_features & !beside_shared != crate::feature::SHARED_REFERENCE
             || prefix[16] != FLAG_PLUS_NORMALIZED
             || usize::from(group_size) > fqxv_shortref::MAX_GROUP)
     {
@@ -878,9 +881,9 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
             "static-quality feature bit and header extension disagree",
         ));
     }
-    // A quality table is defined for one or two reads per spot, without encryption,
-    // grouping, a long-read reference or the short-read shared reference. The
-    // clustered layout may have its own reference beside it, and the plain one
+    // A quality table is defined for one or two reads per spot, without grouping or a
+    // long-read reference. The clustered layout may have its own reference beside it,
+    // and the plain one encryption, and either the short-read shared reference or
     // blocks of long reads in quality mode 7. A writer that combines the table with
     // anything else is newer than this build.
     if has_table {
@@ -888,7 +891,10 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         let layout_ok = if prefix[16] & FLAG_GLOBAL_REORDER != 0 {
             others & !crate::feature::GLOBAL_REFERENCE == 0
         } else {
-            others & !crate::feature::QUALITY_CTXMIX == 0 && prefix[16] == FLAG_PLUS_NORMALIZED
+            let beside_table = crate::feature::QUALITY_CTXMIX
+                | crate::feature::ENCRYPTED
+                | crate::feature::SHARED_REFERENCE;
+            others & !beside_table == 0 && prefix[16] == FLAG_PLUS_NORMALIZED
         };
         if !layout_ok || usize::from(group_size) > MAX_STATIC_GROUP {
             return Err(Error::UnsupportedFeature(required_features));
@@ -1181,21 +1187,23 @@ pub(crate) fn parse_footer_body(
     // Consequence, and it is deliberate: the footer cannot grow within format
     // major 1. Any change to its shape must set a `required_features` bit so an
     // older reader refuses at the header, long before it seeks here.
-    // The other three shapes, of the grouped layout, of the shared-reference layout
-    // and of an archive with a quality table, each have one.
+    // The other shapes, of the grouped layout, of the shared-reference layout and of an
+    // archive with a quality table, with the shared reference or without, each have one.
     let expected = 4 + FOOTER_GROUP_BYTES * n_groups + 8 + CRC_LEN;
-    let at_order = 4 + FOOTER_GROUP_BYTES * n_groups;
-    let grouped = covered.len() == expected + FOOTER_ORDER_BYTES
-        && covered[at_order..].starts_with(&FOOTER_ORDER_MAGIC);
-    // Bytes the frame list takes, if there is one.
-    let frames_len = covered
-        .get(at_order..)
-        .and_then(|b| b.strip_prefix(&FOOTER_FRAMES_MAGIC)?.first_chunk())
+    let at_extra = 4 + FOOTER_GROUP_BYTES * n_groups;
+    let extra = covered.len().saturating_sub(expected);
+    let extra = covered.get(at_extra..at_extra + extra).unwrap_or(&[]);
+    // What each part takes, if it is there. The table's comes before the frame list.
+    let tabled = extra.len() >= FOOTER_TABLE_BYTES && extra.starts_with(&FOOTER_TABLE_MAGIC);
+    let table_len = if tabled { FOOTER_TABLE_BYTES } else { 0 };
+    let grouped = extra.len() == FOOTER_ORDER_BYTES && extra.starts_with(&FOOTER_ORDER_MAGIC);
+    let order_len = if grouped { FOOTER_ORDER_BYTES } else { 0 };
+    let frames_len = extra[table_len..]
+        .strip_prefix(&FOOTER_FRAMES_MAGIC)
+        .and_then(|b| b.first_chunk())
         .map(|&n| FOOTER_FRAMES_HEAD + FOOTER_FRAME_BYTES * u32::from_le_bytes(n) as usize);
-    let shared = frames_len.is_some_and(|n| covered.len() == expected + n);
-    let tabled = covered.len() == expected + FOOTER_TABLE_BYTES
-        && covered[at_order..].starts_with(&FOOTER_TABLE_MAGIC);
-    if covered.len() != expected && !grouped && !shared && !tabled {
+    let shared = frames_len.is_some();
+    if covered.len() != expected + table_len + order_len + frames_len.unwrap_or(0) {
         return Err(Error::Malformed(
             "footer size does not match its row-group count",
         ));
@@ -1231,6 +1239,27 @@ pub(crate) fn parse_footer_body(
         groups.push((off, rc));
         stream_locs.push(streams);
     }
+    let quality_table = if tabled {
+        c.take(FOOTER_TABLE_MAGIC.len())?;
+        let loc = StreamLoc {
+            offset: c.u64()?,
+            len: c.u32()?,
+            crc: c.u32()?,
+        };
+        // Both copies lie between the header and the footer.
+        let end = (u64::from(loc.len) * 2 + TABLE_FRAME_HEAD as u64).checked_add(loc.offset);
+        if loc.offset < (HEADER_LEN + TABLE_FRAME_HEAD) as u64
+            || loc.len as usize > MAX_STORED_TABLE
+            || end.is_none_or(|e| e > footer_offset)
+        {
+            return Err(Error::Malformed(
+                "footer quality-table location out of range",
+            ));
+        }
+        Some(loc)
+    } else {
+        None
+    };
     let order = if grouped {
         c.take(FOOTER_ORDER_MAGIC.len())?;
         let loc = StreamLoc {
@@ -1269,27 +1298,6 @@ pub(crate) fn parse_footer_body(
             frames.push(f);
         }
         Some(frames)
-    } else {
-        None
-    };
-    let quality_table = if tabled {
-        c.take(FOOTER_TABLE_MAGIC.len())?;
-        let loc = StreamLoc {
-            offset: c.u64()?,
-            len: c.u32()?,
-            crc: c.u32()?,
-        };
-        // Both copies lie between the header and the footer.
-        let end = (u64::from(loc.len) * 2 + TABLE_FRAME_HEAD as u64).checked_add(loc.offset);
-        if loc.offset < (HEADER_LEN + TABLE_FRAME_HEAD) as u64
-            || loc.len as usize > MAX_TABLE_BYTES
-            || end.is_none_or(|e| e > footer_offset)
-        {
-            return Err(Error::Malformed(
-                "footer quality-table location out of range",
-            ));
-        }
-        Some(loc)
     } else {
         None
     };

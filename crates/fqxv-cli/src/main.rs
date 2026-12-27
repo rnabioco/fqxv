@@ -188,7 +188,7 @@ enum Command {
         /// 4 for Nanopore, 5 for PacBio. The original scores cannot be recovered.
         /// Sequence, names and read order are kept exactly. `--quality-bin` picks a
         /// gentler table.
-        #[arg(long, conflicts_with_all = ["fast", "level", "quality_bin", "max", "static_quality"])]
+        #[arg(long, conflicts_with_all = ["fast", "level", "quality_bin", "max"])]
         max_lossy: bool,
         /// Deprecated: maximum lossless compression is now the default.
         ///
@@ -344,10 +344,11 @@ enum Command {
         shared_reference: bool,
         /// Experimental: code four-value qualities from a table fitted to the file.
         ///
-        /// Each block keeps whichever quality stream is smaller, so the archive is
-        /// never larger than without this. Needs a release that reads such archives
-        /// to decompress.
-        #[arg(long, hide = true, conflicts_with_all = ["encrypt", "shared_reference"])]
+        /// The default does so already for files that keep their read order. This asks
+        /// for it with `--fast`, `--level` or `--order` too. Each block keeps whichever
+        /// quality stream is smaller, so the archive is never larger than without this.
+        /// Needs a release that reads such archives to decompress.
+        #[arg(long, hide = true)]
         static_quality: bool,
     },
     /// Decompress a `.fqxv` file to FASTQ.
@@ -801,9 +802,8 @@ fn main() -> anyhow::Result<()> {
             // By default, use whatever finds redundancy across reads. The library
             // picks by the input — a shared reference for short reads, grouping for
             // long ones — and keeps it only if it is smaller. `--fast` and `--level`
-            // turn that off, as does `--static-quality`, which it cannot be combined
-            // with.
-            let best = max || !(fast || level.is_some() || static_quality);
+            // turn that off.
+            let best = max || !(fast || level.is_some());
             let level = if best { 9 } else { level.unwrap_or(5) };
             let order = if max { ReadOrder::Preserve } else { order };
             let asked = order;
@@ -812,7 +812,7 @@ fn main() -> anyhow::Result<()> {
             // instead and restore the order, which cannot be encrypted.
             let spot = interleaved.map_or(inputs.len(), usize::from);
             let keeps = best && order == ReadOrder::Preserve;
-            let shares = keeps && spot <= MAX_SHARED_SPOT && !static_quality;
+            let shares = keeps && spot <= MAX_SHARED_SPOT;
             let order = if keeps && !shares && !encrypt {
                 ReadOrder::Any
             } else {
@@ -945,7 +945,8 @@ fn main() -> anyhow::Result<()> {
                 member_labels: member_labels_for(&inputs),
                 encrypt: encrypt_spec,
                 shared_reference: (shared_reference || shares).then(fqxv::SharedReference::default),
-                static_quality,
+                // The library uses it where it applies and pays.
+                static_quality: static_quality || shares,
                 memory: None,
             };
             warn_redundant_binning(&inputs, params.quality_binning);
@@ -1415,10 +1416,13 @@ struct StreamJson {
 /// table fitted to the file.
 #[derive(Debug, Serialize)]
 struct InfoQualityTable {
-    /// Bytes the table takes, both copies; counted in the quality stream's size.
+    /// Bytes the table takes, both copies; counted in the quality stream's size, or in
+    /// `encrypted_bytes`.
     bytes: u64,
-    /// Blocks whose quality is coded from the table.
-    blocks: u64,
+    /// Blocks whose quality is coded from the table. Absent for an encrypted archive,
+    /// whose blocks do not show it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocks: Option<u64>,
 }
 
 /// JSON shape emitted by `fqxv info --json`. Mirrors the human report and adds
@@ -1789,7 +1793,7 @@ fn info_json_report(fi: &FileInfo) -> InfoReport {
         grouped: info.grouped,
         quality_table: info.static_quality.then_some(InfoQualityTable {
             bytes: info.quality_table_bytes,
-            blocks: info.static_quality_blocks,
+            blocks: (!info.encrypted).then_some(info.static_quality_blocks),
         }),
         plus_normalized: info.plus_normalized,
         streams: (!info.encrypted).then(|| InfoStreams {
@@ -1911,15 +1915,17 @@ fn print_info_human(fi: &FileInfo) {
         meta_row("shared reference", format!("{size}, part of the {of}"));
     }
     if info.static_quality {
-        meta_row(
-            "quality table",
+        let size = human_bytes(info.quality_table_bytes);
+        let used = if info.encrypted {
+            "part of the encrypted data".to_string()
+        } else {
             format!(
-                "{} in two copies, part of the quality; {} of {} blocks coded from it",
-                human_bytes(info.quality_table_bytes),
+                "part of the quality; {} of {} blocks coded from it",
                 group_digits(info.static_quality_blocks),
                 group_digits(info.blocks)
-            ),
-        );
+            )
+        };
+        meta_row("quality table", format!("{size} in two copies, {used}"));
     }
     meta_row(
         "plus line",

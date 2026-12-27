@@ -85,6 +85,8 @@ const AAD_ORDER: &[u8; 8] = b"FQXVORD1";
 const AAD_SPOOL: &[u8; 8] = b"FQXVTMP1";
 /// See [`AAD_BLOCK`]; the domain tag of the frames of a short-read shared reference.
 const AAD_SREF: &[u8; 8] = b"FQXVSRF1";
+/// See [`AAD_BLOCK`]; the quality table's domain tag.
+const AAD_QTABLE: &[u8; 8] = b"FQXVQTB1";
 
 /// Reserved block index for the footer's authentication tag. Real block
 /// indices are bounded by the container's per-block read/byte budgets, so
@@ -97,9 +99,11 @@ const FOOTER_INDEX: u64 = u64::MAX;
 const GREF_INDEX: u64 = u64::MAX - 1;
 /// Reserved block index for the read-order frame; see [`FOOTER_INDEX`].
 const ORDER_INDEX: u64 = u64::MAX - 2;
+/// Reserved block index for the quality table; see [`FOOTER_INDEX`].
+const QTABLE_INDEX: u64 = u64::MAX - 3;
 /// Index of the first shared-reference frame; frame `n` has this plus `n`. Everything
 /// shares one key and the nonce depends on the index alone, so no block may have an index
-/// this high. `n` is 32 bits, which keeps frames clear of the three indices above.
+/// this high. `n` is 32 bits, which keeps frames clear of the four indices above.
 const SREF_BASE: u64 = 1 << 63;
 
 /// Errors from key derivation and authenticated encryption/decryption.
@@ -471,6 +475,23 @@ impl ArchiveCipher {
         self.open(AAD_ORDER, ORDER_INDEX, ciphertext)
     }
 
+    /// Seal the quality table, which says how the archive's qualities are distributed.
+    /// An archive has at most one. Seal it once: both copies that are stored are the same
+    /// ciphertext.
+    #[must_use]
+    pub fn seal_quality_table(&self, plaintext: &[u8]) -> Vec<u8> {
+        self.seal(AAD_QTABLE, QTABLE_INDEX, plaintext)
+    }
+
+    /// Open the table sealed by [`ArchiveCipher::seal_quality_table`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Open`] on authentication failure.
+    pub fn open_quality_table(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        self.open(AAD_QTABLE, QTABLE_INDEX, ciphertext)
+    }
+
     /// Seal frame `ordinal` of a short-read shared reference. The frames of an archive
     /// are counted from 0 in file order, whatever they hold, so each is bound to its
     /// place among them.
@@ -695,6 +716,27 @@ mod tests {
         );
         assert!(c.open_order_frame(&c.seal_shared_frame(0, b"x")).is_err());
         assert!(c.open_order_frame(&c.seal_block(0, b"x")).is_err());
+    }
+
+    #[test]
+    fn the_quality_table_is_nothing_else() {
+        let c = shared_cipher();
+        let ct = c.seal_quality_table(b"table");
+        assert_eq!(ct, c.seal_quality_table(b"table"));
+        assert_eq!(c.open_quality_table(&ct).unwrap(), b"table");
+        assert!(c.open_order_frame(&ct).is_err());
+        assert!(c.open_reference_frame(&ct).is_err());
+        assert!(c.open_shared_frame(0, &ct).is_err());
+        assert!(c.open_block(QTABLE_INDEX, &ct).is_err());
+        for other in [
+            c.seal_order_frame(b"x"),
+            c.seal_reference_frame(b"x"),
+            c.seal_shared_frame(0, b"x"),
+            c.seal_block(0, b"x"),
+        ] {
+            assert!(c.open_quality_table(&other).is_err());
+        }
+        assert!(c.open_quality_table(&ct[..ct.len() - 1]).is_err());
     }
 
     #[test]

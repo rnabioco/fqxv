@@ -7,7 +7,7 @@ use fqxv_shortref::{Encoder, Reads, SLICE_SPOTS};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tracing::info;
 
 /// Most bases a chunk takes, whatever its number of spots.
@@ -84,7 +84,7 @@ pub(crate) fn shared_wanted(params: &Params, group: usize) -> bool {
 struct Part {
     digests: StreamDigests,
     names: Vec<u8>,
-    qual: Vec<u8>,
+    qual: EitherQuality,
     lens: Vec<u32>,
     /// Shared with the block's trial, while one runs.
     seq: Arc<Vec<u8>>,
@@ -97,14 +97,24 @@ struct Part {
 }
 
 impl Part {
-    fn code(b: RawBlock, params: &Params, platform: Platform, plain: bool) -> Result<Self> {
+    /// `table` is the quality table and the reads in a spot.
+    fn code(
+        b: RawBlock,
+        params: &Params,
+        platform: Platform,
+        plain: bool,
+        (table, group): (Option<&QualityTable>, usize),
+    ) -> Result<Self> {
         let headers = b.header_refs();
         // In turn, not joined: a worker waiting in a join takes up other work, a
         // whole block or a step of the encoder's, and buries this one beneath it.
         // Blocks are coded side by side as it is.
         let names = fqxv_tokenizer::encode(&headers);
-        // Never by sequence, so that reading quality needs no reference.
-        let qual = fqxv_fqzcomp::encode(&b.lens, &b.qual, params.quality_binning);
+        // From the table, by sequence too. A reader of quality then needs the reference,
+        // but quality is most of the archive.
+        let qual = code_either(table, &b, group, params.quality_binning, || {
+            fqxv_fqzcomp::encode(&b.lens, &b.qual, params.quality_binning)
+        });
         let mut rest = &b.qual[..];
         let errors = b.lens.iter().map(|&l| {
             let (q, r) = rest.split_at(l as usize);
@@ -210,6 +220,8 @@ where
     // Set once the plain layout is chosen, to have the sequence coded with the rest. That
     // only saves time: a block is the same bytes whichever thread codes its sequence.
     let plain = &AtomicBool::new(false);
+    // The quality table, or that there is none. Set when the first chunk is complete.
+    let table = &OnceLock::<Option<QualityTable>>::new();
     // The first chunk is coded both ways. The way without the reference needs nothing
     // from the rest, so it starts as soon as a block is parsed, a few at a time and
     // beside the pool. With too few threads to spare any, it waits for the chunk.
@@ -233,12 +245,33 @@ where
         let coder = threads.spawn(move || -> Result<()> {
             let (mut chunk, mut spots, mut bases) = (Vec::new(), 0usize, 0u64);
             let mut first_chunk = true;
+            let mut first = raw_rx.recv().ok();
+            let fitted = match &first {
+                Some(b) if static_wanted(params, group) => {
+                    pool.install(|| fit_block(b, group, params.quality_binning))?
+                }
+                _ => None,
+            };
+            let mut gate = TableGate::new(fitted.as_ref(), params.encrypt.is_some());
+            let decide = |gate: &mut TableGate, chunk: &mut [Part]| {
+                let kept = gate.close();
+                chunk.iter_mut().for_each(|p| gate.settle(&mut p.qual));
+                let _ = table.set(fitted.clone().filter(|_| kept));
+            };
             map_ordered(
                 pool,
                 || pool.current_num_threads(),
-                || Ok(raw_rx.recv().ok()),
-                |b| Part::code(b, params, platform, plain.load(Ordering::Relaxed)),
+                || Ok(first.take().or_else(|| raw_rx.recv().ok())),
+                |b| {
+                    // Not once it is known that the archive has no table.
+                    let from = fitted
+                        .as_ref()
+                        .filter(|_| !matches!(table.get(), Some(None)));
+                    let plain = plain.load(Ordering::Relaxed);
+                    Part::code(b, params, platform, plain, (from, group))
+                },
                 |mut part| {
+                    gate.pass(&mut part.qual);
                     if first_chunk
                         && part.coded.is_none()
                         && let Some(trial_pool) = &trial_pool
@@ -251,20 +284,26 @@ where
                     // Stop while another block of the usual size still fits.
                     if spots >= target || bases + MAX_SHARED_BLOCK_BASES > MAX_CHUNK_BASES {
                         (spots, bases, target) = (0, 0, later);
+                        let mut full = std::mem::take(&mut chunk);
+                        if first_chunk {
+                            decide(&mut gate, &mut full);
+                        }
                         first_chunk = false;
-                        let full = std::mem::take(&mut chunk);
                         chunk_tx.send(full).map_err(|_| stopped())?;
                     }
                     Ok(())
                 },
             )?;
             if !chunk.is_empty() {
+                if first_chunk {
+                    decide(&mut gate, &mut chunk);
+                }
                 chunk_tx.send(chunk).map_err(|_| stopped())?;
             }
             Ok(())
         });
         let written = write_chunks(
-            writer, &settings, params, group_size, platform, pool, plain, chunk_rx,
+            writer, &settings, params, group_size, platform, pool, plain, table, chunk_rx,
         );
         let coded = coder.join().unwrap_or_else(|_| Err(stopped()));
         let read = reader.join().unwrap_or_else(|_| Err(stopped()));
@@ -272,6 +311,7 @@ where
         read?;
         let mut w = written?;
         coded?;
+        log_quality_coders();
         let footer = write_footer(&mut w.out, &w.index, w.stats.reads, w.cipher.as_ref())?;
         w.out.flush()?;
         w.stats.out_bytes += footer;
@@ -290,13 +330,14 @@ struct Archive<W: Write> {
 }
 
 impl<W: Write> Archive<W> {
-    /// Write the header.
+    /// Write the header, and the quality table if there is one.
     fn new(
         writer: W,
         params: &Params,
         group_size: u8,
         platform: Platform,
         shared: bool,
+        table: Option<QualityTable>,
     ) -> Result<Self> {
         let mut out = CrcWriter::new(BufWriter::new(writer));
         let (cipher, encryption) = match &params.encrypt {
@@ -306,12 +347,20 @@ impl<W: Write> Archive<W> {
             }
             None => (None, None),
         };
+        let table = match &cipher {
+            Some(c) => table.map(|t| t.sealed(c)),
+            None => table,
+        };
         let header = if shared {
             let mut required_features = crate::feature::SHARED_REFERENCE;
             let mut ext = encode_member_labels(&params.member_labels, group_size);
             if let Some(e) = &encryption {
                 required_features |= crate::feature::ENCRYPTED;
                 ext.extend_from_slice(&encode_encryption_ext(e));
+            }
+            if let Some(t) = &table {
+                required_features |= crate::feature::STATIC_QUALITY;
+                ext.extend_from_slice(&encode_quality_table_ext(t));
             }
             let prefix = HeaderPrefix {
                 seq_order: params.seq_order,
@@ -323,7 +372,7 @@ impl<W: Write> Archive<W> {
             };
             write_header_prefix(&mut out, &prefix, &ext)?
         } else {
-            // Quality here is never coded by sequence, so never in mode 7.
+            // Quality mode 7 is for long reads.
             write_header(
                 &mut out,
                 params,
@@ -331,17 +380,23 @@ impl<W: Write> Archive<W> {
                 platform,
                 encryption.as_ref(),
                 false,
-                None,
+                table.as_ref(),
             )?
         };
+        let mut index = FooterIndex::new_at(header);
+        if let Some(t) = &table {
+            t.write_frames(&mut out)?;
+            index.quality_table = Some(t.loc(header));
+            index.offset += t.frames_len() as u64;
+        }
         Ok(Archive {
             out,
-            index: FooterIndex::new_at(header),
             stats: Stats {
                 group_size,
-                out_bytes: header,
+                out_bytes: index.offset,
                 ..Stats::default()
             },
+            index,
             chain: Chain::default(),
             cipher,
         })
@@ -355,7 +410,7 @@ impl<W: Write> Archive<W> {
 
     fn block(&mut self, part: &Part, seq: &[u8]) -> Result<()> {
         let n = part.lens.len();
-        let payload = join_block_payload(&part.digests, n, &part.names, seq, &part.qual)?;
+        let payload = join_block_payload(&part.digests, n, &part.names, seq, &part.qual.coded)?;
         let (out, stats, index) = (&mut self.out, &mut self.stats, &mut self.index);
         write_block(out, n, payload, stats, index, self.cipher.as_ref())
     }
@@ -371,6 +426,7 @@ fn write_chunks<W: Write>(
     platform: Platform,
     pool: &rayon::ThreadPool,
     plain: &AtomicBool,
+    table: &OnceLock<Option<QualityTable>>,
     // Taken by value: dropped on the way out, which lets the other threads stop if
     // writing failed.
     chunks: Receiver<Vec<Part>>,
@@ -392,7 +448,8 @@ fn write_chunks<W: Write>(
     let (with, without) = coded.sizes();
     let shared = with < without;
     info!(with, without, shared, "tried a shared reference");
-    let mut ar = Archive::new(writer, params, group_size, platform, shared)?;
+    let table = table.get().cloned().flatten();
+    let mut ar = Archive::new(writer, params, group_size, platform, shared, table)?;
     if !shared {
         plain.store(true, Ordering::Relaxed);
         drop(encoder);

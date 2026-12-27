@@ -53,9 +53,11 @@ back to another codec and pins nothing new.
 | `shared_parity` | the reads of `shared_paired`, with parity on the frames; the two above were written without it |
 | `static_paired` | quality table (`required_features` bit 0x20, extension tag `0x82`, two table frames), quality coded from it and, in one block, by the adaptive coder |
 | `static_reorder` | the same table in the reorder layout, `G=2` |
+| `shared_static` | a quality table beside the frames of a short-read reference; feature bits 0x28 |
 | `encrypted`, `encrypted_longread` | encryption envelope; sealed reference frame |
 | `encrypted_grouped` | sealed read order, and blocks sealed as those of a grouped archive; feature bits 0x16 |
 | `encrypted_shared` | sealed frames of a short-read reference; feature bits 0xA |
+| `encrypted_shared_static` | the same with a sealed quality table; feature bits 0x2A |
 
 The passphrase of the encrypted fixtures is `support::PASSPHRASE` in
 `../support/mod.rs`. That file also lists the on-disk bytes each fixture must

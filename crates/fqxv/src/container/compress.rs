@@ -228,10 +228,10 @@ pub struct Params {
     /// stream comes out smaller that way ([`crate::feature::STATIC_QUALITY`]). It
     /// applies to short reads whose qualities take at most four values after binning,
     /// one or two to a spot; anything else is coded as before, and the archive is
-    /// never larger than without this. Ignored together with [`Params::encrypt`],
-    /// and an error together with [`Params::shared_reference`], whose layout keeps
-    /// quality readable without the bases. Experimental: see
-    /// `docs/design/static-quality.md`.
+    /// never larger than without this. The CLI sets it by default. Reading only the
+    /// quality of such an archive decodes its sequence too, and the shared reference if
+    /// it has one ([`Params::shared_reference`]). `docs/design/static-quality.md` has the
+    /// design.
     pub static_quality: bool,
     /// Memory, in bytes, that blocks of long reads may take together: fewer are coded
     /// at once if they would need more, but always one. `None` allows three quarters of
@@ -321,7 +321,6 @@ pub fn compress<'a, R: Read + Send + 'a, W: Write>(
     writer: W,
     params: Params,
 ) -> Result<Stats> {
-    check_static_alone(&params)?;
     if params.reorder {
         return compress_reordered_whole(reader, writer, params, 1);
     }
@@ -480,7 +479,6 @@ pub fn compress_auto<'a, R: Read + Send + 'a, W: Write>(
     writer: W,
     mut params: Params,
 ) -> Result<Stats> {
-    check_static_alone(&params)?;
     // Read only enough to peek the leading records for layout detection. FASTQ is
     // strictly four lines per record, so `AUTODETECT_PEEK` records is exactly
     // `4 * AUTODETECT_PEEK` complete lines — no whole-file buffer just to decide.
@@ -701,7 +699,6 @@ pub fn compress_interleaved<R: Read + Send, W: Write>(
     params: Params,
     group_size: u8,
 ) -> Result<Stats> {
-    check_static_alone(&params)?;
     let g = group_size.max(1);
     if g == 1 {
         return compress(reader, writer, params);
@@ -747,7 +744,6 @@ pub fn compress_multi<'a, W: Write>(
     writer: W,
     params: Params,
 ) -> Result<Stats> {
-    check_static_alone(&params)?;
     let g = readers.len();
     if g == 0 {
         return Err(Error::Malformed("no input readers"));
@@ -1126,12 +1122,21 @@ pub(crate) fn write_plain_layout<W: Write>(
         Some(&(gs, ge)) if static_wanted(params, g) => pool.install(|| {
             let n_reads = ranges.last().map_or(0, |r| r.1);
             let first = source.build(gs, ge);
+            // The table never codes a block of long reads, so it could not be kept. A
+            // sample of them would take as much memory as many blocks.
+            if is_long_read(&first.lens) {
+                return Ok(None);
+            }
             // A sample with more than four quality values gives no table. The first
             // block may still have four, as a streamed input's would.
             let table = match fit_buffered(source, n_reads, g, params.quality_binning)? {
                 Some(table) => Some(table),
                 None => fit_block(&first, g, params.quality_binning)?,
             };
+            let table = table.map(|t| match cipher {
+                Some(c) => t.sealed(c),
+                None => t,
+            });
             adopt_table(table, &first, g, params.quality_binning, || match streams {
                 PlainStreams::Sequence([], _) => fqz_quality(&first, params, platform, ctxmix),
                 PlainStreams::Sequence(..) => {
@@ -1917,6 +1922,10 @@ where
                 Some(b) if static_wanted(&params, g) => pool.install(|| {
                     let started = std::time::Instant::now();
                     let table = fit_block(b, g, params.quality_binning)?;
+                    let table = table.map(|t| match cipher {
+                        Some(c) => t.sealed(c),
+                        None => t,
+                    });
                     debug!(
                         ms = started.elapsed().as_millis() as u64,
                         fitted = table.is_some(),
