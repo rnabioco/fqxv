@@ -7,20 +7,28 @@
 //!
 //! What a block holds is known only once its chunk is placed on the reference. So unlike
 //! [`compress_shared`], which codes names and quality as blocks arrive, this holds a
-//! chunk's qualities as they are until then.
+//! chunk's qualities, packed, until then. As there, the reference is built before anything
+//! is coded if there is more than one chunk, from more of them.
 
 use super::*;
-use fqxv_shortref::{Encoder, Reads};
+use fqxv_shortref::Encoder;
 use fqxv_tokenizer::{NameTemplate, detect_template};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::sync::{Arc, OnceLock};
 use tracing::info;
 
 /// Blocks of the first chunk coded without the reference too, to see which is smaller.
 const TRIALS: usize = 4;
+
+/// Most blocks of a chunk unpacked at once, each about half a gigabyte.
+const MAX_UNPACKED: usize = 16;
+
+/// Most blocks being read once the first chunk is in. They wait, packed, for the encoder.
+const MAX_READING: usize = 8;
 
 /// Whether `params` asks for the order of the spots to be dropped.
 pub(crate) fn drops_order(params: &Params) -> bool {
@@ -71,13 +79,55 @@ impl Naming {
     }
 }
 
-/// A block as it was read, and what was learned from it on the way in.
+/// A block as it was read, packed, and what was learned from it on the way in.
 struct Taken {
-    raw: RawBlock,
+    /// The names, coded, and nothing once those are known to be replaced.
+    names: Vec<u8>,
+    lens: Vec<u32>,
+    seq: PackedBases,
+    qual: HeldQuality,
     errors: Vec<u32>,
     naming: Naming,
     /// Size of the sequence coded without the reference, if that was tried.
     alone: Option<u64>,
+}
+
+impl Taken {
+    fn piece(&self) -> Piece<'_> {
+        Piece {
+            lens: &self.lens,
+            errors: &self.errors,
+            seq: &self.seq,
+        }
+    }
+
+    /// The block as it was.
+    fn into_raw(self) -> Result<RawBlock> {
+        let mut raw = RawBlock {
+            lens: self.lens,
+            seq: self.seq.to_vec(),
+            qual: self.qual.into_vec()?,
+            ..RawBlock::default()
+        };
+        for name in fqxv_tokenizer::decode(&self.names)? {
+            raw.header_buf.extend_from_slice(&name);
+            raw.header_ends.push(raw.header_buf.len() as u32);
+        }
+        Ok(raw)
+    }
+
+    /// Drop what is of no use once the encoder has learned from the block, and it is known
+    /// not to be stored as it was.
+    fn forget(&mut self) {
+        self.names = Vec::new();
+        self.errors = Vec::new();
+    }
+
+    /// About how many bytes the block takes after that. The same block gives the same
+    /// number anywhere.
+    fn size(&self) -> usize {
+        self.seq.size() + self.qual.size() + self.lens.len() * size_of::<u32>()
+    }
 }
 
 /// Blocks to be sorted and coded together.
@@ -88,86 +138,155 @@ struct Taking {
     from: usize,
 }
 
+/// Blocks on the way to be a chunk.
+#[derive(Default)]
+struct Filling {
+    blocks: Vec<Taken>,
+    spots: usize,
+    bases: u64,
+}
+
+impl Filling {
+    /// Add a block. Gives the blocks so far, and how many spots they hold, once those are
+    /// `target` or another block of the usual size might not fit.
+    fn add(&mut self, b: Taken, group: usize, target: usize) -> Option<(Vec<Taken>, usize)> {
+        self.spots += b.lens.len() / group;
+        self.bases += b.seq.len() as u64;
+        self.blocks.push(b);
+        let full = self.spots >= target || self.bases + MAX_SHARED_BLOCK_BASES > MAX_CHUNK_BASES;
+        full.then(|| self.take())
+    }
+
+    fn take(&mut self) -> (Vec<Taken>, usize) {
+        let full = std::mem::take(self);
+        (full.blocks, full.spots)
+    }
+}
+
+/// A block some of whose spots go to every block of its chunk.
+struct Source {
+    /// Lengths of its reads, `group` to a spot.
+    lens: Vec<u32>,
+    /// Where each spot starts, and where the last one ends.
+    starts: Vec<usize>,
+    seq: PackedBases,
+    qual: PackedQuality,
+}
+
+impl Source {
+    fn new(b: Taken, group: usize) -> Result<Self> {
+        let mut end = 0;
+        let ends = b.lens.chunks(group).map(|spot| {
+            end += spot.iter().map(|&l| l as usize).sum::<usize>();
+            end
+        });
+        Ok(Source {
+            starts: std::iter::once(0).chain(ends).collect(),
+            lens: b.lens,
+            seq: b.seq,
+            qual: b.qual.open()?,
+        })
+    }
+}
+
+/// Joins the chunks that come to larger ones.
+struct Joining {
+    chunks: Receiver<Taking>,
+    /// Blocks not yet given out, and how they are named.
+    waiting: VecDeque<Taken>,
+    naming: Naming,
+    from: usize,
+    group: usize,
+    /// Spots a chunk should have.
+    target: usize,
+}
+
+impl Joining {
+    fn next(&mut self) -> Option<Taking> {
+        let mut filling = Filling::default();
+        let (blocks, spots) = loop {
+            if let Some(b) = self.waiting.pop_front() {
+                if let Some(full) = filling.add(b, self.group, self.target) {
+                    break full;
+                }
+            } else if let Ok(chunk) = self.chunks.recv() {
+                self.naming = chunk.naming;
+                self.waiting = chunk.blocks.into();
+            } else {
+                break filling.take();
+            }
+        };
+        self.from += spots;
+        (spots > 0).then(|| Taking {
+            blocks,
+            naming: self.naming.clone(),
+            from: self.from - spots,
+        })
+    }
+}
+
 /// A chunk whose spots have a new order.
 struct Sorted {
-    reads: Arc<Reads>,
     /// Which spot is at each place.
     order: Vec<u32>,
     /// The places each block has.
     blocks: Vec<Range<usize>>,
-    /// Qualities of `reads`.
-    qual: Vec<u8>,
+    /// The blocks as they came, which had the same places before.
+    sources: Vec<Source>,
+    group: usize,
     naming: Naming,
     from: usize,
 }
 
 impl Sorted {
-    /// Take the sequence out of `chunk` and place it on the reference. The qualities
-    /// and names stay there, until [`Sorted::take_quality`].
-    fn new(encoder: &mut Encoder, chunk: &mut Taking, group: usize) -> Result<(Pending, Self)> {
-        let blocks = &mut chunk.blocks;
-        let mut seq = Vec::with_capacity(blocks.iter().map(|b| b.raw.seq.len()).sum());
-        let mut lens = Vec::with_capacity(blocks.iter().map(|b| b.raw.lens.len()).sum());
-        let mut errors = Vec::with_capacity(lens.capacity());
-        for b in blocks.iter_mut() {
-            seq.append(&mut std::mem::take(&mut b.raw.seq));
-            lens.extend_from_slice(&b.raw.lens);
-            errors.append(&mut b.errors);
-        }
-        let spots: Vec<usize> = blocks.iter().map(|b| b.raw.n_reads() / group).collect();
-        let reads = Arc::new(Reads::new(seq, &lens, group)?);
-        let coded = encoder.begin_chunk(&reads, &errors, &spots)?;
+    /// Place the reads of `chunk` on the reference, on `pool`, from a thread outside. Its
+    /// blocks stay there, until [`Sorted::take`].
+    fn new(
+        pool: &rayon::ThreadPool,
+        encoder: &mut Encoder,
+        chunk: &Taking,
+        group: usize,
+    ) -> Result<(Pending, Self)> {
+        let blocks = chunk.blocks.iter();
+        let pending = Pending::begin(pool, encoder, blocks.clone().map(Taken::piece), group)?;
         let mut at = 0;
-        let places = spots.iter().map(|n| {
+        let places = blocks.map(|b| {
+            let n = b.lens.len() / group;
             at += n;
             at - n..at
         });
         let sorted = Sorted {
-            reads: Arc::clone(&reads),
-            order: coded.order().unwrap_or_default().to_vec(),
+            order: pending.coded.order().unwrap_or_default().to_vec(),
             blocks: places.collect(),
-            qual: Vec::new(),
+            sources: Vec::new(),
+            group,
             naming: chunk.naming.clone(),
             from: chunk.from,
-        };
-        let pending = Pending {
-            reads,
-            coded,
-            spots,
         };
         Ok((pending, sorted))
     }
 
-    fn take_quality(&mut self, blocks: Vec<Taken>) {
-        self.qual.reserve_exact(self.reads.bases());
-        for mut b in blocks {
-            self.qual.append(&mut b.raw.qual);
-        }
-    }
-
-    /// Give the blocks the sequence came from it back.
-    fn restore(&self, blocks: &mut [Taken]) {
-        for (b, spots) in blocks.iter_mut().zip(&self.blocks) {
-            b.raw.seq = self.reads.original(spots.clone());
-        }
+    fn take(&mut self, pool: &rayon::ThreadPool, blocks: Vec<Taken>) -> Result<()> {
+        let open = |b| Source::new(b, self.group);
+        self.sources = pool.install(|| blocks.into_par_iter().map(open).collect::<Result<_>>())?;
+        Ok(())
     }
 
     /// The spots at places `at` of the new order.
     fn block(&self, at: Range<usize>) -> RawBlock {
-        let reads = &self.reads;
-        let spots = &self.order[at.clone()];
-        let (seq, lens) = reads.gather(spots);
-        let mut b = RawBlock {
-            qual: Vec::with_capacity(seq.len()),
-            seq,
-            lens,
-            ..RawBlock::default()
-        };
-        for (&spot, place) in spots.iter().zip(at) {
+        let g = self.group;
+        let mut b = RawBlock::default();
+        for (&spot, place) in self.order[at.clone()].iter().zip(at) {
             let spot = spot as usize;
-            b.qual
-                .extend_from_slice(&self.qual[reads.span_of(spot..spot + 1)]);
-            for j in 0..reads.group() {
+            // The block it came in, and its number there.
+            let i = self.blocks.partition_point(|b| b.end <= spot);
+            let source = &self.sources[i];
+            let spot = spot - self.blocks[i].start;
+            let bases = source.starts[spot]..source.starts[spot + 1];
+            b.lens.extend_from_slice(&source.lens[spot * g..][..g]);
+            source.seq.extend_into(bases.clone(), &mut b.seq);
+            source.qual.extend_into(bases, &mut b.qual);
+            for j in 0..g {
                 b.header_buf
                     .extend_from_slice(&self.naming.name(self.from + place, j));
                 b.header_ends.push(b.header_buf.len() as u32);
@@ -188,44 +307,80 @@ struct Setup<'a> {
 }
 
 impl Setup<'_> {
-    /// Code a chunk's sequence.
+    /// Code a chunk's sequence. The first, which might not be stored this way, is the only
+    /// one for which this is called by itself.
     fn sequence(self, pending: Pending, sorted: &Sorted) -> Result<Chunk> {
         let alone = |lens: &[u32], seq: &[u8]| alone(lens, seq, self.params, self.platform);
-        let lens = |at: &Range<usize>| sorted.reads.lens_of(&sorted.order[at.clone()]);
+        let lens = |at: &Range<usize>| pending.reads.lens_of(&sorted.order[at.clone()]);
         let blocks = sorted.blocks.iter();
         let mut parts: Vec<Part> = blocks.map(|at| Part::of_lens(lens(at))).collect();
         pending.finish(&mut parts, self.group, false, alone)
     }
 
-    /// Code everything but a chunk's sequence. The first chunk also decides whether
-    /// there is a quality table, which is fitted to its first block.
-    fn rest(self, sorted: &Sorted) -> Result<Vec<Part>> {
+    /// Code a chunk on `pool`, from a thread outside.
+    fn both(
+        self,
+        pool: &rayon::ThreadPool,
+        pending: Pending,
+        sorted: &Sorted,
+    ) -> Result<(Chunk, Vec<Part>)> {
+        let (tx, rx) = sync_channel(1);
+        pool.in_place_scope(|scope| {
+            scope.spawn(move |_| {
+                // Received unless the rest failed.
+                let _ = tx.send(self.sequence(pending, sorted));
+            });
+            let parts = self.rest(pool, sorted)?;
+            let coded = rx
+                .recv()
+                .map_err(|_| Error::Malformed("block worker terminated"))?;
+            Ok((coded?, parts))
+        })
+    }
+
+    /// Code everything but a chunk's sequence, on `pool`, from a thread outside. The first
+    /// chunk also decides whether there is a quality table, which is fitted to its first
+    /// block.
+    fn rest(self, pool: &rayon::ThreadPool, sorted: &Sorted) -> Result<Vec<Part>> {
         let (params, group) = (self.params, self.group);
         let decided = self.table.get();
         let fitted = match decided {
             Some(t) => t.clone(),
-            None if static_wanted(params, group) => {
+            None if static_wanted(params, group) => pool.install(|| {
                 let first = sorted.block(sorted.blocks[0].clone());
-                fit_block(&first, group, params.quality_binning)?
-            }
+                fit_block(&first, group, params.quality_binning)
+            })?,
             None => None,
         };
-        let code = |at: &Range<usize>| {
-            let from = (fitted.as_ref(), group);
-            let block = sorted.block(at.clone());
-            let mut p = Part::code(block, params, self.platform, false, from)?;
-            // Coded elsewhere.
-            p.forget_reads();
-            Ok(p)
-        };
-        let blocks = sorted.blocks.par_iter();
-        let mut parts: Vec<Part> = blocks.map(code).collect::<Result<_>>()?;
-        if decided.is_none() {
-            let mut gate = TableGate::new(fitted.as_ref(), params.encrypt.is_some());
-            parts.iter_mut().for_each(|p| gate.pass(&mut p.qual));
+        let mut gate = decided
+            .is_none()
+            .then(|| TableGate::new(fitted.as_ref(), params.encrypt.is_some()));
+        let mut parts = Vec::with_capacity(sorted.blocks.len());
+        let mut blocks = sorted.blocks.iter();
+        map_ordered(
+            pool,
+            || pool.current_num_threads().min(MAX_UNPACKED),
+            || Ok(blocks.next()),
+            |at| {
+                let from = (fitted.as_ref(), group);
+                let block = sorted.block(at.clone());
+                let mut p = Part::code(block, params, self.platform, false, from)?;
+                // Coded elsewhere.
+                p.forget_reads();
+                Ok(p)
+            },
+            |mut p| {
+                if let Some(gate) = &mut gate {
+                    gate.pass(&mut p.qual);
+                }
+                parts.push(p);
+                Ok(())
+            },
+        )?;
+        if let Some(mut gate) = gate {
             let kept = gate.close();
             parts.iter_mut().for_each(|p| gate.settle(&mut p.qual));
-            let _ = self.table.set(fitted.filter(|_| kept));
+            let _ = self.table.set(fitted.clone().filter(|_| kept));
         }
         Ok(parts)
     }
@@ -258,6 +413,8 @@ where
     };
     let group = usize::from(group_size.max(1));
     let stopped = || Error::Malformed("compression stopped");
+    // Set once the names are sure to be replaced.
+    let renamed = &AtomicBool::new(false);
     std::thread::scope(|threads| {
         let (raw_tx, raw_rx) = sync_channel::<TextBlock>(2);
         let (chunk_tx, chunk_rx) = sync_channel::<Taking>(1);
@@ -272,12 +429,15 @@ where
         let mut target = settings.first_chunk_spots;
         let later = settings.chunk_spots;
         let taker = threads.spawn(move || -> Result<()> {
-            let (mut blocks, mut spots, mut bases) = (Vec::new(), 0usize, 0u64);
+            let mut filling = Filling::default();
             let (mut from, mut taken) = (0usize, 0usize);
             let mut naming: Option<Naming> = None;
             map_ordered(
                 pool,
-                || pool.current_num_threads(),
+                || match renamed.load(Ordering::Relaxed) {
+                    true => pool.current_num_threads().min(MAX_READING),
+                    false => pool.current_num_threads(),
+                },
                 || {
                     taken += 1;
                     Ok(raw_rx.recv().ok().map(|b| (taken <= TRIALS, b)))
@@ -292,33 +452,39 @@ where
                     });
                     let errors = errors.collect();
                     let coded = trial.then(|| alone(&raw.lens, &raw.seq, params, platform));
+                    let naming = Naming::of(&raw, group);
+                    let names = match renamed.load(Ordering::Relaxed) {
+                        true => Vec::new(),
+                        false => fqxv_tokenizer::encode(&raw.header_refs())?,
+                    };
                     Ok(Taken {
-                        naming: Naming::of(&raw, group),
+                        naming,
+                        names,
                         errors,
                         alone: coded.transpose()?.map(|c| c.len() as u64),
-                        raw,
+                        qual: HeldQuality::new(&raw.qual)?,
+                        seq: PackedBases::new(raw.seq),
+                        lens: raw.lens,
                     })
                 },
                 |b| {
-                    let n = b.raw.n_reads() / group;
+                    let n = b.lens.len() / group;
                     let naming = naming.get_or_insert_with(|| b.naming.clone());
-                    naming.meet(&b.naming, from + spots, n);
-                    spots += n;
-                    bases += b.raw.seq.len() as u64;
-                    blocks.push(b);
-                    if spots >= target || bases + MAX_SHARED_BLOCK_BASES > MAX_CHUNK_BASES {
+                    naming.meet(&b.naming, from + filling.spots, n);
+                    if let Some((blocks, spots)) = filling.add(b, group, target) {
                         let chunk = Taking {
-                            blocks: std::mem::take(&mut blocks),
+                            blocks,
                             naming: naming.clone(),
                             from,
                         };
                         from += spots;
-                        (spots, bases, target) = (0, 0, later);
+                        target = later;
                         chunk_tx.send(chunk).map_err(|_| stopped())?;
                     }
                     Ok(())
                 },
             )?;
+            let (blocks, _) = filling.take();
             if !blocks.is_empty() {
                 let naming = naming.unwrap_or_default();
                 let chunk = Taking {
@@ -331,7 +497,7 @@ where
             Ok(())
         });
         let written = write_unordered(
-            writer, &as_asked, params, settings, group_size, platform, pool, chunk_rx,
+            writer, &as_asked, params, settings, group_size, platform, pool, renamed, chunk_rx,
         );
         let taken = taker.join().unwrap_or_else(|_| Err(stopped()));
         let read = reader.join().unwrap_or_else(|_| Err(stopped()));
@@ -352,15 +518,16 @@ fn write_unordered<W: Write>(
     group_size: u8,
     platform: Platform,
     pool: &rayon::ThreadPool,
+    renamed: &AtomicBool,
     // By value: dropped on the way out, which lets the other threads stop.
     chunks: Receiver<Taking>,
 ) -> Result<Stats> {
     let group = usize::from(group_size.max(1));
-    let Ok(mut first) = chunks.recv() else {
+    let Ok(first) = chunks.recv() else {
         return Err(Error::Malformed("compression stopped"));
     };
     let (reads, bases) = first.blocks.iter().fold((0u64, 0u64), |(n, b), t| {
-        (n + t.raw.lens.len() as u64, b + t.raw.seq.len() as u64)
+        (n + t.lens.len() as u64, b + t.seq.len() as u64)
     });
     let mut encoder = Encoder::new(fqxv_shortref::Params {
         sort_spots: true,
@@ -368,7 +535,7 @@ fn write_unordered<W: Write>(
     })?;
     // Without the reference, going by the blocks tried.
     let tried = first.blocks.iter().filter_map(|t| {
-        let bases = t.raw.seq.len() as u64;
+        let bases = t.seq.len() as u64;
         t.alone.map(|a| (a, bases))
     });
     let (size, of) = tried.fold((0, 0), |a: (u64, u64), b| (a.0 + b.0, a.1 + b.1));
@@ -381,21 +548,58 @@ fn write_unordered<W: Write>(
         group,
         table,
     };
-    let (coded, mut sorted) = pool.install(|| {
-        let (pending, sorted) = Sorted::new(&mut encoder, &mut first, group)?;
-        Ok::<_, Error>((setup.sequence(pending, &sorted)?, sorted))
-    })?;
+    let (pending, mut sorted) = Sorted::new(pool, &mut encoder, &first, group)?;
+    let mut coded = pool.install(|| setup.sequence(pending, &sorted))?;
     let with = coded.size();
     let shared = u128::from(with) < without;
     info!(with, without, shared, "tried a shared reference");
     if !shared {
-        drop(encoder);
-        sorted.restore(&mut first.blocks);
-        drop((coded, sorted));
+        drop((encoder, coded, sorted));
         return without_reference(writer, as_asked, group_size, platform, first, chunks);
     }
-    sorted.take_quality(first.blocks);
-    let parts = pool.install(|| setup.rest(&sorted))?;
+    renamed.store(true, Ordering::Relaxed);
+    let next = match settings.build_first_spots {
+        0 => None,
+        _ => chunks.recv().ok(),
+    };
+    // Chunks to be coded once the reference is built.
+    let mut held = VecDeque::new();
+    let mut later = Joining {
+        waiting: VecDeque::new(),
+        naming: Naming::default(),
+        from: first.blocks.iter().map(|b| b.lens.len() / group).sum(),
+        group,
+        target: settings.chunk_spots,
+        chunks,
+    };
+    let parts = if let Some(next) = next {
+        drop((coded, sorted));
+        held = build_first(
+            pool,
+            &mut encoder,
+            settings,
+            group,
+            first,
+            next,
+            &later.chunks,
+        )?;
+        let spots = |c: &Taking| c.blocks.iter().map(|b| b.lens.len() / group).sum::<usize>();
+        later.from = held.iter().map(spots).sum();
+        // They take about as long to code as small ones, block beside block.
+        later.target = small_target(settings);
+        let Some(first) = held.pop_front() else {
+            return Err(Error::Malformed("compression stopped"));
+        };
+        let pending;
+        (pending, sorted) = Sorted::new(pool, &mut encoder, &first, group)?;
+        sorted.take(pool, first.blocks)?;
+        let parts;
+        (coded, parts) = setup.both(pool, pending, &sorted)?;
+        parts
+    } else {
+        sorted.take(pool, first.blocks)?;
+        setup.rest(pool, &sorted)?
+    };
     drop(sorted);
     let features = crate::feature::SHARED_REFERENCE | crate::feature::UNORDERED;
     let table = table.get().cloned().flatten();
@@ -407,11 +611,10 @@ fn write_unordered<W: Write>(
     std::thread::scope(|threads| {
         let (tx, rx) = sync_channel::<(Option<Vec<u8>>, Pending, Sorted)>(0);
         let placing = threads.spawn(move || -> Result<()> {
-            while let Ok(mut chunk) = chunks.recv() {
+            while let Some(chunk) = held.pop_front().or_else(|| later.next()) {
                 let rewrite = pool.install(|| encoder.rewrite())?;
-                let (pending, mut sorted) =
-                    pool.install(|| Sorted::new(&mut encoder, &mut chunk, group))?;
-                sorted.take_quality(chunk.blocks);
+                let (pending, mut sorted) = Sorted::new(pool, &mut encoder, &chunk, group)?;
+                sorted.take(pool, chunk.blocks)?;
                 if tx.send((rewrite, pending, sorted)).is_err() {
                     break; // writing failed
                 }
@@ -424,11 +627,9 @@ fn write_unordered<W: Write>(
                 if let Some(body) = rewrite {
                     ar.frame(FrameKind::Rewrite, &body)?;
                 }
-                let (coded, parts) = pool.install(|| {
-                    rayon::join(|| setup.sequence(pending, &sorted), || setup.rest(&sorted))
-                });
+                let (coded, parts) = setup.both(pool, pending, &sorted)?;
                 drop(sorted);
-                coded?.write(&mut ar, &parts?)?;
+                coded.write(&mut ar, &parts)?;
             }
             Ok(())
         })();
@@ -440,6 +641,77 @@ fn write_unordered<W: Write>(
     })?;
     log_quality_coders();
     ar.finish()
+}
+
+/// Spots a chunk has where the first chunk's number would take too much memory.
+fn small_target(settings: &SharedReference) -> usize {
+    (settings.first_chunk_spots / 4).max(settings.chunk_spots)
+}
+
+/// Build the reference from `first`, which `encoder` has seen, `next`, and as many of
+/// `chunks` as `settings` allow, before any of them is coded. Gives them back in chunks as
+/// large as memory allows: the more spots are sorted together, the smaller they get.
+fn build_first(
+    pool: &rayon::ThreadPool,
+    encoder: &mut Encoder,
+    settings: &SharedReference,
+    group: usize,
+    first: Taking,
+    next: Taking,
+    chunks: &Receiver<Taking>,
+) -> Result<VecDeque<Taking>> {
+    let mut held = Vec::new();
+    let (mut spots, mut size) = (0, 0);
+    let mut hold = |chunk: Taking| {
+        for mut b in chunk.blocks {
+            b.forget();
+            spots += (b.lens.len() / group) as u64;
+            size += b.size();
+            held.push(b);
+        }
+        spots < settings.build_first_spots && size < settings.build_first_memory
+    };
+    hold(first);
+    let mut next = Some(next);
+    // Names that count do so in all of these, or the last would say otherwise.
+    let mut naming = Naming::default();
+    while let Some(chunk) = next.take() {
+        let (reads, errors) = gather(pool, chunk.blocks.iter().map(Taken::piece), group)?;
+        pool.install(|| encoder.learn(&reads, &errors))?;
+        drop(reads);
+        naming = chunk.naming.clone();
+        if hold(chunk) {
+            next = chunks.recv().ok();
+        }
+    }
+    pool.install(|| encoder.end_learning());
+    let bases = encoder.reference().len();
+    info!(spots, size, bases, "built the reference");
+    // A chunk is unpacked to be coded. Where little is held, all chunks can be as large as
+    // the first. Where much is, a quarter of that has to do.
+    let target = if size > settings.build_first_memory / 2 {
+        small_target(settings)
+    } else {
+        settings.first_chunk_spots
+    };
+    let mut filling = Filling::default();
+    let mut full = Vec::new();
+    for b in held {
+        full.extend(filling.add(b, group, target));
+    }
+    if !filling.blocks.is_empty() {
+        full.push(filling.take());
+    }
+    let mut from = 0;
+    let chunks = full.into_iter().map(|(blocks, n)| {
+        from += n;
+        Taking {
+            blocks,
+            naming: naming.clone(),
+            from: from - n,
+        }
+    });
+    Ok(chunks.collect())
 }
 
 /// Compress the input some other way, given what was read of it.
@@ -454,19 +726,22 @@ fn without_reference<W: Write>(
     let mut blocks: VecDeque<Taken> = first.blocks.into();
     let mut next = move || loop {
         if let Some(b) = blocks.pop_front() {
-            return Some(b.raw);
+            return b.into_raw().map(Some);
         }
-        blocks = chunks.recv().ok()?.blocks.into();
+        match chunks.recv() {
+            Ok(chunk) => blocks = chunk.blocks.into(),
+            Err(_) => return Ok(None),
+        }
     };
     if group_size > 1 {
         let params = Params {
             reorder: false,
             ..params.clone()
         };
-        return drive(writer, params, group_size, platform, || Ok(next()));
+        return drive(writer, params, group_size, platform, next);
     }
     let mut all = RawBlock::default();
-    while let Some(b) = next() {
+    while let Some(b) = next()? {
         all.append(b);
     }
     encode_reordered(all, writer, params.clone(), group_size)

@@ -386,11 +386,10 @@ Neither order nor names can be recovered. It keeps both, however,
   reference to pay. The warning appears all the same, as this shows only during
   compression; `fqxv info` on the archive says whether order was kept.
 
-Compression took 7 to 75% longer than the default. Memory ranged from 17% less to
-43% more at 16 threads (up to 47 GB for 40 million human pairs, and 53 GB at 32 threads), because the qualities of the first 25
-million spots are held until their reads have been placed. On inputs of more than about 25
-million spots it saves less, because the default builds its reference before it codes any
-reads and this does not: 2% on those 40 million pairs. The whole input is held only for
+Compression took up to 75% longer than the default. A 30x human genome came to 8.90 GB
+against 10.20 GB, in 21 minutes against 17 on 32 threads, and needed as much memory,
+42 GB. On inputs of more than about 25 million spots reads are held back until the shared
+reference is built, as by default, so nothing is written before that. The whole input is held only for
 single-end reads that average less than 32 bases or do not overlap, which are clustered.
 
 ## Grouping long reads

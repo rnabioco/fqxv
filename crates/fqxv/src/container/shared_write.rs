@@ -34,9 +34,10 @@ pub struct SharedReference {
     /// order.
     pub rewrite_after: Vec<u64>,
     /// Build the reference from this many spots before coding any, if the input holds
-    /// more than one chunk and spots keep their order. Reads then never meet a reference that is only begun, and
+    /// more than one chunk. Reads then never meet a reference that is only begun, and
     /// it is stored once, merged. The spots are held in memory, bases at two bits each
-    /// and the rest compressed. 0 codes each chunk as it comes.
+    /// and the rest compressed, or qualities packed if spots are to be sorted. 0 codes
+    /// each chunk as it comes.
     pub build_first_spots: u64,
     /// Bytes those spots may take. At this size the reference is taken as it is, and
     /// coding starts.
@@ -179,6 +180,15 @@ impl Part {
             part.seq = Arc::new(PackedBases::new(b.seq));
         }
         Ok(part)
+    }
+
+    /// What the encoder needs.
+    fn piece(&self) -> Piece<'_> {
+        Piece {
+            lens: &self.lens,
+            errors: &self.errors,
+            seq: &self.seq,
+        }
     }
 
     /// Drop what only the encoder needs.
@@ -542,7 +552,7 @@ fn write_chunks<W: Write>(
     let mut encoder = Encoder::new(settings.codec(bases / reads.max(1)))?;
     let group = usize::from(group_size.max(1));
 
-    let pending = Pending::begin(pool, &mut encoder, &parts, group)?;
+    let pending = Pending::begin(pool, &mut encoder, parts.iter().map(Part::piece), group)?;
     // With more to come, this chunk will be coded again, if the reference pays.
     let mut next = match settings.build_first_spots {
         0 => None,
@@ -605,7 +615,7 @@ fn write_chunks<W: Write>(
             hold(small);
         }
         while let Some(chunk) = next.take() {
-            let (reads, errors) = gather(pool, &chunk, group)?;
+            let (reads, errors) = gather(pool, chunk.iter().map(Part::piece), group)?;
             pool.install(|| encoder.learn(&reads, &errors))?;
             drop(reads);
             if hold(chunk) {
@@ -629,7 +639,8 @@ fn write_chunks<W: Write>(
                 // Only now that something follows is a better reference worth
                 // anything.
                 let rewrite = pool.install(|| encoder.rewrite())?;
-                let chunk = Pending::begin(pool, &mut encoder, &parts, group)?;
+                let pieces = parts.iter().map(Part::piece);
+                let chunk = Pending::begin(pool, &mut encoder, pieces, group)?;
                 for p in &mut parts {
                     p.forget_reads();
                 }
@@ -680,23 +691,37 @@ pub(super) struct Pending {
     pub(super) reads: Arc<Reads>,
     pub(super) coded: fqxv_shortref::PendingChunk,
     /// Spots of each block.
-    pub(super) spots: Vec<usize>,
+    spots: Vec<usize>,
 }
 
-/// The reads of `parts`, and the expected errors of each. Unpacked on `pool`, whose
+/// What the encoder needs of a block.
+#[derive(Clone, Copy)]
+pub(super) struct Piece<'a> {
+    pub(super) lens: &'a [u32],
+    /// Expected sequencing errors of each read. Empty if the encoder has learned from
+    /// them already.
+    pub(super) errors: &'a [u32],
+    pub(super) seq: &'a PackedBases,
+}
+
+/// The reads of `pieces`, and the expected errors of each. Unpacked on `pool`, whose
 /// threads also take the page faults, while this thread, from outside, does the waiting:
 /// one of the pool's would take up a block's quality meanwhile.
-fn gather(pool: &rayon::ThreadPool, parts: &[Part], group: usize) -> Result<(Reads, Vec<u32>)> {
-    let mut seq = vec![0; parts.iter().map(|p| p.seq.len()).sum()];
-    let mut lens = Vec::with_capacity(parts.iter().map(|p| p.lens.len()).sum());
+pub(super) fn gather<'a>(
+    pool: &rayon::ThreadPool,
+    pieces: impl Iterator<Item = Piece<'a>> + Clone,
+    group: usize,
+) -> Result<(Reads, Vec<u32>)> {
+    let mut seq = vec![0; pieces.clone().map(|p| p.seq.len()).sum()];
+    let mut lens = Vec::with_capacity(pieces.clone().map(|p| p.lens.len()).sum());
     let mut errors = Vec::with_capacity(lens.capacity());
     let mut rest = &mut seq[..];
     pool.in_place_scope(|scope| {
-        for p in parts {
+        for p in pieces {
             let (own, after) = std::mem::take(&mut rest).split_at_mut(p.seq.len());
             rest = after;
-            lens.extend_from_slice(&p.lens);
-            errors.extend_from_slice(&p.errors);
+            lens.extend_from_slice(p.lens);
+            errors.extend_from_slice(p.errors);
             scope.spawn(move |_| p.seq.unpack(own));
         }
     });
@@ -705,15 +730,15 @@ fn gather(pool: &rayon::ThreadPool, parts: &[Part], group: usize) -> Result<(Rea
 }
 
 impl Pending {
-    /// Encode the reads of `parts` on `pool`, from a thread outside.
-    fn begin(
+    /// Encode the reads of `pieces` on `pool`, from a thread outside.
+    pub(super) fn begin<'a>(
         pool: &rayon::ThreadPool,
         encoder: &mut Encoder,
-        parts: &[Part],
+        pieces: impl Iterator<Item = Piece<'a>> + Clone,
         group: usize,
     ) -> Result<Self> {
-        let (reads, errors) = gather(pool, parts, group)?;
-        let spots: Vec<usize> = parts.iter().map(|p| p.lens.len() / group).collect();
+        let (reads, errors) = gather(pool, pieces.clone(), group)?;
+        let spots: Vec<usize> = pieces.map(|p| p.lens.len() / group).collect();
         let coded = pool.install(|| encoder.begin_chunk(&reads, &errors, &spots))?;
         Ok(Pending {
             reads: Arc::new(reads),
