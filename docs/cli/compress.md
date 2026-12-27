@@ -331,10 +331,10 @@ Neither order nor names can be recovered. It keeps both, however,
   compression; `fqxv info` on the archive says whether order was kept.
 
 Compression took 7 to 75% longer than the default. Memory ranged from 17% less to
-43% more, up to 47 GB for 40 million human pairs, because the qualities of the first 25
+43% more at 16 threads (up to 47 GB for 40 million human pairs, and 53 GB at 32 threads), because the qualities of the first 25
 million spots are held until their reads have been placed. On inputs of more than about 25
 million spots it saves less, because the default builds its reference before it codes any
-reads and this does not: 3% on those 40 million pairs. The whole input is held only for
+reads and this does not: 2% on those 40 million pairs. The whole input is held only for
 single-end reads that average less than 32 bases or do not overlap, which are clustered.
 
 ## Grouping long reads

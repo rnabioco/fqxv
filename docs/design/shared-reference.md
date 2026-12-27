@@ -505,11 +505,13 @@ Three choices follow from the measurements:
 - *Whole spots are sorted*, so mates stay together and in order. Up to release 0.8
   `--order shuffle` kept the order and names of pairs, which cost more than it saved.
 - *Each chunk is sorted alone*, so memory does not grow with the file. A chunk's
-  qualities and bases are held until it has been placed: 47 GB at most on 40 million
-  human pairs.
+  qualities and bases are held until it has been placed: on 40 million human pairs the
+  peak was 47 GB at 16 threads and 53 GB at 32.
 - *The reference is not [built first](#building-the-reference-first).* Each chunk is
   coded as it comes, and rewrites are stored. So the lead over the default is smaller on
-  inputs of more than one chunk: 1,682 MB for 40 million human pairs, against 1,734.
+  inputs of more than one chunk: 1,682 MB for 40 million human pairs, against 1,716.
+  Building it first would make that sequence 104 to 113 MB smaller, by a run of the
+  encoder alone.
 
 If the first chunk is not smaller this way than without a reference, single reads are
 clustered as before and pairs get the plain layout, with their order and names.
