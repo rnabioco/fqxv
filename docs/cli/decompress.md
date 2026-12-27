@@ -1,8 +1,8 @@
 # fqxv decompress
 
 Restore FASTQ from a `.fqxv` archive — to a file, to split mate files, or
-streamed to stdout for a pipe. You must choose exactly one destination
-(`-o`, `--split`, or `-Z`); a bare `decompress` with none errors rather than
+streamed to stdout for a pipe — or the source files as they were. You must choose exactly one destination
+(`-o`, `--split`, `--original`, or `-Z`); a bare `decompress` with none errors rather than
 flooding the terminal.
 
 ![fqxv decompress demo](../images/decompress.gif)
@@ -10,7 +10,7 @@ flooding the terminal.
 ## Usage
 
 ```bash
-fqxv decompress <INPUT> (-o <OUTPUT> | --split <PREFIX> | -Z)
+fqxv decompress <INPUT> (-o <OUTPUT> | --split <PREFIX> | --original <DIR> | -Z)
 ```
 
 ## Arguments
@@ -26,6 +26,7 @@ fqxv decompress <INPUT> (-o <OUTPUT> | --split <PREFIX> | -Z)
 | `-o, --output <PATH>` | Interleaved FASTQ output file. A `.gz` extension writes block-gzip (BGZF); any other extension writes plain FASTQ. `-o -` streams to stdout. |
 | `-Z, --stdout` | Stream interleaved, always-raw FASTQ to stdout (for piping into an aligner). Required to write to stdout. |
 | `--split <PREFIX>` | Restore separate per-spot files: `<PREFIX>_R1.fastq.gz … _R<G>.fastq.gz` (block-gzip by default), or the archive's recorded slot labels if it has them. |
+| `--original <DIR>` | Restore the source files into `<DIR>` under their own names, each `.gz` byte for byte. See [below](#restoring-the-source-files). |
 | `--mate-style <auto\|r\|num>` | `--split` labels: `auto` → the archive's recorded slot labels, else `_R1`,`_R2`,… (default); `r` → always `_R1`,`_R2`,…; `num` → always `_1`,`_2`,…. |
 | `--no-gzip` | Write plain `.fastq` for `--split` instead of the default `.fastq.gz`. |
 | `--fasta` | Write FASTA instead of FASTQ. The quality stream is **skipped, not decoded** — ~12× faster on long-read archives, ~1.3–1.6× single-threaded on short-read Illumina — for k-mer counters, classifiers, and aligners that ignore base qualities. See [below](#sequence-only-decode-fasta). |
@@ -36,7 +37,7 @@ fqxv decompress <INPUT> (-o <OUTPUT> | --split <PREFIX> | -Z)
 | `--threads <N>` | Worker threads (0 = all cores). |
 | `--password-file <PATH>` | Passphrase for an [encrypted](#encryption) archive (a single trailing newline stripped). Ignored, with no error, against a plain archive. |
 
-`--output`, `--split`, and `--stdout` are mutually exclusive, as are `--split` and
+`--output`, `--split`, `--original`, and `--stdout` are mutually exclusive, as are `--split` and
 `--recover`; `--fasta` cannot be combined with `--split` or `--recover`.
 `--mate-style` / `--no-gzip` apply only with `--split`.
 
@@ -67,6 +68,24 @@ fqxv decompress sample.fqxv --split out --no-gzip --mate-style num
 # never decoded (~12x faster on long-read archives)
 fqxv decompress reads.fqxv --fasta -Z | kmc -fa ...
 ```
+
+## Restoring the source files
+
+`--original` gives back the files that were compressed, rather than new ones with the same reads:
+
+```bash
+fqxv decompress sample.fqxv --original restored/
+#   -> restored/sample_R1.fastq.gz, restored/sample_R2.fastq.gz, as they were
+```
+
+It needs what [`compress` recorded](compress.md#getting-the-gz-back) about the source files, so it does not work for archives
+from fqxv 0.8 or older. [`fqxv info`](info.md#source-files-and-metadata) shows, as `source gzip`, whether a `.gz` can be rebuilt and
+whether that was proven. The MD5 of every file is compared with that of the source, and unless all of
+them match, none is written. The reads can still be had with `-o` or `--split`.
+
+The directory must exist. A file that was recorded without a name gets that of the archive. A `.gz` of many blocks is
+compressed on all threads; one that is a single long stream takes one core as long as `gzip` took to
+write it, which at level 9 can be long. Not available from stdin.
 
 ## Reading a remote archive
 

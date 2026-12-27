@@ -193,6 +193,7 @@ fqxv-lroverlap= { git = "https://github.com/rnabioco/fqxv.git" }  # long-read ov
 fqxv-shortref = { git = "https://github.com/rnabioco/fqxv.git" }  # short reads against a shared reference
 fqxv-qtable   = { git = "https://github.com/rnabioco/fqxv.git" }  # static-table coding of four-value qualities
 fqxv-crypt    = { git = "https://github.com/rnabioco/fqxv.git" }  # archive encryption (RustCrypto)
+fqxv-deflate  = { git = "https://github.com/rnabioco/fqxv.git" }  # the output of zlib/gzip/pigz, byte for byte
 fqxv-align    = { git = "https://github.com/rnabioco/fqxv.git" }  # banded alignment / WFA
 fqxv-bytes    = { git = "https://github.com/rnabioco/fqxv.git" }  # shared byte primitives
 fqxv-dna      = { git = "https://github.com/rnabioco/fqxv.git" }  # shared nucleotide primitives

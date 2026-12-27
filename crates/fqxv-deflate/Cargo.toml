@@ -1,0 +1,22 @@
+[package]
+name = "fqxv-deflate"
+description = "DEFLATE encoder that reproduces the output of zlib, gzip and pigz byte for byte"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2.workspace = true
+memchr.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

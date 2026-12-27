@@ -56,6 +56,7 @@ const FIELD_NAME: u8 = 1;
 const FIELD_FILE: u8 = 2;
 const FIELD_TEXT: u8 = 3;
 const FIELD_EXACT: u8 = 4;
+const FIELD_RECIPE: u8 = 5;
 
 /// Size and MD5 of a file or stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +88,10 @@ pub struct SourceFile {
     /// end of the file, and nothing after the `+`. Only then can decompressing give back
     /// `text`, and only if qualities, names and read order were kept.
     pub exact: bool,
+    /// How to make the file from its text, if it was compressed. Bytes that the caller
+    /// understands, such as a `fqxv_deflate::Recipe`; this crate only keeps them. The
+    /// first one names the format, 1 being gzip.
+    pub recipe: Option<Vec<u8>>,
 }
 
 /// What an archive records about its origin. See [`Params::metadata`] and
@@ -208,6 +213,9 @@ fn encode_records(m: &Metadata) -> Result<Vec<u8>> {
         if s.exact {
             push_record(&mut fields, FIELD_EXACT, &[])?;
         }
+        if let Some(recipe) = &s.recipe {
+            push_record(&mut fields, FIELD_RECIPE, recipe)?;
+        }
         push_record(&mut out, TAG_SOURCE, &fields)?;
     }
     if let Some(user) = &m.user {
@@ -228,6 +236,7 @@ fn decode_records(bytes: &[u8]) -> Result<Metadata> {
                         FIELD_FILE => s.file = Some(read_checksum(b)?),
                         FIELD_TEXT => s.text = Some(read_checksum(b)?),
                         FIELD_EXACT => s.exact = true,
+                        FIELD_RECIPE => s.recipe = Some(b.to_vec()),
                         _ => {}
                     }
                     Ok(())
@@ -369,6 +378,7 @@ mod tests {
                         md5: *b"0123456789abcdef",
                     }),
                     exact: true,
+                    recipe: Some(vec![1, 0, 255]),
                 },
                 SourceFile::default(),
             ],

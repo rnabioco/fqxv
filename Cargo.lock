@@ -648,6 +648,7 @@ dependencies = [
  "ctrlc",
  "flate2",
  "fqxv",
+ "fqxv-deflate",
  "indicatif",
  "md-5",
  "memchr",
@@ -672,6 +673,16 @@ dependencies = [
  "proptest",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "fqxv-deflate"
+version = "0.8.1"
+dependencies = [
+ "flate2",
+ "memchr",
+ "proptest",
+ "rayon",
 ]
 
 [[package]]

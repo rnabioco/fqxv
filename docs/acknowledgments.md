@@ -1,7 +1,7 @@
 # Acknowledgments
 
 `fqxv` builds on a large body of prior work in genomic and general-purpose
-compression. Every codec in this project is a **clean-room implementation** from
+compression. Every codec in this project but [one](#rebuilding-gz-files) is a **clean-room implementation** from
 public specifications and papers — no third-party source code is vendored — but
 these projects and their authors made the work possible, and we cross-checked
 against several of them to verify correctness.
@@ -59,6 +59,11 @@ These are the algorithmic references for the read-reordering engine in
 
 As with everything else here, these are reimplemented from the published papers
 — no CoLoRd, minimap2, or miniasm source is vendored or translated.
+
+## Rebuilding `.gz` files
+
+- **zlib** — Jean-loup Gailly and Mark Adler. `fqxv-deflate` follows its algorithm decision by decision,
+  because it has to write the same bytes. It is the one codec here that is not clean-room.
 
 ## Sequence alignment
 

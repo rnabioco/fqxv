@@ -167,7 +167,8 @@ archive without any, such as one from fqxv 0.8 or older:
       "md5": "0f6b…",
       "fastq_bytes": 10240,
       "fastq_md5": "5d41…",
-      "fastq_restored": true
+      "fastq_restored": true,
+      "gzip": { "strategy": "zlib level 4 (memLevel 9)", "proven": false }
     }
   ],
   "metadata": { "sample": "HG002" }
@@ -176,6 +177,11 @@ archive without any, such as one from fqxv 0.8 or older:
 
 `fastq_restored` says whether `decompress` gives a FASTQ with that MD5. It does not where quality was
 binned, for example.
+
+`gzip` says how a gzipped input was compressed, and is left out if that is not known. With it
+[`decompress --original`](decompress.md#restoring-the-source-files) can write the same `.gz` again. `proven` is true if
+`compress --prove-gzip` made sure of that for the whole file. Otherwise it was seen to hold for the
+file's first megabyte, and the table says `unproven`.
 
 If the record is damaged, or encrypted and no passphrase was given, the rest is still reported and `metadata_error`
 says why. `--tsv` does not have these fields.
@@ -229,4 +235,5 @@ archives/sample.fqxv	79192	800	1	2	11	0	0	7488	20669	50840	illumina	256	249666e0
 | `whole-file crc` | Stored whole-file CRC-32C (hex); the value `verify` recomputes. Shown as `—` (and omitted from `--json`) for a globally reordered archive, which carries per-frame CRCs instead. |
 | `names` / `sequence` / `quality` | Compressed bytes per stream, with share of the three-stream total. Omitted for an [encrypted](#encryption) archive — see `encrypted`. |
 | `source file` / `source md5` / `fastq md5` | Name of each input file, and the MD5s of the file as given and of the FASTQ in it. See [above](#source-files-and-metadata). |
+| `source gzip` | How a gzipped input was compressed, and whether it is `proven` that the same `.gz` can be written again. See [above](#source-files-and-metadata). |
 | `encrypted` | Whether the archive is [encrypted](#encryption) — readable without a passphrase. When true, the per-stream table is replaced by the total on-disk ciphertext size. |

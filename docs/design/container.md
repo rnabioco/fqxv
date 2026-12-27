@@ -703,14 +703,34 @@ A record is `[1] tag  [4] length (LE)  [ ] bytes`:
 
 - **1, a source file**, one per input and in input order. Its bytes are fields of the same shape:
   1 is the name without its folder; 2 the `[8] size (LE)  [16] MD5` of the file as it was given;
-  3 the same for the FASTQ text in it; and 4 whether decoding gives that text back exactly
-  (it does not where the source had text after the `+`, `\r`, or no newline at the end).
+  3 the same for the FASTQ text in it; 4 whether decoding gives that text back exactly
+  (it does not where the source had text after the `+`, `\r`, or no newline at the end); and 5 how to compress that text to get the file again.
 - **2, the user's JSON**, as it was written.
 
 Readers skip tags they do not know, at both levels. A later release can therefore add a field to a source file
-without a format change. The intended one is how a `.gz` was compressed (the
-program and version, level, blocks and gzip header), so that the same file can be written again; its first byte would
-name the compression format, which leaves room for others such as xz.
+without a format change.
+
+Field 5 is opaque to the `fqxv` library. Its first byte names a format, which leaves room for others such as xz, and a reader
+that does not know it treats the field as missing. 1 is gzip, written and read by `fqxv-deflate`. Numbers are LEB128
+except where a size is given:
+
+```text
+[1]  1
+[1]  flags                 (bit 0: proven to give the whole file)
+[1]  program               (0 zlib, 1 zlib with memLevel 9, 2 GNU gzip, 3 pigz)
+[1]  level                 (1 to 9)
+[1]  end of each member    (0 last block, 1 an empty block after a flush, 2 a sync flush first)
+[ ]  headers: count, then length and bytes of each. A BGZF header has 0 for its size.
+[ ]  header runs: count, then (which header, for how many members) for each
+[1]  layout, how the text is divided among the members
+       0: count, then (length, how many members have it) for each run
+       1: limit, members, count, then (members since the last, records) for each exception.
+          A member has as many whole records as fit in the limit, but for the exceptions.
+```
+
+Layout 1 is what Illumina's software writes, and takes a few bytes where the lengths would take some per block. Nothing in
+the field is trusted: the file is written under a temporary name, never beyond its recorded size, and published only if
+its MD5 is the recorded one.
 
 The records may take 16 MiB at most. **The section has no feature bit**, because a reader that predates it
 still gets every read right: a streaming reader stops at the terminator frame, a seeking one goes by the

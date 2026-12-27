@@ -148,6 +148,14 @@ ones. Build understanding bottom-up:
   (`fqxv-seq`/`fqxv-rans`/`fqxv-fqzcomp`/…) depends on it or is aware
   encryption exists — encryption wraps a block's already-coded bytes, never
   the codecs themselves.
+- **`fqxv-deflate`** (→ flate2, memchr, rayon only) — writes the bytes that zlib, GNU gzip or pigz
+  write at a given level, to get a source `.gz` back. `Strategy::guess` finds program and
+  level from the start of a file, `LayoutBuilder` the division into members, `Rebuilder`
+  writes the file from a `Recipe`. Follows zlib's algorithm (not clean-room, see
+  `THIRD-PARTY-NOTICES.md`), so any change to a match or block decision breaks it:
+  `tests/programs.txt` holds CRCs of the programs' own output (`programs.py` makes it).
+  Only the CLI uses it (`origin.rs` on compress, `original.rs` for `decompress --original`);
+  the library stores the recipe as opaque bytes.
 - **`fqxv`** — the `.fqxv` container format; composes all codec crates into
   `compress`/`compress_multi`/`decompress`/`decompress_split`/`inspect`. This is
   where the on-disk layout lives (`src/container/`).
@@ -173,7 +181,7 @@ evolution policy (what warrants a minor bump vs a feature bit vs a major bump) i
 (`container/cluster.rs`, `container/grouped.rs`, `feature::GROUPED`), so code that
 walks blocks must not assume they are in file order. Source file names, MD5s and the
 user's JSON are a section after the last block (`container/metadata.rs`, no feature bit: old
-readers skip it); the CLI side is `origin.rs`. Archives therefore depend on input file names.
+readers skip it); the CLI side is `origin.rs` and, for `--original`, `original.rs`. Archives therefore depend on input file names.
 
 ## Invariants to preserve
 

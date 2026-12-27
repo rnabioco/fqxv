@@ -1,6 +1,7 @@
 //! `fqxv` command-line interface — a thin front-end over the [`fqxv`] library.
 
 mod origin;
+mod original;
 mod output;
 mod password;
 mod progress;
@@ -19,7 +20,7 @@ use std::time::Instant;
 use anyhow::Context;
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Parser, Subcommand, ValueEnum};
-use flate2::read::MultiGzDecoder;
+use fqxv_deflate::GzipReader;
 use serde::Serialize;
 use tabled::builder::Builder as TableBuilder;
 use tabled::settings::object::Columns;
@@ -329,6 +330,16 @@ enum Command {
         /// against it.
         #[arg(long, value_enum, default_value_t = SourceInfo::All, value_name = "WHAT", help_heading = "Advanced")]
         source_info: SourceInfo,
+        /// Make sure that gzipped inputs can be restored exactly.
+        ///
+        /// How a `.gz` was compressed is guessed from its first megabyte and recorded, so
+        /// that `fqxv decompress --original` can rebuild it. This goes on to compress all
+        /// of it that way, reading it again, and compares every byte. It takes about as
+        /// long as `gzip` did, on one core for each input that is a single gzip stream.
+        /// `fqxv info` tells what is proven. An input that cannot be rebuilt is reported;
+        /// with `--rm-source` the command then fails and deletes nothing.
+        #[arg(long, conflicts_with_all = ["estimate", "max_lossy"], help_heading = "Advanced")]
+        prove_gzip: bool,
         /// Directory for temporary files (default: `$TMPDIR`, or the system's).
         ///
         /// Used only on long reads, only above 2 GiB of FASTQ, and not with `--fast`
@@ -409,6 +420,14 @@ enum Command {
         /// see `--mate-style`/`--no-gzip`).
         #[arg(long, conflicts_with = "output")]
         split: Option<PathBuf>,
+        /// Restore the source files themselves into `<DIR>`, each `.gz` byte for byte.
+        ///
+        /// Writes them under the names they had. This works if the archive records how
+        /// they were compressed; `fqxv info` tells. The MD5 of each file is checked, and
+        /// nothing is written unless all of them match. A `.gz` that is one long stream
+        /// takes as long to rebuild as `gzip` took to write it.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["output", "stdout", "split", "recover", "fasta", "any_order"])]
+        original: Option<PathBuf>,
         /// Overwrite output FASTQ file(s) if they already exist.
         ///
         /// Without this, an existing output (`-o FILE` or any `--split` mate
@@ -799,6 +818,55 @@ fn configure_global_pool(threads: usize) -> Result<(), rayon::ThreadPoolBuildErr
         .build_global()
 }
 
+/// Whether any of the inputs is gzipped.
+fn any_gzipped(inputs: &[PathBuf]) -> anyhow::Result<bool> {
+    for path in inputs {
+        let mut magic = Vec::new();
+        File::open(path)
+            .and_then(|f| f.take(2).read_to_end(&mut magic))
+            .with_context(|| format!("reading {}", path.display()))?;
+        if magic == [0x1f, 0x8b] {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `decompress --original`.
+fn restore_original(
+    input: &Path,
+    dir: &Path,
+    force: bool,
+    opts: fqxv::DecodeOptions,
+    quiet: bool,
+) -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let open = || File::open(input).with_context(|| format!("opening input {}", input.display()));
+    let info = fqxv::peek(open()?)?;
+    let metadata = fqxv::read_metadata(open()?, opts.clone())?;
+    let plans = original::plan(&info, metadata.as_ref(), input, dir)?;
+    let expected = fqxv::expected_reads(open()?)?;
+    let (lines, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let bar = progress::Bar::start_with_unit(
+        "restoring…",
+        quiet,
+        Arc::clone(&done),
+        expected,
+        progress::Unit::Reads,
+    );
+    let stats = original::restore(open()?, plans, force, opts, &|file| {
+        CountingSink::new(file, Arc::clone(&lines), Arc::clone(&done), 4)
+    })?;
+    bar.abandon();
+    if !quiet {
+        let secs = t0.elapsed().as_secs_f64();
+        let dest = dir.display().to_string();
+        eprintln!("{}", report::decompress_summary(input, &dest, &stats, secs));
+        eprintln!("verified: every file has the MD5 of its source");
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     init_tracing(cli.verbose, cli.quiet);
@@ -832,6 +900,7 @@ fn main() -> anyhow::Result<()> {
             temp_dir,
             metadata,
             source_info,
+            prove_gzip,
             estimate,
             verify,
             rm_source,
@@ -916,11 +985,42 @@ fn main() -> anyhow::Result<()> {
                 no_rescue,
                 block_reads,
             );
+            // Whether the archive gives back the text that is in a gzipped input.
+            let keeps_text = !max_lossy
+                && quality_bin == QualityBin::Lossless
+                && (asked == ReadOrder::Preserve || asked == ReadOrder::Any && keep_order);
+            if prove_gzip {
+                if source_info == SourceInfo::None {
+                    anyhow::bail!("--prove-gzip has nowhere to record it with --source-info none");
+                }
+                if !keeps_text {
+                    anyhow::bail!(
+                        "--prove-gzip needs an archive that keeps qualities, read order and names"
+                    );
+                }
+                if inputs.iter().any(|p| is_stdin(p)) {
+                    anyhow::bail!("--prove-gzip reads the inputs twice, so they cannot be stdin");
+                }
+            }
             let recorder = match source_info {
                 SourceInfo::None => None,
-                _ => Some(origin::Recorder::new(source_info == SourceInfo::All)),
+                _ => Some(origin::Recorder::new(origin::Wanted {
+                    names: source_info == SourceInfo::All,
+                    // With `--order any` it turns out later whether the order is kept.
+                    recipes: keeps_text
+                        || quality_bin == QualityBin::Lossless
+                            && !max_lossy
+                            && asked == ReadOrder::Any,
+                    proof: prove_gzip,
+                })),
             }
             .filter(|_| estimate.is_none());
+            if rm_source && !prove_gzip && !cli.quiet && any_gzipped(&inputs)? {
+                eprintln!(
+                    "note: the reads are checked before the inputs are deleted, but not whether \
+                     each .gz can be rebuilt byte for byte; add --prove-gzip for that"
+                );
+            }
             // With `--max-lossy`, picked from the first reads. Those of stdin cannot be
             // read twice, so they are kept to be put back in front of the rest.
             let mut head = None;
@@ -1185,6 +1285,18 @@ fn main() -> anyhow::Result<()> {
             }
             // Last, when nothing else can fail.
             if let Some(sources) = sources {
+                let unproven = recorder.as_ref().filter(|_| prove_gzip);
+                let unproven = unproven.map(origin::Recorder::unproven).unwrap_or_default();
+                if !unproven.is_empty() {
+                    let unproven: Vec<_> =
+                        unproven.iter().map(|p| p.display().to_string()).collect();
+                    anyhow::bail!(
+                        "--rm-source: no input was deleted, because fqxv cannot rebuild {} \
+                         exactly; the archive {} is complete and holds its reads",
+                        unproven.join(" and "),
+                        output.display()
+                    );
+                }
                 let removed = sources.remove().with_context(|| {
                     format!("--rm-source: the archive {} is complete", output.display())
                 })?;
@@ -1208,6 +1320,7 @@ fn main() -> anyhow::Result<()> {
             output,
             stdout,
             split,
+            original,
             mate_style,
             no_gzip,
             recover,
@@ -1258,6 +1371,15 @@ fn main() -> anyhow::Result<()> {
                 spool: spool_options(temp_dir),
                 ..Default::default()
             };
+            if let Some(dir) = original {
+                if stdin_input {
+                    anyhow::bail!(
+                        "--original can't read from stdin (what it needs is at the end of the \
+                         archive); write the stream to a file first"
+                    );
+                }
+                return restore_original(&input, &dir, force, opts, cli.quiet);
+            }
             // Where the decoded FASTQ is headed, for the summary line. Computed
             // from borrows before `split`/`output` are consumed below.
             let dest = if let Some(prefix) = split.as_ref() {
@@ -2821,10 +2943,17 @@ fn decode_input(
     let head = io::Cursor::new(magic[..n].to_vec());
     let mut chained: Box<dyn Read + Send> = Box::new(head.chain(src));
     let gzipped = n >= 2 && magic[..2] == [0x1f, 0x8b];
+    let bgzf = is_bgzf(&magic[..n]);
+    let mut members = None;
     if let Some((recorder, path)) = recorder {
-        chained = recorder.file(path, chained, gzipped)?;
+        let packing = match (gzipped, bgzf) {
+            (false, _) => origin::Packing::None,
+            (true, false) => origin::Packing::Gzip,
+            (true, true) => origin::Packing::Bgzf,
+        };
+        (chained, members) = recorder.file(path, chained, packing)?;
     }
-    let text: Box<dyn Read + Send> = if is_bgzf(&magic[..n]) {
+    let text: Box<dyn Read + Send> = if bgzf {
         // A few workers keep ahead of the one thread that parses.
         let workers = rayon::current_num_threads().clamp(1, BGZF_WORKERS);
         let workers = NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN);
@@ -2832,7 +2961,12 @@ fn decode_input(
             workers, chained,
         ))
     } else if gzipped {
-        Box::new(ReadAhead::new(MultiGzDecoder::new(chained))?)
+        let chained = io::BufReader::with_capacity(AHEAD_CHUNK, chained);
+        Box::new(ReadAhead::new(GzipReader::new(chained, move |m| {
+            if let Some(members) = &members {
+                let _ = members.send(m);
+            }
+        }))?)
     } else {
         chained
     };
@@ -2916,8 +3050,8 @@ fn multi_input_len(paths: &[PathBuf], reorder: bool) -> Option<u64> {
 /// wants one total, not one per mate. The running value is approximate between
 /// updates (two sinks can interleave a fetch_add and a store), which is all a
 /// progress readout needs; the authoritative count is `Stats::reads`.
-struct CountingSink {
-    inner: FastqSink,
+struct CountingSink<S = FastqSink> {
+    inner: S,
     /// Newlines seen, the raw quantity this can count incrementally.
     lines: Arc<AtomicU64>,
     /// Records finished — `lines / lines_per_record`, kept separately because
@@ -2927,13 +3061,8 @@ struct CountingSink {
     lines_per_record: u64,
 }
 
-impl CountingSink {
-    fn new(
-        inner: FastqSink,
-        lines: Arc<AtomicU64>,
-        reads: Arc<AtomicU64>,
-        lines_per_record: u64,
-    ) -> Self {
+impl<S> CountingSink<S> {
+    fn new(inner: S, lines: Arc<AtomicU64>, reads: Arc<AtomicU64>, lines_per_record: u64) -> Self {
         Self {
             inner,
             lines,
@@ -2942,12 +3071,12 @@ impl CountingSink {
         }
     }
 
-    fn into_inner(self) -> FastqSink {
+    fn into_inner(self) -> S {
         self.inner
     }
 }
 
-impl Write for CountingSink {
+impl<S: Write> Write for CountingSink<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
         let newlines = buf[..n].iter().filter(|&&b| b == b'\n').count() as u64;

@@ -51,6 +51,7 @@ preserved for the split.
 | `--quality-bin <MODE>` | `lossless` (default), or a lossy table: `bin8`, `bin4`, `bin2` (Illumina), `ont`, `hifi` (long read). See [Lossy quality binning](#lossy-quality-binning). |
 | `--platform <NAME>` | Sequencing platform to record: `illumina`, `nanopore`, `pacbio`, `mgi`. Auto-detected from read names by default; pass to override. |
 | `--source-info <WHAT>` | What to record about the input files: `all` (default: names, sizes and MD5s), `checksums` (no names) or `none`. See [Source files and metadata](#source-files-and-metadata). |
+| `--prove-gzip` | Make sure that each gzipped input can be restored byte for byte, by compressing all of it again and comparing. See [Getting the `.gz` back](#getting-the-gz-back). |
 | `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system's). Used only on more than 2 GiB of long reads, and not with `--fast` or `--level`. |
 
 ### Encryption options
@@ -139,9 +140,31 @@ The name is part of the archive, so compressing the same reads from a renamed fi
 differs in those bytes. Use `--source-info checksums` to leave names out, for
 archives that are compared byte for byte or that others should not learn a file name from.
 
-The MD5 of the `.gz` tells you which file the archive came from. It does not mean that fqxv can write
-that `.gz` again: `decompress` restores the FASTQ, and compressing it again usually gives
-different bytes.
+### Getting the `.gz` back
+
+For a gzipped input the archive also records how it was compressed: the program and level, how
+the text was divided into blocks, and the gzip headers. With that,
+[`decompress --original`](decompress.md#restoring-the-source-files) writes the same `.gz` again, byte for byte:
+
+```bash
+fqxv compress reads_R1.fastq.gz reads_R2.fastq.gz -o reads.fqxv
+fqxv decompress reads.fqxv --original restored/
+```
+
+A `.gz` does not say how it was compressed. fqxv finds out by compressing the text in its first megabyte in
+each way it knows, until one gives the same bytes. It knows what zlib, GNU gzip and pigz
+write at levels 1 to 9. Of 98 original uploads to the SRA it recognised 85. It does not know libdeflate (used by
+newer `bgzip` and `fastp`), ISA-L or zlib-ng, nor zstd and other formats.
+
+That the start matches is strong evidence and no proof, so `fqxv info` calls it `unproven`. A file made by
+joining those of two programs, for example, can start one way and go on in another. To be certain, add
+`--prove-gzip`. It reads the inputs again, compresses all of their text, and compares every byte; `info` then says
+`proven`. It takes about as long as `gzip` did: many blocks are compressed on all threads, but a `.gz` that is one long
+stream takes one core for the whole time. If an input cannot be rebuilt, a warning says so and the
+archive is written without the record. The reads are not affected.
+
+Either way `decompress --original` checks the MD5 before it writes anything, so a wrong guess is an error and
+never a wrong file.
 
 ## Examples
 
@@ -233,8 +256,11 @@ After an error or an interruption before that point, every input is still there 
 exit status is not zero. If deleting itself fails, the archive is complete and the
 message says which input is left. The comparison ignores what archives drop by design:
 text after the `+` of a separator line, and whether the last line ends in a newline. For
-gzipped input it is the FASTQ that is compared; the `.gz` file cannot be recreated
-byte for byte.
+gzipped input it is the FASTQ that is compared.
+
+Once the `.gz` is gone, nothing is left to compare a rebuilt one with but its MD5. If you may want
+that very file again, add [`--prove-gzip`](#getting-the-gz-back): the inputs are then deleted only if fqxv has shown
+that it can write each `.gz` again byte for byte. Without it, a note reminds you.
 
 It is refused, before anything is written, for:
 

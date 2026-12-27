@@ -39,6 +39,36 @@ implement.
   (https://github.com/RustCrypto/hashes, MIT OR Apache-2.0). Used by the CLI to
   record and compare checksums of source files, not for security.
 
+## Rebuilding `.gz` files (`fqxv-deflate`)
+
+- **zlib** (https://zlib.net, © 1995–2024 Jean-loup Gailly and Mark Adler). To write
+  the same bytes as zlib, `fqxv-deflate` has to make the same decisions: its match
+  search and lazy matching with the parameters of each level, and its rules for
+  building Huffman codes and ending blocks. It is new Rust code that follows zlib's
+  algorithm, and it is not zlib. It is therefore not clean-room in the sense used
+  elsewhere in this file. zlib's licence:
+
+  > This software is provided 'as-is', without any express or implied warranty. In no
+  > event will the authors be held liable for any damages arising from the use of this
+  > software.
+  >
+  > Permission is granted to anyone to use this software for any purpose, including
+  > commercial applications, and to alter it and redistribute it freely, subject to the
+  > following restrictions:
+  >
+  > 1. The origin of this software must not be misrepresented; you must not claim that
+  >    you wrote the original software. If you use this software in a product, an
+  >    acknowledgment in the product documentation would be appreciated but is not
+  >    required.
+  > 2. Altered source versions must be plainly marked as such, and must not be
+  >    misrepresented as being the original software.
+  > 3. This notice may not be removed or altered from any source distribution.
+
+- **GNU gzip** and **pigz** — where they differ from zlib was found by comparing what
+  the programs write. No source of GNU gzip (GPL) was used.
+- The format is RFC 1951 and RFC 1952. Decompression uses the **`flate2`** crate
+  (https://github.com/rust-lang/flate2-rs, MIT OR Apache-2.0).
+
 ## CRAM 3.1 codecs (rANS Nx16, fqzcomp quality model, name tokenizer)
 
 - Specification: CRAM codecs specification, `samtools/hts-specs`
@@ -115,6 +145,6 @@ implement.
   path is checked against. Textbook dynamic programming, implemented directly.
 
 None of the implemented-from references above impose obligations beyond
-attribution; all are permissive (BSD 3-Clause / MIT) or public domain. The
+attribution; all are permissive (BSD 3-Clause / MIT / zlib) or public domain. The
 `fqxv-crypt` dependencies above are likewise permissively licensed (MIT OR
 Apache-2.0). This project is licensed MIT OR Apache-2.0.

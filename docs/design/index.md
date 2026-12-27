@@ -95,6 +95,9 @@ They are omitted from some edges above to keep the graph legible.
   (LEB128 varints, zig-zag, the bounds-checked reader) that `fqxv-seq`,
   `fqxv-reorder`, `fqxv-fqzcomp`, and `fqxv-tokenizer` all read/write on disk; the
   single source of truth for those encodings.
+- **`fqxv-deflate`** — a DEFLATE encoder that writes the bytes zlib, GNU gzip or pigz
+  would, with what it takes to find out how a `.gz` was compressed and to write it again. Used by the
+  CLI alone, for [`decompress --original`](../cli/decompress.md#restoring-the-source-files).
 - **`fqxv-align`** — a zero-dependency leaf crate of edit-distance alignment
   primitives under one unit-cost model: banded Needleman-Wunsch (bit-parallel,
   64 cells at a time) and clean-room WFA, whose work scales with the alignment

@@ -149,7 +149,8 @@ Paired-end and single-cell inputs interleave into one archive
 are the long-read tables) and `--max-lossy` picks the coarsest for your
 platform. The default writes the smallest lossless archive; `--fast` needs much less
 time and memory, for a larger one. Add `--verify` to re-decode the new archive and confirm it round-trips before you trust
-it, or `--rm-source` to compare it with the source and then delete the source. Run `fqxv --help` for the full option set.
+it, or `--rm-source` to compare it with the source and then delete the source. `fqxv decompress --original DIR` writes the source files themselves again, `.gz`
+included, byte for byte where they came from zlib, gzip or pigz. Run `fqxv --help` for the full option set.
 
 **Reading archives with an older fqxv.** fqxv 0.8 and older refuse most archives this
 release writes, with an "upgrade fqxv" error. Upgrade everywhere the archives will be
@@ -164,8 +165,8 @@ support](docs/design/longread.md).
 
 `fqxv` stands on a large body of prior work. Everything here is a clean-room
 implementation from public specifications and papers — no third-party source is
-vendored, with one deliberate exception for the cryptographic primitives behind
-optional archive encryption (see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md))
+vendored, with two deliberate exceptions: the cryptographic primitives behind
+optional archive encryption, and `fqxv-deflate`, which follows zlib's algorithm to write the same bytes (see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md))
 — but these projects and their authors made it possible, and we cross-checked
 against several of them for correctness:
 
