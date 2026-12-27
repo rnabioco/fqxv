@@ -259,8 +259,14 @@ fn push_op_rle(out: &mut Vec<u8>, cols: &[Vec<u8>]) -> Result<()> {
 
 /// Inverse of [`push_op_rle`]. `n_records` bounds each column's length (a column
 /// holds at most one op per record), guarding a corrupt run length from
-/// allocating unboundedly.
-fn read_op_rle(r: &mut Cursor<'_>, n_records: usize, max_out: usize) -> Result<Vec<Vec<u8>>> {
+/// allocating unboundedly. The last column also takes the ops of every token past it,
+/// so it is bounded by `n_tokens`, the number of tokens in all.
+fn read_op_rle(
+    r: &mut Cursor<'_>,
+    n_records: usize,
+    n_tokens: usize,
+    max_out: usize,
+) -> Result<Vec<Vec<u8>>> {
     let counts = read_stream(r, max_out)?;
     let syms = read_stream(r, max_out)?;
     let lens = read_stream(r, max_out)?;
@@ -275,7 +281,8 @@ fn read_op_rle(r: &mut Cursor<'_>, n_records: usize, max_out: usize) -> Result<V
     // ~65x past the per-stream cap every other stream obeys (#142). The op
     // content is one logical stream; hold its total to `max_out` too.
     let mut total_ops = 0usize;
-    for _ in 0..=MAX_COL {
+    for c in 0..=MAX_COL {
+        let max_len = if c == MAX_COL { n_tokens } else { n_records };
         let n_runs = c_counts.varint()?;
         let mut col = Vec::new();
         for _ in 0..n_runs {
@@ -284,13 +291,13 @@ fn read_op_rle(r: &mut Cursor<'_>, n_records: usize, max_out: usize) -> Result<V
                 .ok_or(Error::Malformed("op sym underrun"))?;
             sym_pos += 1;
             let run = c_lens.varint()? as usize;
-            // `n_records` is bounded by the token stream (see `decode`), so this
+            // `max_len` is bounded by the token stream (see `decode`), so this
             // is a tight cap on the column length. `checked_add` also stops a
             // near-`usize::MAX` run from overflowing the sum past the check.
             if col
                 .len()
                 .checked_add(run)
-                .is_none_or(|total| total > n_records)
+                .is_none_or(|total| total > max_len)
             {
                 return Err(Error::Malformed("op run too long"));
             }
@@ -627,7 +634,12 @@ pub fn decode(src: &[u8]) -> Result<Vec<Vec<u8>>> {
     let str_data = read_stream(&mut r, max_out)?;
     let num_vals = read_stream(&mut r, max_out)?;
     let pads = read_stream(&mut r, max_out)?;
-    let op_data = read_op_rle(&mut r, n_records, max_out)?;
+    let mut n_tokens = 0usize;
+    let mut each = Cursor::new(&counts);
+    for _ in 0..n_records {
+        n_tokens = n_tokens.saturating_add(each.varint()? as usize);
+    }
+    let op_data = read_op_rle(&mut r, n_records, n_tokens, max_out)?;
     // Each column holds one delta per DELTA op in it; that count sizes the byte
     // planes, so it need not be stored.
     let n_delta: Vec<usize> = op_data
@@ -1019,7 +1031,7 @@ mod tests {
         push_stream(&mut data, &[0u8]).unwrap(); // syms: one op byte
         push_stream(&mut data, &lens).unwrap();
         let mut r = Cursor::new(&data);
-        let err = read_op_rle(&mut r, usize::MAX, usize::MAX).unwrap_err();
+        let err = read_op_rle(&mut r, usize::MAX, usize::MAX, usize::MAX).unwrap_err();
         assert!(matches!(err, Error::Malformed(_)), "got {err:?}");
     }
 
@@ -1069,7 +1081,7 @@ mod tests {
         let mut r = Cursor::new(&data);
         // n_records == max_out, so neither run trips the per-column guard; only
         // the aggregate cap can reject this.
-        let err = read_op_rle(&mut r, max_out, max_out).unwrap_err();
+        let err = read_op_rle(&mut r, max_out, max_out, max_out).unwrap_err();
         assert!(
             matches!(err, Error::Malformed("op columns exceed the stream bound")),
             "expected the aggregate cap, got {err:?}"
@@ -1101,6 +1113,26 @@ mod tests {
             &[0x00u8, 0x80, 0x7f, 0xff, 0x0a], // mix of low, boundary, and high
             b"plain",                          // an ordinary name alongside them
         ]);
+    }
+
+    /// Every token past the last column shares it, so it holds several ops per name.
+    /// Decoding used to refuse that, which lost the names of a block whose names average
+    /// more than 64 tokens.
+    #[test]
+    fn names_of_many_tokens_round_trip() {
+        for tokens in [62, 63, 64, 65, 66, 200] {
+            let names: Vec<_> = (0..50)
+                .map(|i| {
+                    let token = |t: usize| match t % 2 {
+                        0 => ["a", "bc"][(i + t) % 3 / 2].to_string(),
+                        _ => (i * t % 13).to_string(),
+                    };
+                    (0..tokens).map(token).collect::<String>().into_bytes()
+                })
+                .collect();
+            let refs: Vec<_> = names.iter().map(Vec::as_slice).collect();
+            roundtrip(&refs);
+        }
     }
 
     /// Token-count boundary at `MAX_COL`. Guards the htscodecs 1.5.2 overflow when
