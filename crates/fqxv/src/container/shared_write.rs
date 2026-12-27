@@ -168,7 +168,7 @@ const MAX_TRIALS: usize = 4;
 
 /// Code a block's sequence without the reference.
 fn alone(lens: &[u32], seq: &[u8], params: &Params, platform: Platform) -> Result<Vec<u8>> {
-    encode_sequence_stream(lens, seq, params, platform, Consensus::Try)
+    encode_sequence_stream(lens, seq, params, platform, Contenders::ALL)
 }
 
 /// Compress short reads against a reference built from them, if that makes the archive

@@ -11,8 +11,8 @@
 //!
 //! ## Determinism
 //!
-//! Anchors are sorted by a total order before the DP, and predecessor ties break
-//! on the smallest index, so the chain set is a pure function of the input.
+//! Anchors are sorted by a total order before the DP, and predecessor ties go
+//! to the nearest anchor, so the chain set is a pure function of the input.
 
 use std::cell::RefCell;
 
@@ -157,17 +157,6 @@ impl Chainer {
         self.opts
     }
 
-    /// The precomputed penalty for `gap`.
-    #[inline]
-    fn gap_penalty(&self, gap: u32) -> i32 {
-        // The DP rejects `gap > max_gap` before asking, so this is always a hit.
-        // Recompute rather than panic if some future caller does not.
-        self.gap_cost
-            .get(gap as usize)
-            .copied()
-            .unwrap_or_else(|| gap_cost(gap, self.opts.k))
-    }
-
     /// Chain colinear anchors into candidate overlaps.
     ///
     /// `anchors` need not be sorted; it is sorted internally by `(tpos, qpos)`.
@@ -228,6 +217,9 @@ impl Chainer {
                 order,
                 used,
                 path,
+                tpos,
+                qpos,
+                scores,
             } = &mut *cell.borrow_mut();
 
             // f[i]: best score of a chain ending at anchor i. p[i]: its predecessor.
@@ -236,33 +228,49 @@ impl Chainer {
             p.clear();
             p.resize(n, usize::MAX);
 
+            // The coordinates and the window's scores in arrays of their own, so that the
+            // loop below reads and writes nothing but adjacent `u32`s and `i32`s.
+            tpos.clear();
+            tpos.extend(anchors.iter().map(|a| a.tpos));
+            qpos.clear();
+            qpos.extend(anchors.iter().map(|a| a.qpos));
+            scores.clear();
+            scores.resize(opts.lookback.min(n), 0);
+            let gaps = &self.gap_cost[..];
+            let last_gap = (gaps.len() - 1) as u32;
+
             for i in 0..n {
                 let a = anchors[i];
                 let lo = i.saturating_sub(opts.lookback);
-                for j in (lo..i).rev() {
-                    let b = anchors[j];
+                let w = i - lo;
+                let (t, q, g) = (&tpos[lo..i], &qpos[lo..i], &f[lo..i]);
+                let out = &mut scores[..w];
+                // Score every predecessor and mark the ones that are not allowed,
+                // without a branch: which of them are allowed follows no pattern a
+                // branch predictor can learn, and this way the loop vectorizes.
+                for j in 0..w {
                     // Strictly colinear: both coordinates must advance.
-                    if b.tpos >= a.tpos || b.qpos >= a.qpos {
-                        continue;
-                    }
-                    let dt = a.tpos - b.tpos;
-                    let dq = a.qpos - b.qpos;
-                    if dt > opts.max_dist || dq > opts.max_dist {
-                        continue;
-                    }
-                    let gap = dt.abs_diff(dq);
-                    if gap > opts.max_gap {
-                        continue;
-                    }
+                    let advances = (t[j] < a.tpos) & (q[j] < a.qpos);
+                    // Wrong if not advancing, and then not used.
+                    let dt = a.tpos.wrapping_sub(t[j]);
+                    let dq = a.qpos.wrapping_sub(q[j]);
+                    let gap = dt.max(dq) - dt.min(dq);
+                    let allowed = advances
+                        & (dt <= opts.max_dist)
+                        & (dq <= opts.max_dist)
+                        & (gap <= opts.max_gap);
                     // Overlapping anchors contribute only the new bases they cover.
                     let weight = dt.min(dq).min(opts.k) as i32;
-                    let score = f[j] + weight - self.gap_penalty(gap);
-                    // Strictly-greater keeps the SMALLEST predecessor index on a
-                    // tie, since j descends — a total order, so the DP cannot
+                    let score = g[j] + weight - gaps[gap.min(last_gap) as usize];
+                    out[j] = if allowed { score } else { i32::MIN };
+                }
+                let best = out.iter().copied().fold(i32::MIN, i32::max);
+                if best > f[i] {
+                    f[i] = best;
+                    // The nearest predecessor on a tie: a total order, so the DP cannot
                     // depend on iteration or thread scheduling.
-                    if score > f[i] {
-                        f[i] = score;
-                        p[i] = j;
+                    if let Some(j) = out.iter().rposition(|&s| s == best) {
+                        p[i] = lo + j;
                     }
                 }
             }
@@ -334,6 +342,11 @@ struct Scratch {
     used: Vec<bool>,
     /// The anchors on the chain currently being backtracked.
     path: Vec<usize>,
+    /// The anchors' target and query offsets.
+    tpos: Vec<u32>,
+    qpos: Vec<u32>,
+    /// Score of the current anchor behind each predecessor in the lookback window.
+    scores: Vec<i32>,
 }
 
 thread_local! {
@@ -343,6 +356,9 @@ thread_local! {
         order: Vec::new(),
         used: Vec::new(),
         path: Vec::new(),
+        tpos: Vec::new(),
+        qpos: Vec::new(),
+        scores: Vec::new(),
     }) };
 }
 
@@ -381,14 +397,12 @@ mod tests {
             let c = Chainer::new(o);
             for gap in 0..=o.max_gap {
                 assert_eq!(
-                    c.gap_penalty(gap),
+                    c.gap_cost[gap as usize],
                     gap_cost(gap, k),
                     "table disagrees with gap_cost at k={k} gap={gap}"
                 );
             }
-            // Past the table the DP never asks, but the fallback must still be
-            // right rather than panic.
-            assert_eq!(c.gap_penalty(o.max_gap + 1), gap_cost(o.max_gap + 1, k));
+            assert_eq!(c.gap_cost.len(), o.max_gap as usize + 1);
         }
     }
 
@@ -511,7 +525,77 @@ mod tests {
         }
     }
 
+    /// Best chain score ending at each anchor, by the plain definition: scan the
+    /// predecessors from the nearest back and take the first of the best.
+    fn chain_by_definition(anchors: &[Anchor], opts: ChainOpts) -> Vec<Chain> {
+        let mut a = anchors.to_vec();
+        a.sort_unstable();
+        a.dedup();
+        let mut f = vec![opts.k as i32; a.len()];
+        let mut p = vec![None; a.len()];
+        for i in 0..a.len() {
+            for j in (i.saturating_sub(opts.lookback)..i).rev() {
+                if a[j].tpos >= a[i].tpos || a[j].qpos >= a[i].qpos {
+                    continue;
+                }
+                let (dt, dq) = (a[i].tpos - a[j].tpos, a[i].qpos - a[j].qpos);
+                let gap = dt.abs_diff(dq);
+                if dt > opts.max_dist || dq > opts.max_dist || gap > opts.max_gap {
+                    continue;
+                }
+                let score = f[j] + dt.min(dq).min(opts.k) as i32 - gap_cost(gap, opts.k);
+                if score > f[i] {
+                    (f[i], p[i]) = (score, Some(j));
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..a.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(f[i]), i));
+        let mut used = vec![false; a.len()];
+        let mut out = Vec::new();
+        for end in order {
+            if used[end] || f[end] < opts.min_score {
+                continue;
+            }
+            let path: Vec<usize> = std::iter::successors(Some(end), |&i| p[i])
+                .take_while(|&i| !used[i])
+                .collect();
+            if path.len() < opts.min_anchors as usize {
+                continue;
+            }
+            for &i in &path {
+                used[i] = true;
+            }
+            let first = a[path[path.len() - 1]];
+            out.push(Chain {
+                score: f[end],
+                n_anchors: path.len() as u32,
+                q_start: first.qpos,
+                q_end: a[end].qpos + opts.k,
+                t_start: first.tpos,
+                t_end: a[end].tpos + opts.k,
+            });
+        }
+        out.sort_by_key(|c| (std::cmp::Reverse(c.score), c.q_start, c.t_start));
+        out
+    }
+
     proptest! {
+        /// The branch-free scan finds the chains of the plain one, whatever the
+        /// options: other chains would change the archive. Coordinates come from a
+        /// small range so that ties, repeats and anchors off the diagonal are common.
+        #[test]
+        fn the_branch_free_scan_matches_the_definition(
+            pairs in proptest::collection::vec((0u32..600, 0u32..600), 0..250),
+            lookback in prop_oneof![Just(0usize), 1usize..8, Just(50), Just(300)],
+            max_gap in prop_oneof![Just(0u32), 1u32..60, Just(5_000)],
+            max_dist in prop_oneof![1u32..80, Just(5_000), Just(u32::MAX)],
+        ) {
+            let o = ChainOpts { lookback, max_gap, max_dist, ..opts() };
+            let a: Vec<Anchor> = pairs.iter().map(|&(t, q)| Anchor { tpos: t, qpos: q }).collect();
+            prop_assert_eq!(chain(&mut a.clone(), o), chain_by_definition(&a, o));
+        }
+
         /// Same anchors, same chains — regardless of the order they arrive in.
         #[test]
         fn deterministic_and_order_independent(

@@ -690,64 +690,123 @@ impl OrderK {
     }
 }
 
-/// Whether the consensus codecs (per-block overlap and the shared whole-file
-/// reference) are still in contention for a file's blocks.
+/// Which of the expensive long-read codecs are still coded for a file's blocks. The
+/// others (order-k, the match model, LZMA) always are, where the platform allows.
 ///
-/// Decided once per file from block 0 (see [`consensus_verdict`]) and
-/// passed down to every later block, so the choice is a pure function of the input.
+/// Narrowed once per file from block 0 (see [`Contenders::after`]) and passed down to
+/// every later block, so the choice is a pure function of the input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Consensus {
-    /// Code the per-block overlap candidate wherever [`overlap_wanted`] allows it.
-    Try,
-    /// Block 0 showed the consensus codecs far out of reach; do not code them.
-    Skip,
+pub(crate) struct Contenders {
+    /// The shared whole-file reference.
+    pub(crate) reference: bool,
+    /// The per-block overlap consensus, where [`overlap_wanted`].
+    pub(crate) overlap: bool,
+    /// The multi-reference tiler, where [`tile_wanted`].
+    pub(crate) tile: bool,
 }
 
-/// How much larger than block 0's smallest candidate, in percent of it, both consensus
-/// streams must be before they are dropped for the rest of the file.
+/// How much larger than block 0's smallest candidate, in percent of it, a stream must
+/// be for its codec to be dropped for the rest of the file.
 ///
 /// Later blocks stay within about a tenth of block 0's ratio (#339): on an amplicon
 /// run the shared reference is 1.32x the match model on block 0 and 1.28x to 1.33x
-/// after it, and on a human run the two codecs are 1.4x and 1.2x. Coding them there
-/// takes longer than everything else together. Files the shared reference wins are at
-/// 0.8x and below.
+/// after it, and on a human run the two consensus codecs are 1.4x and 1.2x. Coding
+/// them there takes longer than everything else together.
 const HOPELESS_PERCENT: usize = 115;
 
-/// Judge the consensus codecs by the whole of block 0, given the sizes of its
-/// shared-reference stream (`against`, not counting the reference frame), its
-/// per-block `overlap` stream when one was coded, and its smallest self-contained
-/// candidate (`best`).
-///
-/// Both are measured because neither predicts the other. The shared reference draws
-/// on reads from the whole file, so it can win where block 0's own assembly is
-/// hopeless: on SRR26131795 the per-block stream is 4x the best candidate and the
-/// shared one 0.6x. The frame is left out because it is paid for once, however many
-/// blocks follow.
-pub(crate) fn consensus_verdict(against: usize, overlap: Option<usize>, best: usize) -> Consensus {
-    let hopeless = |n: usize| n.saturating_mul(100) >= best.saturating_mul(HOPELESS_PERCENT);
-    if hopeless(against) && overlap.is_none_or(hopeless) {
-        Consensus::Skip
-    } else {
-        Consensus::Try
+/// Whether a stream of `len` bytes is too far behind one of `best` for its codec to win
+/// another part of the same file.
+pub(crate) fn hopeless(len: usize, best: usize) -> bool {
+    len.saturating_mul(100) >= best.saturating_mul(HOPELESS_PERCENT)
+}
+
+impl Contenders {
+    pub(crate) const ALL: Self = Self {
+        reference: true,
+        overlap: true,
+        tile: true,
+    };
+
+    /// Those of `self` still worth coding after a block on which they took the given
+    /// sizes and the smallest self-contained candidate took `best`. `against` is the
+    /// shared-reference stream without the reference frame, which is paid for once,
+    /// however many blocks follow. A codec that was not coded has no size and stays.
+    ///
+    /// The per-block overlap codec and the tiler each stand for themselves. The shared
+    /// reference is dropped only if the overlap codec is hopeless too. It draws on reads
+    /// from the whole file, so neither predicts the other: on SRR26131795 the per-block
+    /// stream is 4x the best candidate and the shared one 0.6x.
+    pub(crate) fn after(
+        self,
+        against: Option<usize>,
+        overlap: Option<usize>,
+        tile: Option<usize>,
+        best: usize,
+    ) -> Self {
+        let lost = |len: Option<usize>| len.is_some_and(|len| hopeless(len, best));
+        Self {
+            reference: self.reference && !(lost(against) && (overlap.is_none() || lost(overlap))),
+            overlap: self.overlap && !lost(overlap),
+            tile: self.tile && !lost(tile),
+        }
     }
+}
+
+/// Blocks with more bases than this try the overlap codec and the tiler on a part of
+/// their reads first, if they are deep (see [`narrow_by_sample`]).
+const SAMPLE_MIN_BASES: usize = 64 << 20;
+
+/// Code the first quarter of a block's reads with the match model and with the overlap
+/// codec and the tiler where `contenders` has them, and drop the ones that are
+/// [`hopeless`] there.
+///
+/// Those two compare every read with all that overlap it, so their cost grows with the
+/// square of the depth and a quarter of the reads takes about a sixteenth of the time.
+pub(crate) fn narrow_by_sample(
+    lens: &[u32],
+    seq: &[u8],
+    params: &Params,
+    platform: Platform,
+    contenders: Contenders,
+) -> Result<Contenders> {
+    if lens.len() < 4 {
+        return Ok(contenders);
+    }
+    let lens = &lens[..lens.len() / 4];
+    let seq = &seq[..lens.iter().map(|&l| l as usize).sum()];
+    let size = |c: Option<Vec<u8>>| c.map(|c| c.len());
+    let matched = size(match_candidate(lens, seq)?);
+    let overlap = size(overlap_candidate(lens, seq, platform, contenders.overlap)?);
+    let tile = size(tile_candidate(
+        lens,
+        seq,
+        platform,
+        contenders.tile,
+        params,
+    )?);
+    let best = [matched, overlap, tile].into_iter().flatten().min();
+    Ok(best.map_or(contenders, |b| contenders.after(None, overlap, tile, b)))
 }
 
 /// The self-contained candidates for one long-read block, coded but not yet
 /// reduced to a winner.
 pub(crate) struct PlainCandidates {
     /// The per-block overlap-consensus stream, when it was coded.
-    overlap: Option<Vec<u8>>,
+    pub(crate) overlap: Option<Vec<u8>>,
     /// Order-k, the floor: coded last, and absent only if it outgrew every stream it
     /// could replace. The shared-reference layout falls back to it too, so it is kept
     /// apart from the others.
     pub(crate) order_k: OrderK,
     lzma: Option<Vec<u8>>,
-    tile: Option<Vec<u8>>,
-    matched: Option<Vec<u8>>,
+    pub(crate) tile: Option<Vec<u8>>,
+    pub(crate) matched: Option<Vec<u8>>,
+    /// What the block was coded with. A codec dropped by [`narrow_by_sample`] is gone
+    /// from here as well as having no stream.
+    contenders: Contenders,
 }
 
 impl PlainCandidates {
-    /// Code every candidate `platform` and `consensus` allow for a long-read block.
+    /// Code every candidate `platform` and `contenders` allow for a long-read block.
     ///
     /// Sequential, not a `rayon::join` fan, so the overlap assembly's working set,
     /// the LZMA `prev` array and the tiler's index are never resident at once. Each
@@ -760,15 +819,37 @@ impl PlainCandidates {
         seq: &[u8],
         params: &Params,
         platform: Platform,
-        consensus: Consensus,
+        contenders: Contenders,
         against: Option<usize>,
     ) -> Result<Self> {
-        let want_overlap = consensus == Consensus::Try && overlap_wanted(platform);
         let matched = match_candidate(lens, seq)?;
+        Self::encode_with(lens, seq, params, platform, contenders, against, matched)
+    }
+
+    /// [`Self::encode`] for a block whose match-model candidate is already coded.
+    fn encode_with(
+        lens: &[u32],
+        seq: &[u8],
+        params: &Params,
+        platform: Platform,
+        contenders: Contenders,
+        against: Option<usize>,
+        matched: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        let mut contenders = Contenders {
+            overlap: contenders.overlap && overlap_wanted(platform),
+            tile: contenders.tile && tile_wanted(platform),
+            ..contenders
+        };
+        // Under 0.1 bits per base, the match model says that the block is deep.
+        let deep = matched.as_ref().is_some_and(|m| m.len() < seq.len() / 80);
+        if deep && seq.len() > SAMPLE_MIN_BASES && (contenders.overlap || contenders.tile) {
+            contenders = narrow_by_sample(lens, seq, params, platform, contenders)?;
+        }
         let want_lzma = lzma_wanted(platform) && (matched.is_none() || seq.len() <= LZMA_MAX_BASES);
-        let overlap = overlap_candidate(lens, seq, platform, want_overlap)?;
+        let overlap = overlap_candidate(lens, seq, platform, contenders.overlap)?;
         let lzma = lzma_candidate(lens, seq, want_lzma)?;
-        let tile = tile_candidate(lens, seq, platform, tile_wanted(platform), params)?;
+        let tile = tile_candidate(lens, seq, platform, contenders.tile, params)?;
         let diag = std::env::var_os("FQXV_DIAG_SEQ").is_some();
         let limit = [&overlap, &lzma, &tile, &matched]
             .into_iter()
@@ -784,6 +865,7 @@ impl PlainCandidates {
             lzma,
             tile,
             matched,
+            contenders,
         };
         if diag {
             c.report(lens);
@@ -816,9 +898,9 @@ impl PlainCandidates {
         );
     }
 
-    /// The smallest candidate, the first of them on a tie. `None` only if order-k was
-    /// dropped for a candidate that has since been taken out.
-    fn smallest(self) -> Option<Vec<u8>> {
+    /// The smallest candidate, the first of them on a tie. A full set is never empty:
+    /// order-k is dropped only for a smaller one.
+    pub(crate) fn into_smallest(self) -> Result<Vec<u8>> {
         [
             self.order_k.stream,
             self.overlap,
@@ -829,39 +911,34 @@ impl PlainCandidates {
         .into_iter()
         .flatten()
         .reduce(|best, c| keep_smaller(c, best))
+        .ok_or(Error::Malformed("no sequence stream"))
     }
 
-    /// [`Self::smallest`] of a full set, which is never empty.
-    pub(crate) fn into_smallest(self) -> Result<Vec<u8>> {
-        self.smallest()
-            .ok_or(Error::Malformed("no sequence stream"))
+    /// The smallest candidate, and which codecs it leaves in contention for the rest of
+    /// the file. `against` is the size of the block's shared-reference stream, if any.
+    fn into_smallest_and_rest(self, against: Option<usize>) -> Result<(Vec<u8>, Contenders)> {
+        let len = |c: &Option<Vec<u8>>| c.as_ref().map(Vec::len);
+        let (contenders, overlap, tile) = (self.contenders, len(&self.overlap), len(&self.tile));
+        let best = self.into_smallest()?;
+        let left = contenders.after(against, overlap, tile, best.len());
+        Ok((best, left))
     }
 }
 
-/// Code a file's first long-read block with every candidate, and say whether the
-/// consensus codec came close enough to try on the others. The shared-reference path
-/// asks [`consensus_verdict`] the same thing about two consensus streams; here there
-/// is one.
+/// Code a file's first block with every candidate, and say which codecs came close enough
+/// to try on the others.
 pub(crate) fn encode_sequence_stream_probe(
     lens: &[u32],
     seq: &[u8],
     params: &Params,
     platform: Platform,
-) -> Result<(Vec<u8>, Consensus)> {
+) -> Result<(Vec<u8>, Contenders)> {
+    let all = Contenders::ALL;
     if !is_long_read(lens) {
-        let s = encode_sequence_stream(lens, seq, params, platform, Consensus::Try)?;
-        return Ok((s, Consensus::Try));
+        let s = encode_sequence_stream(lens, seq, params, platform, all)?;
+        return Ok((s, all));
     }
-    let mut c = PlainCandidates::encode(lens, seq, params, platform, Consensus::Try, None)?;
-    let Some(overlap) = c.overlap.take() else {
-        return Ok((c.into_smallest()?, Consensus::Try));
-    };
-    // Nothing else left: the overlap stream beat order-k, the only other one coded.
-    let Some(best) = c.smallest() else {
-        return Ok((overlap, Consensus::Try));
-    };
-    let verdict = consensus_verdict(overlap.len(), None, best.len());
-    Ok((keep_smaller(overlap, best), verdict))
+    PlainCandidates::encode(lens, seq, params, platform, all, None)?.into_smallest_and_rest(None)
 }
 
 /// Encode the sequence stream, choosing the codec by a leading method byte.
@@ -883,12 +960,12 @@ pub(crate) fn encode_sequence_stream(
     seq: &[u8],
     params: &Params,
     platform: Platform,
-    consensus: Consensus,
+    contenders: Contenders,
 ) -> Result<Vec<u8>> {
     if !super::reorder::is_long_read(lens) {
         return order_k_stream(lens, seq, params);
     }
-    let candidates = PlainCandidates::encode(lens, seq, params, platform, consensus, None)?;
+    let candidates = PlainCandidates::encode(lens, seq, params, platform, contenders, None)?;
     // `FQXV_DIAG_TILECHUNK` prices the tiler's chunk-confined reference
     // selection — the encoder-side change a chunk-parallel `tile_decode` would
     // need (see `EncodeOpts::diag_confine_chunks`): re-encode the tiling
@@ -956,11 +1033,8 @@ fn shared_ref_stream(
 /// reference-coded [`SEQ_METHOD_OVERLAP_REF`] stream and order-k.
 ///
 /// The caller has already committed to the reference layout (see the block-0
-/// probe in `compress_longread_shared_ref`), so the per-block overlap candidate
-/// would be assembled and then thrown away. Skipping it is the difference
-/// between one and two full long-read assemblies per block, which on HiFi — where
-/// the shared reference wins by ~30x and the plain candidate never has a chance —
-/// is the bulk of compress time.
+/// probe in `compress_longread_shared_ref`), so the other candidates would be coded
+/// and then thrown away.
 ///
 /// Order-k is still coded, as far as it stays smaller, so a block whose reads do not
 /// place on the reference cannot regress below the context model.
@@ -974,72 +1048,115 @@ pub(crate) fn encode_sequence_stream_shared_only(
     // Sequential: the reference assembly's working set is freed before order-k
     // allocates.
     let against = shared_ref_stream(lens, seq, platform, reference)?;
+    or_order_k(against, lens, seq, params)
+}
+
+/// The smaller of a block's shared-reference stream and order-k; order-k on a tie.
+fn or_order_k(against: Vec<u8>, lens: &[u32], seq: &[u8], params: &Params) -> Result<Vec<u8>> {
     let order_k = OrderK::encode(lens, seq, params, against.len())?.stream;
-    // On a tie order-k is kept.
     Ok(match order_k {
         Some(order_k) => keep_smaller(against, order_k),
         None => against,
     })
 }
 
-/// Code a long-read block's sequence **both ways** and return the two candidate
-/// streams the whole-file layout gate chooses between (issue #184):
-///
-/// - `.0` — the **shared-reference** candidate: the smaller of the reference-coded
-///   [`SEQ_METHOD_OVERLAP_REF`] stream and order-k. Valid only in an archive that
-///   carries the reference frame.
-/// - `.1` — the **plain** candidate: exactly what [`encode_sequence_stream`] would
-///   produce for this block, the smallest of the [`PlainCandidates`].
-///   Self-contained.
-/// - `.2` — the [`consensus_verdict`] on this block, which the caller acts on when
-///   the block is the file's first.
-///
-/// Both are needed because the gate must compare the shared-reference layout
-/// against *the layout it would otherwise use*. Gating on order-k alone measures
-/// against a bar weaker than the plain fallback (which floors each block at
-/// `min(overlap, order-k)`), so a reference that loses to the per-block overlap
-/// codec still clears it — the ONT regression in issue #184, where the frame cost
-/// 4.37 MB to save 1.58 MB and was adopted anyway.
-///
-/// Returning the plain candidate rather than just its length lets the caller write
-/// the fallback layout without re-coding: the per-block overlap encode is the
-/// expensive half of this function, and `block_ranges` is a pure function of the
-/// input, so these streams are byte-identical to a fresh
-/// [`compress_buffered_plain`] pass.
-///
-/// Coded sequentially: the two long-read assemblies never hold their working sets
-/// at once.
+/// A long-read block coded against the shared reference and with the match model: enough
+/// to see that the reference wins by far (see [`shortcut_to_shared_layout`]), and the
+/// first two streams of the full contest where it does not.
+pub(crate) struct SharedProbe {
+    pub(crate) against: Vec<u8>,
+    pub(crate) matched: Option<Vec<u8>>,
+}
+
+impl SharedProbe {
+    pub(crate) fn encode(
+        lens: &[u32],
+        seq: &[u8],
+        platform: Platform,
+        reference: &fqxv_lroverlap::Reference,
+    ) -> Result<Self> {
+        let against = shared_ref_stream(lens, seq, platform, reference)?;
+        if std::env::var_os("FQXV_DIAG_SEQ").is_some() {
+            let bases: u64 = lens.iter().map(|&l| u64::from(l)).sum::<u64>().max(1);
+            eprintln!(
+                "[diag seq/shared] {} reads, {} bases | shared-ref {} B ({:.3} b/base)",
+                lens.len(),
+                bases,
+                against.len(),
+                against.len() as f64 * 8.0 / bases as f64,
+            );
+        }
+        let matched = match_candidate(lens, seq)?;
+        Ok(Self { against, matched })
+    }
+
+    /// The block's stream once the reference layout is settled, as
+    /// [`encode_sequence_stream_shared_only`] codes it.
+    pub(crate) fn into_shared(self, lens: &[u32], seq: &[u8], params: &Params) -> Result<Vec<u8>> {
+        or_order_k(self.against, lens, seq, params)
+    }
+
+    /// Code the block's other candidates and return the two streams the whole-file
+    /// layout gate chooses between (issue #184):
+    ///
+    /// - `.0`: the **shared-reference** candidate, the smaller of the reference-coded
+    ///   stream and order-k. Valid only in an archive that carries the reference frame.
+    /// - `.1`: the **plain** candidate, what [`encode_sequence_stream`] would produce for
+    ///   this block. Self-contained.
+    /// - `.2`: the [`Contenders`] left, which the caller acts on when the block is the
+    ///   file's first.
+    ///
+    /// Both are needed because the gate must compare the shared-reference layout
+    /// against *the layout it would otherwise use*. Gating on order-k alone measures
+    /// against a weaker bar, so a reference that loses to the per-block overlap
+    /// codec still clears it: the ONT regression in issue #184, where the frame cost
+    /// 4.37 MB to save 1.58 MB and was adopted anyway.
+    ///
+    /// Returning the plain candidate rather than just its length lets the caller write
+    /// the fallback layout without re-coding.
+    ///
+    /// Coded sequentially: the long-read assemblies never hold their working sets
+    /// at once.
+    pub(crate) fn into_both(
+        self,
+        lens: &[u32],
+        seq: &[u8],
+        params: &Params,
+        platform: Platform,
+        contenders: Contenders,
+    ) -> Result<(Vec<u8>, Vec<u8>, Contenders)> {
+        let Self { against, matched } = self;
+        let against_len = Some(against.len());
+        let candidates = PlainCandidates::encode_with(
+            lens,
+            seq,
+            params,
+            platform,
+            contenders,
+            against_len,
+            matched,
+        )?;
+        // Order-k feeds both sides, so it is cloned once.
+        let shared = match candidates.order_k.stream.clone() {
+            Some(order_k) => keep_smaller(against, order_k),
+            None => against,
+        };
+        let (plain, contenders) = candidates.into_smallest_and_rest(against_len)?;
+        Ok((shared, plain, contenders))
+    }
+}
+
+/// Code a long-read block both ways: [`SharedProbe::into_both`] from nothing.
 pub(crate) fn encode_sequence_stream_shared(
     lens: &[u32],
     seq: &[u8],
     params: &Params,
     platform: Platform,
     reference: &fqxv_lroverlap::Reference,
-) -> Result<(Vec<u8>, Vec<u8>, Consensus)> {
-    let against = shared_ref_stream(lens, seq, platform, reference)?;
-    if std::env::var_os("FQXV_DIAG_SEQ").is_some() {
-        let bases: u64 = lens.iter().map(|&l| u64::from(l)).sum::<u64>().max(1);
-        eprintln!(
-            "[diag seq/shared] {} reads, {} bases | shared-ref {} B ({:.3} b/base)",
-            lens.len(),
-            bases,
-            against.len(),
-            against.len() as f64 * 8.0 / bases as f64,
-        );
-    }
-    let against_len = against.len();
-    let consensus = Consensus::Try;
-    let candidates =
-        PlainCandidates::encode(lens, seq, params, platform, consensus, Some(against_len))?;
-    let overlap_len = candidates.overlap.as_ref().map(Vec::len);
-    // Order-k feeds both sides, so it is cloned once.
-    let shared = match candidates.order_k.stream.clone() {
-        Some(order_k) => keep_smaller(against, order_k),
-        None => against,
-    };
-    let plain = candidates.into_smallest()?;
-    let verdict = consensus_verdict(against_len, overlap_len, plain.len());
-    Ok((shared, plain, verdict))
+    contenders: Contenders,
+) -> Result<(Vec<u8>, Vec<u8>, Contenders)> {
+    SharedProbe::encode(lens, seq, platform, reference)?
+        .into_both(lens, seq, params, platform, contenders)
 }
 
 /// Decode a method-tagged sequence stream back to `(per-read lengths, bases)`.
@@ -1085,7 +1202,7 @@ pub(crate) fn compress_block(
     b: &RawBlock,
     params: &Params,
     platform: Platform,
-    consensus: Consensus,
+    contenders: Contenders,
     quality: QualityPlan<'_>,
 ) -> Result<Vec<u8>> {
     let header_refs = b.header_refs();
@@ -1098,7 +1215,7 @@ pub(crate) fn compress_block(
         || fqxv_tokenizer::encode(&header_refs),
         || {
             rayon::join(
-                || encode_sequence_stream(&b.lens, &b.seq, params, platform, consensus),
+                || encode_sequence_stream(&b.lens, &b.seq, params, platform, contenders),
                 // Hand the bases to the quality coder: on long reads it conditions
                 // quality on sequence (base + next + homopolymer run); on short
                 // reads it ignores them and codes the position context as before.
