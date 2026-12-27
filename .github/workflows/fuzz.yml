@@ -57,7 +57,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-      - uses: taiki-e/install-action@cargo-fuzz
+      # Name the tool as an input. `@cargo-fuzz` is an old ref of the action that
+      # installs nothing and only warns, so every target failed with "no such command".
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
       # The container target must guess the `FQXV` magic AND a valid CRC-32C over
       # the 21-byte header prefix before a single mutation reaches a decode path,
       # so it is only worth running against a corpus of real archives.
