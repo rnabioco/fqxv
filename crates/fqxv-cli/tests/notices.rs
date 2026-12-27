@@ -41,7 +41,8 @@ fn options_without_effect_warn() {
     assert!(said(&["--keep-order"]).contains("--keep-order has no effect"));
     assert!(said(&["--no-rescue"]).contains("--no-rescue has no effect"));
     assert!(!said(&["--block-reads", "50"]).contains("WARN"));
-    let reordered = &["--order", "any", "--block-reads", "50"];
+    assert!(!said(&["--order", "any", "--block-reads", "50"]).contains("WARN"));
+    let reordered = &["--order", "any", "--no-rescue", "--block-reads", "50"];
     assert!(said(reordered).contains("--block-reads does not apply"));
     // Where they act, or are only reordered by default, nothing is said of them.
     assert!(!said(&["--order", "any", "--keep-order", "--no-rescue"]).contains("WARN"));
@@ -67,8 +68,14 @@ fn shuffle_says_what_it_discards() {
     assert!(said(&[]).contains("discards the original read order"));
     let kept = said(&["--keep-order"]);
     assert!(kept.contains("overrides --order shuffle") && !kept.contains("discards"));
-    let pairs = said(&["--interleaved", "2"]);
-    assert!(pairs.contains("order and names are kept") && !pairs.contains("discards"));
+    assert!(said(&["--interleaved", "2"]).contains("discards the original read order"));
+    for clustered in [
+        &["--interleaved", "5"][..],
+        &["--interleaved", "2", "--no-rescue"],
+    ] {
+        let kept = said(clustered);
+        assert!(kept.contains("order and names are kept") && !kept.contains("discards"));
+    }
     assert_eq!(said(&["-q"]), "");
     // Nothing is written, so nothing is lost.
     assert!(!said(&["--estimate"]).contains("discards"));
@@ -83,7 +90,7 @@ fn reordering_a_large_input_says_what_it_holds() {
     f.set_len(3 << 30).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_fqxv"))
         .args(["compress", i.to_str().unwrap(), "-o", a.to_str().unwrap()])
-        .args(["--order", "any", "--interleaved", "1"])
+        .args(["--order", "any", "--no-rescue", "--interleaved", "1"])
         .output()
         .unwrap();
     std::fs::remove_file(&i).unwrap();

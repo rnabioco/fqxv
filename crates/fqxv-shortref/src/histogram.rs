@@ -30,7 +30,13 @@ pub struct Histogram {
     levels: Vec<u8>,
     /// Start of each bin's interval, and the total.
     cum: Vec<u32>,
+    /// Whether the chunk's spots are in order of position. See
+    /// [`Histogram::of_sorted`].
+    sorted: bool,
 }
+
+/// Set in the first byte of a stored histogram if the chunk's spots are sorted.
+const SORTED: u8 = 0x80;
 
 impl Histogram {
     /// Bins needed for a reference of `len` bases.
@@ -55,9 +61,35 @@ impl Histogram {
         let positions: Vec<u32> = (0..reads.spots())
             .into_par_iter()
             .with_min_len(4096)
-            .flat_map_iter(|i| free_positions(reads, alignments, i))
+            .flat_map_iter(|i| free_positions(reads, alignments, i, false))
             .collect();
         Self::build(rf, reads.len(), positions.into_iter())
+    }
+
+    /// As [`Histogram::of`], for a batch whose spots will be coded in order of
+    /// position. Every slice coded with it stores the first position of a spot as the
+    /// distance from the spot before, so the histogram leaves those out.
+    ///
+    /// # Panics
+    /// If there is not one alignment for each read.
+    #[must_use]
+    pub fn of_sorted(rf: &Reference, reads: &Reads, alignments: &[Alignment]) -> Self {
+        assert_eq!(reads.len(), alignments.len());
+        let positions: Vec<u32> = (0..reads.spots())
+            .into_par_iter()
+            .with_min_len(4096)
+            .flat_map_iter(|i| free_positions(reads, alignments, i, true))
+            .collect();
+        let hist = Self::build(rf, positions.len(), positions.into_iter());
+        Histogram {
+            sorted: true,
+            ..hist
+        }
+    }
+
+    /// Whether spots are coded in order of position.
+    pub(crate) fn sorted(&self) -> bool {
+        self.sorted
     }
 
     /// Count `positions` over the reference. `reads` sets the resolution.
@@ -91,14 +123,20 @@ impl Histogram {
         }
         // Rounding leaves a little over; the last bin takes it.
         cum.push(1 << TOTAL_BITS);
-        Histogram { shift, levels, cum }
+        Histogram {
+            shift,
+            levels,
+            cum,
+            sorted: false,
+        }
     }
 
     /// Serialize.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::new();
-        e.raw(u64::from(self.shift), 8);
+        let sorted = if self.sorted { SORTED } else { 0 };
+        e.raw(u64::from(self.shift | u32::from(sorted)), 8);
         code_levels(&mut e, self.levels.len(), |i| self.levels[i], |_| Ok(()))
             .expect("encoding does not fail");
         e.finish()
@@ -111,7 +149,8 @@ impl Histogram {
     pub fn decode(src: &[u8], rf: &Reference) -> Result<Self> {
         const BAD: Error = Error::Malformed("bad coverage histogram");
         let mut d = Decoder::new(src);
-        let shift = d.raw(8) as u32;
+        let head = d.raw(8) as u8;
+        let (shift, sorted) = (u32::from(head & !SORTED), head & SORTED != 0);
         if !(MIN_SHIFT..=MAX_SHIFT).contains(&shift) {
             return Err(BAD);
         }
@@ -125,7 +164,10 @@ impl Histogram {
         if !d.finished() {
             return Err(BAD);
         }
-        Ok(Self::from_levels(shift, levels))
+        Ok(Histogram {
+            sorted,
+            ..Self::from_levels(shift, levels)
+        })
     }
 
     /// Whether the histogram covers a reference of this length.

@@ -41,7 +41,8 @@ Best lossless ratio per platform, against the strongest alternative for that dat
     layout that decodes on many threads.
 
 Measured on `main` after v0.8.1 (`9fdda26`); v0.8.1 gives less on all but the first two
-rows. The NovaSeq and GAIIx rows use `--order shuffle`, which reorders reads and renumbers names. SPRING
+rows. The NovaSeq and GAIIx rows use `--order shuffle`, which discards read order and
+replaces names by numbers (mates stay together). SPRING
 reorders too, but keeps the names. The other rows keep order and names, and so does the
 default on NovaSeq (26.3×) and GAIIx (10.5×), still ahead of SPRING. The long-read rows compare with CoLoRd's platform mode at its
 best-ratio preset (`-p ratio -q org`). Fully order-preserving and `--fast` numbers are in

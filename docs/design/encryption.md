@@ -268,6 +268,8 @@ before any I/O, in the one function that every way to that layout goes through
   it has decoders of its own to change. Nothing of the plain layout's scheme carries over as it is.
 - What it offered was a better ratio for short reads. The default now gets that from the
   shared reference, which keeps the read order and can be encrypted.
+- `--order shuffle` uses the shared reference too now. That could be encrypted, but the
+  option is still refused, because it may fall back to this layout.
 - What is left is `--order any` or `shuffle` for data where dropping the order is still
   smaller. Whoever needs that can encrypt the finished archive with another tool. It has
   no random access or recovery to lose by that.

@@ -121,6 +121,11 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
             "multiblock",
         ],
     ),
+    // The same with its spots in order of position.
+    (
+        "shared_unordered",
+        &["group:2", "seq:6", "frame:3", "multiblock", "unordered"],
+    ),
     (
         "encrypted_shared_static",
         &[
@@ -299,6 +304,9 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
     }
     if features & 8 != 0 {
         out.insert("shared_reference".to_string());
+    }
+    if features & 128 != 0 {
+        out.insert("unordered".to_string());
     }
     if features & 2 != 0 {
         out.insert("encrypted".to_string());

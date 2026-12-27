@@ -18,7 +18,7 @@ use crate::patch::{self, Patch};
 use crate::quality::ERROR_UNIT;
 use crate::reads::Reads;
 use crate::reference::{MAX_REFERENCE, PAD, Reference};
-use crate::slice::{SLICE_SPOTS, encode_slice, literal_bases};
+use crate::slice::{SLICE_SPOTS, encode_slice, literal_bases, sort_position};
 use crate::{Error, MAX_GROUP, Result};
 
 /// Spots the first chunk should hold. It is large because small chunks assemble a
@@ -62,6 +62,9 @@ pub struct Params {
     /// It is a setting, and never derived from the memory a machine has free, so that
     /// the same command gives the same bytes anywhere.
     pub assembly_memory: usize,
+    /// Code the spots of each chunk in order of position instead of the order they came
+    /// in. Smaller, but the order is lost: [`PendingChunk::order`] says where each went.
+    pub sort_spots: bool,
 }
 
 impl Default for Params {
@@ -73,6 +76,7 @@ impl Default for Params {
             single_read_spots: 80 << 20,
             rewrite_after: vec![48 << 20, 112 << 20],
             assembly_memory: 24 << 30,
+            sort_spots: false,
         }
     }
 }
@@ -87,6 +91,8 @@ pub struct EncodedChunk {
     pub literals: ChunkBases,
     /// The slices of each block, in order.
     pub blocks: Vec<Vec<Vec<u8>>>,
+    /// As [`PendingChunk::order`].
+    pub order: Option<Vec<u32>>,
 }
 
 /// A chunk the encoder has taken in and is done with, but whose sequence additions
@@ -101,9 +107,17 @@ pub struct PendingChunk {
     histogram: Vec<u8>,
     literals: ChunkBases,
     blocks: Vec<Vec<Vec<u8>>>,
+    order: Option<Vec<u32>>,
 }
 
 impl PendingChunk {
+    /// The spots of the chunk, by the place they came in, in the order they are coded.
+    /// `None` if that is the order they came in.
+    #[must_use]
+    pub fn order(&self) -> Option<&[u32]> {
+        self.order.as_deref()
+    }
+
     /// Code what is left.
     ///
     /// # Errors
@@ -116,6 +130,7 @@ impl PendingChunk {
             extend,
             literals: self.literals,
             blocks: self.blocks,
+            order: self.order,
         })
     }
 }
@@ -342,16 +357,30 @@ impl Encoder {
         write_varint(&mut extend, (new.1 - new.0) as u64);
         let source = Source::Before(&self.rf);
         let copies = copies::parse_all(&self.rf.seq, new, source, &self.index);
-        let hist = Histogram::of(&self.rf, reads, &alignments);
+        let order = self
+            .params
+            .sort_spots
+            .then(|| sorted_spots(&alignments, reads.group()));
+        let hist = match order {
+            Some(_) => Histogram::of_sorted(&self.rf, reads, &alignments),
+            None => Histogram::of(&self.rf, reads, &alignments),
+        };
 
         let slices = slices_of(blocks);
-        let literals = literals_of(reads, &alignments, &slices);
+        let literals = literals_of(reads, &alignments, &slices, order.as_deref());
         let blocks = slices
             .into_par_iter()
             .map(|block| {
                 block
                     .into_par_iter()
-                    .map(|s| encode_slice(&self.rf, &hist, reads, &alignments, s))
+                    .map(|s| match &order {
+                        Some(order) => {
+                            let (reads, alignments) = gather(reads, &alignments, &order[s])?;
+                            let spots = 0..reads.spots();
+                            encode_slice(&self.rf, &hist, &reads, &alignments, spots)
+                        }
+                        None => encode_slice(&self.rf, &hist, reads, &alignments, s),
+                    })
                     .collect()
             })
             .collect::<Result<_>>()?;
@@ -361,6 +390,7 @@ impl Encoder {
             histogram: hist.encode(),
             literals,
             blocks,
+            order,
         })
     }
 
@@ -732,11 +762,46 @@ fn slices_of(blocks: &[usize]) -> Vec<Vec<Range<usize>>> {
         .collect()
 }
 
-/// The bases of the literal reads, and how many each slice has.
+/// Every spot, in order of position. Spots placed alike are next to each other, and the
+/// rest of the ties are in the order they came in.
+fn sorted_spots(alignments: &[Alignment], group: usize) -> Vec<u32> {
+    let spot = |i: u32| &alignments[i as usize * group..(i as usize + 1) * group];
+    // The keys are held, so that most comparisons need nothing else.
+    let mut keys: Vec<(u32, u32)> = (0..(alignments.len() / group) as u32)
+        .into_par_iter()
+        .map(|i| (sort_position(spot(i)), i))
+        .collect();
+    keys.par_sort_unstable_by(|a, b| {
+        let places = |i: u32| spot(i).iter().map(|a| a.sort_key());
+        (a.0.cmp(&b.0))
+            .then_with(|| places(a.1).cmp(places(b.1)))
+            .then(a.1.cmp(&b.1))
+    });
+    keys.into_par_iter().map(|k| k.1).collect()
+}
+
+/// The given spots and their alignments, as a batch of their own.
+fn gather(
+    reads: &Reads,
+    alignments: &[Alignment],
+    spots: &[u32],
+) -> Result<(Reads, Vec<Alignment>)> {
+    let g = reads.group();
+    let mut al = Vec::with_capacity(spots.len() * g);
+    for &i in spots {
+        al.extend_from_slice(&alignments[i as usize * g..(i as usize + 1) * g]);
+    }
+    let (seq, lens) = reads.gather(spots);
+    Ok((Reads::new(seq, &lens, g)?, al))
+}
+
+/// The bases of the literal reads, and how many each slice has. The slices hold the
+/// spots `order` names, if there is one.
 fn literals_of(
     reads: &Reads,
     alignments: &[Alignment],
     slices: &[Vec<Range<usize>>],
+    order: Option<&[u32]>,
 ) -> ChunkBases {
     let mut seq = Vec::new();
     let counts = slices
@@ -746,7 +811,15 @@ fn literals_of(
                 .iter()
                 .map(|s| {
                     let before = seq.len();
-                    literal_bases(reads, alignments, s.clone(), &mut seq);
+                    match order {
+                        Some(order) => {
+                            for &i in &order[s.clone()] {
+                                let i = i as usize;
+                                literal_bases(reads, alignments, i..i + 1, &mut seq);
+                            }
+                        }
+                        None => literal_bases(reads, alignments, s.clone(), &mut seq),
+                    }
                     seq.len() - before
                 })
                 .collect()

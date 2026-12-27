@@ -34,7 +34,7 @@ How decompression throughput scales with thread count is measured separately in
   Up to v0.8 this was `--max`, which on short reads reordered instead.
 - **`fqxv --fast`** — block-local, preserves everything. This was the default up to v0.8.
 - **`fqxv --order shuffle`** — reads come back as the same sequence+quality multiset but
-  **renumbered** (original names and order discarded). SPRING discards the order too, but
+  **renumbered** (original names and order discarded; mates stay together). SPRING discards the order too, but
   keeps the names. The rows here add `-l 9`.
 
 ### What the default costs

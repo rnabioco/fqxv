@@ -7,7 +7,7 @@ use std::io::Cursor as IoCursor;
 
 /// Blocks of 4000 reads, in chunks of three, so that the reference is extended and
 /// rewritten, and a table pays within the first chunk.
-fn params(g: usize) -> Params {
+pub(super) fn params(g: usize) -> Params {
     Params {
         block_reads: 4000,
         static_quality: true,
@@ -32,7 +32,12 @@ fn without(p: Params) -> Params {
 /// `g` files of reads from one genome, whose qualities take four values and follow the
 /// bases, as the adaptive coder cannot see. Lengths vary, some bases are unusual, some
 /// reads are from nowhere, and spots in `wide` have a fifth value.
-fn files(g: usize, spots: usize, seed: u64, wide: std::ops::Range<usize>) -> Vec<Vec<u8>> {
+pub(super) fn files(
+    g: usize,
+    spots: usize,
+    seed: u64,
+    wide: std::ops::Range<usize>,
+) -> Vec<Vec<u8>> {
     let mut r = Rng(seed);
     let genome = r.bases(30_000);
     let mut out = vec![Vec::new(); g];

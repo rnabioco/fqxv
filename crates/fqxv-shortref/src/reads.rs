@@ -116,6 +116,29 @@ impl Reads {
         }
     }
 
+    /// Which bases of the batch belong to the given spots.
+    ///
+    /// # Panics
+    /// If the range is out of bounds.
+    #[must_use]
+    pub fn span_of(&self, spots: Range<usize>) -> Range<usize> {
+        self.span(spots.start * self.group..spots.end * self.group)
+    }
+
+    /// The lengths of the given spots' reads.
+    ///
+    /// # Panics
+    /// If there is no such spot.
+    #[must_use]
+    pub fn lens_of(&self, spots: &[u32]) -> Vec<u32> {
+        let g = self.group;
+        let lens = spots.iter().flat_map(|&i| {
+            let first = i as usize * g;
+            (first..first + g).map(|r| self.read(r).len() as u32)
+        });
+        lens.collect()
+    }
+
     /// Normalized bases of read `i`.
     ///
     /// # Panics
@@ -144,6 +167,27 @@ impl Reads {
             seq[run].make_ascii_lowercase();
         }
         seq
+    }
+
+    /// The bases of the given spots as they were passed in, end to end, and the lengths of
+    /// their reads.
+    ///
+    /// # Panics
+    /// If there is no such spot.
+    #[must_use]
+    pub fn gather(&self, spots: &[u32]) -> (Vec<u8>, Vec<u32>) {
+        let plain = self.odd.lower.is_empty() && self.odd.other.is_empty();
+        let lens = self.lens_of(spots);
+        let mut seq = Vec::with_capacity(lens.iter().map(|&l| l as usize).sum());
+        for &i in spots {
+            let spot = i as usize..i as usize + 1;
+            if plain {
+                seq.extend_from_slice(&self.seq[self.span_of(spot)]);
+            } else {
+                seq.extend_from_slice(&self.original(spot));
+            }
+        }
+        (seq, lens)
     }
 
     /// Serialize the odd bytes of the given spots, relative to their first base.

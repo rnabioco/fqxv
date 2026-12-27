@@ -304,7 +304,8 @@ there. Such files are what the never-larger check is for.
 
 The feature bit is needed as well as the method byte, because the stream gains
 frames that old readers do not know. `0x8` cannot be combined with `0x1` or `0x4`,
-nor with the reordered layout. It can be with `0x2`, which readers from before step 4
+nor with the clustered layout. It can be with `0x20` and `0x80` ([without the
+order](#effects-on-the-rest-of-fqxv)), and with `0x2`, which readers from before step 4
 refuse as an unknown combination, asking for an upgrade.
 
 **Frames.** Each chunk is written as its frames, then its blocks:
@@ -477,13 +478,46 @@ the user set a lower one.
 
 **`--max` and `--order`.** For short reads, `--max` uses the shared reference and
 always keeps file order, except for spots of more than four reads, which it still reorders. It was smaller than today's `--max` on all seven datasets.
-`--order any` and `--order shuffle` keep the reordering code, because dropping the
-order can still be smaller and that comparison has not been made.
+`--order any` gives the same archive, and `--order shuffle` the one described next.
+
+**Without the order** (#384). `--order shuffle` sorts the spots of each chunk by the
+position of their first placed read. That position is then coded as its distance from the
+one before, under a context of how large recent distances were; all else is coded as
+usual. The spots are numbered anew. Feature bit 7 (`0x80`, `UNORDERED`) marks such an
+archive, and the top bit of the histogram's first byte marks a chunk that is sorted. So a
+reader needs nothing else, and tables, parity, recovery and random access work as they
+do otherwise. Archive sizes in MB, on 16 threads:
+
+| set | default | clustered `--order shuffle -l 9`, before | sorted |
+| --- | --- | --- | --- |
+| NovaSeq RNA-seq, DRR174812 read 1 | 206.3 | 191.3 | **165.1** |
+| NovaSeq human, NA12878 chr21 read 1 | 64.5 | 54.0 | **38.6** |
+| *E. coli*, SRR001665 read 1, 36 bases | 131.2 | 84.8 | **78.6** |
+| DRR174812, pairs | 412.3 | 496.1 (order kept) | **368.8** |
+| NA12878 chr21, pairs | 106.9 | 150.8 (order kept) | **80.4** |
+| SRR001665, pairs | 238.9 | 274.8 (order kept) | **183.6** |
+
+Three choices follow from the measurements:
+
+- *Order goes only where names go.* Sorted, the names of DRR174812 take 88 MB instead of
+  0.1, more than the 43 MB that sorting saves in sequence. So `--order any`, which keeps
+  names, keeps the order too.
+- *Whole spots are sorted*, so mates stay together and in order. Up to release 0.8
+  `--order shuffle` kept the order and names of pairs, which cost more than it saved.
+- *Each chunk is sorted alone*, so memory does not grow with the file. A chunk's
+  qualities and bases are held until it has been placed: 47 GB at most on 40 million
+  human pairs.
+- *The reference is not [built first](#building-the-reference-first).* Each chunk is
+  coded as it comes, and rewrites are stored. So the lead over the default is smaller on
+  inputs of more than one chunk: 1,682 MB for 40 million human pairs, against 1,734.
+
+If the first chunk is not smaller this way than without a reference, single reads are
+clustered as before and pairs get the plain layout, with their order and names.
 
 **An existing bug.** Before this, `--max` was killed at 778 GB on this human genome, in a
 job with a 745 GiB limit. The clustered layout holds the whole file and its indexes in memory. This
-design avoids that for `--max`, but `--order any` uses the same path and would
-still fail. No issue has been filed.
+design avoids that for `--max`, and since #384 for `--order any` and `shuffle`. With
+`--no-rescue` they use the same path and would still fail. No issue has been filed.
 
 ## Implementation plan
 

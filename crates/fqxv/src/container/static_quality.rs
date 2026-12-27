@@ -473,6 +473,7 @@ fn code_static(
 }
 
 /// A block's quality stream, and today's coder's where that is not the same one.
+#[derive(Default)]
 pub(crate) struct EitherQuality {
     pub(crate) coded: Vec<u8>,
     /// Set if `coded` is from a table: what the block has without the table.

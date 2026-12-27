@@ -15,6 +15,12 @@ pub(crate) enum PackedBases {
     Raw(Vec<u8>),
 }
 
+impl Default for PackedBases {
+    fn default() -> Self {
+        PackedBases::Raw(Vec::new())
+    }
+}
+
 impl PackedBases {
     pub(crate) fn new(seq: Vec<u8>) -> Self {
         let most = seq.len() / 4 / size_of::<(u32, u32, u8)>();

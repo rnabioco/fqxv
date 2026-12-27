@@ -42,8 +42,8 @@ one can fetch and decode much of what comes before; the archive object keeps the
 going through groups in order fetches each part once. A client driving the primitives
 itself uses ``fqxv.SequenceReader``.
 
-The globally-reordered layout (``--order shuffle``) has no footer index and cannot
-be projected; :func:`fqxv.parse_index_suffix` raises for it. An encrypted archive
+The globally-reordered layout (``--order any`` or ``shuffle`` with ``--no-rescue``, and
+without it up to release 0.8) has no footer index and cannot be projected; :func:`fqxv.parse_index_suffix` raises for it. An encrypted archive
 also cannot be projected — whole-block encryption means a single stream can't be
 decrypted without its whole block — but the error is less precise here than for
 :func:`fqxv.open_index` (which reads the header first and raises a clear "archive

@@ -244,13 +244,16 @@ enum Command {
         quality_bin: QualityBin,
         /// Read-order guarantee: `preserve` (default), `any` or `shuffle`.
         ///
-        /// `preserve` restores the original order on decompress. `any` allows
-        /// read reordering to exploit depth redundancy for a better ratio —
-        /// single-end reads may come back in a different order; paired/grouped
-        /// input still round-trips in order (the mate interleaving requires it),
-        /// it just costs a stored permutation. `shuffle` also discards the original
-        /// order and names of single-end reads. `any` and `shuffle` hold the whole
-        /// input in memory: at least twice the size of the uncompressed FASTQ.
+        /// `preserve` restores the original order on decompress. `any` lets
+        /// single-end reads come back in a different order where that makes the
+        /// archive smaller. Names cost more out of order than the order itself, so
+        /// for short reads that is rare, and the archive is mostly the same as with
+        /// `preserve`. `shuffle` discards the original order and all original names, and
+        /// numbers the reads instead, which makes short-read archives much smaller.
+        /// Sequence and quality are kept exactly, and mates (or the reads of a
+        /// single-cell spot) stay together and in their order. Paired/grouped input
+        /// keeps its order and names with `any`, and with `shuffle` only if it has more
+        /// than four reads per spot, `--no-rescue` is given, or reads hardly overlap.
         #[arg(long, value_enum, default_value_t = ReadOrder::Preserve, help_heading = "Advanced")]
         order: ReadOrder,
         /// With `--order any`, force original read order to be restored.
@@ -264,7 +267,10 @@ enum Command {
         keep_order: bool,
         /// With `--order any`, disable the adaptive assembly codecs.
         ///
-        /// Uses the faster single-contig sequence codec only. By default reorder
+        /// Clusters the reads, with the faster single-contig sequence codec only, and
+        /// holds the whole input in memory: at least twice the size of the uncompressed
+        /// FASTQ. Without this, short reads are coded against a reference built from
+        /// them instead, as they are by default. Where that does not pay, reorder
         /// codes each block with every codec and keeps the smaller — plus, when
         /// a shared global reference nets a whole-file win, stores it once and
         /// codes reads as positions on it (never worse than block-local) —
@@ -524,8 +530,8 @@ enum ReadOrder {
     /// order permutation and the name stream. Names that only count (e.g. SRA
     /// `@RUN.N N`) keep their form but land on other reads; any other names are
     /// replaced with a fresh 1..n counter. **Reorder-lossy — original names and
-    /// order are not recoverable** (sequence and quality preserved exactly).
-    /// Single-end only.
+    /// order are not recoverable** (sequence and quality preserved exactly, and
+    /// the reads of a spot stay together and in their order).
     Shuffle,
 }
 
@@ -812,7 +818,9 @@ fn main() -> anyhow::Result<()> {
             // instead and restore the order, which cannot be encrypted.
             let spot = interleaved.map_or(inputs.len(), usize::from);
             let keeps = best && order == ReadOrder::Preserve;
-            let shares = keeps && spot <= MAX_SHARED_SPOT;
+            // It serves for the other orders too, unless clustering is asked for.
+            let shares =
+                (keeps || order != ReadOrder::Preserve && !no_rescue) && spot <= MAX_SHARED_SPOT;
             let order = if keeps && !shares && !encrypt {
                 ReadOrder::Any
             } else {
@@ -820,8 +828,9 @@ fn main() -> anyhow::Result<()> {
             };
             // `--order any`/`shuffle` turn on reordering; the library forces the
             // permutation (keep_order) back on for grouped input, so paired
-            // archives still round-trip in order regardless. `shuffle` additionally
-            // opts into name regeneration (reorder-lossy) for single-end input.
+            // archives still round-trip in order. `shuffle` additionally opts into
+            // name regeneration (reorder-lossy), and gives up the order of pairs too
+            // where they are coded against the shared reference.
             let reorders = order != ReadOrder::Preserve;
             if encrypt && reorders {
                 anyhow::bail!("--encrypt does not support --order any/shuffle");
@@ -853,7 +862,16 @@ fn main() -> anyhow::Result<()> {
                 _ => None,
             };
             let verify = verify || rm_source;
-            warn_ineffective(asked, reorders, keep_order, no_rescue, block_reads);
+            // Whether all reads are clustered, for which they are held in memory.
+            let clusters = reorders && !shares;
+            warn_ineffective(
+                asked,
+                reorders,
+                clusters,
+                keep_order,
+                no_rescue,
+                block_reads,
+            );
             // With `--max-lossy`, picked from the first reads. Those of stdin cannot be
             // read twice, so they are kept to be put back in front of the rest.
             let mut head = None;
@@ -958,9 +976,10 @@ fn main() -> anyhow::Result<()> {
                 return run_estimate(&inputs, params, best || reorders || shared_reference, fmt);
             }
             if asked == ReadOrder::Shuffle && !keep_order {
-                warn_shuffle(spot > 1);
+                // Clustering spots of several reads keeps their order.
+                warn_shuffle(clusters && spot > 1);
             }
-            if reorders {
+            if clusters {
                 warn_held_in_memory(&inputs);
             }
             let output = output.expect("named unless estimating");
@@ -985,7 +1004,7 @@ fn main() -> anyhow::Result<()> {
             // the slow work. The streaming path tracks input consumption, so it
             // gets a live bar (a percentage when the input size is known, a
             // bytes + rate readout for a stdin stream of unknown length).
-            let spin_msg = if params.reorder {
+            let spin_msg = if clusters {
                 "compressing (reorder — this can take a while)…"
             } else {
                 "compressing…"
@@ -997,7 +1016,7 @@ fn main() -> anyhow::Result<()> {
                 // gzip-sniffing read — which blocks on a not-yet-ready stdin — is
                 // already counted and the indicator is live while we wait on the
                 // upstream producer (a pause reads as `0 B`, not a hang).
-                let total = single_input_len(&inputs[0], params.reorder);
+                let total = single_input_len(&inputs[0], clusters);
                 let (reader, counter): (Box<dyn Read + Send>, _) = match head {
                     Some((first, rest, counter)) => {
                         (Box::new(io::Cursor::new(first).chain(rest)), counter)
@@ -1022,7 +1041,7 @@ fn main() -> anyhow::Result<()> {
                 // the single-input bar uses — paired mates get a real percentage
                 // rather than the bare spinner this path used to fall back to.
                 let counter = Arc::new(AtomicU64::new(0));
-                let total = multi_input_len(&inputs, params.reorder);
+                let total = multi_input_len(&inputs, clusters);
                 let readers: Vec<Box<dyn Read + Send>> = inputs
                     .iter()
                     .map(|p| open_input_with_counter(p, Arc::clone(&counter)))
@@ -2459,13 +2478,15 @@ fn warn_redundant_binning(inputs: &[PathBuf], binning: fqxv::QualityBinning) {
 }
 
 /// Warn about options that do nothing in this run. `asked` is the order that was asked
-/// for; `reorders` is whether reads are reordered, which wide spots are by default.
+/// for; `reorders` is whether reads are reordered, which wide spots are by default, and
+/// `clusters` whether that is by clustering them all.
 ///
 /// A warning and not an error: none of these leaves the archive short of what was asked,
 /// and scripts pass them.
 fn warn_ineffective(
     asked: ReadOrder,
     reorders: bool,
+    clusters: bool,
     keep_order: bool,
     no_rescue: bool,
     block_reads: Option<usize>,
@@ -2484,27 +2505,28 @@ fn warn_ineffective(
     if no_rescue && !reorders {
         warn!("--no-rescue has no effect: reads are not reordered without --order any");
     }
-    if reorders && block_reads.is_some_and(|n| n > 0) {
+    if clusters && block_reads.is_some_and(|n| n > 0) {
         warn!(
-            "--block-reads does not apply to reads that are reordered (--order any or shuffle, \
-             or more than four reads per spot); it is used only if this input turns out \
+            "--block-reads does not apply to reads that are reordered (--no-rescue, or more \
+             than four reads per spot); it is used only if this input turns out \
              smaller without reordering"
         );
     }
 }
 
-/// Say what `--order shuffle` gives up. `grouped` is whether the input is known to hold
-/// more than one read per spot.
-fn warn_shuffle(grouped: bool) {
-    if grouped {
+/// Say what `--order shuffle` gives up. `kept` is whether that is nothing, because the
+/// input is known to hold several reads per spot and they are clustered.
+fn warn_shuffle(kept: bool) {
+    if kept {
         warn!(
-            "--order shuffle acts as --order any on input with several reads per spot: \
-             read order and names are kept"
+            "--order shuffle acts as --order any on several reads per spot with --no-rescue, \
+             and on more than four: read order and names are kept"
         );
     } else {
         warn!(
             "--order shuffle discards the original read order and all original read names, \
-             and numbers the reads instead; neither can be recovered"
+             and numbers the reads instead; neither can be recovered (the reads of a pair \
+             or spot stay together)"
         );
     }
 }

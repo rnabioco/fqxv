@@ -148,6 +148,11 @@ pub mod feature {
     /// itself; the bit is there so that releases without it refuse the archive at the
     /// header, asking for an upgrade, instead of calling the stream malformed.
     pub const COMPACT_NAMES: u64 = 1 << 6;
+    /// Together with [`SHARED_REFERENCE`]: the spots of each chunk are in order of
+    /// position, and positions are coded as distances from one to the next. The original
+    /// order is not stored, and the names are not the original ones. A reader without
+    /// this could not decode the positions.
+    pub const UNORDERED: u64 = 1 << 7;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
@@ -159,7 +164,8 @@ pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE
     | feature::SHARED_REFERENCE
     | feature::QUALITY_CTXMIX
     | feature::STATIC_QUALITY
-    | feature::COMPACT_NAMES;
+    | feature::COMPACT_NAMES
+    | feature::UNORDERED;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]

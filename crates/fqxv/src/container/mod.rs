@@ -15,7 +15,8 @@
 //!     mode byte 7, because releases before 0.7 call an unknown quality mode
 //!     malformed rather than new. Bit6 (COMPACT_NAMES) likewise covers names in
 //!     the tokenizer's compact form. Bit5 (STATIC_QUALITY) is set iff the quality
-//!     table frames below are there.
+//!     table frames below are there. Bit7 (UNORDERED) comes only with bit3: the spots
+//!     of each chunk are sorted by position, and their names are not the original ones.
 //! [1] sequence context order (k)
 //! [1] quality binning tag
 //! [1] flags (bit0: '+' normalized; bit1: reordered; bit2: order preserved;
@@ -76,7 +77,8 @@
 //!       Read i of the original file is the next unread one of its block, because
 //!       reads keep their file order within a block.
 //! reference frames (between the blocks, present iff the SHARED_REFERENCE feature bit
-//!   is set, never together with any other feature bit but ENCRYPTED and STATIC_QUALITY,
+//!   is set, never together with any other feature bit but ENCRYPTED, STATIC_QUALITY and
+//!   UNORDERED (which says the blocks do not have the spots in their original order),
 //!   reordering or G > 4):
 //!   [4] "FQXR"  [8] payload length (LE)  [4] CRC-32C of the payload (LE)
 //!   [4] parity length (LE)  [ ] payload, sealed if ENCRYPTED  [ ] parity
@@ -214,6 +216,7 @@ mod select;
 mod shared_access;
 mod shared_read;
 mod shared_recover;
+mod shared_unordered;
 mod shared_write;
 mod spool;
 mod static_quality;
@@ -237,6 +240,7 @@ pub(crate) use reorder::*;
 pub(crate) use select::*;
 pub(crate) use shared_read::*;
 pub(crate) use shared_recover::*;
+pub(crate) use shared_unordered::*;
 pub(crate) use shared_write::*;
 pub(crate) use spool::*;
 pub(crate) use static_quality::*;
@@ -284,6 +288,8 @@ mod shared_damage_tests;
 mod shared_static_tests;
 #[cfg(test)]
 mod shared_tests;
+#[cfg(test)]
+mod shared_unordered_tests;
 #[cfg(test)]
 mod static_tests;
 #[cfg(test)]

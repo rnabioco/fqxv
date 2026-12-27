@@ -769,6 +769,12 @@ impl Header {
         self.required_features & crate::feature::SHARED_REFERENCE != 0
     }
 
+    /// Whether the spots are in another order than the original one, under other names
+    /// ([`crate::feature::UNORDERED`]).
+    pub(crate) fn is_unordered(&self) -> bool {
+        self.required_features & crate::feature::UNORDERED != 0
+    }
+
     /// Where the frames that follow the header end: the header's own length, plus
     /// the quality table's two frames if the archive has them.
     pub(crate) fn frames_end(&self) -> u64 {
@@ -865,13 +871,22 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         return Err(Error::UnsupportedFeature(required_features));
     }
     // Likewise a shared reference, for spots of up to four reads, encrypted or not, with
-    // or without a quality table, and with names in either form.
-    let beside_shared =
-        crate::feature::ENCRYPTED | crate::feature::STATIC_QUALITY | crate::feature::COMPACT_NAMES;
+    // or without a quality table, with names in either form, and with its spots in their
+    // order or not.
+    let beside_shared = crate::feature::ENCRYPTED
+        | crate::feature::STATIC_QUALITY
+        | crate::feature::COMPACT_NAMES
+        | crate::feature::UNORDERED;
     if required_features & crate::feature::SHARED_REFERENCE != 0
         && (required_features & !beside_shared != crate::feature::SHARED_REFERENCE
             || prefix[16] != FLAG_PLUS_NORMALIZED
             || usize::from(group_size) > fqxv_shortref::MAX_GROUP)
+    {
+        return Err(Error::UnsupportedFeature(required_features));
+    }
+
+    if required_features & crate::feature::UNORDERED != 0
+        && required_features & crate::feature::SHARED_REFERENCE == 0
     {
         return Err(Error::UnsupportedFeature(required_features));
     }
@@ -896,7 +911,8 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         } else {
             let beside_table = crate::feature::QUALITY_CTXMIX
                 | crate::feature::ENCRYPTED
-                | crate::feature::SHARED_REFERENCE;
+                | crate::feature::SHARED_REFERENCE
+                | crate::feature::UNORDERED;
             others & !beside_table == 0 && prefix[16] == FLAG_PLUS_NORMALIZED
         };
         if !layout_ok || usize::from(group_size) > MAX_STATIC_GROUP {

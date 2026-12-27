@@ -113,7 +113,7 @@ mode (see [Benchmarks](benchmarks.md) for numbers):
 | --- | --- | --- | --- | --- |
 | `fqxv` (default) | best fully-lossless | preserved | preserved | fully lossless |
 | `--fast` | fast, modest | preserved | preserved | fully lossless |
-| `--order shuffle` | smallest | renumbered | discarded | seq+qual multiset (the trade SPRING makes) |
+| `--order shuffle` | smallest | discarded | replaced by numbers | seq+qual multiset, mates kept together (the trade SPRING makes) |
 
 Lossy quality (`--quality-bin bin8|bin4|bin2` for short reads, `ont` / `hifi` for
 long reads, or `--max-lossy` to have it picked) is a separate tier layered on any preset — compare those against each
