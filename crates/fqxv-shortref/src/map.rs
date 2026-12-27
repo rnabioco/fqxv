@@ -11,7 +11,7 @@ use crate::align::{
 };
 use crate::index::Index;
 use crate::kmer::{K, sampled_kmers};
-use crate::packed::WORD;
+use crate::packed::{WORD, revcomp_word};
 use crate::reads::Reads;
 use crate::reference::Reference;
 use crate::{Error, MAX_GROUP, Result};
@@ -91,15 +91,16 @@ impl Packed {
             v.clear();
             v.resize(words, 0);
         }
-        for (i, &b) in read.iter().enumerate() {
-            let c = code_strict(b);
-            if c > 3 {
-                continue;
-            }
-            for (strand, i, c) in [(0, i, c), (1, read.len() - 1 - i, 3 - c)] {
-                self.bases[strand][i / WORD] |= u64::from(c) << (2 * (i % WORD));
-                self.known[strand][i / WORD] |= 1 << (2 * (i % WORD));
-            }
+        let ([fwd, rev], [fwd_known, rev_known]) = (&mut self.bases, &mut self.known);
+        for ((c, b), k) in read.chunks(WORD).zip(&mut *fwd).zip(&mut *fwd_known) {
+            (*b, *k) = pack_word(c);
+        }
+        // The other strand, a word at a time from the end of the read.
+        for (w, (b, k)) in rev.iter_mut().zip(rev_known).enumerate() {
+            let end = read.len() - w * WORD;
+            let n = end.min(WORD);
+            *k = revcomp_word(!word_at(fwd_known, end - n), n);
+            *b = revcomp_word(word_at(fwd, end - n), n) & (*k * 3);
         }
     }
 
@@ -119,16 +120,58 @@ impl Packed {
     }
 }
 
+/// Up to 32 bases packed, with zeros for anything but A/C/G/T, and a word with the low
+/// bit of each base's pair set where the read has A/C/G/T.
+#[inline]
+fn pack_word(s: &[u8]) -> (u64, u64) {
+    let mut ascii = [0u8; WORD];
+    ascii[..s.len()].copy_from_slice(s);
+    let (mut code, mut known) = ([0u8; WORD], [0u8; WORD]);
+    for i in 0..WORD {
+        let b = ascii[i];
+        let k =
+            u8::from(b == b'A') | u8::from(b == b'C') | u8::from(b == b'G') | u8::from(b == b'T');
+        known[i] = k;
+        // Exact for the four bases.
+        code[i] = (b >> 1 ^ b >> 2) & (k * 3);
+    }
+    (gather_pairs(&code), gather_pairs(&known))
+}
+
+/// The low two bits of each byte, side by side.
+#[inline]
+fn gather_pairs(v: &[u8; WORD]) -> u64 {
+    let mut w = 0;
+    for (i, c) in v.as_chunks::<8>().0.iter().enumerate() {
+        let mut x = c.iter().rev().fold(0u64, |x, &b| x << 8 | u64::from(b));
+        x = (x | x >> 6) & 0x000F_000F_000F_000F;
+        x = (x | x >> 12) & 0x0000_00FF_0000_00FF;
+        x = (x | x >> 24) & 0xFFFF;
+        w |= x << (16 * i);
+    }
+    w
+}
+
+/// The 32 bases of `words` from base `i`, padded with zeros.
+#[inline]
+fn word_at(words: &[u64], i: usize) -> u64 {
+    let (w, s) = (i / WORD, 2 * (i % WORD));
+    let lo = words[w] >> s;
+    if s == 0 {
+        lo
+    } else {
+        lo | words.get(w + 1).map_or(0, |&hi| hi << (64 - s))
+    }
+}
+
 /// Reusable buffers for mapping one spot at a time.
 #[derive(Debug, Default)]
 struct Mapper {
     packed: [Packed; MAX_GROUP],
     seeds: [Vec<(usize, u64, bool)>; MAX_GROUP],
     cands: [Vec<Candidate>; MAX_GROUP],
-    /// Reference bases beside a mate.
-    window: Vec<u8>,
-    /// Mismatches of each split candidate before each base.
-    before: Vec<[u16; MAX_SPLIT]>,
+    /// Mismatches before each base, for one split candidate after another.
+    before: Vec<i16>,
 }
 
 impl Mapper {
@@ -211,13 +254,10 @@ impl Mapper {
         if hi < lo + len {
             return None;
         }
-        self.window.clear();
-        rf.seq.unpack_into(lo, hi - lo, &mut self.window);
-
         // Every third k-mer of the read, on the strand facing the mate.
         let slot = |x: u32| (x.wrapping_mul(0x9E37_79B1) >> 23) as usize;
-        let mut start = [0u16; SLOTS]; // 1 + the k-mer's start, or 0 if none
-        let mut key = [0u32; SLOTS];
+        // The k-mer, and in the low byte 1 + a third of its start, or 0 if none.
+        let mut table = [0u32; SLOTS];
         let (mut x, mut run) = (0u32, 0usize);
         for i in 0..len {
             let b = if rc {
@@ -229,32 +269,36 @@ impl Mapper {
             run = if c > 3 { 0 } else { run + 1 };
             x = (x << 2 | u32::from(c & 3)) & MASK;
             if run >= RESCUE_K && (i + 1 - RESCUE_K).is_multiple_of(3) {
-                start[slot(x)] = (i + 2 - RESCUE_K) as u16;
-                key[slot(x)] = x;
+                table[slot(x)] = x << 8 | ((i + 1 - RESCUE_K) / 3 + 1) as u32;
             }
         }
         let mut votes = [0u8; MAX_TEMPLATE as usize];
         let last = hi - lo - len;
         x = 0;
-        for (i, &b) in self.window.iter().enumerate() {
-            x = (x << 2 | u32::from(code_strict(b))) & MASK;
-            if i + 1 >= RESCUE_K && start[slot(x)] != 0 && key[slot(x)] == x {
-                let at = (i + 2 - RESCUE_K).checked_sub(start[slot(x)] as usize);
-                if let Some(d) = at.filter(|&d| d <= last) {
-                    votes[d] = votes[d].saturating_add(1);
+        for i in (0..hi - lo).step_by(WORD) {
+            let mut w = rf.seq.word(lo + i);
+            for i in i..(i + WORD).min(hi - lo) {
+                x = (x << 2 | (w & 3) as u32) & MASK;
+                w >>= 2;
+                // Below 256 if the k-mers are the same, and 0 if the slot is empty.
+                let t = table[slot(x)] ^ x << 8;
+                if t.wrapping_sub(1) < 255 && i + 1 >= RESCUE_K {
+                    let at = (i + 1 - RESCUE_K).checked_sub((t as usize - 1) * 3);
+                    if let Some(d) = at.filter(|&d| d <= last) {
+                        votes[d] = votes[d].saturating_add(1);
+                    }
                 }
             }
         }
         let mut best: Option<Candidate> = None;
         for _ in 0..3 {
             // The first of the most voted.
-            let (d, n) = votes[..=last]
-                .iter()
-                .enumerate()
-                .fold((0, 0), |m, (d, &n)| if n > m.1 { (d, n) } else { m });
+            let votes = &mut votes[..=last];
+            let n = votes.iter().fold(0, |m, &n| m.max(n));
             if n < 2 {
                 break;
             }
+            let d = votes.iter().position(|&v| v == n)?;
             votes[d] = 0;
             let at = Placement {
                 pos: (lo + d) as u32,
@@ -286,21 +330,24 @@ impl Mapper {
             return None;
         }
         self.before.clear();
-        self.before.resize(len + 1, [0; MAX_SPLIT]);
-        for (c, cand) in cands[..k].iter().enumerate() {
+        self.before.resize(k * (len + 1), 0);
+        for (before, cand) in self.before.chunks_exact_mut(len + 1).zip(cands) {
             for w in 0..read.bases[0].len() {
                 let mut d = read.differ(rf, cand.at, w);
                 while d != 0 {
                     let i = w * WORD + d.trailing_zeros() as usize / 2;
                     let i = if cand.at.rc { len - 1 - i } else { i };
-                    self.before[i + 1][c] = 1;
+                    before[i + 1] = 1;
                     d &= d - 1;
                 }
             }
-            for i in 0..len {
-                self.before[i + 1][c] += self.before[i][c];
+            let mut n = 0;
+            for b in before {
+                n += *b;
+                *b = n;
             }
         }
+        let before = |c: usize| &self.before[c * (len + 1)..][..=len];
         let mut best: Option<Alignment> = None;
         let mut best_cost = u32::MAX;
         for m in 0..k {
@@ -314,12 +361,20 @@ impl Mapper {
                 if places >= best_cost {
                     continue;
                 }
-                let total = self.before[len][m];
-                let (at, n) = (1..len)
-                    .map(|b| (b, self.before[b][f] + total - self.before[b][m]))
-                    .min_by_key(|&(b, n)| (n, b))?;
-                let cost = places + u32::from(n) * MISMATCH;
+                // The fewest mismatches of any split, then the first with as few.
+                let (first_n, main_n) = (&before(f)[1..len], &before(m)[1..len]);
+                let least = first_n
+                    .iter()
+                    .zip(main_n)
+                    .fold(i16::MAX, |n, (a, b)| n.min(a - b));
+                let n = (before(m)[len] + least) as u32;
+                let cost = places + n * MISMATCH;
                 if cost < best_cost {
+                    let at = first_n
+                        .iter()
+                        .zip(main_n)
+                        .position(|(a, b)| a - b == least)?
+                        + 1;
                     best_cost = cost;
                     best = Some(Alignment::split(first, at, main, cost));
                 }
@@ -475,6 +530,27 @@ mod tests {
     use crate::reference::PAD;
     use crate::testutil::{mutate, random_bases};
     use fqxv_dna::revcomp;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn packs_both_strands(
+            read in proptest::collection::vec(proptest::sample::select(&b"ACGTACGTN"[..]), 0..200),
+        ) {
+            let mut p = Packed::default();
+            p.set(&random_bases(150, 1)); // leftovers of a read before
+            p.set(&read);
+            for (strand, s) in [read.clone(), revcomp(&read)].iter().enumerate() {
+                let (mut bases, mut known) = (vec![0; s.len().div_ceil(WORD)], vec![0; s.len().div_ceil(WORD)]);
+                for (i, &b) in s.iter().enumerate().filter(|(_, b)| **b != b'N') {
+                    bases[i / WORD] |= u64::from(code_strict(b)) << (2 * (i % WORD));
+                    known[i / WORD] |= 1 << (2 * (i % WORD));
+                }
+                prop_assert_eq!(&p.bases[strand], &bases);
+                prop_assert_eq!(&p.known[strand], &known);
+            }
+        }
+    }
 
     fn map(g: &[u8], reads: &[Vec<u8>], group: usize) -> Vec<Alignment> {
         let rf = Reference::from_bases(g).unwrap();
