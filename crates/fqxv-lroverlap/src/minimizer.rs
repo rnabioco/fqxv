@@ -90,9 +90,19 @@ pub fn minimizers(seq: &[u8], w: usize, k: usize) -> Vec<Minimizer> {
     };
     let shift = 2 * (k - 1);
 
-    // Monotonic deque of candidate (hash, pos, strand), increasing by hash, so
-    // the window minimum is always at the front. O(n) overall.
-    let mut dq: std::collections::VecDeque<Minimizer> = std::collections::VecDeque::new();
+    // The last `w` candidates or more, by position, and the smallest of the window: the
+    // latest one where hashes tie. It is replaced when a smaller candidate arrives, and
+    // searched for again when it leaves the window, about once in `w` steps on sequence.
+    let mut ring = vec![
+        Minimizer {
+            hash: 0,
+            pos: 0,
+            strand: false
+        };
+        w.next_power_of_two()
+    ];
+    let at = ring.len() - 1;
+    let mut min: Option<Minimizer> = None;
     let (mut fwd, mut rc) = (0u64, 0u64);
     let mut have = 0usize; // consecutive valid bases so far
     let mut last_hash: Option<u64> = None;
@@ -103,7 +113,7 @@ pub fn minimizers(seq: &[u8], w: usize, k: usize) -> Vec<Minimizer> {
             have = 0;
             fwd = 0;
             rc = 0;
-            dq.clear();
+            min = None;
             continue;
         };
         fwd = ((fwd << 2) | c) & mask;
@@ -115,30 +125,31 @@ pub fn minimizers(seq: &[u8], w: usize, k: usize) -> Vec<Minimizer> {
         let pos = (i + 1 - k) as u32;
         // Canonical: the smaller of the two orientations. Ties (a palindromic
         // k-mer) resolve to the forward strand, on both encode and decode.
-        let (canon, strand) = if fwd <= rc { (fwd, false) } else { (rc, true) };
         let cand = Minimizer {
-            hash: hash64(canon),
+            hash: hash64(fwd.min(rc)),
             pos,
-            strand,
+            strand: rc < fwd,
         };
+        ring[pos as usize & at] = cand;
 
-        // Evict candidates that can never again be the minimum.
-        while dq.back().is_some_and(|m| m.hash >= cand.hash) {
-            dq.pop_back();
-        }
-        dq.push_back(cand);
-        // Drop the front once it leaves the window of the last `w` k-mers.
         let win_start = (pos + 1).saturating_sub(w as u32);
-        while dq.front().is_some_and(|m| m.pos < win_start) {
-            dq.pop_front();
-        }
-        // Emit only once the first full window exists.
-        if pos + 1 >= w as u32 {
-            let m = *dq.front().expect("deque non-empty after push");
-            if last_hash != Some(m.hash) {
-                out.push(m);
-                last_hash = Some(m.hash);
+        let m = match min {
+            Some(m) if m.hash < cand.hash && m.pos >= win_start => m,
+            Some(m) if m.hash < cand.hash => {
+                // The window reaches back no further than this run of bases.
+                let from = win_start.max((i + 1 - have) as u32);
+                (from..pos).rev().fold(cand, |best, p| {
+                    let c = ring[p as usize & at];
+                    if c.hash < best.hash { c } else { best }
+                })
             }
+            _ => cand,
+        };
+        min = Some(m);
+        // Emit only once the first full window exists.
+        if pos + 1 >= w as u32 && last_hash != Some(m.hash) {
+            out.push(m);
+            last_hash = Some(m.hash);
         }
     }
     out
@@ -243,6 +254,59 @@ mod tests {
     use proptest::prelude::*;
 
     use fqxv_dna::revcomp_acgt as revcomp;
+
+    /// By the definition: the smallest hash of each window, the latest on a tie, once per
+    /// run of windows that agree on the hash.
+    fn by_definition(seq: &[u8], w: usize, k: usize) -> Vec<Minimizer> {
+        let kmer = |p: usize| {
+            let fold = |it: &mut dyn Iterator<Item = u64>| it.fold(0, |x, c| (x << 2) | c);
+            let codes: Option<Vec<u64>> = seq[p..p + k].iter().map(|&b| code(b)).collect();
+            codes.map(|c| {
+                let fwd = fold(&mut c.iter().copied());
+                let rc = fold(&mut c.iter().rev().map(|c| 3 - c));
+                (hash64(fwd.min(rc)), rc < fwd)
+            })
+        };
+        let kmers: Vec<_> = (0..(seq.len() + 1).saturating_sub(k)).map(kmer).collect();
+        let mut out: Vec<Minimizer> = Vec::new();
+        for p in w.saturating_sub(1)..kmers.len() {
+            // Nothing is selected at a k-mer with an ambiguous base, and a window does
+            // not reach past one.
+            let window = (0..=p)
+                .rev()
+                .take(w)
+                .map_while(|q| kmers[q].map(|x| (q, x)));
+            let min = window.fold(None, |best: Option<(usize, (u64, bool))>, c| match best {
+                Some(b) if b.1.0 <= c.1.0 => Some(b),
+                _ => Some(c),
+            });
+            if let Some((q, (hash, strand))) = min
+                && out.last().is_none_or(|m| m.hash != hash)
+            {
+                out.push(Minimizer {
+                    hash,
+                    pos: q as u32,
+                    strand,
+                });
+            }
+        }
+        out
+    }
+
+    proptest! {
+        #[test]
+        fn minimizers_match_the_definition(
+            // Few letters and short k-mers for repeats and ties; an N now and then.
+            seq in proptest::collection::vec(
+                prop_oneof![8 => Just(b'A'), 8 => Just(b'C'), 4 => Just(b'g'), 4 => Just(b'T'), 1 => Just(b'N')],
+                0..300,
+            ),
+            w in 1usize..24,
+            k in 1usize..20,
+        ) {
+            prop_assert_eq!(minimizers(&seq, w, k), by_definition(&seq, w, k));
+        }
+    }
 
     #[test]
     fn empty_and_short() {
