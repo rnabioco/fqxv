@@ -128,6 +128,10 @@ pub struct Index {
     sketch: Sketch,
     /// All kept occurrences, sorted by `(hash, read, pos)`.
     occs: Vec<Occ>,
+    /// Where each prefix of the hash starts in `occs`, and a last entry at its end.
+    starts: Vec<usize>,
+    /// Right shift that takes a hash to its prefix.
+    shift: u32,
     /// Per-read lengths — needed to map a reverse-complement hit into the
     /// query's coordinate frame.
     lens: Vec<u32>,
@@ -208,9 +212,24 @@ impl Index {
         }
         let max_kept = counts.get(n_drop).map_or(0, |&(c, _)| c);
 
+        // One prefix per eight occurrences or so. At any real coverage that is about one
+        // distinct hash or fewer, for a small part of the memory `occs` takes.
+        let bits = (occs.len() / 8).next_power_of_two().trailing_zeros().max(1);
+        let shift = u64::BITS - bits;
+        let mut starts = Vec::with_capacity((1 << bits) + 1);
+        for (i, o) in occs.iter().enumerate() {
+            let prefix = (o.hash >> shift) as usize;
+            if starts.len() <= prefix {
+                starts.resize(prefix + 1, i);
+            }
+        }
+        starts.resize((1 << bits) + 1, occs.len());
+
         Ok(Self {
             sketch,
             occs,
+            starts,
+            shift,
             lens: lens.to_vec(),
             max_kept,
             dropped: n_drop,
@@ -233,9 +252,11 @@ impl Index {
     /// discarded as repetitive.
     #[must_use]
     pub fn query(&self, hash: u64) -> &[Occ] {
-        let lo = self.occs.partition_point(|o| o.hash < hash);
-        let hi = self.occs.partition_point(|o| o.hash <= hash);
-        &self.occs[lo..hi]
+        // A binary search of all of `occs` misses the cache at nearly every step.
+        let prefix = (hash >> self.shift) as usize;
+        let near = &self.occs[self.starts[prefix]..self.starts[prefix + 1]];
+        let near = &near[near.partition_point(|o| o.hash < hash)..];
+        &near[..near.partition_point(|o| o.hash == hash)]
     }
 
     /// The sketch parameters this index was built with.
@@ -297,6 +318,26 @@ mod tests {
         let idx = Index::build(&[], b"", Sketch::ont(), Repeat::default()).unwrap();
         assert!(idx.is_empty());
         assert!(idx.query(12345).is_empty());
+    }
+
+    #[test]
+    fn every_hash_is_found_whole() {
+        // From an index of one occurrence to one of many, with and without repeats.
+        for (n, copies) in [(33, 1), (300, 1), (3000, 1), (3000, 20)] {
+            let reads: Vec<Vec<u8>> = (0..copies).map(|_| rand_seq(n, 7)).collect();
+            let lens = vec![n as u32; copies];
+            let idx = Index::build(&lens, &reads.concat(), Sketch::hifi(), Repeat::default());
+            let idx = idx.unwrap();
+            for run in idx.occs.chunk_by(|a, b| a.hash == b.hash) {
+                let h = run[0].hash;
+                assert_eq!(idx.query(h), run);
+                for absent in [h.wrapping_sub(1), h.wrapping_add(1), !h] {
+                    let want = idx.occs.iter().filter(|o| o.hash == absent).count();
+                    assert_eq!(idx.query(absent).len(), want);
+                }
+            }
+            assert!(idx.query(0).is_empty() && idx.query(u64::MAX).is_empty());
+        }
     }
 
     #[test]

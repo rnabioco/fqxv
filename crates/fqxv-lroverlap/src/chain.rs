@@ -217,9 +217,8 @@ impl Chainer {
                 order,
                 used,
                 path,
-                tpos,
-                qpos,
-                scores,
+                peak,
+                inner,
             } = &mut *cell.borrow_mut();
 
             // f[i]: best score of a chain ending at anchor i. p[i]: its predecessor.
@@ -228,63 +227,66 @@ impl Chainer {
             p.clear();
             p.resize(n, usize::MAX);
 
-            // The coordinates and the window's scores in arrays of their own, so that the
-            // loop below reads and writes nothing but adjacent `u32`s and `i32`s.
-            tpos.clear();
-            tpos.extend(anchors.iter().map(|a| a.tpos));
-            qpos.clear();
-            qpos.extend(anchors.iter().map(|a| a.qpos));
-            scores.clear();
-            scores.resize(opts.lookback.min(n), 0);
+            peak.clear();
+            inner.clear();
+            inner.resize(n, false);
             let gaps = &self.gap_cost[..];
-            let last_gap = (gaps.len() - 1) as u32;
+            let k = opts.k as i32;
 
             for i in 0..n {
                 let a = anchors[i];
-                let lo = i.saturating_sub(opts.lookback);
-                let w = i - lo;
-                let (t, q, g) = (&tpos[lo..i], &qpos[lo..i], &f[lo..i]);
-                let out = &mut scores[..w];
-                // Score every predecessor and mark the ones that are not allowed,
-                // without a branch: which of them are allowed follows no pattern a
-                // branch predictor can learn, and this way the loop vectorizes.
-                for j in 0..w {
-                    // Strictly colinear: both coordinates must advance.
-                    let advances = (t[j] < a.tpos) & (q[j] < a.qpos);
-                    // Wrong if not advancing, and then not used.
-                    let dt = a.tpos.wrapping_sub(t[j]);
-                    let dq = a.qpos.wrapping_sub(q[j]);
-                    let gap = dt.max(dq) - dt.min(dq);
-                    let allowed = advances
-                        & (dt <= opts.max_dist)
-                        & (dq <= opts.max_dist)
-                        & (gap <= opts.max_gap);
-                    // Overlapping anchors contribute only the new bases they cover.
-                    let weight = dt.min(dq).min(opts.k) as i32;
-                    let score = g[j] + weight - gaps[gap.min(last_gap) as usize];
-                    out[j] = if allowed { score } else { i32::MIN };
-                }
-                let best = out.iter().copied().fold(i32::MIN, i32::max);
-                if best > f[i] {
-                    f[i] = best;
-                    // The nearest predecessor on a tie: a total order, so the DP cannot
-                    // depend on iteration or thread scheduling.
-                    if let Some(j) = out.iter().rposition(|&s| s == best) {
-                        p[i] = lo + j;
+                let (mut best, mut from) = (k, usize::MAX);
+                for j in (i.saturating_sub(opts.lookback)..i).rev() {
+                    // A link adds at most `k` to its predecessor's score, and no anchor
+                    // from `j` back scores above `peak[j]`, so once the best reaches this
+                    // none of them can beat it. On a clean diagonal that is after one or
+                    // two predecessors, not `lookback`. A tie goes to the nearest anyway.
+                    if best >= peak[j] + k {
+                        break;
                     }
+                    let b = anchors[j];
+                    // Strictly colinear: both coordinates must advance.
+                    if b.tpos >= a.tpos || b.qpos >= a.qpos {
+                        continue;
+                    }
+                    let dt = a.tpos - b.tpos;
+                    let dq = a.qpos - b.qpos;
+                    if dt > opts.max_dist || dq > opts.max_dist {
+                        continue;
+                    }
+                    // The table ends at `max_gap`.
+                    let Some(&cost) = gaps.get(dt.abs_diff(dq) as usize) else {
+                        continue;
+                    };
+                    // Overlapping anchors contribute only the new bases they cover.
+                    let score = f[j] + dt.min(dq).min(opts.k) as i32 - cost;
+                    // Strictly greater keeps the nearest predecessor on a tie: a total
+                    // order, so the DP cannot depend on iteration or thread scheduling.
+                    if score > best {
+                        (best, from) = (score, j);
+                    }
+                }
+                f[i] = best;
+                p[i] = from;
+                peak.push(peak.last().map_or(best, |&m: &i32| m.max(best)));
+                if from != usize::MAX && best > f[from] {
+                    inner[from] = true;
                 }
             }
 
             // Backtrack from best-scoring anchors, each anchor used by one chain.
+            // An anchor that a better one links back to need not be tried: the better
+            // one comes first, and then this anchor is either on a chain already or on a
+            // path too short to keep. That leaves about one anchor per diagonal to sort.
             order.clear();
-            order.extend(0..n);
+            order.extend((0..n).filter(|&i| !inner[i] && f[i] >= opts.min_score));
             // Total order: score DESC, then index ASC.
             order.sort_unstable_by(|&x, &y| f[y].cmp(&f[x]).then(x.cmp(&y)));
             used.clear();
             used.resize(n, false);
 
             for &end in order.iter() {
-                if used[end] || f[end] < opts.min_score {
+                if used[end] {
                     continue;
                 }
                 path.clear();
@@ -342,11 +344,10 @@ struct Scratch {
     used: Vec<bool>,
     /// The anchors on the chain currently being backtracked.
     path: Vec<usize>,
-    /// The anchors' target and query offsets.
-    tpos: Vec<u32>,
-    qpos: Vec<u32>,
-    /// Score of the current anchor behind each predecessor in the lookback window.
-    scores: Vec<i32>,
+    /// Best of `f` up to and including each anchor.
+    peak: Vec<i32>,
+    /// Whether an anchor with a better score links back to each anchor.
+    inner: Vec<bool>,
 }
 
 thread_local! {
@@ -356,9 +357,8 @@ thread_local! {
         order: Vec::new(),
         used: Vec::new(),
         path: Vec::new(),
-        tpos: Vec::new(),
-        qpos: Vec::new(),
-        scores: Vec::new(),
+        peak: Vec::new(),
+        inner: Vec::new(),
     }) };
 }
 
@@ -581,17 +581,19 @@ mod tests {
     }
 
     proptest! {
-        /// The branch-free scan finds the chains of the plain one, whatever the
+        /// The scan that stops early finds the chains of the full one, whatever the
         /// options: other chains would change the archive. Coordinates come from a
         /// small range so that ties, repeats and anchors off the diagonal are common.
         #[test]
-        fn the_branch_free_scan_matches_the_definition(
+        fn the_early_stop_matches_the_definition(
             pairs in proptest::collection::vec((0u32..600, 0u32..600), 0..250),
             lookback in prop_oneof![Just(0usize), 1usize..8, Just(50), Just(300)],
             max_gap in prop_oneof![Just(0u32), 1u32..60, Just(5_000)],
             max_dist in prop_oneof![1u32..80, Just(5_000), Just(u32::MAX)],
+            min_anchors in 0u32..6,
+            min_score in prop_oneof![Just(0i32), Just(40), Just(100)],
         ) {
-            let o = ChainOpts { lookback, max_gap, max_dist, ..opts() };
+            let o = ChainOpts { lookback, max_gap, max_dist, min_anchors, min_score, ..opts() };
             let a: Vec<Anchor> = pairs.iter().map(|&(t, q)| Anchor { tpos: t, qpos: q }).collect();
             prop_assert_eq!(chain(&mut a.clone(), o), chain_by_definition(&a, o));
         }

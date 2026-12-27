@@ -1,21 +1,12 @@
-//! A small deterministic LSD radix sort over packed `u128` keys.
+//! A stable radix sort of packed `u128` keys on their upper half.
 //!
-//! The overlap search sorts a query's whole anchor set once per read
-//! ([`find_overlaps`](crate::find_overlaps)); at high coverage that set is large
-//! and the comparison sort showed up as ~7% of ONT compress. Every anchor's sort
-//! key — `(target, strand, tpos, qpos)` — is an integer tuple that packs
-//! losslessly into a `u128` whose **ascending** order is exactly the tuple's, so
-//! the sort is a radix sort, not a comparison sort.
-//!
-//! ## Byte-identical
-//!
-//! LSD radix over the full key is a total order identical to `sort_unstable` on
-//! the same keys (the keys are distinct-or-equal integers; equal keys are
-//! interchangeable, so stability is irrelevant to the *set* of orders that are
-//! correct, and the caller's downstream `dedup` collapses equals either way).
-//! The result is therefore byte-identical to the comparison sort it replaces —
-//! this is a speed lever, not a heuristic change. `radix_matches_comparison_sort`
-//! pins it.
+//! The overlap search groups a query's whole anchor set once per read
+//! ([`find_overlaps`](crate::find_overlaps)), and at high coverage that set is large.
+//! An anchor's key packs `(target, strand)` into the upper 64 bits and `(tpos, qpos)`
+//! into the lower, so ordering by the upper half alone gathers the groups. That is a
+//! fraction of the passes the whole key takes, and because it is stable each group keeps
+//! the order its anchors were found in, which on a colinear overlap is already the order
+//! the chainer wants.
 //!
 //! minimap2 radix-sorts throughout (`radix_sort_128x`); this is the same idea,
 //! written clean-room for one packed-`u128` key.
@@ -29,63 +20,48 @@ thread_local! {
     static RADIX_SCRATCH: RefCell<Vec<u128>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Sort `v` ascending with an LSD radix sort over its bytes.
+/// Sort `v` by the upper 64 bits of each key, keeping the order of keys that agree there.
 ///
-/// Only the bytes up to the most significant set byte of the maximum element are
-/// swept, so a key set that never sets the high bits costs proportionally fewer
-/// passes. Small inputs fall back to `sort_unstable`, where the radix passes'
-/// fixed overhead would not pay for itself; both produce the identical ascending
-/// order, so the threshold is a pure performance knob.
-pub(crate) fn radix_sort_u128(v: &mut [u128]) {
-    let n = v.len();
-    // Below this the O(passes·n) radix loses to a comparison sort's cache
-    // behaviour; both give the same order, so switching on size is safe.
-    if n < 128 {
-        v.sort_unstable();
+/// Bytes that are the same in every key are not swept, so the number of passes follows
+/// the range of the keys, not their width.
+pub(crate) fn group_by_high(v: &mut [u128]) {
+    // Below this the counting passes cost more than a comparison sort.
+    if v.len() < 128 {
+        v.sort_by_key(|x| x >> 64);
         return;
     }
-
-    let max = v.iter().copied().max().unwrap_or(0);
-    if max == 0 {
-        return; // all equal (all zero) — already sorted.
-    }
-    let nbytes = ((128 - max.leading_zeros()) as usize).div_ceil(8);
+    let first = v[0];
+    let varies = v.iter().fold(0, |acc, &x| acc | (x ^ first));
 
     RADIX_SCRATCH.with(|cell| {
         let tmp = &mut *cell.borrow_mut();
         tmp.clear();
-        tmp.resize(n, 0u128);
-
-        {
-            let mut src: &mut [u128] = v;
-            let mut dst: &mut [u128] = tmp.as_mut_slice();
-            let mut counts = [0usize; 256];
-            for byte in 0..nbytes {
-                let shift = byte * 8;
-                counts.fill(0);
-                for &x in src.iter() {
-                    counts[((x >> shift) & 0xff) as usize] += 1;
-                }
-                // Exclusive prefix sums -> the start offset of each bucket.
-                let mut sum = 0usize;
-                for c in counts.iter_mut() {
-                    let cnt = *c;
-                    *c = sum;
-                    sum += cnt;
-                }
-                for &x in src.iter() {
-                    let d = ((x >> shift) & 0xff) as usize;
-                    dst[counts[d]] = x;
-                    counts[d] += 1;
-                }
-                std::mem::swap(&mut src, &mut dst);
+        tmp.resize(v.len(), 0);
+        let (mut src, mut dst) = (&mut *v, &mut tmp[..]);
+        let mut swapped = false;
+        for shift in (64..128).step_by(8) {
+            if (varies >> shift) & 0xff == 0 {
+                continue;
             }
+            let mut starts = [0usize; 256];
+            for &x in src.iter() {
+                starts[((x >> shift) & 0xff) as usize] += 1;
+            }
+            let mut sum = 0;
+            for s in &mut starts {
+                sum += std::mem::replace(s, sum);
+            }
+            for &x in src.iter() {
+                let d = ((x >> shift) & 0xff) as usize;
+                dst[starts[d]] = x;
+                starts[d] += 1;
+            }
+            std::mem::swap(&mut src, &mut dst);
+            swapped = !swapped;
         }
-
-        // After `nbytes` passes+swaps the freshest data sits in `v` when `nbytes`
-        // is even and in `tmp` when it is odd; copy back only in the odd case.
-        if nbytes % 2 == 1 {
-            v.copy_from_slice(tmp);
+        // After an odd number of passes the result is in the scratch buffer.
+        if swapped {
+            dst.copy_from_slice(src);
         }
     });
 }
@@ -96,59 +72,28 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
-        /// The whole point: the radix sort's order is byte-for-byte the
-        /// comparison sort's. If it ever were not, the anchor buckets would
-        /// regroup, chains would move, and the archive would change — the exact
-        /// failure this lever must not introduce. Force past the small-input
-        /// fallback with a length floor so the radix path itself is exercised.
+        /// The order of a stable comparison sort, on both sides of the small-input
+        /// fallback, for keys of any shape and for keys shaped like packed anchors.
         #[test]
-        fn radix_matches_comparison_sort(mut v in proptest::collection::vec(any::<u128>(), 128..1000)) {
-            let mut expect = v.clone();
-            expect.sort_unstable();
-            radix_sort_u128(&mut v);
-            prop_assert_eq!(v, expect);
-        }
-
-        /// Keys shaped like the real packed anchor key `(target, strand, tpos,
-        /// qpos)` — most of the high bits clear, so the pass-count shortcut and
-        /// the odd/even copy-back both fire on realistic data.
-        #[test]
-        fn radix_matches_on_packed_shaped_keys(
-            triples in proptest::collection::vec(
-                (0u32..4000, any::<bool>(), 0u32..60000, 0u32..60000),
-                0..1500,
-            ),
+        fn matches_a_stable_comparison_sort(
+            any_keys in proptest::collection::vec(any::<u128>(), 0..600),
+            anchors in proptest::collection::vec((0u64..5000, any::<u64>()), 0..600),
         ) {
-            let mut v: Vec<u128> = triples
-                .iter()
-                .map(|&(t, s, tp, qp)| {
-                    ((t as u128) << 65)
-                        | ((s as u128) << 64)
-                        | ((tp as u128) << 32)
-                        | (qp as u128)
-                })
-                .collect();
-            let mut expect = v.clone();
-            expect.sort_unstable();
-            radix_sort_u128(&mut v);
-            prop_assert_eq!(v, expect);
+            let anchors = anchors.iter().map(|&(h, l)| (u128::from(h) << 64) | u128::from(l));
+            for mut v in [any_keys, anchors.collect()] {
+                let mut expect = v.clone();
+                expect.sort_by_key(|x| x >> 64);
+                group_by_high(&mut v);
+                prop_assert_eq!(v, expect);
+            }
         }
     }
 
     #[test]
-    fn empty_and_singleton_are_noops() {
-        let mut e: Vec<u128> = vec![];
-        radix_sort_u128(&mut e);
-        assert!(e.is_empty());
-        let mut one = vec![42u128];
-        radix_sort_u128(&mut one);
-        assert_eq!(one, vec![42u128]);
-    }
-
-    #[test]
-    fn all_equal_is_stable_and_sorted() {
-        let mut v = vec![7u128; 500];
-        radix_sort_u128(&mut v);
-        assert_eq!(v, vec![7u128; 500]);
+    fn equal_groups_keep_their_order() {
+        let v: Vec<u128> = (0..500).map(|i| (7 << 64) | (499 - i)).collect();
+        let mut got = v.clone();
+        group_by_high(&mut got);
+        assert_eq!(got, v);
     }
 }
