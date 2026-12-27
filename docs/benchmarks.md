@@ -216,6 +216,10 @@ one machine, but the machines differ, so compare down a column and not across.
 | `fqxv --fast` | 58 s, 10.5 GB | 907 s, 20.4 GB | 297 s, 11.3 GB | 557 s, 16.0 GB |
 | CoLoRd `-p ratio` | 50 s, 3.2 GB | 354 s, 3.7 GB | 91 s, 4.1 GB | 173 s, 2.9 GB |
 
+These times, and the ones in the next table, predate #378, which cut PacBio HiFi compress
+times by 1.3 to 13 times at practically the same archive sizes. Before and after are in
+[the design notes](design/longread.md#wiring-and-the-per-block-coverage-cap).
+
 **On HiFi, whether the default is worth its time depends on coverage.** On Revio WGS its
 archive is 40% smaller than `--fast`'s for 2.3× the time. On the two sets where a shared reference
 already covers the reads it gains 0.6% (`ecoli_hifi`) and 0.05% (amplicon) for 2 to 3.3×
