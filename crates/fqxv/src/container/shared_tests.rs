@@ -679,3 +679,22 @@ fn a_write_error_ends_a_shared_compression() {
         }
     }
 }
+
+/// A frame head with a length no frame can have is not a frame. The sum of its parts
+/// used to be taken before the length was checked, and overflowed.
+#[test]
+fn a_frame_head_with_an_impossible_length_is_not_a_frame() {
+    for len in [
+        u64::MAX,
+        u64::MAX - FRAME_HEAD as u64 + 1,
+        MAX_FRAME_PAYLOAD + 1,
+    ] {
+        let mut head = FRAME_MAGIC.to_vec();
+        head.extend_from_slice(&len.to_le_bytes());
+        head.resize(FRAME_HEAD, 0xFF);
+        assert!(
+            super::shared_read::peek_frame(&mut &head[..]).is_none(),
+            "{len}"
+        );
+    }
+}

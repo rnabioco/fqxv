@@ -383,7 +383,8 @@ pub(crate) fn peek_frame<R: Read>(r: &mut R) -> Option<(u64, u64)> {
     r.read_exact(&mut head).ok()?;
     let mut c = Cursor::new(head.strip_prefix(&FRAME_MAGIC)?);
     let (len, _, parity) = (c.u64().ok()?, c.u32().ok()?, u64::from(c.u32().ok()?));
-    (len <= MAX_FRAME_PAYLOAD).then_some((FRAME_HEAD as u64 + len + parity, len))
+    // `then`, not `then_some`: the sum overflows for a length the check refuses.
+    (len <= MAX_FRAME_PAYLOAD).then(|| (FRAME_HEAD as u64 + len + parity, len))
 }
 
 /// The payload of a frame that the footer lists.
