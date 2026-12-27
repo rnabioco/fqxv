@@ -169,7 +169,9 @@ impl Index {
         let footer_offset = u64::from_le_bytes(trailer[..8].try_into().unwrap());
         let body_end = file_len - TRAILER_LEN as u64;
         if footer_offset < HEADER_LEN as u64
-            || footer_offset + (4 + 8 + FOOTER_CRC_TAIL as u64) > body_end
+            || body_end
+                .checked_sub(footer_offset)
+                .is_none_or(|room| room < 4 + 8 + FOOTER_CRC_TAIL as u64)
         {
             return Err(Error::Malformed("footer offset out of range"));
         }

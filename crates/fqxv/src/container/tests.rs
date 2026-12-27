@@ -5326,3 +5326,21 @@ fn a_write_error_ends_a_streaming_compression() {
         );
     }
 }
+
+/// The trailer's footer offset is any 64-bit value a damaged file holds. One near
+/// the top used to overflow the bounds check.
+#[test]
+fn a_footer_offset_near_the_top_is_out_of_range() {
+    let mut archive = Vec::new();
+    compress(&make_reads("o", 10)[..], &mut archive, Params::default()).unwrap();
+    let at = archive.len() - TRAILER_LEN;
+    for offset in [u64::MAX, u64::MAX - 19, 1 << 63, archive.len() as u64] {
+        archive[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+        let seek = Index::read(io::Cursor::new(&archive)).map(|_| ());
+        let suffix = Index::from_suffix(&archive, archive.len() as u64).map(|_| ());
+        for result in [seek, suffix] {
+            let message = result.expect_err("refused").to_string();
+            assert!(message.contains("footer offset out of range"), "{message}");
+        }
+    }
+}
