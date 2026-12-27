@@ -28,7 +28,7 @@ pub struct Table {
     pub(crate) rows: Vec<[i8; 3]>,
     /// The rows as the vector coders index them, made the first time one of
     /// them runs. Derived from `rows`: not part of the table's identity.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     wide: std::sync::OnceLock<crate::lanes::Wide>,
 }
 
@@ -54,13 +54,13 @@ impl Table {
         Self {
             values,
             rows,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             wide: std::sync::OnceLock::new(),
         }
     }
 
     /// The rows as the vector coders index them (see `lanes::widen`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) fn wide(&self) -> &crate::lanes::Wide {
         self.wide.get_or_init(|| crate::lanes::widen(&self.rows))
     }

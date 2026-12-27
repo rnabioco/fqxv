@@ -7,10 +7,11 @@
 //! laid out in sixteen lanes so that a vector implementation can code one
 //! position of sixteen reads in a single step.
 //!
-//! [`encode`] and [`decode`] run the fastest of three coders the CPU has, chosen
-//! at run time: AVX-512 (one vector per step), AVX2 (two eight-lane halves per
-//! step), or plain scalar code, one lane at a time. The scalar coder is the
-//! specification of the stream, and the only coder off x86-64; the vector coders
+//! [`encode`] and [`decode`] run the fastest coder the CPU has, chosen at run
+//! time: AVX-512 (one vector per step), AVX2 (two eight-lane halves per step),
+//! NEON on 64-bit ARM (four lanes to a vector), or plain scalar code, one lane at
+//! a time. The scalar coder is the specification of the stream, and the only
+//! coder on any other CPU; the vector coders
 //! write and read the same bytes, for damaged streams too, and are tested
 //! against it. The design, and the measurements behind it, are in
 //! `docs/design/static-quality.md`. The `fqxv` container uses this crate where
@@ -18,9 +19,10 @@
 //!
 //! The table fit, the scalar coder and every decoder use no floating point, so
 //! that neither the table nor the coded bytes can differ between platforms. The
-//! one exception is a division in the vector *encoders*, done in doubles where
-//! the quotient is exact whatever the CPU or rounding mode (the proof is on
-//! `div` in `avx2.rs` and `avx512.rs`). Decoding treats its input as hostile: it
+//! one exception is a division in the vector *encoders*, whose quotient is exact
+//! whatever the CPU or rounding mode: done in doubles on x86, and in singles with
+//! an integer correction on ARM (the proofs are on `div` in `avx2.rs`,
+//! `avx512.rs` and `neon.rs`). Decoding treats its input as hostile: it
 //! returns an error rather than panicking, and its memory is bounded by the
 //! caller's read lengths (a stream longer than those lengths can use is refused
 //! before anything is copied).
@@ -50,8 +52,10 @@ mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx512;
 mod coder;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod lanes;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 mod table;
 
 pub use coder::{Path, decode, decode_with, encode, encode_with};

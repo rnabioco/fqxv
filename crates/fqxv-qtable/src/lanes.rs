@@ -1,13 +1,25 @@
-//! What the AVX2 and AVX-512 coders share: the table laid out for them, the
-//! transposed buffers they work in, and the encoder's stream buffers.
+//! What the vector coders (AVX2, AVX-512 and NEON) share: the table laid out for
+//! them, the transposed buffers they work in, and the encoder's stream buffers.
+//! The parts of the transposes that need vector instructions are in `lanes/x86.rs`
+//! and `lanes/neon.rs`.
 //!
 //! `coder.rs` is the specification. Everything here serves coders that must
 //! write and read the very same bytes, and is tested against it.
 
-use std::arch::x86_64::*;
-
 use crate::coder::HEADER;
 use crate::{Error, LANES, LEVELS, NONE, OFFSETS, Result, SETS, SIG};
+
+#[cfg(target_arch = "aarch64")]
+mod neon;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) use neon::lookup;
+#[cfg(target_arch = "aarch64")]
+use neon::{VecMap, in8, out8};
+#[cfg(target_arch = "x86_64")]
+use x86::{VecMap, in8, out8};
 
 /// Positions of fill on each side of a transposed read. Contexts reach 48
 /// positions back (level 0) and 40 ahead (level 1).
@@ -121,6 +133,7 @@ pub(crate) fn widen(rows: &[[i8; 3]]) -> Wide {
 ///
 /// # Safety
 /// Every index in `gi` must be below [`WIDE_LEN`].
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) unsafe fn lookup<const N: usize>(
     wide: &Wide,
@@ -254,25 +267,68 @@ impl Scratch {
     }
 }
 
-/// How a transpose turns bytes of the block into bytes of a buffer, or back.
-pub(crate) trait Map {
-    /// Thirty-two bytes at once.
-    ///
-    /// # Safety
-    /// AVX2 must be enabled where this is inlined.
-    unsafe fn vec(&mut self, x: __m256i) -> __m256i;
-    /// One byte: the same mapping.
-    fn byte(&mut self, b: u8) -> u8;
+/// The transposed buffers a context reads: this read's roles, read 1's roles
+/// when this is read 2, and this read's base codes.
+#[derive(Clone, Copy)]
+pub(crate) struct Bufs {
+    pub(crate) q: *const u8,
+    pub(crate) mq: Option<*const u8>,
+    pub(crate) tb: *const u8,
 }
 
-/// A sixteen-entry table for `pshufb`, the same in both halves of the vector.
-///
-/// # Safety
-/// AVX2.
-#[inline(always)]
-unsafe fn table16(t: &[u8; 16]) -> __m256i {
-    // SAFETY: AVX2 is the caller's contract; the reference is to 16 readable bytes.
-    unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(t.as_ptr().cast())) }
+/// One level's view of [`Bufs`]: each pointer is to the lanes that position 0's
+/// context reads, so that position `p`'s are `16 * p` bytes further on. Keeping
+/// the six neighbours' addresses per level, rather than working them out at
+/// every step, is worth a few percent.
+#[derive(Clone, Copy)]
+pub(crate) struct Level {
+    pub(crate) lv: usize,
+    /// This read's roles at `-s` and `+s`, `-3s` and `+3s`, `-5s` and `+5s`; at
+    /// level 0, at -16, -32 and -48 (the right-hand three are not read there).
+    pub(crate) l1: *const u8,
+    pub(crate) r1: *const u8,
+    pub(crate) l3: *const u8,
+    pub(crate) r3: *const u8,
+    pub(crate) l5: *const u8,
+    pub(crate) r5: *const u8,
+    /// Read 1's roles at the same position, when this is read 2.
+    pub(crate) mq: Option<*const u8>,
+    /// This read's base codes one position back; the position itself and the
+    /// next one follow.
+    pub(crate) before: *const u8,
+}
+
+impl Bufs {
+    /// The view for level `lv`. Only forms addresses, with `wrapping_add`: at
+    /// level 0 the right-hand ones can lie past a short buffer's end, and `idx6`
+    /// never loads through them at that level.
+    pub(crate) fn level(&self, lv: usize) -> Level {
+        let q = |pos: usize| self.q.wrapping_add(pos * LANES);
+        let s = if lv == 0 { 16 } else { LEVELS[lv].0 };
+        let (l3, l5) = if lv == 0 {
+            (2 * s, 3 * s)
+        } else {
+            (3 * s, 5 * s)
+        };
+        Level {
+            lv,
+            l1: q(PAD - s),
+            r1: q(PAD + s),
+            l3: q(PAD - l3),
+            r3: q(PAD + 3 * s),
+            l5: q(PAD - l5),
+            r5: q(PAD + 5 * s),
+            mq: self.mq.map(|m| m.wrapping_add(PAD * LANES)),
+            before: self.tb.wrapping_add((PAD - 1) * LANES),
+        }
+    }
+}
+const _: () = assert!(PAD >= 48 && 5 * LEVELS[1].0 < PAD);
+
+/// How a transpose turns bytes of the block into bytes of a buffer, or back.
+pub(crate) trait Map {
+    /// One byte. [`VecMap`] has the same mapping for thirty-two at once.
+    fn byte(&mut self, b: u8) -> u8;
 }
 
 /// Quality bytes to roles. Remembers whether every quality was one of the table's values.
@@ -318,24 +374,6 @@ impl ToRoles {
 
 impl Map for ToRoles {
     #[inline(always)]
-    unsafe fn vec(&mut self, x: __m256i) -> __m256i {
-        // SAFETY: AVX2 is the caller's contract; the loads and the store are of this
-        // struct's own arrays.
-        unsafe {
-            let nibble = _mm256_set1_epi8(0x0F);
-            let low = _mm256_and_si256(x, nibble);
-            let high = _mm256_and_si256(_mm256_srli_epi16::<4>(x), nibble);
-            let mask = _mm256_and_si256(
-                _mm256_shuffle_epi8(table16(&self.lo), low),
-                _mm256_shuffle_epi8(table16(&self.hi), high),
-            );
-            let min = _mm256_min_epu8(_mm256_loadu_si256(self.min.as_ptr().cast()), mask);
-            _mm256_storeu_si256(self.min.as_mut_ptr().cast(), min);
-            _mm256_shuffle_epi8(table16(&self.role_of), mask)
-        }
-    }
-
-    #[inline(always)]
     fn byte(&mut self, b: u8) -> u8 {
         let r = self.lut[usize::from(b)];
         self.known &= r != 0xFF;
@@ -360,29 +398,6 @@ static BASE: [u8; 256] = {
 pub(crate) struct ToBases;
 
 impl Map for ToBases {
-    #[inline(always)]
-    unsafe fn vec(&mut self, x: __m256i) -> __m256i {
-        // By low nibble: the capital with that nibble (none: 0xFF), and its code.
-        const LETTER: [u8; 16] = [
-            0xFF, b'A', 0xFF, b'C', b'T', 0xFF, 0xFF, b'G', 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF,
-        ];
-        const CODE: [u8; 16] = [4, 0, 4, 1, 3, 4, 4, 2, 4, 4, 4, 4, 4, 4, 4, 4];
-        // SAFETY: AVX2 is the caller's contract.
-        unsafe {
-            let low = _mm256_and_si256(x, _mm256_set1_epi8(0x0F));
-            // Clearing bit 5 folds a lower-case letter onto its capital, and nothing
-            // else onto a capital; with bit 5 clear a byte is never 0xFF.
-            let upper = _mm256_and_si256(x, _mm256_set1_epi8(0xDFu8 as i8));
-            let is_base = _mm256_cmpeq_epi8(upper, _mm256_shuffle_epi8(table16(&LETTER), low));
-            _mm256_blendv_epi8(
-                _mm256_set1_epi8(4),
-                _mm256_shuffle_epi8(table16(&CODE), low),
-                is_base,
-            )
-        }
-    }
-
     #[inline(always)]
     fn byte(&mut self, b: u8) -> u8 {
         BASE[usize::from(b)]
@@ -420,50 +435,9 @@ impl ToValues {
 
 impl Map for ToValues {
     #[inline(always)]
-    unsafe fn vec(&mut self, x: __m256i) -> __m256i {
-        // SAFETY: AVX2 is the caller's contract; the load and the store are of this
-        // struct's own array.
-        unsafe {
-            let max = _mm256_max_epu8(_mm256_loadu_si256(self.maxv.as_ptr().cast()), x);
-            _mm256_storeu_si256(self.maxv.as_mut_ptr().cast(), max);
-            _mm256_shuffle_epi8(table16(&self.vals), x)
-        }
-    }
-
-    #[inline(always)]
     fn byte(&mut self, r: u8) -> u8 {
         self.max = self.max.max(r);
         self.vals[usize::from(r & 15)]
-    }
-}
-
-/// Transpose eight 8-byte rows: `r[i]` holds row `i` in its low half; output
-/// `j` holds column `2j` in its low half and column `2j + 1` in its high half.
-///
-/// # Safety
-/// AVX2 (so that the SSE2 operations here get the encoding of their callers).
-#[inline(always)]
-unsafe fn t8(r: [__m128i; 8]) -> [__m128i; 4] {
-    // SAFETY: AVX2 is the caller's contract; no memory is touched.
-    unsafe {
-        let (t0, t1, t2, t3) = (
-            _mm_unpacklo_epi8(r[0], r[1]),
-            _mm_unpacklo_epi8(r[2], r[3]),
-            _mm_unpacklo_epi8(r[4], r[5]),
-            _mm_unpacklo_epi8(r[6], r[7]),
-        );
-        let (u0, u1, u2, u3) = (
-            _mm_unpacklo_epi16(t0, t1),
-            _mm_unpackhi_epi16(t0, t1),
-            _mm_unpacklo_epi16(t2, t3),
-            _mm_unpackhi_epi16(t2, t3),
-        );
-        [
-            _mm_unpacklo_epi32(u0, u2),
-            _mm_unpackhi_epi32(u0, u2),
-            _mm_unpacklo_epi32(u1, u3),
-            _mm_unpackhi_epi32(u1, u3),
-        ]
     }
 }
 
@@ -492,9 +466,9 @@ fn blocks(shortest: usize) -> (impl Iterator<Item = usize>, usize) {
 /// of each half of the lanes (see [`blocks`]); the rest one byte at a time.
 ///
 /// # Safety
-/// AVX2.
+/// AVX2 or NEON, as the architecture has it.
 #[inline(always)]
-unsafe fn transpose_in<M: Map>(
+unsafe fn transpose_in<M: VecMap>(
     dst: &mut [u8],
     src: &[u8],
     off: &[usize; LANES],
@@ -513,30 +487,12 @@ unsafe fn transpose_in<M: Map>(
     let (d, s) = (dst.as_mut_ptr(), src.as_ptr());
     let (starts, done) = blocks(shortest);
     for p in starts {
-        // SAFETY: AVX2 is the caller's contract. p + 8 <= shortest <= lens[l] for
+        // SAFETY: AVX2 or NEON is the caller's contract. p + 8 <= shortest <= lens[l] for
         // every lane, and each lane's off + len is inside `src` (asserted above), so
-        // the 8-byte loads are of readable bytes. Each store is 32 bytes at positions
-        // PAD + p + 2j and the next, both below PAD + shortest <= PAD + span: inside
+        // the 8-byte loads are of readable bytes. The stores are of positions PAD + p
+        // to PAD + p + 7, all below PAD + shortest <= PAD + span: inside
         // the range of `dst` the fill above has just bounds-checked.
-        unsafe {
-            let mut rows = [_mm_setzero_si128(); LANES];
-            for l in 0..LANES {
-                rows[l] = _mm_loadl_epi64(s.add(off[l] + p).cast());
-            }
-            let c0 = t8([
-                rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6], rows[7],
-            ]);
-            let c1 = t8([
-                rows[8], rows[9], rows[10], rows[11], rows[12], rows[13], rows[14], rows[15],
-            ]);
-            for j in 0..4 {
-                // Sixteen lanes of position p + 2j, then of the position after it.
-                let even = _mm_unpacklo_epi64(c0[j], c1[j]);
-                let odd = _mm_unpackhi_epi64(c0[j], c1[j]);
-                let x = map.vec(_mm256_set_m128i(odd, even));
-                _mm256_storeu_si256(d.add((PAD + p + 2 * j) * LANES).cast(), x);
-            }
-        }
+        unsafe { in8(s, off, p, d.add((PAD + p) * LANES), map) };
     }
     for l in 0..LANES {
         for p in done..lens[l] as usize {
@@ -549,9 +505,9 @@ unsafe fn transpose_in<M: Map>(
 /// the reads of the block, through `map`.
 ///
 /// # Safety
-/// AVX2.
+/// AVX2 or NEON, as the architecture has it.
 #[inline(always)]
-unsafe fn transpose_out<M: Map>(
+unsafe fn transpose_out<M: VecMap>(
     q: &[u8],
     dst: &mut [u8],
     off: &[usize; LANES],
@@ -568,37 +524,12 @@ unsafe fn transpose_out<M: Map>(
     let (s, d) = (q.as_ptr(), dst.as_mut_ptr());
     let (starts, done) = blocks(shortest);
     for p in starts {
-        // SAFETY: AVX2 is the caller's contract. The loads are 32 bytes at positions
-        // PAD + p + 2i and the next, at most PAD + p + 7 < PAD + shortest <= PAD +
+        // SAFETY: AVX2 or NEON is the caller's contract. The loads are of
+        // positions PAD + p to PAD + p + 7, all below PAD + shortest <= PAD +
         // longest: inside `q` (asserted above). Each store is 8 bytes at p of a lane
         // whose length is at least shortest >= p + 8, and whose off + len is inside
         // `dst` (asserted above).
-        unsafe {
-            // Row i: the sixteen lanes of position p + i. `low` has lanes 0 to 7 in
-            // each row's low half, `high` lanes 8 to 15.
-            let mut low = [_mm_setzero_si128(); 8];
-            let mut high = low;
-            for i in 0..4 {
-                let pair = map.vec(_mm256_loadu_si256(s.add((PAD + p + 2 * i) * LANES).cast()));
-                low[2 * i] = _mm256_castsi256_si128(pair);
-                low[2 * i + 1] = _mm256_extracti128_si256::<1>(pair);
-                high[2 * i] = _mm_unpackhi_epi64(low[2 * i], low[2 * i]);
-                high[2 * i + 1] = _mm_unpackhi_epi64(low[2 * i + 1], low[2 * i + 1]);
-            }
-            let (c0, c1) = (t8(low), t8(high));
-            for j in 0..4 {
-                _mm_storel_epi64(d.add(off[2 * j] + p).cast(), c0[j]);
-                _mm_storel_epi64(
-                    d.add(off[2 * j + 1] + p).cast(),
-                    _mm_unpackhi_epi64(c0[j], c0[j]),
-                );
-                _mm_storel_epi64(d.add(off[8 + 2 * j] + p).cast(), c1[j]);
-                _mm_storel_epi64(
-                    d.add(off[9 + 2 * j] + p).cast(),
-                    _mm_unpackhi_epi64(c1[j], c1[j]),
-                );
-            }
-        }
+        unsafe { out8(s.add((PAD + p) * LANES), d, off, p, map) };
     }
     for l in 0..LANES {
         for p in done..lens[l] as usize {
@@ -618,26 +549,29 @@ pub(crate) struct Mate<'a> {
 }
 
 /// Quality bytes of one mate into a transposed buffer of roles.
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 #[inline(never)]
 pub(crate) fn roles_in(dst: &mut [u8], quals: &[u8], m: &Mate<'_>, map: &mut ToRoles) {
-    // SAFETY: AVX2 is enabled here.
+    // SAFETY: AVX2 or NEON is enabled here.
     unsafe { transpose_in(dst, quals, m.off, m.lens, m.span, NONE, map) };
 }
 
 /// Base bytes of one mate into a transposed buffer of base codes.
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 #[inline(never)]
 pub(crate) fn bases_in(dst: &mut [u8], bases: &[u8], m: &Mate<'_>) {
-    // SAFETY: AVX2 is enabled here.
+    // SAFETY: AVX2 or NEON is enabled here.
     unsafe { transpose_in(dst, bases, m.off, m.lens, m.span, 5, &mut ToBases) };
 }
 
 /// A transposed buffer of roles out to the quality bytes of one mate.
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 #[inline(never)]
 pub(crate) fn values_out(q: &[u8], out: &mut [u8], m: &Mate<'_>, map: &mut ToValues) {
-    // SAFETY: AVX2 is enabled here.
+    // SAFETY: AVX2 or NEON is enabled here.
     unsafe { transpose_out(q, out, m.off, m.lens, map) };
 }
 
@@ -718,16 +652,14 @@ mod tests {
     use super::*;
     use crate::coder::base_code;
 
-    /// A map's vector form through a `#[target_feature]` function, as the transposes call it.
-    #[target_feature(enable = "avx2")]
-    fn through<M: Map>(map: &mut M, x: &[u8; 32]) -> [u8; 32] {
-        let mut out = [0; 32];
-        // SAFETY: AVX2 is enabled here; both arrays are 32 bytes.
-        unsafe {
-            let y = map.vec(_mm256_loadu_si256(x.as_ptr().cast()));
-            _mm256_storeu_si256(out.as_mut_ptr().cast(), y);
-        }
-        out
+    /// A map's vector form, or `None` on a CPU that cannot run it.
+    fn through<M: VecMap>(map: &mut M, x: &[u8; 32]) -> Option<[u8; 32]> {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: AVX2 was just detected.
+        return std::is_x86_feature_detected!("avx2").then(|| unsafe { x86::through(map, x) });
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of every aarch64 target with a standard library.
+        return Some(unsafe { neon::through(map, x) });
     }
 
     /// Every byte value, in every position of a vector.
@@ -740,13 +672,10 @@ mod tests {
         for b in 0..=255u8 {
             assert_eq!(usize::from(ToBases.byte(b)), base_code(b));
         }
-        if !std::is_x86_feature_detected!("avx2") {
-            return;
-        }
         for x in all_bytes() {
-            // SAFETY: AVX2 was just detected.
-            let y = unsafe { through(&mut ToBases, &x) };
-            assert_eq!(y.map(usize::from), x.map(base_code));
+            if let Some(y) = through(&mut ToBases, &x) {
+                assert_eq!(y.map(usize::from), x.map(base_code));
+            }
         }
     }
 
@@ -766,10 +695,8 @@ mod tests {
                 let bytewise = x.map(|b| to.byte(b));
                 assert_eq!(to.all_known(), x.iter().all(|&b| role(b).is_some()));
                 assert_eq!(bytewise, x.map(|b| role(b).unwrap_or(3) as u8 & 3));
-                if std::is_x86_feature_detected!("avx2") {
-                    let mut to = ToRoles::new(values);
-                    // SAFETY: AVX2 was just detected.
-                    let y = unsafe { through(&mut to, &x) };
+                let mut to = ToRoles::new(values);
+                if let Some(y) = through(&mut to, &x) {
                     assert_eq!(to.all_known(), x.iter().all(|&b| role(b).is_some()));
                     for (i, &b) in x.iter().enumerate() {
                         if let Some(r) = role(b) {
@@ -785,10 +712,9 @@ mod tests {
                 let mut to = ToValues::new(values);
                 assert_eq!(x.map(|r| to.byte(r)), want);
                 assert_eq!(to.all_valued(), usize::from(top) < values.len());
-                if std::is_x86_feature_detected!("avx2") {
-                    let mut to = ToValues::new(values);
-                    // SAFETY: AVX2 was just detected.
-                    assert_eq!(unsafe { through(&mut to, &x) }, want);
+                let mut to = ToValues::new(values);
+                if let Some(y) = through(&mut to, &x) {
+                    assert_eq!(y, want);
                     assert_eq!(to.all_valued(), usize::from(top) < values.len());
                 }
             }
