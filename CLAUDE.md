@@ -114,20 +114,24 @@ ones. Build understanding bottom-up:
   values: the table fit (integer Newton steps), the table's byte form, and the coder
   for the 16-lane stream. `encode`/`decode` pick a backend at runtime via
   `is_x86_feature_detected!`: **scalar** (`coder.rs`: the specification, and the only
-  path off x86-64), **AVX2** (`avx2.rs`, two 8-lane halves per step) and **AVX-512**
-  (`avx512.rs`, needs F+BW+DQ+VL); `lanes.rs` holds what the two vector backends
-  share. All three write and read the same bytes and agree on damaged input (same
-  output, or an error from each). The hidden `Path` / `encode_with` / `decode_with`
-  run one backend by name for tests and `examples/qtable_probe.rs`; the cross-path
-  tests skip a path the CPU lacks, so run them with `FQXV_QTABLE_REQUIRE=avx512` on
-  an AVX-512 node to know that path was exercised. A block with a read longer than
+  path off x86-64 and aarch64), **AVX2** (`avx2.rs`, two 8-lane halves per step),
+  **AVX-512** (`avx512.rs`, needs F+BW+DQ+VL) and **NEON** (`neon.rs`, aarch64);
+  `lanes.rs` holds what the vector backends share, with the vector half of its
+  transposes in `lanes/x86.rs` and `lanes/neon.rs`. All of them write and read the
+  same bytes and agree on damaged input (same output, or an error from each). The
+  hidden `Path` / `encode_with` / `decode_with` run one backend by name for tests and
+  `examples/qtable_probe.rs`; the cross-path tests skip a path the CPU lacks, so run
+  them with `FQXV_QTABLE_REQUIRE=avx512` on an AVX-512 node to know that path was
+  exercised (the `qtable-neon` job sets it to `neon` on ARM runners; no other job in
+  `ci.yml` compiles `neon.rs`). A block with a read longer than
   16,384 is coded by the scalar path. The container uses it when
   `Params::static_quality` is set, which the CLI does by default together with the shared
   reference (hidden `--static-quality` for the other modes), and keeps it only where it
   is smaller (`container/static_quality.rs`, `feature::STATIC_QUALITY`); the plan is
   `docs/design/static-quality.md`. No floating point in the fit, the scalar coder or
   any decoder; the vector encoders divide in `f64` where the quotient is provably
-  exact (`div` in `avx2.rs`/`avx512.rs`).
+  exact (`div` in `avx2.rs`/`avx512.rs`), and in `f32` with an integer correction on
+  NEON (`div` in `neon.rs`).
 - **`fqxv-crypt`** — leaf crate wrapping the container's optional encryption
   envelope: Argon2id key derivation and per-block ChaCha20-Poly1305 AEAD
   seal/open. Unlike every other leaf crate in this DAG, it is **not**

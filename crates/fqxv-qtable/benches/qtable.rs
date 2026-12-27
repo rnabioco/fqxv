@@ -1,5 +1,6 @@
 //! Throughput benchmarks for static-table quality coding, on each backend the CPU
-//! has: scalar, AVX2 and AVX-512.
+//! has (scalar, AVX2, AVX-512, NEON), next to `fqxv-fqzcomp` on the same qualities:
+//! the coder an archive without a table uses, and what a path has to beat.
 //!
 //! The qualities take four values, as on a NovaSeq, in runs that get shorter towards
 //! the end of a read. Reads are 2x150 pairs. Throughput is in qualities.
@@ -7,6 +8,7 @@
 //! Run on a compute node: `cargo bench -p fqxv-qtable`.
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use fqxv_fqzcomp::QualityBinning::Lossless;
 use fqxv_qtable::{Path, Reads, Table, decode_with, encode_with};
 use std::hint::black_box;
 
@@ -74,6 +76,14 @@ fn bench_qtable(c: &mut Criterion) {
             b.iter(|| decode_with(path, &table, black_box(&coded), &bases, &lens, 2).unwrap())
         });
     }
+    let theirs = fqxv_fqzcomp::encode(&lens, &quals, Lossless).expect("encode");
+    assert_eq!(fqxv_fqzcomp::decode(&theirs).unwrap().1, quals);
+    g.bench_function(BenchmarkId::new("encode", "fqzcomp"), |b| {
+        b.iter(|| fqxv_fqzcomp::encode(&lens, black_box(&quals), Lossless).unwrap())
+    });
+    g.bench_function(BenchmarkId::new("decode", "fqzcomp"), |b| {
+        b.iter(|| fqxv_fqzcomp::decode(black_box(&theirs)).unwrap())
+    });
     g.finish();
 }
 

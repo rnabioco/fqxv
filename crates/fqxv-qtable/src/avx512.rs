@@ -17,8 +17,8 @@ use std::arch::x86_64::*;
 
 use crate::coder::{HEADER, head};
 use crate::lanes::{
-    Back, Batch, Block, Mate, PAD, Row, STREAM_PAD, Scratch, ToRoles, ToValues, WIDE_LEN, Wide,
-    bases_in, finish, lookup, padded, roles_in, third, values_out, wide_base,
+    Back, Batch, Block, Bufs, Level, Mate, PAD, Row, STREAM_PAD, Scratch, ToRoles, ToValues,
+    WIDE_LEN, Wide, bases_in, finish, lookup, padded, roles_in, third, values_out, wide_base,
 };
 use crate::{Error, LANES, LEVELS, NONE, ONE, Reads, Result, SCALE, SETS, Table};
 
@@ -144,64 +144,6 @@ unsafe fn at(k: usize, lv: usize, low: i32, digits: __m512i) -> __m512i {
 /// Six vectors of wide-table indexes, every one below [`WIDE_LEN`]: only
 /// [`idx6`] makes one, from what [`at`] returns.
 struct Idx([__m512i; 6]);
-
-/// The transposed buffers a context reads: this read's roles, read 1's roles
-/// when this is read 2, and this read's base codes.
-#[derive(Clone, Copy)]
-struct Bufs {
-    q: *const u8,
-    mq: Option<*const u8>,
-    tb: *const u8,
-}
-
-/// One level's view of [`Bufs`]: each pointer is to the lanes that position 0's
-/// context reads, so that position `p`'s are `16 * p` bytes further on. Keeping
-/// the six neighbours' addresses per level, rather than working them out at
-/// every step, is worth a few percent.
-#[derive(Clone, Copy)]
-struct Level {
-    lv: usize,
-    /// This read's roles at `-s` and `+s`, `-3s` and `+3s`, `-5s` and `+5s`; at
-    /// level 0, at -16, -32 and -48 (the right-hand three are not read there).
-    l1: *const u8,
-    r1: *const u8,
-    l3: *const u8,
-    r3: *const u8,
-    l5: *const u8,
-    r5: *const u8,
-    /// Read 1's roles at the same position, when this is read 2.
-    mq: Option<*const u8>,
-    /// This read's base codes one position back; the position itself and the
-    /// next one follow.
-    before: *const u8,
-}
-
-impl Bufs {
-    /// The view for level `lv`. Only forms addresses, with `wrapping_add`: at
-    /// level 0 the right-hand ones can lie past a short buffer's end, and `idx6`
-    /// never loads through them at that level.
-    fn level(&self, lv: usize) -> Level {
-        let q = |pos: usize| self.q.wrapping_add(pos * LANES);
-        let s = if lv == 0 { 16 } else { LEVELS[lv].0 };
-        let (l3, l5) = if lv == 0 {
-            (2 * s, 3 * s)
-        } else {
-            (3 * s, 5 * s)
-        };
-        Level {
-            lv,
-            l1: q(PAD - s),
-            r1: q(PAD + s),
-            l3: q(PAD - l3),
-            r3: q(PAD + 3 * s),
-            l5: q(PAD - l5),
-            r5: q(PAD + 5 * s),
-            mq: self.mq.map(|m| m.wrapping_add(PAD * LANES)),
-            before: self.tb.wrapping_add((PAD - 1) * LANES),
-        }
-    }
-}
-const _: () = assert!(PAD >= 48 && 5 * LEVELS[1].0 < PAD);
 
 /// The six wide-table indexes for position `p` of the level `v` views, all
 /// sixteen lanes: `coder::rows` with every digit in its own bit field (see

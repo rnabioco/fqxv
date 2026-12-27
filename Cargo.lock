@@ -714,6 +714,7 @@ name = "fqxv-qtable"
 version = "0.8.1"
 dependencies = [
  "criterion",
+ "fqxv-fqzcomp",
  "proptest",
  "rayon",
  "thiserror",

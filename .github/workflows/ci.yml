@@ -60,6 +60,41 @@ jobs:
           path: target/nextest/ci/junit.xml
           retention-days: 14
 
+  qtable-neon:
+    name: Quality table on ARM (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    # The one codec with a NEON path; every other job runs on x86-64. Both ARM
+    # platforms the release ships binaries for.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-latest]
+    env:
+      # The cross-path tests skip a path the CPU lacks: fail instead.
+      FQXV_QTABLE_REQUIRE: neon
+      PROPTEST_CASES: "256"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p fqxv-qtable --all-targets
+      - run: cargo test -p fqxv-qtable
+      # Shared runners: good for NEON against scalar and fqzcomp in the same run,
+      # not for comparing one run with another.
+      - name: Benchmark
+        shell: bash
+        run: |
+          cargo bench -p fqxv-qtable --bench qtable -- --noplot | tee bench.txt
+          {
+            echo '### Quality table, ${{ matrix.os }}'
+            echo '```'
+            cat bench.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   doctest:
     name: Doctest
     runs-on: ubuntu-latest

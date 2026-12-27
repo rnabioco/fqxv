@@ -2,9 +2,9 @@
 //!
 //! The scalar functions here are the specification of the stream. [`encode`]
 //! and [`decode`] run the fastest coder the CPU has; the vector coders
-//! (`avx2.rs`, `avx512.rs`) write and read the same bytes.
+//! (`avx2.rs`, `avx512.rs`, `neon.rs`) write and read the same bytes.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::lanes::{Block, MAX_LEN};
 use crate::{
     Error, LANES, LEVELS, NONE, OFFSETS, ONE, Reads, Result, SCALE, SETS, SIG, Table, starts,
@@ -121,17 +121,20 @@ fn read_index(bi: usize, l: usize, mate: usize, group: usize) -> usize {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Path {
-    /// One lane at a time: the specification, and the only path off x86-64.
+    /// One lane at a time: the specification, and the only path off x86-64
+    /// and 64-bit ARM.
     Scalar,
     /// Two eight-lane halves per step.
     Avx2,
     /// One sixteen-lane vector per step (AVX-512 F, BW, DQ and VL).
     Avx512,
+    /// Four four-lane vectors per step (64-bit ARM).
+    Neon,
 }
 
 impl Path {
-    /// Every path, slowest first.
-    pub const ALL: [Self; 3] = [Self::Scalar, Self::Avx2, Self::Avx512];
+    /// Every path; those of one architecture slowest first.
+    pub const ALL: [Self; 4] = [Self::Scalar, Self::Avx2, Self::Avx512, Self::Neon];
 
     /// Whether this CPU can run the path.
     #[must_use]
@@ -152,6 +155,13 @@ impl Path {
             }
             #[cfg(not(target_arch = "x86_64"))]
             Self::Avx2 | Self::Avx512 => false,
+            // The coder takes a vector's byte order in memory for granted.
+            #[cfg(target_arch = "aarch64")]
+            Self::Neon => {
+                cfg!(target_endian = "little") && std::arch::is_aarch64_feature_detected!("neon")
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            Self::Neon => false,
         }
     }
 
@@ -162,6 +172,8 @@ impl Path {
             Self::Avx512
         } else if Self::Avx2.available() {
             Self::Avx2
+        } else if Self::Neon.available() {
+            Self::Neon
         } else {
             Self::Scalar
         }
@@ -170,7 +182,7 @@ impl Path {
 
 /// The block for a vector coder, or `None` when the scalar coder has to take
 /// it: a read longer than the vector coders' buffers allow, or no qualities at all.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn vector_block<'a>(lens: &'a [u32], st: &'a [usize], group: usize) -> Option<Block<'a>> {
     let maxlen = lens.iter().copied().max().unwrap_or(0) as usize;
     // A block without qualities is not worth the vector coders' table.
@@ -184,7 +196,7 @@ fn vector_block<'a>(lens: &'a [u32], st: &'a [usize], group: usize) -> Option<Bl
 
 /// Encode one block. The table must hold every quality value in it.
 ///
-/// Runs the fastest coder the CPU has (AVX-512, AVX2 or scalar); the bytes are
+/// Runs the fastest coder the CPU has (AVX-512, AVX2, NEON or scalar); the bytes are
 /// the same whichever runs.
 ///
 /// # Errors
@@ -202,7 +214,7 @@ pub fn encode_with(path: Path, table: &Table, reads: &Reads<'_>) -> Result<Vec<u
     if !path.available() {
         return Err(Error::Unsupported("the CPU cannot run this path"));
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if path != Path::Scalar {
         let st = starts(
             reads.lens,
@@ -213,9 +225,15 @@ pub fn encode_with(path: Path, table: &Table, reads: &Reads<'_>) -> Result<Vec<u
         if let Some(blk) = vector_block(reads.lens, &st, reads.group) {
             let coded = match path {
                 // SAFETY: `available` saw every feature the function is compiled for.
+                #[cfg(target_arch = "x86_64")]
                 Path::Avx512 => unsafe { crate::avx512::encode(table, reads, &blk) },
                 // SAFETY: as above.
-                _ => unsafe { crate::avx2::encode(table, reads, &blk) },
+                #[cfg(target_arch = "x86_64")]
+                Path::Avx2 => unsafe { crate::avx2::encode(table, reads, &blk) },
+                // SAFETY: as above.
+                #[cfg(target_arch = "aarch64")]
+                Path::Neon => unsafe { crate::neon::encode(table, reads, &blk) },
+                _ => unreachable!("not available on this architecture"),
             }?;
             // `None`: a quality the table does not hold. The scalar coder names it.
             if let Some(coded) = coded {
@@ -413,7 +431,7 @@ pub(crate) fn head(src: &[u8]) -> Result<Head> {
 /// Decode one block's qualities. `bases`, `lens` and `group` are the block's
 /// own, already decoded.
 ///
-/// Runs the fastest coder the CPU has (AVX-512, AVX2 or scalar); the result is
+/// Runs the fastest coder the CPU has (AVX-512, AVX2, NEON or scalar); the result is
 /// the same whichever runs, for damaged streams too.
 ///
 /// # Errors
@@ -451,15 +469,21 @@ pub fn decode_with(
     if src.len().saturating_sub(HEADER) / 6 > st[lens.len()] {
         return Err(Error::Malformed("stream longer than its qualities can use"));
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if path != Path::Scalar
         && let Some(blk) = vector_block(lens, &st, group)
     {
         return match path {
             // SAFETY: `available` saw every feature the function is compiled for.
+            #[cfg(target_arch = "x86_64")]
             Path::Avx512 => unsafe { crate::avx512::decode(table, src, bases, &blk) },
             // SAFETY: as above.
-            _ => unsafe { crate::avx2::decode(table, src, bases, &blk) },
+            #[cfg(target_arch = "x86_64")]
+            Path::Avx2 => unsafe { crate::avx2::decode(table, src, bases, &blk) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "aarch64")]
+            Path::Neon => unsafe { crate::neon::decode(table, src, bases, &blk) },
+            _ => unreachable!("not available on this architecture"),
         };
     }
     decode_scalar(table, src, bases, lens, group, &st)
@@ -581,7 +605,7 @@ mod tests {
     /// AVX2) the tests below pass without having run that path; set
     /// `FQXV_QTABLE_REQUIRE` (see `required_paths_are_available`) to make that a failure.
     fn vector_paths() -> Vec<Path> {
-        [Path::Avx2, Path::Avx512]
+        [Path::Avx2, Path::Avx512, Path::Neon]
             .into_iter()
             .filter(|p| p.available())
             .collect()
@@ -992,8 +1016,8 @@ mod tests {
     }
 
     /// The tests above skip a path the CPU lacks. A run that is meant to cover a
-    /// path names it in `FQXV_QTABLE_REQUIRE` (`avx2`, `avx512` or both, comma
-    /// separated), and this test fails if the CPU cannot run it.
+    /// path names it in `FQXV_QTABLE_REQUIRE` (`avx2`, `avx512`, `neon`; several
+    /// with commas between), and this test fails if the CPU cannot run it.
     #[test]
     fn required_paths_are_available() {
         let Ok(required) = std::env::var("FQXV_QTABLE_REQUIRE") else {
@@ -1003,6 +1027,7 @@ mod tests {
             let path = match name {
                 "avx2" => Path::Avx2,
                 "avx512" => Path::Avx512,
+                "neon" => Path::Neon,
                 other => panic!("FQXV_QTABLE_REQUIRE: unknown path {other:?}"),
             };
             assert!(path.available(), "this CPU cannot run the {name} path");
@@ -1010,7 +1035,7 @@ mod tests {
     }
 
     /// The encoder's stream buffer keeps what was written when it grows.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn stream_buffer_grows_at_the_front() {
         let mut s = crate::lanes::Back::new(4);

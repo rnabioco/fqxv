@@ -20,6 +20,8 @@ thiserror.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 criterion.workspace = true
+# The coder this one replaces, for the benchmark to compare with.
+fqxv-fqzcomp.workspace = true
 
 [[bench]]
 name = "qtable"

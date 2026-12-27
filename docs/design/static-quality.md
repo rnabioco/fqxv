@@ -89,8 +89,8 @@ Not checked:
 - single-end reads (the prototype codes pairs only), and variable read
   lengths or lengths other than 150 (handled in the code, but every run here
   is 2x150);
-- ARM. There is no NEON path, and the scalar decoder is slower than today's
-  coder;
+- ARM. The prototype has no NEON path (the crate has: see [Costs and
+  limits](#costs-and-limits)), and the scalar decoder is slower than today's coder;
 - damaged or hostile input, random access, encryption.
 
 ## Algorithm
@@ -139,8 +139,8 @@ Sequence feeds quality here; quality never feeds sequence.
 read 2. At each position, the lanes that have that position decode "top?" in
 lane order, then the lanes that were not top decode "role 1?", then the rest
 decode "role 2?". Sixteen is part of the format: AVX-512 codes a step in one
-vector, AVX2 as two halves, and scalar code one lane at a time, all reading
-the same bytes.
+vector, AVX2 as two halves, NEON as four quarters, and scalar code one lane at
+a time, all reading the same bytes.
 
 **6. Entropy coder.** Binary rANS: 14-bit probabilities, 32-bit state, 16-bit
 renormalisation. There are two sets of sixteen states, each with its own word
@@ -502,9 +502,12 @@ ERR13510779 is NovaSeq X DNA (15.2 million pairs, 2x151), DRR174812 NovaSeq 6000
 
 ## Costs and limits
 
-- **CPUs without AVX2.** The scalar decoder runs at 30 to 57 MB/s where the
-  shipped coder runs at 48 to 108. Until there is a NEON path, ARM would decode
-  these archives more slowly than today's.
+- **CPUs without AVX2 or NEON.** The scalar decoder runs at 30 to 57 MB/s where the
+  shipped coder runs at 48 to 108, so they decode these archives more slowly than
+  today's. 64-bit ARM has a NEON path in both directions (#386). Its speed is not
+  recorded here: it was written without ARM hardware, and tested under emulation.
+  The `qtable-neon` CI job runs its tests and the benchmark, beside the scalar coder
+  and the shipped one, on Linux and Apple ARM machines.
 - **Gather instructions are not the way to do the lookups.** A version using
   them ran at half the speed on the two CPUs tried that carry the microcode
   fix for the Downfall flaw (Gold 6240R, Gold 6326), and no faster on the
@@ -544,7 +547,7 @@ Each step is a pull request that can be reviewed alone.
    variable lengths and empty input; a fuzz target finds no panic or oversized
    allocation; no floating point in decode; the same table at any thread
    count.
-2. **SIMD paths:** AVX2 and AVX-512 behind runtime detection. Done.
+2. **SIMD paths:** AVX2, AVX-512 and NEON behind runtime detection. Done.
    *Accept:* byte-identical to the scalar coder in both directions; within 10%
    of the speeds above.
 3. **Container:** method byte and table frame, behind a hidden flag. Done:
@@ -553,9 +556,9 @@ Each step is a pull request that can be reviewed alone.
    give the same bytes; a damaged table frame is an error, never wrong
    qualities.
 4. **The default for four-value input,** with benchmarks on whole files. Done for short
-   reads in their original order, except for CPUs without AVX2: the method is chosen
-   whatever the CPU, so that the same input gives the same archive everywhere, and those
-   CPUs decode it more slowly than before until they have a vector path.
+   reads in their original order, except for CPUs without a vector path (neither AVX2 nor
+   NEON): the method is chosen whatever the CPU, so that the same input gives the same
+   archive everywhere, and those CPUs decode it more slowly than before.
    *Accept:* never larger than today's quality stream on the 48-run corpus;
    decode no slower than today on a CPU without AVX2, or the method is not
    chosen there. What step 3 left to settle is under [With the shared
