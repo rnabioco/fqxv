@@ -4,4 +4,4 @@ of your own, stored compressed. `fqxv info` shows all of it, as does `fqxv.read_
 in Python, and `verify --source` decodes an archive and compares it with the recorded MD5s. Because the
 name is stored, the same reads from a renamed file give a slightly different archive; `--source-info
 checksums` leaves names out, and `--source-info none` records nothing. In an encrypted archive the record is
-encrypted. Older releases that can read an archive otherwise ignore it.
+encrypted. It does not keep an older release from reading an archive.

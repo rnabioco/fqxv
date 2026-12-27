@@ -102,15 +102,38 @@ discarding their order and names.
 !!! warning "Archives need this release or newer to read"
 
     fqxv 0.8 and older refuse most archives this release writes, with an "upgrade fqxv"
-    error. Upgrade everywhere the archives will be read, or use `--fast` on short reads,
-    which 0.8 still decodes. All long-read archives need this release, with `--fast` too.
-    This release reads every archive that older ones wrote.
+    error. `--fast` does not avoid that: most Illumina runs and all long reads need this
+    release there too. Upgrade everywhere the archives will be read.
+    [Which archives 0.8 can read](#reading-archives-with-fqxv-08) has the
+    details. This release reads every archive that older ones wrote.
 
 !!! warning "`--max` is deprecated"
 
     Maximum lossless compression used to need `--max`. It is now the default, and
     `--max` still works, still lossless, with a warning. It does not mean
     `--max-lossy`.
+
+### Reading archives with fqxv 0.8
+
+fqxv 0.8 refuses an archive that uses anything added since, before it writes any output. It
+depends on the reads and the mode:
+
+| Reads | Mode | fqxv 0.8 |
+| --- | --- | --- |
+| Long (Nanopore, PacBio) | any | refuses |
+| Short | default, `--max-lossy`, `--order any` or `shuffle` | refuses, with few exceptions |
+| Short, names with flowcell coordinates or sample indexes, as most Illumina and Element runs have | `--fast`, `--level` | mostly refuses |
+| Short, other names, such as those of MGI and of `fasterq-dump` (`@SRR1.1 1`) | `--fast`, `--level` | reads |
+
+With `--fast` and `--level` it is the coding of read names that decides. The new form is used for the whole
+archive if it saves at least 4 KiB on the first 65,536 names. So a small file, or one whose names
+gain little, stays readable even from Illumina. On the first 30,000 reads or fewer of 87
+short-read uploads to the SRA, fqxv 0.8.1 refused 62 of the `--fast` archives and read 25; two of
+those 25 were refused once more of their reads were included.
+
+No option of `compress` keeps to what 0.8 can read, and `info` does not show it. Before sending an archive to someone who
+cannot upgrade, try it with their version: `fqxv verify` reports `upgrade fqxv` at once. In the Rust library,
+`Params::compact_names = Some(false)` keeps names in the old form.
 
 ## Source files and metadata
 
