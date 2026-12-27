@@ -75,84 +75,116 @@ pub(crate) fn hash64(mut x: u64) -> u64 {
 ///
 /// Runs of non-ACGT reset the k-mer accumulator, so an `N` run simply produces
 /// no minimizers rather than spurious ones.
+///
+/// Each run of valid bases is hashed first, and the window minima are then found with
+/// the block-wise method of van Herk: the minimum over any `w` values is that of the end
+/// of one block of `w` and the start of the next. That takes the same few steps for every
+/// base, where a deque of candidates mispredicts a branch at most of them.
 #[must_use]
 pub fn minimizers(seq: &[u8], w: usize, k: usize) -> Vec<Minimizer> {
     assert!((1..=31).contains(&k), "k must be 1..=31");
     assert!(w >= 1, "w must be >= 1");
     let mut out = Vec::new();
-    if seq.len() < k {
-        return out;
-    }
-    let mask = if k == 32 {
-        u64::MAX
-    } else {
-        (1u64 << (2 * k)) - 1
-    };
-    let shift = 2 * (k - 1);
-
-    // The last `w` candidates or more, by position, and the smallest of the window: the
-    // latest one where hashes tie. It is replaced when a smaller candidate arrives, and
-    // searched for again when it leaves the window, about once in `w` steps on sequence.
-    let mut ring = vec![
-        Minimizer {
-            hash: 0,
-            pos: 0,
-            strand: false
-        };
-        w.next_power_of_two()
-    ];
-    let at = ring.len() - 1;
-    let mut min: Option<Minimizer> = None;
-    let (mut fwd, mut rc) = (0u64, 0u64);
-    let mut have = 0usize; // consecutive valid bases so far
-    let mut last_hash: Option<u64> = None;
-
-    for (i, &b) in seq.iter().enumerate() {
-        let Some(c) = code(b) else {
-            // Break the run: no k-mer spans a non-ACGT base.
-            have = 0;
-            fwd = 0;
-            rc = 0;
-            min = None;
-            continue;
-        };
-        fwd = ((fwd << 2) | c) & mask;
-        rc = (rc >> 2) | ((3 - c) << shift);
-        have += 1;
-        if have < k {
-            continue;
+    let mut last_hash = None;
+    let mut hashes = Vec::new();
+    let mut tails = vec![u64::MAX; w];
+    let mut start = 0;
+    while start < seq.len() {
+        // No k-mer spans a non-ACGT base.
+        let len = seq[start..]
+            .iter()
+            .position(|&b| CODE[b as usize] == INVALID)
+            .unwrap_or(seq.len() - start);
+        if len >= k {
+            hash_kmers(&seq[start..start + len], k, &mut hashes);
+            select(&hashes, start, w, &mut tails, &mut last_hash, &mut out);
         }
-        let pos = (i + 1 - k) as u32;
-        // Canonical: the smaller of the two orientations. Ties (a palindromic
-        // k-mer) resolve to the forward strand, on both encode and decode.
-        let cand = Minimizer {
-            hash: hash64(fwd.min(rc)),
-            pos,
-            strand: rc < fwd,
-        };
-        ring[pos as usize & at] = cand;
-
-        let win_start = (pos + 1).saturating_sub(w as u32);
-        let m = match min {
-            Some(m) if m.hash < cand.hash && m.pos >= win_start => m,
-            Some(m) if m.hash < cand.hash => {
-                // The window reaches back no further than this run of bases.
-                let from = win_start.max((i + 1 - have) as u32);
-                (from..pos).rev().fold(cand, |best, p| {
-                    let c = ring[p as usize & at];
-                    if c.hash < best.hash { c } else { best }
-                })
-            }
-            _ => cand,
-        };
-        min = Some(m);
-        // Emit only once the first full window exists.
-        if pos + 1 >= w as u32 && last_hash != Some(m.hash) {
-            out.push(m);
-            last_hash = Some(m.hash);
-        }
+        start += len + 1;
     }
     out
+}
+
+/// A base that [`code`] refuses, in [`CODE`].
+const INVALID: u8 = 4;
+
+/// [`code`] as a table.
+const CODE: [u8; 256] = {
+    let mut t = [INVALID; 256];
+    let mut i = 0;
+    while i < 4 {
+        t[b"ACGT"[i] as usize] = i as u8;
+        t[b"acgt"[i] as usize] = i as u8;
+        i += 1;
+    }
+    t
+};
+
+/// Hash every canonical k-mer of `run`, which has at least `k` bases, all of them
+/// ACGT. The second value is set where the reverse complement was the
+/// canonical orientation; ties, which are palindromes, go to the forward one.
+fn hash_kmers(run: &[u8], k: usize, out: &mut Vec<(u64, bool)>) {
+    let mask = (1u64 << (2 * k)) - 1;
+    let shift = 2 * (k - 1);
+    let (mut fwd, mut rc) = (0u64, 0u64);
+    let mut push = |b: u8| {
+        let c = u64::from(CODE[b as usize]);
+        fwd = ((fwd << 2) | c) & mask;
+        rc = (rc >> 2) | ((3 - c) << shift);
+        (fwd, rc)
+    };
+    let (head, rest) = run.split_at(k - 1);
+    for &b in head {
+        push(b);
+    }
+    out.clear();
+    out.extend(rest.iter().map(|&b| {
+        let (fwd, rc) = push(b);
+        (hash64(fwd.min(rc)), rc < fwd)
+    }));
+}
+
+/// Emit the minimum of every window of `w` k-mers over one run, whose first k-mer is at
+/// `start` in the sequence. At the start of a run the windows are cut short, except
+/// that nothing is emitted before position `w - 1` of the sequence. Among equal hashes
+/// the last position in the window is taken. `tails` is scratch space of `w` values.
+fn select(
+    hashes: &[(u64, bool)],
+    start: usize,
+    w: usize,
+    tails: &mut [u64],
+    last_hash: &mut Option<u64>,
+    out: &mut Vec<Minimizer>,
+) {
+    // `tails[r]` is the least hash of the block before, from its `r`-th on.
+    tails.fill(u64::MAX);
+    for (bi, block) in hashes.chunks(w).enumerate() {
+        let mut head = u64::MAX;
+        for (r, &(h, _)) in block.iter().enumerate() {
+            head = head.min(h);
+            let least = head.min(tails.get(r + 1).copied().unwrap_or(u64::MAX));
+            let i = bi * w + r;
+            if *last_hash == Some(least) || start + i + 1 < w {
+                continue;
+            }
+            *last_hash = Some(least);
+            let at = hashes[..=i]
+                .iter()
+                .rposition(|&(h, _)| h == least)
+                .expect("the minimum is in the window");
+            out.push(Minimizer {
+                hash: least,
+                pos: (start + at) as u32,
+                strand: hashes[at].1,
+            });
+        }
+        if block.len() == w {
+            let mut tail = u64::MAX;
+            for (t, &(h, _)) in tails.iter_mut().zip(block).rev() {
+                tail = tail.min(h);
+                *t = tail;
+            }
+        }
+    }
 }
 
 /// Compute the canonical **closed syncmers** of `seq` for parameters `(k, s)`.
@@ -305,6 +337,92 @@ mod tests {
             k in 1usize..20,
         ) {
             prop_assert_eq!(minimizers(&seq, w, k), by_definition(&seq, w, k));
+        }
+    }
+
+    /// The plain definition, with a deque of candidates.
+    fn minimizers_by_deque(seq: &[u8], w: usize, k: usize) -> Vec<Minimizer> {
+        assert!((1..=31).contains(&k), "k must be 1..=31");
+        assert!(w >= 1, "w must be >= 1");
+        let mut out = Vec::new();
+        if seq.len() < k {
+            return out;
+        }
+        let mask = if k == 32 {
+            u64::MAX
+        } else {
+            (1u64 << (2 * k)) - 1
+        };
+        let shift = 2 * (k - 1);
+
+        // Monotonic deque of candidate (hash, pos, strand), increasing by hash, so
+        // the window minimum is always at the front. O(n) overall.
+        let mut dq: std::collections::VecDeque<Minimizer> = std::collections::VecDeque::new();
+        let (mut fwd, mut rc) = (0u64, 0u64);
+        let mut have = 0usize; // consecutive valid bases so far
+        let mut last_hash: Option<u64> = None;
+
+        for (i, &b) in seq.iter().enumerate() {
+            let Some(c) = code(b) else {
+                // Break the run: no k-mer spans a non-ACGT base.
+                have = 0;
+                fwd = 0;
+                rc = 0;
+                dq.clear();
+                continue;
+            };
+            fwd = ((fwd << 2) | c) & mask;
+            rc = (rc >> 2) | ((3 - c) << shift);
+            have += 1;
+            if have < k {
+                continue;
+            }
+            let pos = (i + 1 - k) as u32;
+            // Canonical: the smaller of the two orientations. Ties (a palindromic
+            // k-mer) resolve to the forward strand, on both encode and decode.
+            let (canon, strand) = if fwd <= rc { (fwd, false) } else { (rc, true) };
+            let cand = Minimizer {
+                hash: hash64(canon),
+                pos,
+                strand,
+            };
+
+            // Evict candidates that can never again be the minimum.
+            while dq.back().is_some_and(|m| m.hash >= cand.hash) {
+                dq.pop_back();
+            }
+            dq.push_back(cand);
+            // Drop the front once it leaves the window of the last `w` k-mers.
+            let win_start = (pos + 1).saturating_sub(w as u32);
+            while dq.front().is_some_and(|m| m.pos < win_start) {
+                dq.pop_front();
+            }
+            // Emit only once the first full window exists.
+            if pos + 1 >= w as u32 {
+                let m = *dq.front().expect("deque non-empty after push");
+                if last_hash != Some(m.hash) {
+                    out.push(m);
+                    last_hash = Some(m.hash);
+                }
+            }
+        }
+        out
+    }
+
+    proptest! {
+        /// Two letters and a small `k` make ties and repeats common, and `N` breaks
+        /// runs near the start and in the middle.
+        #[test]
+        fn matches_the_deque(
+            seq in prop_oneof![
+                proptest::collection::vec(proptest::sample::select(&b"ACGTacgtN"[..]), 0..400),
+                proptest::collection::vec(proptest::sample::select(&b"AT"[..]), 0..400),
+                proptest::collection::vec(proptest::sample::select(&b"ACGT"[..]), 0..400),
+            ],
+            w in 1usize..24,
+            k in 1usize..=31,
+        ) {
+            prop_assert_eq!(minimizers(&seq, w, k), minimizers_by_deque(&seq, w, k));
         }
     }
 

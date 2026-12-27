@@ -2,11 +2,11 @@
 //! whole block.
 //!
 //! Reads are drawn from both strands of a random genome at 20x, at HiFi-like and
-//! ONT-like error rates. The stages are the minimizer index, the overlap search
-//! (which includes chaining), and layout plus consensus. The whole-block rows cover
-//! both codecs the container tries: the consensus one (`encode`/`decode`) and the
-//! tiler (`tile_encode`/`tile_decode`), each with the settings the container's
-//! default mode uses.
+//! ONT-like error rates. The stages are finding minimizers, building the index from
+//! them, the overlap search (which includes chaining), and layout plus consensus. The
+//! whole-block rows cover both codecs the container tries: the consensus one
+//! (`encode`/`decode`) and the tiler (`tile_encode`/`tile_decode`), each with the
+//! settings the container's default mode uses.
 //!
 //! Everything runs on one thread, so that results compare between machines with
 //! different core counts. Throughput is in bases.
@@ -17,7 +17,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use fqxv_dna::revcomp;
 use fqxv_lroverlap::{
     ChainOpts, ConsensusOpts, EncodeOpts, Index, LayoutOpts, Overlap, Repeat, SeedScheme, Sketch,
-    consensus, decode, encode, find_overlaps, layout, tile_decode, tile_encode,
+    consensus, decode, encode, find_overlaps, layout, minimizers, tile_decode, tile_encode,
 };
 use std::hint::black_box;
 
@@ -137,6 +137,12 @@ fn bench_lroverlap(c: &mut Criterion) {
         let mut g = c.benchmark_group("lroverlap_2Mb");
         g.sample_size(10);
         g.throughput(Throughput::Bytes(seq.len() as u64));
+        g.bench_function(BenchmarkId::new("minimizers", name), |b| {
+            b.iter(|| {
+                let count = |r: &Vec<u8>| minimizers(black_box(r), sketch.w, sketch.k).len();
+                reads.iter().map(count).sum::<usize>()
+            })
+        });
         g.bench_function(BenchmarkId::new("index", name), |b| {
             b.iter(|| Index::build(&lens, black_box(&seq), sketch, Repeat::default()).unwrap())
         });

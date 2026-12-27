@@ -16,8 +16,7 @@ workspace = true
 # No runtime dependencies, deliberately. This crate is a leaf so that consumers
 # outside fqxv can take the alignment primitives without inheriting the
 # long-read codec's dependency cone (`fqxv-bytes`/`dna`/`rans`/`range`/`seq`,
-# `rayon`, `thiserror`). The only non-`std` code is the AVX2 backend in
-# `align`, which uses `std::arch` intrinsics.
+# `rayon`, `thiserror`).
 
 [dev-dependencies]
 proptest.workspace = true

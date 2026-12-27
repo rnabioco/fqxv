@@ -93,8 +93,8 @@ ones. Build understanding bottom-up:
   the codec lives in sibling modules (`plan`, `column`, `clustered`, `rescue`,
   `global`, `merge`, plus `refpack`) re-exported flat from the root.
 - **`fqxv-align`** — leaf crate of edit-distance alignment primitives, extracted
-  from `fqxv-lroverlap` (#252): `align_banded` (banded Needleman-Wunsch, AVX2
-  anti-diagonal backend + scalar fallback) and `wfa_align`/`wfa_align_opt`
+  from `fqxv-lroverlap` (#252): `align_banded` (banded Needleman-Wunsch,
+  bit-parallel, 64 cells per `u64` step) and `wfa_align`/`wfa_align_opt`
   (clean-room wavefront, work scales with score not length; `_opt` abandons a pair
   once the score passes a cap). Same unit-edit cost model, so distances agree —
   but the two pick different equal-cost paths, so their edit scripts are *not*

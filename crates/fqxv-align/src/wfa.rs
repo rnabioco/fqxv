@@ -60,15 +60,17 @@ enum Kind {
     Del,
 }
 
-/// Read `M[s][k]` from a wavefront stored with `k = 0` at index `s` (length
-/// `2·s + 1`). Diagonals outside the stored range read as [`NEG`].
-#[inline]
-fn wf_get(wf: &[i32], s: i32, k: i32) -> i32 {
-    let idx = k + s;
-    if idx < 0 || idx as usize >= wf.len() {
-        NEG
-    } else {
-        wf[idx as usize]
+/// Every wavefront of a sweep, one after the other. The one for score `s` holds the
+/// diagonals `-s..=s`, with a [`NEG`] cell at each end, so that the three predecessors of
+/// any cell of the next one can be read without a bounds check.
+struct Wavefronts(Vec<i32>);
+
+impl Wavefronts {
+    /// The wavefront for score `s`, diagonal `k` at index `k + s + 1`.
+    fn get(&self, s: i32) -> &[i32] {
+        let s = s as usize;
+        // The ones before it hold 3, 5, 7, ... cells.
+        &self.0[s * (s + 2)..(s + 1) * (s + 3)]
     }
 }
 
@@ -95,24 +97,57 @@ fn fold(best: &mut Option<(Kind, i32)>, kind: Kind, o: i32, k: i32, n: i32, m: i
 
 /// The best predecessor of cell `(s, k)` given the previous wavefront `prev`
 /// (score `s−1`): its edit [`Kind`] and the offset *before* this score's extend.
-/// Returns `None` if the cell is unreachable. Used identically in the forward
-/// sweep and in traceback, so the two agree by construction.
+/// Returns `None` if the cell is unreachable. The forward sweep takes
+/// the same offset, by [`expand`], and has no use for the kind.
 fn expand_cell(prev: &[i32], s: i32, k: i32, n: i32, m: i32) -> Option<(Kind, i32)> {
-    let sp = s - 1;
+    // `NEG` outside the diagonals `prev` has.
+    let at = |k: i32| prev.get((k + s) as usize).copied().unwrap_or(NEG);
     let mut best: Option<(Kind, i32)> = None;
-    let sub = wf_get(prev, sp, k);
+    let sub = at(k);
     if sub != NEG {
         fold(&mut best, Kind::Sub, sub + 1, k, n, m);
     }
-    let del = wf_get(prev, sp, k + 1);
+    let del = at(k + 1);
     if del != NEG {
         fold(&mut best, Kind::Del, del, k, n, m);
     }
-    let ins = wf_get(prev, sp, k - 1);
+    let ins = at(k - 1);
     if ins != NEG {
         fold(&mut best, Kind::Ins, ins + 1, k, n, m);
     }
     best
+}
+
+/// The offsets of a wavefront before it is extended, for the diagonals from `klo`: the
+/// same maximum over the valid predecessors as [`expand_cell`], without a branch.
+/// `prev` starts at the cell for diagonal `klo - 1`.
+fn expand(prev: &[i32], cur: &mut [i32], klo: i32, n: i32, m: i32) {
+    for ((p, c), k) in prev.windows(3).zip(cur).zip(klo..) {
+        // The offsets whose cell `(o - k, o)` lies within both sequences.
+        let (lo, hi) = (k.max(0), m.min(n + k));
+        let valid = |o: i32| if (o >= lo) & (o <= hi) { o } else { NEG };
+        *c = valid(p[1].wrapping_add(1))
+            .max(valid(p[2]))
+            .max(valid(p[0].wrapping_add(1)));
+    }
+}
+
+/// How many bases `a` and `b` have in common from the start.
+#[inline]
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let mut at = 0;
+    while let (Some(x), Some(y)) = (a[at..].first_chunk::<8>(), b[at..].first_chunk::<8>()) {
+        let diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+        if diff != 0 {
+            return at + diff.trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
+    at + a[at..]
+        .iter()
+        .zip(&b[at..])
+        .take_while(|(x, y)| x == y)
+        .count()
 }
 
 /// Forward sweep: build wavefronts until the corner is reached or `max_score` is
@@ -126,48 +161,59 @@ fn forward(
     n: i32,
     m: i32,
     k_target: i32,
-) -> (Vec<Vec<i32>>, Option<i32>) {
-    // Extend along diagonal `k` from offset `o` while bases match.
-    let extend = |k: i32, o: i32| -> i32 {
-        let mut o = o;
-        let mut i = o - k;
-        while i < n && o < m && refr[i as usize] == query[o as usize] {
-            i += 1;
-            o += 1;
-        }
-        o
-    };
-
-    let mut wavefronts: Vec<Vec<i32>> = Vec::new();
+) -> (Wavefronts, Option<i32>) {
+    let extend =
+        |k: i32, o: i32| o + common_prefix(&refr[(o - k) as usize..], &query[o as usize..]) as i32;
 
     // Score 0: only diagonal 0, extending through the leading match run.
-    let mut wf0 = vec![NEG; 1];
-    wf0[0] = extend(0, 0);
-    let corner0 = k_target == 0 && wf0[0] == m;
-    wavefronts.push(wf0);
-    if corner0 {
-        return (wavefronts, Some(0));
+    let first = extend(0, 0);
+    let mut all = Wavefronts(vec![NEG, first, NEG]);
+    if k_target == 0 && first == m {
+        return (all, Some(0));
     }
 
     let mut s = 0i32;
     loop {
         s += 1;
         if s > max_score {
-            return (wavefronts, None);
+            return (all, None);
         }
-        let mut wf = vec![NEG; (2 * s + 1) as usize];
+        let start = all.0.len();
+        all.0.resize(start + 2 * s as usize + 3, NEG);
+        let (prev, cur) = all.0.split_at_mut(start);
+        let prev = &prev[start - (2 * s as usize + 1)..];
         let klo = (-s).max(-n);
         let khi = s.min(m);
-        for k in klo..=khi {
-            let pre = expand_cell(&wavefronts[(s - 1) as usize], s, k, n, m);
-            if let Some((_, o0)) = pre {
-                wf[(k + s) as usize] = extend(k, o0);
+        // Diagonal `k` is at `k + s` in `prev` and `k + s + 1` in `cur`. Its
+        // neighbours at the ends of this one are past the ends of `prev`.
+        let mut padded_lo = [NEG; 3];
+        let mut padded_hi = [NEG; 3];
+        let at = |k: i32| {
+            usize::try_from(k + s)
+                .ok()
+                .and_then(|i| prev.get(i))
+                .copied()
+                .unwrap_or(NEG)
+        };
+        for (d, (lo, hi)) in (-1..=1).zip(padded_lo.iter_mut().zip(&mut padded_hi)) {
+            *lo = at(klo + d);
+            *hi = at(khi + d);
+        }
+        let cur = &mut cur[(klo + s + 1) as usize..=(khi + s + 1) as usize];
+        let last = cur.len() - 1;
+        expand(&padded_lo, &mut cur[..1], klo, n, m);
+        if last > 1 {
+            let from = (klo + s) as usize;
+            expand(&prev[from..=from + last], &mut cur[1..last], klo + 1, n, m);
+        }
+        expand(&padded_hi, &mut cur[last..], khi, n, m);
+        for (c, k) in cur.iter_mut().zip(klo..) {
+            if *c != NEG {
+                *c = extend(k, *c);
             }
         }
-        let reached = (klo..=khi).contains(&k_target) && wf[(k_target + s) as usize] == m;
-        wavefronts.push(wf);
-        if reached {
-            return (wavefronts, Some(s));
+        if (klo..=khi).contains(&k_target) && cur[(k_target - klo) as usize] == m {
+            return (all, Some(s));
         }
     }
 }
@@ -184,7 +230,16 @@ pub fn wfa_cells(refr: &[u8], query: &[u8], max_score: u32) -> usize {
     let max_score = i32::try_from(max_score).unwrap_or(i32::MAX);
     let (n, m) = (n_us as i32, m_us as i32);
     let (wavefronts, _) = forward(refr, query, max_score, n, m, m - n);
-    wavefronts.iter().map(Vec::len).sum()
+    // Not the two cells of padding each has.
+    let mut cells = 0;
+    let mut width = 1;
+    let mut left = wavefronts.0.len();
+    while left > 0 {
+        left -= width + 2;
+        cells += width;
+        width += 2;
+    }
+    cells
 }
 
 /// Align `refr` to `query` under unit edit costs with the wavefront algorithm,
@@ -251,9 +306,9 @@ pub fn wfa_align_opt(refr: &[u8], query: &[u8], max_score: u32) -> Option<Alignm
     let mut k = k_target;
     let mut s = sf;
     while s > 0 {
-        let final_o = wavefronts[s as usize][(k + s) as usize];
+        let final_o = wavefronts.get(s)[(k + s + 1) as usize];
         let (kind, pre) =
-            expand_cell(&wavefronts[(s - 1) as usize], s, k, n, m).expect("traced cell reachable");
+            expand_cell(wavefronts.get(s - 1), s, k, n, m).expect("traced cell reachable");
         let matches = final_o - pre; // extend run AFTER this edit (forward-last)
         if matches > 0 {
             rev.push(Op::Match(matches as u32));
@@ -272,7 +327,7 @@ pub fn wfa_align_opt(refr: &[u8], query: &[u8], max_score: u32) -> Option<Alignm
         s -= 1;
     }
     // Score 0: the leading match run from (0, 0).
-    let lead = wavefronts[0][0];
+    let lead = wavefronts.get(0)[1];
     if lead > 0 {
         rev.push(Op::Match(lead as u32));
     }
@@ -386,6 +441,30 @@ mod tests {
     }
 
     proptest! {
+        /// Every cell of every wavefront is the best predecessor by the plain
+        /// definition, extended base by base. The traceback relies on it.
+        #[test]
+        fn the_sweep_matches_the_definition(
+            refr in proptest::collection::vec(proptest::sample::select(&b"ACG"[..]), 1..60),
+            query in proptest::collection::vec(proptest::sample::select(&b"ACG"[..]), 1..60),
+        ) {
+            let (n, m) = (refr.len() as i32, query.len() as i32);
+            let (all, end) = forward(&refr, &query, 200, n, m, m - n);
+            for s in 1..=end.expect("within the cap") {
+                let wf = all.get(s);
+                prop_assert_eq!((wf[0], wf[wf.len() - 1]), (NEG, NEG));
+                for k in -s..=s {
+                    let want = expand_cell(all.get(s - 1), s, k, n, m).map_or(NEG, |(_, mut o)| {
+                        while o < m && o - k < n && query[o as usize] == refr[(o - k) as usize] {
+                            o += 1;
+                        }
+                        o
+                    });
+                    prop_assert_eq!(wf[(k + s + 1) as usize], want, "score {} diagonal {}", s, k);
+                }
+            }
+        }
+
         /// Non-negotiable: replaying a WFA alignment must reconstruct the query.
         #[test]
         fn wfa_round_trips(

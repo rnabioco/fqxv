@@ -39,7 +39,7 @@ use rayon::prelude::*;
 use fqxv_bytes::{read_varint, write_varint};
 use fqxv_dna::{base_of_sym, is_acgt, revcomp_acgt};
 
-use crate::anchorgap::{anchor_chain, anchorgap_build};
+use crate::anchorgap::{anchor_chain, anchorgap_build, gap_chainer};
 use crate::{
     Alignment, Anchored, ChainOpts, ConsensusOpts, Error, Index, LayoutOpts, MAX_BASES_PER_BYTE,
     Op, Repeat, Sketch, align_banded, apply, consensus, find_overlaps, layout, place_all,
@@ -590,6 +590,7 @@ fn code_against(
     }
 
     // ---- code each read against its reference --------------------------
+    let chainer = gap_chainer(sketch);
     let per_contig: Vec<Streams> = consensi
         .par_iter()
         .enumerate()
@@ -621,7 +622,7 @@ fn code_against(
                     // then codes it whole. Encoder-only — the decoder replays
                     // whichever `Op` stream this produced.
                     let ops = match anchorgap
-                        .then(|| anchor_chain(refwin, &read, sketch))
+                        .then(|| anchor_chain(refwin, &read, sketch, &chainer))
                         .flatten()
                     {
                         Some(chain) => {
