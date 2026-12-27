@@ -8,7 +8,7 @@
 //! Everything is ordered by content and by read number, never by arrival, so the
 //! result does not depend on thread count.
 
-use fqxv_dna::{NON_ACGT, SYM2BASE, code_strict};
+use fqxv_dna::{NON_ACGT, SYM2BASE};
 use rayon::prelude::*;
 
 use crate::align::complement;
@@ -164,8 +164,7 @@ fn overlap(a: &[u8], b: &[u8], s: Shift) -> Option<i64> {
     if s.rc {
         let y = &b[(s.at + 1 - to) as usize..(s.at + 1 - from) as usize];
         for (x, y) in x.chunks(64).zip(y.rchunks(64)) {
-            let y = y.iter().rev().map(|&b| complement_any(b));
-            mismatches += x.iter().zip(y).filter(|(x, y)| *x != y).count() as i64;
+            mismatches += i64::from(differ_rc(x, y));
             if mismatches > most {
                 return None;
             }
@@ -173,7 +172,7 @@ fn overlap(a: &[u8], b: &[u8], s: Shift) -> Option<i64> {
     } else {
         let y = &b[(from - s.at) as usize..(to - s.at) as usize];
         for (x, y) in x.chunks(64).zip(y.chunks(64)) {
-            mismatches += x.iter().zip(y).filter(|(x, y)| x != y).count() as i64;
+            mismatches += i64::from(differ(x, y));
             if mismatches > most {
                 return None;
             }
@@ -185,7 +184,38 @@ fn overlap(a: &[u8], b: &[u8], s: Shift) -> Option<i64> {
 /// [`complement`], passing N through.
 #[inline]
 fn complement_any(b: u8) -> u8 {
-    if b == b'N' { b } else { complement(b) }
+    b ^ if b == b'N' { 0 } else { complement(b) ^ b }
+}
+
+/// How many bytes of `x` and `y`, of one length up to 64, differ. The full length is
+/// an array and the count a byte, so that it compiles to a few vector instructions.
+#[inline]
+fn differ(x: &[u8], y: &[u8]) -> u8 {
+    let count = |x: &[u8], y: &[u8]| x.iter().zip(y).fold(0, |n, (x, y)| n + u8::from(x != y));
+    match (<&[u8; 64]>::try_from(x), <&[u8; 64]>::try_from(y)) {
+        (Ok(x), Ok(y)) => count(x, y),
+        _ => count(x, y),
+    }
+}
+
+/// [`differ`], with `y` read backwards and complemented.
+#[inline]
+fn differ_rc(x: &[u8], y: &[u8]) -> u8 {
+    let mut rc = [0u8; 64];
+    let rc = &mut rc[..x.len()];
+    if let (Ok(rc), Ok(y)) = (
+        <&mut [u8; 64]>::try_from(&mut *rc),
+        <&[u8; 64]>::try_from(y),
+    ) {
+        for i in 0..64 {
+            rc[i] = complement_any(y[63 - i]);
+        }
+    } else {
+        for (r, &b) in rc.iter_mut().zip(y.iter().rev()) {
+            *r = complement_any(b);
+        }
+    }
+    differ(x, rc)
 }
 
 /// Overlaps between sequences that share a sampled k-mer, best first.
@@ -215,10 +245,29 @@ fn overlaps(seqs: &[&[u8]], ids: &[u32], sample_bits: u32) -> Vec<Edge> {
             .flatten_iter()
             .collect();
         records.par_sort_unstable();
-        let mut found: Vec<Edge> = records
-            .par_windows(2)
+        // The sequences are read in random order: fetch each step of the way to one
+        // some records early.
+        let fetch = |i: usize| {
+            let id = |i: usize| records.get(i).map(|r| r.place().0 as usize);
+            if let Some(id) = id(i + 32) {
+                fqxv_range::prefetch(&raw const ids[id]);
+            }
+            if let Some(id) = id(i + 20) {
+                fqxv_range::prefetch(&raw const seqs[ids[id] as usize]);
+            }
+            if let Some(id) = id(i + 10) {
+                let s = seqs[ids[id] as usize].as_ptr();
+                for line in 0..3 {
+                    fqxv_range::prefetch(s.wrapping_add(64 * line));
+                }
+            }
+        };
+        let mut found: Vec<Edge> = (1..records.len())
+            .into_par_iter()
             .with_min_len(4096)
-            .filter_map(|w| {
+            .filter_map(|i| {
+                fetch(i);
+                let w = &records[i - 1..=i];
                 let ((a, sa), (b, sb)) = (w[0].place(), w[1].place());
                 if !w[0].same_kmer(&w[1]) || a == b {
                     return None;
@@ -407,14 +456,31 @@ impl Consensus {
         let mut votes: Votes = Vec::new();
         let mut codes: Vec<u8> = Vec::new();
         let mut base = set[0].start;
-        for p in set {
+        // The two-bit trick of `complement`, for A/C/G/T/N. Vectorizes, unlike a table.
+        let code = |b: u8, flip: u8| {
+            if b == b'N' {
+                NON_ACGT
+            } else {
+                (b >> 1 ^ b >> 2) & 3 ^ flip
+            }
+        };
+        for (i, p) in set.iter().enumerate() {
+            if let Some(p) = set.get(i + 8) {
+                fqxv_range::prefetch(&raw const seqs[ids[p.id as usize] as usize]);
+            }
+            if let Some(p) = set.get(i + 4) {
+                let s = seqs[ids[p.id as usize] as usize].as_ptr();
+                for line in 0..3 {
+                    fqxv_range::prefetch(s.wrapping_add(64 * line));
+                }
+            }
             let x = ids[p.id as usize];
             let s = seqs[x as usize];
             codes.clear();
             if p.rc {
-                codes.extend(s.iter().rev().map(|&b| code_strict(complement_any(b))));
+                codes.extend(s.iter().rev().map(|&b| code(b, 3)));
             } else {
-                codes.extend(s.iter().map(|&b| code_strict(b)));
+                codes.extend(s.iter().map(|&b| code(b, 0)));
             }
             let mut at = (p.start - base) as usize;
             if at >= votes.len() {
@@ -426,10 +492,11 @@ impl Consensus {
             let outvoted = votes[at..at + shared]
                 .iter()
                 .zip(&codes)
-                .filter(|&(v, &c)| {
-                    c != NON_ACGT && v[c as usize] < v[0].max(v[1]).max(v[2]).max(v[3])
+                .map(|(v, &c)| {
+                    let most = v[0].max(v[1]).max(v[2].max(v[3]));
+                    usize::from((c != NON_ACGT) & (v[usize::from(c & 3)] < most))
                 })
-                .count();
+                .sum::<usize>();
             if outvoted > 3 + shared / 24 {
                 out.rejected.push(x);
                 continue;
@@ -439,9 +506,8 @@ impl Consensus {
             }
             let w = weights.get(x as usize).copied().unwrap_or(1);
             for (v, &c) in votes[at..].iter_mut().zip(&codes) {
-                if c != NON_ACGT {
-                    v[c as usize] = v[c as usize].saturating_add(w);
-                }
+                let v = &mut v[usize::from(c & 3)];
+                *v = v.saturating_add(if c == NON_ACGT { 0 } else { w });
             }
             out.members.push((x, out.contigs.len() as u32, p.rc));
         }
@@ -634,6 +700,21 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn differing_bytes_are_counted(
+            // The full length has a path of its own.
+            pair in prop_oneof![Just(64usize), 0..=64usize].prop_flat_map(|n| {
+                let base = || proptest::sample::select(&b"ACGTN"[..]);
+                let same_or_not = move |x| (Just(x), prop_oneof![Just(x), base()]);
+                proptest::collection::vec(base().prop_flat_map(same_or_not), n)
+            }),
+        ) {
+            let (x, y): (Vec<u8>, Vec<u8>) = pair.into_iter().unzip();
+            let n = x.iter().zip(&y).filter(|(x, y)| x != y).count();
+            prop_assert_eq!(usize::from(differ(&x, &y)), n);
+            prop_assert_eq!(usize::from(differ_rc(&x, &fqxv_dna::revcomp(&y))), n);
+        }
+
         #[test]
         fn shifts_form_a_group(a in shift(), b in shift(), x in -1000i64..1000) {
             let apply = |s: Shift, x: i64| s.at + s.sign() * x;

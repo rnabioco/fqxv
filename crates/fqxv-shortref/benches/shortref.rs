@@ -5,6 +5,11 @@
 //! and the genome itself is the reference. A tenth of the pairs come from elsewhere,
 //! so that reads which do not map are covered too.
 //!
+//! Real reads spend much of the mapping time on what those barely touch: looking for a
+//! read beside its mate, and splitting reads. `map_hard` maps pairs in which one mate
+//! has many errors or joins two places. `chunk` builds a reference from the reads of a
+//! small genome and codes them against it.
+//!
 //! Everything runs on one thread, so that results compare between machines with
 //! different core counts. Throughput is in bases: of the reference for the index, of
 //! the reads for the rest.
@@ -14,8 +19,8 @@
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use fqxv_dna::revcomp;
 use fqxv_shortref::{
-    Histogram, Index, Literals, PackedSeq, Params, Reads, Reference, decode_slice, encode_slice,
-    literal_bases, map_reads,
+    Encoder, Histogram, Index, Literals, PackedSeq, Params, Reads, Reference, decode_slice,
+    encode_slice, literal_bases, map_reads,
 };
 use std::hint::black_box;
 
@@ -69,6 +74,36 @@ fn bench_shortref(c: &mut Criterion) {
     };
     assert_eq!(decode(&slice).1, seq, "round trip");
 
+    // One mate of each pair has 8% errors, or its second half from elsewhere.
+    let mut hard = Vec::with_capacity(SPOTS * 2 * READ);
+    for i in 0..SPOTS {
+        let (at, template) = (below(GENOME - 500), 300 + below(200));
+        hard.extend_from_slice(&genome[at..at + READ]);
+        let mut mate = revcomp(&genome[at + template - READ..at + template]);
+        if i % 2 == 0 {
+            for _ in 0..READ * 8 / 100 {
+                mate[below(READ)] = b"ACGT"[below(4)];
+            }
+        } else {
+            let at = below(GENOME - READ);
+            mate[READ / 2..].copy_from_slice(&genome[at..at + READ - READ / 2]);
+        }
+        hard.extend(mate);
+    }
+    let hard = Reads::new(hard, &vec![READ as u32; 2 * SPOTS], 2).expect("reads");
+    // 30x of a small genome, from both strands.
+    let mut deep = Vec::with_capacity(SPOTS * 2 * READ);
+    for _ in 0..SPOTS {
+        let (at, template) = (below(bases / 30 - 500), 300 + below(200));
+        let mut pair = genome[at..at + READ].to_vec();
+        pair.extend(revcomp(&genome[at + template - READ..at + template]));
+        if below(2) == 0 {
+            pair[below(2 * READ)] = b"ACGT"[below(4)];
+        }
+        deep.extend(pair);
+    }
+    let deep = Reads::new(deep, &vec![READ as u32; 2 * SPOTS], 2).expect("reads");
+
     let mut g = c.benchmark_group("shortref");
     g.sample_size(20);
     g.throughput(Throughput::Bytes(GENOME as u64));
@@ -78,6 +113,15 @@ fn bench_shortref(c: &mut Criterion) {
     g.throughput(Throughput::Bytes(bases as u64));
     g.bench_function("map_6Mb", |b| {
         b.iter(|| map_reads(&rf, &index, black_box(&reads)).unwrap())
+    });
+    g.bench_function("map_hard_6Mb", |b| {
+        b.iter(|| map_reads(&rf, &index, black_box(&hard)).unwrap())
+    });
+    g.bench_function("chunk_6Mb", |b| {
+        b.iter(|| {
+            let mut e = Encoder::new(Params::default()).unwrap();
+            e.encode_chunk(black_box(&deep), &[], &[SPOTS]).unwrap()
+        })
     });
     g.bench_function("encode_slice_6Mb", |b| {
         b.iter(|| encode_slice(&rf, &hist, black_box(&reads), &alignments, 0..SPOTS).unwrap())
