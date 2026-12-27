@@ -1794,12 +1794,42 @@ pub(crate) fn write_record(out: &mut Vec<u8>, name: &[u8], seq: &[u8], qual: &[u
 }
 
 pub(crate) fn decode_block(buf: &[u8], shared: Shared<'_>) -> Result<(u64, Vec<u8>)> {
-    fastq_of(decode_block_parts(buf, shared)?)
+    fastq_of(decode_block_parts(buf, shared)?, Vec::new())
 }
 
-/// A decoded block as FASTQ text, and its read count.
-pub(crate) fn fastq_of((n_reads, names, lens, seq, qual): BlockParts) -> Result<(u64, Vec<u8>)> {
-    let mut out = Vec::with_capacity(seq.len() * 2 + qual.len());
+/// Buffers of text that has been written, for the text of later blocks. A block's text
+/// takes hundreds of megabytes; giving that back and asking for it again costs the
+/// thread that writes, which everything waits for in the end, as well as the pool.
+#[derive(Default)]
+pub(crate) struct UsedText(std::sync::Mutex<Vec<Vec<u8>>>);
+
+impl UsedText {
+    /// Most buffers kept.
+    const MAX: usize = 4;
+
+    pub(crate) fn take(&self) -> Vec<u8> {
+        self.0
+            .lock()
+            .map_or(None, |mut b| b.pop())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn give(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        if let Ok(mut all) = self.0.lock()
+            && all.len() < Self::MAX
+        {
+            all.push(buf);
+        }
+    }
+}
+
+/// A decoded block as FASTQ text, in the memory of `out`, and its read count.
+pub(crate) fn fastq_of(
+    (n_reads, names, lens, seq, qual): BlockParts,
+    mut out: Vec<u8>,
+) -> Result<(u64, Vec<u8>)> {
+    out.reserve(seq.len() * 2 + qual.len());
     let mut off = 0usize;
     for i in 0..n_reads {
         let l = lens[i] as usize;
@@ -1846,20 +1876,21 @@ pub(crate) fn decode_block_group(
     g: usize,
     shared: Shared<'_>,
 ) -> Result<(u64, Vec<Vec<u8>>)> {
-    split_fastq_of(decode_block_parts(buf, shared)?, g)
+    split_fastq_of(decode_block_parts(buf, shared)?, g, Vec::new)
 }
 
 /// [`decode_block_group`] for a block already decoded.
 pub(crate) fn split_fastq_of(
     (n_reads, names, lens, seq, qual): BlockParts,
     g: usize,
+    text: impl Fn() -> Vec<u8>,
 ) -> Result<(u64, Vec<Vec<u8>>)> {
     if !n_reads.is_multiple_of(g) {
         return Err(Error::Malformed(
             "grouped block read count is not a multiple of the group size",
         ));
     }
-    let mut outs = vec![Vec::new(); g];
+    let mut outs: Vec<Vec<u8>> = (0..g).map(|_| text()).collect();
     let mut off = 0usize;
     for i in 0..n_reads {
         let l = lens[i] as usize;

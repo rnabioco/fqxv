@@ -369,16 +369,52 @@ impl Target<'_> {
     }
 }
 
-/// Decode `n` bases written by [`encode`]. The caller has checked `n` against its
-/// limit; no more than that is appended.
-pub(crate) fn decode(r: &mut ByteReader<'_>, mut target: Target<'_>, n: usize) -> Result<()> {
-    const BAD: Error = Error::Malformed("bad reference tokens");
-    let tokens = r.take_stream()?;
-    let uncopied = usize::try_from(r.varint()?).map_err(|_| BAD)?;
-    if uncopied > n {
-        return Err(BAD);
+/// The bases of a stream written by [`encode`] that are not copied. They depend on
+/// nothing, so they can be decoded before the sequence that the rest are copied from is
+/// there.
+#[derive(Debug)]
+pub(crate) struct Uncopied {
+    bases: PackedSeq,
+    /// Bytes of input left after them.
+    rest: usize,
+}
+
+impl Uncopied {
+    /// Decode those of the stream `r` is at. A stream of `n` bases holds no more.
+    pub(crate) fn decode(r: &mut ByteReader<'_>, n: usize) -> Result<Self> {
+        r.take_stream()?;
+        Self::after_tokens(r, n)
     }
-    let uncopied = decode_parts(r, uncopied)?;
+
+    fn after_tokens(r: &mut ByteReader<'_>, n: usize) -> Result<Self> {
+        let count = usize::try_from(r.varint()?).ok().filter(|&c| c <= n);
+        let bases = decode_parts(r, count.ok_or(BAD_TOKENS)?)?;
+        let rest = r.rest().len();
+        Ok(Uncopied { bases, rest })
+    }
+}
+
+const BAD_TOKENS: Error = Error::Malformed("bad reference tokens");
+
+/// Decode `n` bases written by [`encode`]. The caller has checked `n` against its
+/// limit; no more than that is appended. `ahead` is what [`Uncopied::decode`] made of
+/// the same stream, if it has been called.
+pub(crate) fn decode(
+    r: &mut ByteReader<'_>,
+    mut target: Target<'_>,
+    n: usize,
+    ahead: Option<Uncopied>,
+) -> Result<()> {
+    const BAD: Error = BAD_TOKENS;
+    let tokens = r.take_stream()?;
+    let uncopied = match ahead {
+        Some(u) => {
+            let skip = r.rest().len().checked_sub(u.rest).ok_or(BAD)?;
+            r.take(skip)?;
+            u.bases
+        }
+        None => Uncopied::after_tokens(r, n)?.bases,
+    };
     let mut d = Decoder::new(tokens);
     let start = target.out().len();
     let end = start + n;
@@ -493,7 +529,12 @@ mod tests {
     fn unextend(src: &[u8], old: &[u8], n: usize) -> Result<Reference> {
         let mut rf = Reference::from_bases(old).unwrap();
         rf.open();
-        decode(&mut ByteReader::new(src), Target::Extend(&mut rf.seq), n)?;
+        decode(
+            &mut ByteReader::new(src),
+            Target::Extend(&mut rf.seq),
+            n,
+            None,
+        )?;
         rf.close();
         Ok(rf)
     }
@@ -520,7 +561,7 @@ mod tests {
             encode(&new, (0, new.len()), Source::Other(&old), &ix, &mut bytes).unwrap();
             let mut back = PackedSeq::new();
             let mut r = ByteReader::new(&bytes);
-            decode(&mut r, Target::Rewrite(&mut back, &old), new.len()).unwrap();
+            decode(&mut r, Target::Rewrite(&mut back, &old), new.len(), None).unwrap();
             prop_assert!(r.rest().is_empty());
             prop_assert_eq!(back, new);
         }

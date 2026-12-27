@@ -211,6 +211,7 @@ pub fn decompress<R: Read, W: Write>(
         return Ok(stats);
     }
     let mut stats = Stats::default();
+    let used = UsedText::default();
     let sink = |(reads, fastq): (u64, Vec<u8>)| {
         if let Some(o) = &order {
             o.check_block(stats.blocks, reads)?;
@@ -220,10 +221,11 @@ pub fn decompress<R: Read, W: Write>(
         stats.reads += reads;
         stats.blocks += 1;
         stats.out_bytes += fastq.len() as u64;
+        used.give(fastq);
         Ok(())
     };
     if header.is_shared() {
-        let finish = |(), parts| fastq_of(parts);
+        let finish = |(), parts| fastq_of(parts, used.take());
         let all = StreamSelection::ALL;
         decode_shared(
             &mut r,
@@ -438,6 +440,7 @@ pub fn decompress_split<R: Read, W: Write>(
         "decompress-split pool ready"
     );
     let mut stats = Stats::default();
+    let used = UsedText::default();
     let sink = |(reads, parts): (u64, Vec<Vec<u8>>)| {
         for (w, part) in writers.iter_mut().zip(&parts) {
             w.write_all(part)?;
@@ -445,10 +448,11 @@ pub fn decompress_split<R: Read, W: Write>(
         stats.reads += reads;
         stats.blocks += 1;
         stats.out_bytes += parts.iter().map(|p| p.len() as u64).sum::<u64>();
+        parts.into_iter().for_each(|p| used.give(p));
         Ok(())
     };
     if header.is_shared() {
-        let finish = |(), parts| split_fastq_of(parts, g);
+        let finish = |(), parts| split_fastq_of(parts, g, || used.take());
         let all = StreamSelection::ALL;
         decode_shared(
             &mut r,

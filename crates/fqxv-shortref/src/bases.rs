@@ -10,8 +10,8 @@ use crate::{ByteReader, Error, Result};
 pub(crate) const PART: usize = 1 << 26;
 /// Parts coded at once. Each has a 256 MB table, so this bounds memory.
 pub(crate) const PARTS_AT_ONCE: usize = 16;
-/// Parts decoded at once. A decoder should need less memory than the encoder.
-const PARTS_DECODED_AT_ONCE: usize = 8;
+/// Parts of one stream decoded at once.
+const PARTS_DECODED_AT_ONCE: usize = 32;
 
 /// Context orders of the model, and log2 of its table for the longer one.
 const ORDER: usize = 11;
@@ -46,7 +46,7 @@ pub(crate) fn decode_parts(r: &mut ByteReader<'_>, n: usize) -> Result<PackedSeq
             group.push((r.take_stream()?, want));
             left -= want;
         }
-        let parts: Vec<Result<Vec<u8>>> = group
+        let parts: Vec<Result<PackedSeq>> = group
             .into_par_iter()
             .map(|(src, want)| {
                 let (_, bases) = fqxv_seq::decode_bounded(src, 1, want)
@@ -54,11 +54,12 @@ pub(crate) fn decode_parts(r: &mut ByteReader<'_>, n: usize) -> Result<PackedSeq
                 if bases.len() != want {
                     return Err(Error::Malformed("base stream is too short"));
                 }
-                Ok(bases)
+                Ok(PackedSeq::from_bases(&bases))
             })
             .collect();
         for p in parts {
-            out.extend_bases(&p?);
+            let p = p?;
+            out.extend_from(&p, 0, p.len());
         }
     }
     Ok(out)

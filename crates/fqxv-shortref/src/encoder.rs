@@ -569,13 +569,17 @@ fn push_contigs(rf: &mut Reference, starts: &mut Vec<u32>, contigs: &[Vec<u8>], 
             .unwrap_or(0);
     }
     rf.open();
+    let mut at = rf.seq.len();
+    let mut kept: Vec<&[u8]> = Vec::with_capacity(contigs.len());
     for c in contigs {
         if c.len() >= shortest && c.len() <= room && !c.is_empty() {
             room -= c.len();
-            starts.push(rf.seq.len() as u32);
-            rf.seq.extend_bases(c);
+            starts.push(at as u32);
+            at += c.len();
+            kept.push(c);
         }
     }
+    rf.seq.extend_all(&kept);
     rf.close();
 }
 

@@ -3,7 +3,8 @@
 
 use fqxv_dna::revcomp;
 use fqxv_shortref::{
-    ChunkLiterals, Encoder, Error, Params, Reads, ReferenceDecoder, decode_slice, expected_errors,
+    Ahead, ChunkLiterals, Encoder, Error, Params, Reads, ReferenceDecoder, decode_slice,
+    expected_errors,
 };
 use proptest::prelude::*;
 
@@ -99,11 +100,13 @@ fn decode(pieces: &[Piece], group: usize, limit: usize) -> Result<(Vec<u8>, Vec<
     const MAX: usize = 1 << 26;
     let mut dec = ReferenceDecoder::new(limit);
     let (mut seq, mut lens) = (Vec::new(), Vec::new());
-    for p in pieces {
+    for (i, p) in pieces.iter().enumerate() {
+        // Both ways of applying a piece have to do.
+        let ahead = |src: &[u8], rewrite| (i % 2 == 0).then(|| Ahead::decode(src, rewrite).ok());
         match p {
-            Piece::Rewrite(r) => dec.rewrite(r)?,
+            Piece::Rewrite(r) => dec.rewrite_with(r, ahead(r, true).flatten())?,
             Piece::Chunk(extend, literals, coded, blocks) => {
-                let hist = dec.extend(extend)?;
+                let hist = dec.extend_with(extend, ahead(extend, false).flatten())?;
                 let literals = ChunkLiterals::decode(literals, MAX)?;
                 let mut k = 0;
                 for (b, &n) in coded.iter().zip(blocks) {
@@ -338,12 +341,21 @@ proptest! {
         }
         // Whatever a piece is, both of these must survive it.
         for p in &pieces {
-            let mut dec = ReferenceDecoder::new(1 << 20);
-            let _ = dec.extend(&pieces[0]);
-            let _ = dec.extend(p);
-            let mut dec = ReferenceDecoder::new(1 << 20);
-            let _ = dec.extend(&pieces[0]);
-            let _ = dec.rewrite(p);
+            for rewrite in [false, true] {
+                let whole = |ahead: bool| {
+                    let mut dec = ReferenceDecoder::new(1 << 20);
+                    let _ = dec.extend(&pieces[0]);
+                    // As a reader does: nothing is decoded ahead before its size is known.
+                    let fits = Ahead::size(p, rewrite).is_ok_and(|a| a.bases <= 1 << 20);
+                    let ahead = (ahead && fits).then(|| Ahead::decode(p, rewrite).ok()).flatten();
+                    let ok = match rewrite {
+                        true => dec.rewrite_with(p, ahead).is_ok(),
+                        false => dec.extend_with(p, ahead).is_ok(),
+                    };
+                    (ok, format!("{:?}", dec.reference()))
+                };
+                assert!(whole(false) == whole(true));
+            }
             let _ = ChunkLiterals::decode(p, 1 << 22);
         }
     }

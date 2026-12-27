@@ -90,11 +90,6 @@ pub(crate) fn resolve_quality_chunking(
     })
 }
 
-/// One interleaved spot's records — `(raw_header, sequence, quality)` per member —
-/// owned so the platform can be detected before the streaming header is written
-/// (see `compress_multi`). The header is the byte-exact definition line.
-pub(crate) type PrimedSpot = Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>;
-
 /// Compression parameters.
 #[derive(Debug, Clone)]
 pub struct Params {
@@ -680,7 +675,7 @@ pub(crate) struct SpotCoherence {
 
 impl SpotCoherence {
     /// Record one spot, given its members' raw definition lines.
-    fn observe<T: AsRef<[u8]>>(&mut self, defs: &[T]) {
+    pub(crate) fn observe<T: AsRef<[u8]>>(&mut self, defs: &[T]) {
         let base = spot_base(defs[0].as_ref());
         if defs[1..].iter().any(|d| spot_base(d.as_ref()) != base) {
             self.bad += 1;
@@ -689,8 +684,20 @@ impl SpotCoherence {
         self.spots += 1;
     }
 
+    /// Count in the spots of `part`, the first of which is spot `from` of the run.
+    /// Parts may come in any order.
+    pub(crate) fn add(&mut self, from: u64, part: &SpotCoherence) {
+        self.spots += part.spots;
+        self.bad += part.bad;
+        let first = part.first_bad.map(|i| from + i);
+        self.first_bad = match (self.first_bad, first) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
     /// Emit one warning covering the whole run, if any spot disagreed.
-    fn finish(&self, g: usize) {
+    pub(crate) fn finish(&self, g: usize) {
         if let Some(first) = self.first_bad {
             warn!(
                 group_size = g,
@@ -919,99 +926,49 @@ fn compress_streams<'a, W: Write>(
         }
     }
 
+    // An empty buffer passes the cutter's large reads straight on.
+    compress_cut(Cutter::new(fqs, g), g, writer, params)
+}
+
+/// The part of [`compress_streams`] that takes its input a block at a time.
+fn compress_cut<R: Read + Send, W: Write>(
+    mut input: Cutter<R>,
+    g: usize,
+    writer: W,
+    params: Params,
+) -> Result<Stats> {
     // Keep whole spots together: round the block target down to a multiple of g.
-    let mut block_reads = (params.block_reads / g).max(1) * g;
-    // Prime the first spot so the platform can be detected before the header is
-    // written (this path streams, so no full buffer exists to peek). The fill
-    // closure emits the primed spot before reading any further records, so block
-    // boundaries are byte-identical to reading it inline.
-    let mut primed: PrimedSpot = Vec::with_capacity(g);
-    for j in 0..g {
-        if !read_raw_record(
-            &mut fqs[j % files],
-            &mut defs[j],
-            &mut seqs[j],
-            &mut quals[j],
-        )? {
-            if j == 0 {
-                members_at_eof(&mut fqs)?;
-                break; // empty input
-            }
-            return Err(Error::Malformed("inputs have unequal read counts"));
-        }
-        primed.push((defs[j].clone(), seqs[j].clone(), quals[j].clone()));
-    }
-    if g > 1 && primed.len() == g {
-        cohere.observe(&defs);
-    }
-    let refs: Vec<&[u8]> = primed.iter().map(|(d, _, _)| d.as_slice()).collect();
+    let block_reads = (params.block_reads / g).max(1) * g;
+    // Look at the first spot, so the platform can be detected before the header is
+    // written. It stays in the first block.
+    let (headers, lens) = input.first_spot()?;
+    let refs: Vec<&[u8]> = headers.iter().map(Vec::as_slice).collect();
     let platform = params.platform.unwrap_or_else(|| detect_platform(&refs));
     // Platform-resolved byte budget: must match `compress_buffered_plain`'s so an
     // explicit-Nanopore stream cuts the same blocks as the buffered path (#211's
-    // byte-identical claim).
-    let mut seq_budget = resolve_block_seq_bytes(&params, platform);
+    // byte-identical claim). A byte cut still lands on a spot boundary.
+    let seq_budget = resolve_block_seq_bytes(&params, platform);
+    let shared = shared_wanted(&params, g);
     // The shared reference is for short reads. Long reads keep the layouts that need the
     // whole input, so take all of it here. Nanopore codes the same either way, and streams.
-    let whole = shared_wanted(&params, g)
-        && params.platform != Some(Platform::Nanopore)
-        && super::reorder::is_long_read(
-            &primed
-                .iter()
-                .map(|(_, s, _)| s.len() as u32)
-                .collect::<Vec<_>>(),
-        );
+    let whole = shared && params.platform != Some(Platform::Nanopore) && is_long_read(&lens);
+    let g = g as u8;
     if whole {
-        (block_reads, seq_budget) = (usize::MAX, usize::MAX);
-    }
-    let mut primed = Some(primed).filter(|p| !p.is_empty());
-    let shared = shared_wanted(&params, g);
-    let mut fill = |b: &mut RawBlock| {
-        // Emit the primed first spot into the first block before reading on.
-        if let Some(spot) = primed.take() {
-            for (header, seq, qual) in &spot {
-                b.push_raw(header, seq, qual);
-            }
-        }
-        // Cut on reads OR the raw-sequence byte budget, whichever comes first;
-        // the loop reads whole spots, so a byte cut still lands on a spot
-        // boundary. Matches the byte budgeting in `block_ranges`.
-        while b.n_reads() < block_reads && b.seq.len() < seq_budget {
-            // Read one record from each input; member 0 EOF ends cleanly.
-            for j in 0..g {
-                if !read_raw_record(
-                    &mut fqs[j % files],
-                    &mut defs[j],
-                    &mut seqs[j],
-                    &mut quals[j],
-                )? {
-                    if j == 0 {
-                        members_at_eof(&mut fqs)?;
-                        return Ok(b.n_reads());
-                    }
-                    return Err(Error::Malformed("inputs have unequal read counts"));
-                }
-            }
-            if g > 1 {
-                cohere.observe(&defs);
-            }
-            for j in 0..g {
-                b.push_raw(&defs[j], &seqs[j], &quals[j]);
-            }
-        }
-        Ok(b.n_reads())
-    };
-    let stats = if whole {
-        let mut all = RawBlock::default();
-        fill(&mut all)?;
+        let all = input.block(usize::MAX, usize::MAX)?;
+        let all = all.map(TextBlock::parse).unwrap_or_default();
         let text = super::reorder::serialize_block(&all);
         drop(all);
-        compress_buffered(&text, writer, params, g as u8)?
-    } else if shared {
-        compress_shared(writer, params, g as u8, platform, fill)?
+        input.report();
+        drop(input);
+        return compress_buffered(&text, writer, params, g);
+    }
+    let next = || input.block(block_reads, seq_budget);
+    let stats = if shared {
+        compress_shared(writer, params, g, platform, next)?
     } else {
-        drive(writer, params, g as u8, platform, fill)?
+        drive(writer, params, g, platform, next)?
     };
-    cohere.finish(g);
+    input.report();
     Ok(stats)
 }
 
@@ -1851,11 +1808,10 @@ impl BlockJob {
     }
 }
 
-/// Shared block driver: `fill` populates one [`RawBlock`] and returns the number
-/// of reads it added (0 at EOF). Blocks are compressed in parallel, written in
-/// order.
+/// Shared block driver: `next` cuts one block from the input and returns `None` at
+/// its end. Blocks are compressed in parallel, written in order.
 ///
-/// Parsing input (the `fill` calls, single-threaded because the FASTQ stream is
+/// Cutting (the `next` calls, single-threaded because the FASTQ stream is
 /// sequential) runs on a dedicated thread and stays a batch ahead via a bounded
 /// channel, so it overlaps the parallel compression of the previous batch
 /// instead of alternating with it — the parse phase was otherwise a serial
@@ -1865,11 +1821,11 @@ pub(crate) fn drive<W, F>(
     mut params: Params,
     group_size: u8,
     platform: Platform,
-    mut fill: F,
+    mut next: F,
 ) -> Result<Stats>
 where
     W: Write,
-    F: FnMut(&mut RawBlock) -> Result<usize> + Send,
+    F: FnMut() -> Result<Option<TextBlock>> + Send,
 {
     let nworkers = resolve_threads(params.threads);
     debug!(
@@ -1888,8 +1844,7 @@ where
     // The header says whether blocks hold quality mode 7, and it goes out before
     // they are read. The first block decides: if its reads are short, long reads
     // that turn up later are coded in the older modes.
-    let mut first = RawBlock::default();
-    let mut first = (fill(&mut first)? != 0).then_some(first);
+    let mut first = next()?.map(TextBlock::parse);
     // So does the names' form.
     if let Some(b) = &first {
         params.settle_names_of(b)?;
@@ -1940,7 +1895,7 @@ where
         nworkers + nworkers / 4,
         nworkers,
     );
-    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<(usize, RawBlock)>(1);
+    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<(usize, TextBlock)>(1);
 
     // Set if the header cannot be written, so that the reader stops parsing.
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1964,17 +1919,16 @@ where
     // - This thread, the drain of `work_rx` after a header error: ends when the
     //   reader goes, and the reader looks at `stop` before each block.
     std::thread::scope(|scope| -> Result<()> {
-        // Reader: serial parse, streaming each block as it is built, from the
+        // Reader: serial, streaming each block as it is cut, from the
         // second on. The first was read ahead of the header.
         let (more, stop_ref) = (first.is_some(), &stop);
         let reader = scope.spawn(move || -> Result<()> {
             let mut idx = 1usize;
             // An input with no first block has no second either.
             while more && !stop_ref.load(std::sync::atomic::Ordering::Relaxed) {
-                let mut b = RawBlock::default();
-                if fill(&mut b)? == 0 {
+                let Some(b) = next()? else {
                     break;
-                }
+                };
                 if work_tx.send((idx, b)).is_err() {
                     break; // workers gone (downstream error)
                 }
@@ -2043,8 +1997,9 @@ where
             std::thread::scope(|inner| {
                 // Dispatcher: the block read ahead of the header is block 0.
                 inner.spawn(move || {
-                    let head = first.map(|b| (0, b));
-                    let mut blocks = head.into_iter().chain(work_rx);
+                    let head = first.map(|b| (0, Cut::Parsed(b)));
+                    let rest = work_rx.into_iter().map(|(i, b)| (i, Cut::Text(b)));
+                    let mut blocks = head.into_iter().chain(rest);
                     // The permit comes first, so that this thread holds no block
                     // while it waits for one. The send fails if the writer has gone.
                     while permit_tx.send(()).is_ok() {
@@ -2057,7 +2012,16 @@ where
                             ctxmix,
                         };
                         let report = Report::new(idx, done_tx.clone());
-                        BlockJob::spawn(tasks, blk, report, params_ref, platform, quality);
+                        tasks.spawn(move |tasks| {
+                            BlockJob::spawn(
+                                tasks,
+                                blk.parse(),
+                                report,
+                                params_ref,
+                                platform,
+                                quality,
+                            );
+                        });
                     }
                 });
 

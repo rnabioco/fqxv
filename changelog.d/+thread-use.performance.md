@@ -1,0 +1,1 @@
+Short reads with the shared reference now keep more threads busy on large files. On a human 30x set with 32 threads, compression was 14% faster and decompression 15% faster to a pipe (37% to `/dev/null`). Archives are unchanged.
