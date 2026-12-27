@@ -96,9 +96,11 @@ jobs:
       # `-rss_limit_mb` bounds real growth (finite so a bomb is a clean libFuzzer
       # OOM + reproducer, not an OS OOM-kill); `-timeout` caps a single slow unit
       # so a pathological input can't hang the run for the default 20 minutes.
+      # The prebuilt cargo-fuzz is a musl binary and builds for musl unless told
+      # otherwise, which the sanitizer cannot link: hence `--target`.
       - name: Fuzz
         run: >
-          cargo +nightly fuzz run ${{ matrix.target }} --
+          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} --
           -max_total_time=${{ github.event.inputs.max_total_time || '120' }}
           -rss_limit_mb=4096
           -malloc_limit_mb=0
