@@ -708,9 +708,7 @@ A record is `[1] tag  [4] length (LE)  [ ] bytes`:
 - **2, the user's JSON**, as it was written.
 
 Readers skip tags they do not know, at both levels. A later release can therefore add a field to a source file
-without a format change. The intended one is how a `.gz` was compressed (the
-program and version, level, blocks and gzip header), so that the same file can be written again; its first byte would
-name the compression format, which leaves room for others such as xz.
+without a format change.
 
 The records may take 16 MiB at most. **The section has no feature bit**, because a reader that predates it
 still gets every read right: a streaming reader stops at the terminator frame, a seeking one goes by the

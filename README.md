@@ -152,9 +152,10 @@ time and memory, for a larger one. Add `--verify` to re-decode the new archive a
 it, or `--rm-source` to compare it with the source and then delete the source. Run `fqxv --help` for the full option set.
 
 **Reading archives with an older fqxv.** fqxv 0.8 and older refuse most archives this
-release writes, with an "upgrade fqxv" error. Upgrade everywhere the archives will be
-read, or use `--fast` on short reads, which 0.8 still decodes. All long-read archives need
-this release, with `--fast` too. This release reads every archive that older ones wrote.
+release writes, with an "upgrade fqxv" error. `--fast` does not avoid that: most Illumina runs
+and all long reads need this release there too. Upgrade everywhere the archives will be
+read. [Which archives 0.8 can read](docs/cli/compress.md#reading-archives-with-fqxv-08) has
+the details. This release reads every archive that older ones wrote.
 
 Long reads (ONT/PacBio) get a cross-read overlap sequence codec and long-read
 quality models automatically, based on the detected platform — see [long-read

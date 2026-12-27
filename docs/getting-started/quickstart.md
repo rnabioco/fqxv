@@ -27,9 +27,10 @@ See [Choosing a mode](../cli/compress.md#choosing-a-mode).
 !!! warning "Archives need this release or newer to read"
 
     fqxv 0.8 and older refuse most archives this release writes, with an "upgrade fqxv"
-    error. Upgrade everywhere the archives will be read, or use `--fast` on short reads,
-    which 0.8 still decodes. All long-read archives need this release, with `--fast` too.
-    This release reads every archive that older ones wrote.
+    error. `--fast` does not avoid that: most Illumina runs and all long reads need this
+    release there too. Upgrade everywhere the archives will be read.
+    [Which archives 0.8 can read](../cli/compress.md#reading-archives-with-fqxv-08) has the
+    details. This release reads every archive that older ones wrote.
 
 Not sure how well your data will compress? Add `--estimate` to predict the
 archive size and ratio from a sample of the input, writing nothing. The estimate is
