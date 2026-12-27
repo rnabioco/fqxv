@@ -28,6 +28,8 @@ fn settings() -> SharedReference {
         first_chunk_spots: 1500,
         chunk_spots: 500,
         rewrite_after: vec![1500, 3000],
+        // As in most archives there are: several extensions, and rewrites.
+        build_first_spots: 0,
         ..SharedReference::default()
     }
 }
@@ -180,6 +182,127 @@ fn round_trips_for_every_group_size() {
         compress_auto(&whole[..], &mut auto, params()).unwrap();
         assert!(unpack(&auto).unwrap() == whole);
         assert!(is_shared(&auto));
+    }
+}
+
+/// [`params`], with the reference built from the first `spots` spots before coding.
+fn building_first(spots: u64) -> Params {
+    let mut p = params();
+    p.shared_reference = Some(SharedReference {
+        build_first_spots: spots,
+        ..settings()
+    });
+    p
+}
+
+/// The kinds of the frames of an archive, and the bytes of its extend frames.
+fn frames_of(archive: &[u8]) -> (Vec<u8>, Vec<u64>) {
+    let frames = footer_of(archive).frames.unwrap();
+    let extends = frames.iter().filter(|f| f.kind == FrameKind::Extend as u8);
+    let extends = extends.map(|f| f.len).collect();
+    (frames.iter().map(|f| f.kind).collect(), extends)
+}
+
+#[test]
+fn a_reference_built_first_is_stored_once() {
+    let rewrites = |kinds: &[u8]| {
+        let is = |&&k: &&u8| k == FrameKind::Rewrite as u8;
+        kinds.iter().filter(is).count()
+    };
+    for g in 1..=4 {
+        let input = files(g, 6000, 30 + g as u64);
+        let whole = interleaved(&input);
+        let as_it_comes = frames_of(&pack(&input, params())).1.len();
+        // From everything, and from about half: the rest are then coded as they come.
+        for spots in [u64::MAX, 2500] {
+            let archive = pack(&input, building_first(spots));
+            assert!(unpack(&archive).unwrap() == whole, "group {g}, {spots}");
+            let (kinds, extends) = frames_of(&archive);
+            // The first chunk is cut up as it is coded again.
+            assert!(extends.len() > as_it_comes);
+            assert!(extends[0] > extends[1..].iter().sum::<u64>());
+            // Later reads may still give cause for one, as they do without this.
+            assert!(rewrites(&kinds) <= usize::from(spots == 2500));
+            for threads in [1, 7] {
+                let p = Params {
+                    threads,
+                    ..building_first(spots)
+                };
+                assert!(archive == pack(&input, p));
+            }
+        }
+        // The limit on memory ends it too.
+        let mut p = building_first(u64::MAX);
+        p.shared_reference.as_mut().unwrap().build_first_memory = 1;
+        let archive = pack(&input, p);
+        assert!(unpack(&archive).unwrap() == whole);
+        assert!(archive != pack(&input, building_first(u64::MAX)));
+    }
+}
+
+#[test]
+fn one_chunk_is_not_coded_again() {
+    let input = files(2, 1500, 40);
+    let archive = pack(&input, building_first(u64::MAX));
+    assert!(is_shared(&archive));
+    assert!(archive == pack(&input, params()));
+    // One more block, and it is.
+    let input = files(2, 1750, 40);
+    let archive = pack(&input, building_first(u64::MAX));
+    assert!(archive != pack(&input, params()));
+    assert!(unpack(&archive).unwrap() == interleaved(&input));
+}
+
+#[test]
+fn building_first_keeps_every_block_of_the_plain_layout() {
+    // Unrelated reads in several chunks, where the reference is refused after the
+    // first with the second already taken.
+    let mut r = Rng(41);
+    let mut noise = Vec::new();
+    for i in 0..6000 {
+        let s = r.bases(80);
+        noise.extend_from_slice(format!("@n{i}\n").as_bytes());
+        noise.extend_from_slice(&s);
+        noise.extend_from_slice(b"\n+\n");
+        noise.extend_from_slice(&[b'I'; 80]);
+        noise.push(b'\n');
+    }
+    let input = std::slice::from_ref(&noise);
+    let archive = pack(input, building_first(u64::MAX));
+    assert!(!is_shared(&archive));
+    assert!(archive == pack(input, params()));
+    assert!(unpack(&archive).unwrap() == noise);
+}
+
+#[test]
+fn a_failure_while_the_reference_is_built_is_reported() {
+    // A record cut short in the last of several chunks, and a writer that fails.
+    let mut input = files(1, 6000, 42).remove(0);
+    let good = input.clone();
+    input.truncate(input.len() - 30);
+    let run = |input: &[u8], out: &mut dyn Write| {
+        compress_multi(
+            vec![Box::new(IoCursor::new(input.to_vec()))],
+            out,
+            building_first(u64::MAX),
+        )
+    };
+    assert!(run(&input, &mut Vec::new()).is_err());
+    struct Full(usize);
+    impl Write for Full {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.0 < b.len() {
+                return Err(io::Error::other("full"));
+            }
+            self.0 -= b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for room in [0, 10_000, 60_000] {
+        assert!(matches!(run(&good, &mut Full(room)), Err(Error::Io(_))));
     }
 }
 

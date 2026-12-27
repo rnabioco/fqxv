@@ -5,6 +5,7 @@
 use super::*;
 use fqxv_shortref::{Encoder, Reads, SLICE_SPOTS};
 use rayon::prelude::*;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,6 +33,14 @@ pub struct SharedReference {
     /// Rewrite the reference, merging its pieces, after this many spots, in increasing
     /// order.
     pub rewrite_after: Vec<u64>,
+    /// Build the reference from this many spots before coding any, if the input holds
+    /// more than one chunk. Reads then never meet a reference that is only begun, and
+    /// it is stored once, merged. The spots are held in memory, bases at two bits each
+    /// and the rest compressed. 0 codes each chunk as it comes.
+    pub build_first_spots: u64,
+    /// Bytes those spots may take. At this size the reference is taken as it is, and
+    /// coding starts.
+    pub build_first_memory: usize,
     /// Longest the reference may grow, in bases. A reader needs up to half a byte of
     /// memory for each.
     pub max_reference: usize,
@@ -46,6 +55,8 @@ impl Default for SharedReference {
         SharedReference {
             first_chunk_spots: fqxv_shortref::FIRST_CHUNK_SPOTS,
             chunk_spots: fqxv_shortref::CHUNK_SPOTS,
+            build_first_spots: p.rewrite_after.last().copied().unwrap_or(0),
+            build_first_memory: 16 << 30,
             rewrite_after: p.rewrite_after,
             max_reference: p.max_reference,
             sample_bits: None,
@@ -86,8 +97,9 @@ struct Part {
     names: Vec<u8>,
     qual: EitherQuality,
     lens: Vec<u32>,
-    /// Shared with the block's trial, while one runs.
-    seq: Arc<Vec<u8>>,
+    /// Packed, because blocks wait here for the encoder, a long time if the reference is
+    /// built first. Shared with the block's trial, while one runs.
+    seq: Arc<PackedBases>,
     /// Expected sequencing errors of each read.
     errors: Vec<u32>,
     /// The sequence coded without the reference, where that is done already.
@@ -135,16 +147,30 @@ impl Part {
             names: names?,
             qual: qual?,
             lens: b.lens,
-            seq: Arc::new(b.seq),
+            seq: Arc::new(PackedBases::Raw(Vec::new())),
             errors,
             coded: None,
             trial: None,
         };
         if plain {
-            part.coded = Some(alone(&part.lens, &part.seq, params, platform)?);
-            part.seq = Arc::default();
+            part.coded = Some(alone(&part.lens, &b.seq, params, platform)?);
+        } else {
+            part.seq = Arc::new(PackedBases::new(b.seq));
         }
         Ok(part)
+    }
+
+    /// Drop what only the encoder needs.
+    fn forget_reads(&mut self) {
+        self.seq = Arc::new(PackedBases::Raw(Vec::new()));
+        self.errors = Vec::new();
+    }
+
+    /// About how many bytes the block takes. The same block gives the same number
+    /// anywhere.
+    fn size(&self) -> usize {
+        let numbers = self.lens.len() + self.errors.len();
+        self.names.len() + self.qual.coded.len() + self.seq.size() + numbers * size_of::<u32>()
     }
 
     /// Whether the block is within the limits of the shared codec.
@@ -166,7 +192,7 @@ impl Part {
         pool.spawn(move || {
             if !taken.swap(true, Ordering::Relaxed) {
                 // Nothing waits for it if compression has stopped.
-                let _ = tx.send(alone(&lens, &seq, &params, platform));
+                let _ = tx.send(alone(&lens, &seq.to_vec(), &params, platform));
             }
         });
     }
@@ -186,9 +212,6 @@ impl Part {
         Ok(())
     }
 }
-
-/// Bytes copied by one task when a chunk's reads are put together.
-const COPY_PIECE: usize = 1 << 22;
 
 /// Most trials run at once. Each has a model of its own, hundreds of megabytes, and
 /// more of them do not get through the blocks any sooner.
@@ -461,8 +484,13 @@ fn write_chunks<W: Write>(
     let mut encoder = Encoder::new(settings.codec(bases / reads.max(1)))?;
     let group = usize::from(group_size.max(1));
 
-    let chunk = Pending::begin(pool, &mut encoder, &mut parts, group)?;
-    let coded = pool.install(|| chunk.finish(&mut parts, group, true, alone))?;
+    let pending = Pending::begin(pool, &mut encoder, &parts, group)?;
+    // With more to come, this chunk will be coded again, if the reference pays.
+    let mut next = match settings.build_first_spots {
+        0 => None,
+        _ => chunks.recv().ok(),
+    };
+    let coded = pool.install(|| pending.finish(&mut parts, group, true, alone))?;
     let (with, without) = coded.sizes();
     let shared = with < without;
     info!(with, without, shared, "tried a shared reference");
@@ -475,13 +503,13 @@ fn write_chunks<W: Write>(
             ar.block(part, seq.as_deref().unwrap_or_default())?;
         }
         drop((parts, coded));
-        while let Ok(parts) = chunks.recv() {
+        while let Some(parts) = next.take().or_else(|| chunks.recv().ok()) {
             let seqs: Vec<Vec<u8>> = pool.install(|| {
                 parts
                     .par_iter()
                     .map(|p| match &p.coded {
                         Some(seq) => Ok(seq.clone()),
-                        None => alone(&p.lens, &p.seq),
+                        None => alone(&p.lens, &p.seq.to_vec()),
                     })
                     .collect::<Result<_>>()
             })?;
@@ -492,19 +520,60 @@ fn write_chunks<W: Write>(
         return Ok(ar);
     }
 
-    coded.write(&mut ar, &parts)?;
-    drop((parts, coded));
+    // Chunks to be coded once the reference is built.
+    let mut held = VecDeque::new();
+    if next.is_some() {
+        drop(coded);
+        let mut spots = 0;
+        let mut size = 0;
+        let mut hold = |chunk: Vec<Part>| {
+            spots += chunk.iter().map(|p| p.lens.len() / group).sum::<usize>() as u64;
+            size += chunk.iter().map(Part::size).sum::<usize>();
+            held.push_back(chunk);
+            spots < settings.build_first_spots && size < settings.build_first_memory
+        };
+        // The large first chunk was for the reference only. Smaller ones take less
+        // memory, here and to decode.
+        let mut small = Vec::new();
+        for part in parts {
+            small.push(part);
+            let n: usize = small.iter().map(|p: &Part| p.lens.len() / group).sum();
+            if n >= settings.chunk_spots {
+                hold(std::mem::take(&mut small));
+            }
+        }
+        if !small.is_empty() {
+            hold(small);
+        }
+        while let Some(chunk) = next.take() {
+            let (reads, errors) = gather(pool, &chunk, group)?;
+            pool.install(|| encoder.learn(&reads, &errors))?;
+            drop(reads);
+            if hold(chunk) {
+                next = chunks.recv().ok();
+            }
+        }
+        pool.install(|| encoder.end_learning());
+        let bases = encoder.reference().len();
+        info!(spots, size, bases, "built the reference");
+    } else {
+        coded.write(&mut ar, &parts)?;
+        drop((parts, coded));
+    }
     // From here each chunk is finished and written while the next is encoded. The
     // encoder sees the chunks in order, on a thread of its own; this one writes, and
     // hands over with no queue, so at most one chunk is being finished.
     std::thread::scope(|threads| {
         let (tx, rx) = sync_channel::<Encoded>(0);
         let encoding = threads.spawn(move || -> Result<()> {
-            while let Ok(mut parts) = chunks.recv() {
+            while let Some(mut parts) = held.pop_front().or_else(|| chunks.recv().ok()) {
                 // Only now that something follows is a better reference worth
                 // anything.
                 let rewrite = pool.install(|| encoder.rewrite())?;
-                let chunk = Pending::begin(pool, &mut encoder, &mut parts, group)?;
+                let chunk = Pending::begin(pool, &mut encoder, &parts, group)?;
+                for p in &mut parts {
+                    p.forget_reads();
+                }
                 if tx.send((rewrite, chunk, parts)).is_err() {
                     break; // writing failed
                 }
@@ -555,41 +624,38 @@ struct Pending {
     spots: Vec<usize>,
 }
 
+/// The reads of `parts`, and the expected errors of each. Unpacked on `pool`, whose
+/// threads also take the page faults, while this thread, from outside, does the waiting:
+/// one of the pool's would take up a block's quality meanwhile.
+fn gather(pool: &rayon::ThreadPool, parts: &[Part], group: usize) -> Result<(Reads, Vec<u32>)> {
+    let mut seq = vec![0; parts.iter().map(|p| p.seq.len()).sum()];
+    let mut lens = Vec::with_capacity(parts.iter().map(|p| p.lens.len()).sum());
+    let mut errors = Vec::with_capacity(lens.capacity());
+    let mut rest = &mut seq[..];
+    pool.in_place_scope(|scope| {
+        for p in parts {
+            let (own, after) = std::mem::take(&mut rest).split_at_mut(p.seq.len());
+            rest = after;
+            lens.extend_from_slice(&p.lens);
+            errors.extend_from_slice(&p.errors);
+            scope.spawn(move |_| p.seq.unpack(own));
+        }
+    });
+    let reads = pool.install(|| Reads::new(seq, &lens, group))?;
+    Ok((reads, errors))
+}
+
 impl Pending {
-    /// Take the sequence out of `parts` and encode it on `pool`, from a thread outside.
+    /// Encode the reads of `parts` on `pool`, from a thread outside.
     fn begin(
         pool: &rayon::ThreadPool,
         encoder: &mut Encoder,
-        parts: &mut [Part],
+        parts: &[Part],
         group: usize,
     ) -> Result<Self> {
-        let mut lens = Vec::with_capacity(parts.iter().map(|p| p.lens.len()).sum());
-        let mut errors = Vec::with_capacity(lens.capacity());
-        for p in parts.iter_mut() {
-            lens.extend_from_slice(&p.lens);
-            errors.append(&mut p.errors);
-        }
-        // Copied by many threads, which also take the page faults, but a block at a time,
-        // so that each is let go before the next needs room. This thread does the
-        // waiting: one of the pool's would take up a block's quality meanwhile.
-        let mut seq = vec![0u8; parts.iter().map(|p| p.seq.len()).sum()];
-        let mut rest = &mut seq[..];
-        for p in parts.iter_mut() {
-            let from = std::mem::take(&mut p.seq);
-            let (to, after) = rest.split_at_mut(from.len());
-            rest = after;
-            pool.in_place_scope(|scope| {
-                for (to, from) in to.chunks_mut(COPY_PIECE).zip(from.chunks(COPY_PIECE)) {
-                    scope.spawn(move |_| to.copy_from_slice(from));
-                }
-            });
-        }
+        let (reads, errors) = gather(pool, parts, group)?;
         let spots: Vec<usize> = parts.iter().map(|p| p.lens.len() / group).collect();
-        let (reads, coded) = pool.install(|| -> Result<_> {
-            let reads = Reads::new(seq, &lens, group)?;
-            let coded = encoder.begin_chunk(&reads, &errors, &spots)?;
-            Ok((reads, coded))
-        })?;
+        let coded = pool.install(|| encoder.begin_chunk(&reads, &errors, &spots))?;
         Ok(Pending {
             reads,
             coded,
@@ -637,13 +703,13 @@ impl Pending {
             starts.push(starts[i] + n);
         }
         let alone: Vec<Option<Vec<u8>>> = parts
-            .par_iter()
+            .par_iter_mut()
             .enumerate()
             .map(|(i, p)| {
                 let bases: u64 = p.lens.iter().map(|&l| u64::from(l)).sum();
                 if both || barred[i] || taken(i) * 80 > bases * TRY_ALONE_ABOVE {
-                    if let Some(coded) = &p.coded {
-                        return Ok(Some(coded.clone()));
+                    if let Some(coded) = p.coded.take() {
+                        return Ok(Some(coded));
                     }
                     let seq = reads.original(starts[i]..starts[i + 1]);
                     return alone(&p.lens, &seq).map(Some);

@@ -7,14 +7,14 @@ use fqxv_bytes::write_varint;
 use rayon::prelude::*;
 
 use crate::align::{Alignment, MAX_PLACED, Placement, mates, template_length};
-use crate::assemble::{Member, assemble, scaffold};
+use crate::assemble::{Member, assemble, assemble_owned, scaffold};
 use crate::bases;
 use crate::copies::{self, Source};
 use crate::histogram::Histogram;
 use crate::index::Index;
 use crate::kmer::K;
 use crate::map::{FREE, LITERAL, MISMATCH, map_reads, remap};
-use crate::patch;
+use crate::patch::{self, Patch};
 use crate::quality::ERROR_UNIT;
 use crate::reads::Reads;
 use crate::reference::{MAX_REFERENCE, PAD, Reference};
@@ -222,6 +222,12 @@ struct Joins {
 /// results in the same order. The output depends on the reads, the chunk sizes and
 /// the [`Params`], and never on the number of threads.
 ///
+/// Coded like that, early chunks meet an incomplete reference, and its rewrites are
+/// stored on top of it. Where reads can be held back, build the reference first: give
+/// them to [`learn`](Encoder::learn), then call
+/// [`end_learning`](Encoder::end_learning), then encode them all. The first chunk
+/// stores the finished reference. The decoder sees no difference.
+///
 /// The first chunk should hold [`FIRST_CHUNK_SPOTS`] spots and the rest
 /// [`CHUNK_SPOTS`], both cut at a block boundary.
 #[derive(Debug)]
@@ -237,6 +243,12 @@ pub struct Encoder {
     rewrites: usize,
     /// Reference length after the last rewrite.
     rewritten_len: usize,
+    /// Where the sequence that chunks coded so far have not stored starts.
+    unstored: usize,
+    /// Between [`learn`](Encoder::learn) and [`end_learning`](Encoder::end_learning).
+    learning: bool,
+    /// Spots the reference was built from that are still to be coded.
+    known_spots: u64,
 }
 
 impl Encoder {
@@ -258,6 +270,9 @@ impl Encoder {
             spots: 0,
             rewrites: 0,
             rewritten_len: 0,
+            unstored: PAD,
+            learning: false,
+            known_spots: 0,
             params,
         })
     }
@@ -286,6 +301,7 @@ impl Encoder {
 
     /// The part of [`Encoder::encode_chunk`] that changes the encoder. The chunk is
     /// coded once the result is finished; chunks may be finished in any order.
+    /// For reads that were [learned](Encoder::learn) from, `errors` is not used.
     ///
     /// # Errors
     /// As [`Encoder::encode_chunk`].
@@ -295,22 +311,27 @@ impl Encoder {
         errors: &[u32],
         blocks: &[usize],
     ) -> Result<PendingChunk> {
-        if !(errors.is_empty() || errors.len() == reads.len())
-            || blocks.iter().sum::<usize>() != reads.spots()
-        {
+        if blocks.iter().sum::<usize>() != reads.spots() {
             return Err(Error::Input("chunk pieces do not match the reads"));
         }
-        let old_end = self.rf.end();
-        let mut alignments = map_reads(&self.rf, &self.index, reads)?;
-        self.grow(reads, errors, &mut alignments);
-        self.spots += reads.spots() as u64;
-        self.note_joins(reads, &alignments);
-
-        // Patches to sequence this chunk added go into it before it is coded.
-        let mut patches = patch::find(&self.rf, reads, &alignments);
-        for &(p, b) in &patches {
-            self.rf.seq.set_code(p as usize, b);
+        if self.learning {
+            return Err(Error::Input("still learning the reference"));
         }
+        let old_end = self.unstored;
+        let (alignments, mut patches) = if self.known_spots > 0 {
+            let spots = reads.spots() as u64;
+            self.known_spots = self
+                .known_spots
+                .checked_sub(spots)
+                .ok_or(Error::Input("a chunk holds learned reads and others"))?;
+            let alignments = map_reads(&self.rf, &self.index, reads)?;
+            let patches = self.patch(reads, &alignments);
+            (alignments, patches)
+        } else {
+            self.take_in(reads, errors)?
+        };
+        self.unstored = self.rf.end();
+        // Patches to sequence this chunk stores are in it already.
         patches.retain(|p| (p.0 as usize) < old_end);
 
         let mut extend = Vec::new();
@@ -341,6 +362,63 @@ impl Encoder {
             literals,
             blocks,
         })
+    }
+
+    /// Extend and correct the reference by a chunk of reads, and place them on it.
+    /// Returns the corrections too.
+    fn take_in(&mut self, reads: &Reads, errors: &[u32]) -> Result<(Vec<Alignment>, Vec<Patch>)> {
+        if !(errors.is_empty() || errors.len() == reads.len()) {
+            return Err(Error::Input("chunk pieces do not match the reads"));
+        }
+        let mut alignments = map_reads(&self.rf, &self.index, reads)?;
+        self.grow(reads, errors, &mut alignments);
+        self.spots += reads.spots() as u64;
+        self.note_joins(reads, &alignments);
+        let patches = self.patch(reads, &alignments);
+        Ok((alignments, patches))
+    }
+
+    /// Correct the reference where these reads outvote it.
+    fn patch(&mut self, reads: &Reads, alignments: &[Alignment]) -> Vec<Patch> {
+        let patches = patch::find(&self.rf, reads, alignments);
+        for &(p, b) in &patches {
+            self.rf.seq.set_code(p as usize, b);
+        }
+        patches
+    }
+
+    /// Build the reference from a chunk of reads without coding them. `errors` is as
+    /// for [`encode_chunk`](Encoder::encode_chunk).
+    ///
+    /// After [`end_learning`](Encoder::end_learning), every read seen so far must be
+    /// encoded, in order. That includes chunks encoded before the first call: what
+    /// was coded for them is void, and must not be stored.
+    ///
+    /// # Errors
+    /// If the arguments do not agree on the number of reads, or reads learned earlier
+    /// are still to be encoded.
+    pub fn learn(&mut self, reads: &Reads, errors: &[u32]) -> Result<()> {
+        if self.known_spots > 0 {
+            return Err(Error::Input("learned reads are still to be encoded"));
+        }
+        self.learning = true;
+        if self.rewrite_due() {
+            self.merge();
+        }
+        self.take_in(reads, errors)?;
+        Ok(())
+    }
+
+    /// Complete the reference that [`learn`](Encoder::learn) built.
+    pub fn end_learning(&mut self) {
+        if self.learning {
+            // This is the rewrite, if one is due.
+            self.rewrite_due();
+            self.merge();
+            self.learning = false;
+            self.known_spots = self.spots;
+            self.unstored = PAD;
+        }
     }
 
     /// Add novel reads to the reference and place them again.
@@ -398,7 +476,8 @@ impl Encoder {
 
     /// Whether another rewrite may come, so that it is worth remembering joins.
     fn may_rewrite(&self) -> bool {
-        self.rewrites < self.params.rewrite_after.len()
+        self.learning
+            || self.rewrites < self.params.rewrite_after.len()
             || self.rf.len() > self.params.max_reference / 2
     }
 
@@ -470,6 +549,25 @@ impl Encoder {
     /// # Errors
     /// If the new reference could not be coded.
     pub fn rewrite(&mut self) -> Result<Option<Vec<u8>>> {
+        // A reference just learned is new, and not stored yet.
+        if self.learning || self.known_spots > 0 || !self.rewrite_due() {
+            return Ok(None);
+        }
+        let Some(old) = self.merge() else {
+            return Ok(None);
+        };
+        let mut index = Index::new(self.params.index_sample_bits);
+        index.add(&old, PAD);
+        let mut out = Vec::new();
+        write_varint(&mut out, (self.rf.end() - PAD) as u64);
+        let new = (PAD, self.rf.end());
+        copies::encode(&self.rf.seq, new, Source::Other(&old), &index, &mut out)?;
+        self.unstored = self.rf.end();
+        Ok(Some(out))
+    }
+
+    /// Whether it is time to merge contigs. Each of the times set counts once.
+    fn rewrite_due(&mut self) -> bool {
         let due = self.params.rewrite_after[self.rewrites..]
             .iter()
             .take_while(|&&s| self.spots >= s)
@@ -478,8 +576,14 @@ impl Encoder {
         // Near the limit, rewrite again only once enough was added to be worth it.
         let full = self.rf.len() >= self.params.max_reference / 10 * 9
             && self.rf.len() - self.rewritten_len >= self.params.max_reference / 20;
-        if (due == 0 && !full) || self.starts.is_empty() {
-            return Ok(None);
+        due > 0 || full
+    }
+
+    /// Merge the contigs of the reference, if that makes it better, and return the
+    /// old one.
+    fn merge(&mut self) -> Option<Reference> {
+        if self.starts.is_empty() {
+            return None;
         }
         self.index = Index::new(self.params.index_sample_bits);
         let contigs = self.merged();
@@ -488,22 +592,16 @@ impl Encoder {
         let room = self.params.max_reference - new.len();
         push_contigs(&mut new, &mut starts, &contigs, room);
         drop(contigs);
-        self.index.add(&self.rf, PAD);
-        self.rewritten_len = self.rf.len();
         // Split reads add some sequence of their own. That is worth it if they joined
         // enough contigs, and otherwise the old reference is as good.
-        if new.len() >= self.rf.len() && starts.len() * 10 > self.starts.len() * 9 {
-            return Ok(None);
-        }
-        let mut out = Vec::new();
-        write_varint(&mut out, (new.end() - PAD) as u64);
-        let source = Source::Other(&self.rf);
-        copies::encode(&new.seq, (PAD, new.end()), source, &self.index, &mut out)?;
-        self.rewritten_len = new.len();
-        self.rf = new;
-        self.starts = starts;
+        let better = new.len() < self.rf.len() || starts.len() * 10 <= self.starts.len() * 9;
+        let old = better.then(|| {
+            self.starts = starts;
+            std::mem::replace(&mut self.rf, new)
+        });
+        self.rewritten_len = self.rf.len();
         self.index = Index::build(&self.rf, self.params.index_sample_bits);
-        Ok(Some(out))
+        old
     }
 
     /// The contigs of the reference, merged where split reads join them and ordered by
@@ -521,17 +619,10 @@ impl Encoder {
                 v
             })
             .collect();
-        let mut merged = {
-            let mut seqs: Vec<&[u8]> = old.iter().map(Vec::as_slice).collect();
-            let mut from = 0;
-            for &e in &joins.bridge_ends {
-                seqs.push(&joins.bridges[from..e]);
-                from = e;
-            }
-            assemble(&seqs, CONTIG_SAMPLE_BITS)
-        };
         let n = old.len();
-        drop((old, joins.bridges, joins.bridge_ends, joins.seen));
+        drop(joins.seen);
+        let (bridges, ends) = (joins.bridges, joins.bridge_ends);
+        let mut merged = assemble_owned(old, bridges, &ends, CONTIG_SAMPLE_BITS);
         // A split read that ended up alone adds nothing.
         merged.members.truncate(n);
         let sizes = merged.sizes();
