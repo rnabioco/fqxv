@@ -32,9 +32,6 @@ pub struct Alignment {
     pub dist: u32,
 }
 
-/// Cell value meaning "outside the band" — never selected as a predecessor.
-const INF: u32 = u32::MAX / 4;
-
 /// Upper bound on the number of DP cells a single [`align_banded`] call may
 /// allocate. Each cell costs 5 bytes (a `u32` cost and a `u8` traceback), so
 /// this caps one call at ~160 MB — independent of read length — keeping a full
@@ -53,22 +50,6 @@ const MAX_DP_CELLS: usize = 32 << 20;
 fn max_band_for(n: usize) -> usize {
     let per_row = MAX_DP_CELLS / (n + 1); // widest stride (2*b + 1) that fits
     (per_row.saturating_sub(1) / 2).max(1)
-}
-
-/// The traceback matrix stores one of three predecessors per cell (diag/up/left
-/// = 0/1/2). One byte per cell: a plain store, no read-modify-write. The 2-bit
-/// packing this replaced quartered the buffer but forced an RMW on every one of
-/// the AVX2 fill's scattered per-cell stores (~26% of HiFi compress self-time,
-/// issue #220); the bands are small, so the 4× larger buffer is cheap.
-#[inline]
-fn tb_set(buf: &mut [u8], idx: usize, val: u8) {
-    buf[idx] = val;
-}
-
-/// Read a traceback pointer written by [`tb_set`].
-#[inline]
-fn tb_get(buf: &[u8], idx: usize) -> u8 {
-    buf[idx]
 }
 
 /// Align `refr` to `query` under unit edit costs, restricted to a diagonal band
@@ -133,390 +114,205 @@ pub fn align_banded(refr: &[u8], query: &[u8], band: usize) -> Alignment {
         band = max_band;
     }
 
-    // BAND-LIMITED STORAGE. Only row `i`'s window `[i-band, i+band]` is ever
-    // computed, so only that slice is stored: memory is O(n * band), not
-    // O(n * m). This is not a micro-optimization — callers align whole reads
-    // (the consensus aligns each 14 kb read to its draft), and a full table
-    // there is ~196M cells ≈ 1 GB per call, which times a rayon pool is an OOM.
-    // The stride is capped at `m + 1` so a band wider than the row cannot make
-    // the allocation *larger* than the full table.
-    let stride = (2 * band + 1).min(m + 1);
-    let lo_of = |i: usize| i.saturating_sub(band);
-    // Row `i` stores column `j` at `i * stride + (j - lo_of(i))`; `j` outside the
-    // row's window has no cell and reads as INF.
-    let at = |i: usize, j: usize| -> Option<usize> {
-        let lo = lo_of(i);
-        let hi = (i + band).min(m);
-        if j < lo || j > hi {
-            return None;
-        }
-        Some(i * stride + (j - lo))
-    };
-
-    // One byte/cell (0=diag 1=up(del) 2=left(ins)) — a plain store, no RMW (see
-    // [`tb_set`]). This is the only full-size allocation this call keeps once the
-    // score rows are rolled away by [`fill`]; the bands are small.
-    let mut from = vec![0u8; (n + 1) * stride];
-
-    // Fill the traceback matrix and return the corner distance `dp[n][m]`. The
-    // recurrence, tie-break, and `from` layout are identical across every
-    // backend; only the fill *order* and its parallelism differ (row-major vs.
-    // the anti-diagonal wavefront vs. its AVX2 vectorization). See [`fill`].
-    let dist = fill(refr, query, band, stride, &mut from);
+    let tb = fill(refr, query, band);
     let (mut i, mut j) = (n, m);
-    let mut rev: Vec<Op> = Vec::new();
-    while i > 0 || j > 0 {
-        let f = if i == 0 {
-            2
-        } else if j == 0 {
-            1
-        } else {
-            at(i, j).map_or(1, |k| tb_get(&from, k))
-        };
-        match f {
-            0 => {
-                if refr[i - 1] == query[j - 1] {
-                    rev.push(Op::Match(1));
+    let mut dist = 0u32;
+    // Built backwards, merging runs as it goes: matches and deletions by count,
+    // insertions by bases. A substitution is its own op, because it carries a base
+    // and runs of them are rare.
+    let mut ops: Vec<Op> = Vec::new();
+    while i > 0 && j > 0 {
+        match tb.step(i, j) {
+            Step::Diag => {
+                i -= 1;
+                j -= 1;
+                if refr[i] == query[j] {
+                    match ops.last_mut() {
+                        Some(Op::Match(k)) => *k += 1,
+                        _ => ops.push(Op::Match(1)),
+                    }
                 } else {
-                    rev.push(Op::Sub(query[j - 1]));
+                    dist += 1;
+                    ops.push(Op::Sub(query[j]));
                 }
-                i -= 1;
-                j -= 1;
             }
-            1 => {
-                rev.push(Op::Del(1));
+            Step::Up => {
                 i -= 1;
+                dist += 1;
+                push_del(&mut ops, 1);
             }
-            _ => {
-                rev.push(Op::Ins(vec![query[j - 1]]));
+            Step::Left => {
                 j -= 1;
+                dist += 1;
+                push_ins(&mut ops, query[j]);
             }
         }
     }
-    rev.reverse();
-
-    // Compact runs: matches and deletions merge by count, insertions by bases.
-    // A substitution is its own op — it carries a base, and runs of them are
-    // rare enough not to be worth a length field.
-    let mut ops: Vec<Op> = Vec::with_capacity(rev.len());
-    for op in rev {
-        match (ops.last_mut(), op) {
-            (Some(Op::Match(a)), Op::Match(b)) => *a += b,
-            (Some(Op::Del(a)), Op::Del(b)) => *a += b,
-            (Some(Op::Ins(a)), Op::Ins(b)) => a.extend(b),
-            (_, op) => ops.push(op),
+    // The first row and column: all insertions, or all deletions.
+    dist += (i + j) as u32;
+    if i > 0 {
+        push_del(&mut ops, i as u32);
+    }
+    for &b in query[..j].iter().rev() {
+        push_ins(&mut ops, b);
+    }
+    ops.reverse();
+    for op in &mut ops {
+        if let Op::Ins(bases) = op {
+            bases.reverse();
         }
     }
-    // The capacity above is the PER-BASE path length, because that is the worst
-    // case and reserving it keeps the compaction realloc-free. Compaction is the
-    // whole point though, so the result is ~two orders smaller — a 13 kb HiFi
-    // read at 0.0025 edits/base walks ~13000 steps and compacts to ~150 ops.
-    // Returning the fat buffer means every retained `Alignment` holds ~416 KB to
-    // carry ~5 KB, and a caller with one per read holds 120k of them: measured at
-    // 42 GB peak on ecoli_hifi at 300x, growing ~0.4 GB/s through the encode.
-    // Hand back what the alignment actually is.
+    // A caller may keep one of these per read, so hand back what it needs and not
+    // what the vector grew to.
     ops.shrink_to_fit();
     Alignment { ops, dist }
 }
 
-/// Fill the traceback matrix `from` (row-major band layout, written via
-/// [`tb_set`]) and return the corner distance `dp[n][m]`.
-///
-/// Every backend here is byte-identical: it writes the same `from` pointers and
-/// returns the same distance for all inputs, differing only in fill order and
-/// SIMD width. The runtime picks the widest available; the anti-diagonal scalar
-/// [`fill_wavefront`] is the correctness reference and the universal fallback.
-fn fill(refr: &[u8], query: &[u8], band: usize, stride: usize, from: &mut [u8]) -> u32 {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[allow(unsafe_code)]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: guarded by the runtime AVX2 feature detection above.
-            return unsafe { fill_wavefront_avx2(refr, query, band, stride, from) };
-        }
+/// Add `n` deleted bases to a script being built backwards.
+fn push_del(ops: &mut Vec<Op>, n: u32) {
+    match ops.last_mut() {
+        Some(Op::Del(k)) => *k += n,
+        _ => ops.push(Op::Del(n)),
     }
-    fill_wavefront(refr, query, band, stride, from)
 }
 
-/// Anti-diagonal (wavefront) reformulation of the banded DP.
-///
-/// The row-major fill computes cell `(i, j)` from `(i-1, j-1)`, `(i-1, j)`, and
-/// `(i, j-1)`. On an anti-diagonal `d = i + j` those three neighbours all lie on
-/// `d-1` and `d-2`, so every cell of one anti-diagonal is independent of the
-/// others and they can be produced in any order — the property the AVX2 backend
-/// exploits. Three rolling score buffers indexed by row `i` hold anti-diagonals
-/// `d` (`ad0`), `d-1` (`ad1`), and `d-2` (`ad2`); with `j = d - i` the neighbour
-/// map is `diag = ad2[i-1]`, `up = ad1[i-1]`, `left = ad1[i]`.
-///
-/// The recurrence, the neighbour window guards, and the `diag <= up <= left`
-/// tie-break are copied verbatim from the row-major fill, so the `from` pointers
-/// — and thus the traceback and `ops` — are byte-identical. Only in-window
-/// neighbours are read, and an in-window neighbour is always a cell that was
-/// written this rotation, so no buffer clearing is needed: stale lanes are never
-/// consulted.
-fn fill_wavefront(refr: &[u8], query: &[u8], band: usize, stride: usize, from: &mut [u8]) -> u32 {
-    let (n, m) = (refr.len(), query.len());
-    // Score of anti-diagonals d / d-1 / d-2, indexed by row i in `0..=n`.
-    let mut ad0 = vec![INF; n + 1];
-    let mut ad1 = vec![INF; n + 1];
-    let mut ad2 = vec![INF; n + 1];
-    let mut dist = INF;
-
-    for d in 0..=(n + m) {
-        // Exactly the rows whose cell `(i, d - i)` is inside the band — the same
-        // set the row-major fill writes, as one contiguous interval so the inner
-        // loop touches only ~band cells, never the whole column. It is the
-        // intersection of `0 <= j <= m` with row `i`'s window `lo_of(i) <= j <=
-        // hi_of(i)` after substituting `j = d - i`:
-        //   i >= d - m,   i >= ceil((d - band) / 2)   [lower]
-        //   i <= d,       i <= floor((d + band) / 2)  [upper]
-        let ilo = d.saturating_sub(m).max(d.saturating_sub(band).div_ceil(2));
-        let ihi = n.min(d).min((d + band) / 2);
-        if ilo > ihi {
-            std::mem::swap(&mut ad0, &mut ad1);
-            std::mem::swap(&mut ad0, &mut ad2);
-            continue;
-        }
-        for i in ilo..=ihi {
-            let j = d - i;
-            let lo_i = i.saturating_sub(band);
-            let hi_i = (i + band).min(m);
-            // The interval above is exact; this guard is a cheap belt on the
-            // arithmetic and never fires for an in-band cell.
-            if j < lo_i || j > hi_i {
-                continue;
-            }
-
-            let (val, f) = if i == 0 {
-                // Row 0 (empty reference): dp[0][j] = j, all insertions. The
-                // corner (0,0) is 0 with an unused pointer.
-                if j == 0 { (0u32, 0u8) } else { (j as u32, 2u8) }
-            } else if j == 0 {
-                // Column 0 (empty query): dp[i][0] = i, all deletions.
-                (i as u32, 1u8)
-            } else {
-                // A neighbour outside the previous row's window has no cell and
-                // reads as INF, exactly as the row-major guards returned.
-                let lo_p = (i - 1).saturating_sub(band);
-                let hi_p = (i - 1 + band).min(m);
-                let diag = if j > lo_p && j - 1 <= hi_p {
-                    ad2[i - 1]
-                } else {
-                    INF
-                };
-                let up = if j >= lo_p && j <= hi_p {
-                    ad1[i - 1]
-                } else {
-                    INF
-                };
-                let left = if j > lo_i { ad1[i] } else { INF };
-
-                let cost = u32::from(refr[i - 1] != query[j - 1]);
-                let diag = diag.saturating_add(cost);
-                let up = up.saturating_add(1); // consume refr = del
-                let left = left.saturating_add(1); // consume query = ins
-
-                // Prefer diagonal, then deletion, then insertion — the same
-                // fixed total order the row-major fill uses.
-                if diag <= up && diag <= left {
-                    (diag, 0u8)
-                } else if up <= left {
-                    (up, 1u8)
-                } else {
-                    (left, 2u8)
-                }
-            };
-
-            ad0[i] = val;
-            tb_set(from, i * stride + (j - lo_i), f);
-            if i == n && j == m {
-                dist = val;
-            }
-        }
-
-        // Rotate: next iteration needs ad1 = D(d), ad2 = D(d-1); the old ad2
-        // buffer (D(d-2), now dead) becomes the scratch ad0.
-        std::mem::swap(&mut ad0, &mut ad1);
-        std::mem::swap(&mut ad0, &mut ad2);
+/// Add an inserted base to a script being built backwards. The bases of an insertion
+/// are in reverse until the script is finished.
+fn push_ins(ops: &mut Vec<Op>, b: u8) {
+    match ops.last_mut() {
+        Some(Op::Ins(bases)) => bases.push(b),
+        _ => ops.push(Op::Ins(vec![b])),
     }
-
-    dist
 }
 
-/// AVX2 vectorization of the anti-diagonal wavefront ([`fill_wavefront`]).
-///
-/// Byte-identical to the scalar backends by construction:
-///
-/// * **Contiguous neighbours.** Because the rows on one anti-diagonal are
-///   consecutive `i`, the three neighbour arrays are read at contiguous,
-///   `i`-shifted positions (`ad2[i-1]`, `ad1[i-1]`, `ad1[i]`) — plain unaligned
-///   loads, no gathers.
-/// * **INF instead of guards.** Rather than branch on each neighbour's band
-///   window per lane, every buffer position outside the diagonal's live interval
-///   is cleared to [`INF`]; reading an out-of-window neighbour then yields `INF`
-///   exactly as the scalar guard substituted it. `INF` is `u32::MAX / 4`, so
-///   `INF + 1` never overflows an `i32` lane and never saturates — matching the
-///   scalar `saturating_add`.
-/// * **Same tie-break.** `best = min(diag, up, left)` (the chosen value is always
-///   the numeric minimum), and the predecessor is `diag_wins ? 0 : up<=left ? 1 :
-///   2`, reproducing `diag <= up <= left` lane-for-lane.
-///
-/// The two boundary cells per diagonal (row 0 / column 0) and the `< 8` interior
-/// tail are done in scalar; only the uniform interior recurrence is vectorized.
-///
-/// # Safety
-/// The caller must ensure the CPU supports AVX2 (checked in [`fill`]).
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[allow(unsafe_code)]
-#[target_feature(enable = "avx2")]
-unsafe fn fill_wavefront_avx2(
-    refr: &[u8],
-    query: &[u8],
+/// Which neighbour a DP cell's value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// `(i-1, j-1)`: a match or a substitution.
+    Diag,
+    /// `(i-1, j)`: a deleted reference base.
+    Up,
+    /// `(i, j-1)`: an inserted query base.
+    Left,
+}
+
+/// The traceback of a banded DP: two bits per cell.
+struct Traceback {
+    /// For each row from 1, `width` pairs of words. Bit `b` of pair `w` is the cell in
+    /// column `64 * (first_word(i) + w) + b + 1`. The first word of a pair has the
+    /// cells whose best predecessor is the diagonal one, the second those that cost
+    /// one more than the cell above.
+    bits: Vec<[u64; 2]>,
+    width: usize,
     band: usize,
-    stride: usize,
-    from: &mut [u8],
-) -> u32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
+}
 
-    let (n, m) = (refr.len(), query.len());
-    let mut ad0 = vec![INF; n + 1];
-    let mut ad1 = vec![INF; n + 1];
-    let mut ad2 = vec![INF; n + 1];
-    let mut dist = INF;
-
-    // Compute one interior cell `(i, d - i)` (both coordinates >= 1) from the
-    // cleared buffers, using the exact scalar recurrence and tie-break.
-    let cell = |ad2: &[u32], ad1: &[u32], i: usize, j: usize| -> (u32, u8) {
-        let cost = u32::from(refr[i - 1] != query[j - 1]);
-        let diag = ad2[i - 1].saturating_add(cost);
-        let up = ad1[i - 1].saturating_add(1);
-        let left = ad1[i].saturating_add(1);
-        if diag <= up && diag <= left {
-            (diag, 0u8)
-        } else if up <= left {
-            (up, 1u8)
+impl Traceback {
+    /// The predecessor of cell `(i, j)`, both from 1 and inside the band. Ties go to
+    /// the diagonal, then to the deletion, then to the insertion.
+    #[inline]
+    fn step(&self, i: usize, j: usize) -> Step {
+        let col = j - 1;
+        let word = (i - 1) * self.width + col / 64 - first_col(i, self.band) / 64;
+        let [diag, up] = self.bits[word];
+        let bit = 1u64 << (col % 64);
+        if diag & bit != 0 {
+            Step::Diag
+        } else if up & bit != 0 {
+            Step::Up
         } else {
-            (left, 2u8)
+            Step::Left
         }
-    };
+    }
+}
 
-    for d in 0..=(n + m) {
-        let ilo = d.saturating_sub(m).max(d.saturating_sub(band).div_ceil(2));
-        let ihi = n.min(d).min((d + band) / 2);
-        if ilo > ihi {
-            std::mem::swap(&mut ad0, &mut ad1);
-            std::mem::swap(&mut ad0, &mut ad2);
-            continue;
+/// The lowest column of row `i`'s window, counting from 0 at the first query base.
+#[inline]
+fn first_col(i: usize, band: usize) -> usize {
+    i.saturating_sub(band).max(1) - 1
+}
+
+/// Run the banded DP and return its traceback.
+///
+/// Clean-room from Myers, *A fast bit-vector algorithm for approximate string
+/// matching based on dynamic programming* (J. ACM 1999), in the formulation of
+/// Hyyrö, *A bit-vector algorithm for computing Levenshtein and Damerau edit
+/// distances* (2003). Neighbouring cells differ by at most one, so a row is kept as
+/// two bit vectors: where the value goes up by one from the column before, and where
+/// it goes down. One row then costs a few word operations for 64 cells.
+///
+/// ## The band
+///
+/// Row `i` computes the columns within `band` of the diagonal, and a cell outside
+/// must never be chosen. The two edges each have one such neighbour: the cell to the
+/// left of the first column, and the cell above the last. Both sit next to the
+/// diagonal neighbour, which is inside. Taking them to be one more than it makes the
+/// step through them cost two more, where the diagonal costs at most one more, so
+/// they lose exactly as an infinite cost would. Hence the forced bits below and above
+/// the window.
+fn fill(refr: &[u8], query: &[u8], band: usize) -> Traceback {
+    let (n, m) = (refr.len(), query.len());
+    let words = m.div_ceil(64);
+    // The words a window of `2 * band + 1` columns can touch.
+    let width = (2 * band + 1).div_ceil(64).saturating_add(1).min(words);
+
+    // Per distinct query byte, the columns that hold it. Slot 0 stays empty, for
+    // reference bytes the query does not have.
+    let mut slot = [0u16; 256];
+    let mut eqs = vec![0u64; words];
+    let mut slots = 0u16;
+    for (j, &b) in query.iter().enumerate() {
+        let s = &mut slot[b as usize];
+        if *s == 0 {
+            slots += 1;
+            *s = slots;
+            eqs.resize(eqs.len() + words, 0);
         }
-
-        // Clear the fresh anti-diagonal's live interval plus its one-cell guard
-        // ends to INF, so out-of-window neighbour reads on later diagonals see
-        // INF. Every position a later diagonal reads from this buffer falls
-        // inside `[ilo-1, ihi+1]` (the bounds advance by at most one per step).
-        let c_lo = ilo.saturating_sub(1);
-        let c_hi = (ihi + 1).min(n);
-        ad0[c_lo..=c_hi].fill(INF);
-
-        // Row 0: dp[0][d] = d (all insertions); the corner (0,0) is 0.
-        if ilo == 0 {
-            ad0[0] = d as u32;
-            tb_set(from, d, if d == 0 { 0 } else { 2 });
-        }
-        // Column 0 (d >= 1): dp[d][0] = d (all deletions). In-window here forces
-        // d <= band, so lo_of(d) = 0 and the cell sits at offset 0 of its row.
-        if ihi == d && d >= 1 {
-            ad0[d] = d as u32;
-            tb_set(from, d * stride, 1);
-        }
-
-        // Interior: i >= 1 and j = d - i >= 1 (so i <= d - 1). Uniform recurrence.
-        let lo_v = ilo.max(1);
-        let hi_v = ihi.min(d.saturating_sub(1));
-        if lo_v <= hi_v {
-            let len = hi_v - lo_v + 1;
-            let full = len / 8;
-            // Pure-compute intrinsics are safe under the enabled `avx2` feature;
-            // only the raw-pointer loads and stores below are `unsafe`.
-            let one = _mm256_set1_epi32(1);
-            let ones = _mm256_set1_epi32(-1);
-            let two = _mm256_set1_epi32(2);
-            let zero = _mm256_setzero_si256();
-            let mut cost = [0i32; 8];
-            let mut fout = [0i32; 8];
-
-            for g in 0..full {
-                let i0 = lo_v + g * 8;
-                for (k, c) in cost.iter_mut().enumerate() {
-                    let i = i0 + k;
-                    let j = d - i;
-                    *c = i32::from(refr[i - 1] != query[j - 1]);
-                }
-                // SAFETY: `i0 - 1 >= 0` (i0 >= lo_v >= 1) and `i0 + 7 <= hi_v <= n`,
-                // so every eight-lane load reads within the `n + 1`-element buffers
-                // and `cost` is exactly eight lanes.
-                let (ad2v, ad1m1, ad1_0, costv) = unsafe {
-                    let ad2p = ad2.as_ptr();
-                    let ad1p = ad1.as_ptr();
-                    (
-                        _mm256_loadu_si256(ad2p.add(i0 - 1).cast()),
-                        _mm256_loadu_si256(ad1p.add(i0 - 1).cast()),
-                        _mm256_loadu_si256(ad1p.add(i0).cast()),
-                        _mm256_loadu_si256(cost.as_ptr().cast()),
-                    )
-                };
-
-                let dg = _mm256_add_epi32(ad2v, costv);
-                let up = _mm256_add_epi32(ad1m1, one);
-                let lf = _mm256_add_epi32(ad1_0, one);
-
-                let best = _mm256_min_epi32(dg, _mm256_min_epi32(up, lf));
-
-                // diag_wins = (diag <= up) & (diag <= left) = !(diag>up) & !(diag>left)
-                let dle_u = _mm256_xor_si256(_mm256_cmpgt_epi32(dg, up), ones);
-                let dle_l = _mm256_xor_si256(_mm256_cmpgt_epi32(dg, lf), ones);
-                let diag_wins = _mm256_and_si256(dle_u, dle_l);
-                let ule_l = _mm256_xor_si256(_mm256_cmpgt_epi32(up, lf), ones);
-                // f = diag_wins ? 0 : (up <= left ? 1 : 2)
-                let f_ul = _mm256_blendv_epi8(two, one, ule_l);
-                let f = _mm256_blendv_epi8(f_ul, zero, diag_wins);
-
-                // SAFETY: `ad0[i0 .. i0 + 8]` is in-bounds (`i0 + 7 <= n`) and
-                // `fout` is exactly eight lanes.
-                unsafe {
-                    _mm256_storeu_si256(ad0.as_mut_ptr().add(i0).cast(), best);
-                    _mm256_storeu_si256(fout.as_mut_ptr().cast(), f);
-                }
-
-                for (k, &fk) in fout.iter().enumerate() {
-                    let i = i0 + k;
-                    let j = d - i;
-                    let lo_i = i.saturating_sub(band);
-                    tb_set(from, i * stride + (j - lo_i), fk as u8);
-                }
-            }
-
-            // Scalar tail (< 8 lanes) with the same recurrence over cleared buffers.
-            for i in (lo_v + full * 8)..=hi_v {
-                let j = d - i;
-                let (val, f) = cell(&ad2, &ad1, i, j);
-                ad0[i] = val;
-                let lo_i = i.saturating_sub(band);
-                tb_set(from, i * stride + (j - lo_i), f);
-            }
-        }
-
-        if d == n + m {
-            dist = ad0[n];
-        }
-
-        std::mem::swap(&mut ad0, &mut ad1);
-        std::mem::swap(&mut ad0, &mut ad2);
+        eqs[*s as usize * words + j / 64] |= 1 << (j % 64);
     }
 
-    dist
+    let mut bits = vec![[0u64; 2]; n * width];
+    // Row 0 is `0, 1, 2, ...`: up by one at every column.
+    let mut plus = vec![u64::MAX; words];
+    let mut minus = vec![0u64; words];
+    for (i, (&r, out)) in refr.iter().zip(bits.chunks_exact_mut(width)).enumerate() {
+        let i = i + 1;
+        let lo = first_col(i, band);
+        let hi = (i + band).min(m) - 1;
+        let (wlo, whi) = (lo / 64, hi / 64);
+        let base = slot[r as usize] as usize * words;
+        let eq_row = &eqs[base + wlo..=base + whi];
+        let plus = &mut plus[wlo..=whi];
+        let minus = &mut minus[wlo..=whi];
+        // Columns of the first word that are below the window.
+        let mut below = (1u64 << (lo % 64)) - 1;
+        let mut carry = false;
+        let (mut up_in, mut down_in) = (1u64, 0u64);
+        for (((&eq, pv), mv), o) in eq_row.iter().zip(&mut *plus).zip(&mut *minus).zip(out) {
+            let eq = eq & !below;
+            let (sum, c1) = (eq & *pv).overflowing_add(*pv);
+            let (sum, c2) = sum.overflowing_add(u64::from(carry));
+            carry = c1 | c2;
+            // Cells equal to their diagonal neighbour; the others are one more.
+            let same = (sum ^ *pv) | eq | *mv;
+            // Cells one more, and one less, than the cell above.
+            let up = *mv | !(same | *pv) | below;
+            let down = *pv & same & !below;
+            *o = [eq | !same, up];
+            let up_shift = up << 1 | up_in;
+            let down_shift = down << 1 | down_in;
+            up_in = up >> 63;
+            down_in = down >> 63;
+            *pv = down_shift | !(same | up_shift);
+            *mv = up_shift & same;
+            below = 0;
+        }
+        // Columns above the window, which the next row's reaches into.
+        let above = (u64::MAX - 1) << (hi % 64);
+        plus[whi - wlo] |= above;
+        minus[whi - wlo] &= !above;
+    }
+    Traceback { bits, width, band }
 }
 
 /// Apply an edit script to a reference segment, producing the query segment.
@@ -550,9 +346,12 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// The original row-major banded fill, kept verbatim as the correctness
-    /// oracle for the wavefront and AVX2 backends. Writes the same `from` layout
-    /// and returns the same corner distance `dp[n][m]`.
+    /// Cell value meaning "outside the band", never selected as a predecessor.
+    const INF: u32 = u32::MAX / 4;
+
+    /// The original row-major banded fill, the correctness oracle for the
+    /// bit-parallel one. Writes a predecessor per cell (0 = diagonal, 1 = up, 2 =
+    /// left) and returns the corner distance `dp[n][m]`.
     fn fill_rowmajor(
         refr: &[u8],
         query: &[u8],
@@ -578,7 +377,7 @@ mod tests {
         for j in 1..=m.min(band) {
             if let Some(k) = at(0, j) {
                 prev[k] = j as u32;
-                tb_set(from, k, 2);
+                from[k] = 2;
             }
         }
         for i in 1..=n {
@@ -592,7 +391,7 @@ mod tests {
                 let off = j - lo;
                 if j == 0 {
                     cur[off] = i as u32;
-                    tb_set(from, base + off, 1);
+                    from[base + off] = 1;
                     continue;
                 }
                 let diag = if j > lo_p && j - 1 <= hi_p {
@@ -618,7 +417,7 @@ mod tests {
                     (left, 2u8)
                 };
                 cur[off] = best;
-                tb_set(from, base + off, f);
+                from[base + off] = f;
             }
             std::mem::swap(&mut prev, &mut cur);
         }
@@ -774,54 +573,48 @@ mod tests {
     }
 
     proptest! {
-        /// The anti-diagonal wavefront fill must be BYTE-IDENTICAL to the
-        /// row-major fill: the same `from` traceback matrix and the same corner
-        /// distance for all inputs. This is the gate that makes the reorder of
-        /// the DP safe — identical `from` means identical traceback means
-        /// identical `ops`.
+        /// The bit-parallel fill gives every cell inside the band the predecessor the
+        /// plain recurrence gives it, so the script is the same too. Lengths cross
+        /// several words, and pairs are related as often as not, so that values
+        /// go down as well as up along a row.
         #[test]
-        fn wavefront_fill_matches_rowmajor(
-            refr in proptest::collection::vec(proptest::sample::select(&b"ACGT"[..]), 0..80),
-            query in proptest::collection::vec(proptest::sample::select(&b"ACGT"[..]), 0..80),
-            raw_band in 0usize..20,
+        fn fill_matches_the_plain_recurrence(
+            refr in proptest::collection::vec(proptest::sample::select(&b"ACGTN"[..]), 1..300),
+            other in proptest::collection::vec(proptest::sample::select(&b"ACGTn"[..]), 1..300),
+            edits in proptest::option::of(proptest::collection::vec((0usize..300, 0u8..3), 0..60)),
+            raw_band in prop_oneof![0usize..20, 20usize..200],
         ) {
+            let query = match edits {
+                None => other,
+                Some(edits) => {
+                    let mut q = refr.clone();
+                    for (at, kind) in edits {
+                        let at = at % q.len();
+                        match kind {
+                            0 => q[at] = b'T',
+                            1 => q.insert(at, b'A'),
+                            _ if q.len() > 1 => { q.remove(at); }
+                            _ => {}
+                        }
+                    }
+                    q
+                }
+            };
             let (n, m) = (refr.len(), query.len());
-            // `fill` is the production path only when both segments are
-            // non-empty; the empty cases are handled by early-outs upstream.
-            prop_assume!(n > 0 && m > 0);
             let (band, stride, size) = prep(n, m, raw_band);
-            let mut fw = vec![0u8; size];
-            let mut fr = vec![0u8; size];
-            let dw = fill_wavefront(&refr, &query, band, stride, &mut fw);
-            let dr = fill_rowmajor(&refr, &query, band, stride, &mut fr);
-            prop_assert_eq!(dw, dr, "corner distance diverged");
-            prop_assert_eq!(fw, fr, "traceback matrix diverged");
-        }
-
-        /// The AVX2 wavefront fill must be BYTE-IDENTICAL to the scalar
-        /// row-major oracle: same `from` matrix, same corner distance, for all
-        /// inputs. This is the acceptance gate for the vector backend.
-        #[test]
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        #[allow(unsafe_code)]
-        fn avx2_fill_matches_rowmajor(
-            refr in proptest::collection::vec(proptest::sample::select(&b"ACGT"[..]), 0..80),
-            query in proptest::collection::vec(proptest::sample::select(&b"ACGT"[..]), 0..80),
-            raw_band in 0usize..20,
-        ) {
-            if !std::is_x86_feature_detected!("avx2") {
-                return Ok(());
+            let mut from = vec![0u8; size];
+            let dist = fill_rowmajor(&refr, &query, band, stride, &mut from);
+            let tb = fill(&refr, &query, band);
+            for i in 1..=n {
+                let lo = i.saturating_sub(band);
+                for j in lo.max(1)..=(i + band).min(m) {
+                    let want = [Step::Diag, Step::Up, Step::Left][from[i * stride + j - lo] as usize];
+                    prop_assert_eq!(tb.step(i, j), want, "cell ({}, {}) band {}", i, j, band);
+                }
             }
-            let (n, m) = (refr.len(), query.len());
-            prop_assume!(n > 0 && m > 0);
-            let (band, stride, size) = prep(n, m, raw_band);
-            let mut fa = vec![0u8; size];
-            let mut fr = vec![0u8; size];
-            // SAFETY: guarded by the AVX2 feature detection above.
-            let da = unsafe { fill_wavefront_avx2(&refr, &query, band, stride, &mut fa) };
-            let dr = fill_rowmajor(&refr, &query, band, stride, &mut fr);
-            prop_assert_eq!(da, dr, "corner distance diverged");
-            prop_assert_eq!(fa, fr, "traceback matrix diverged");
+            let al = align_banded(&refr, &query, raw_band);
+            prop_assert_eq!(al.dist, dist);
+            prop_assert_eq!(apply(&refr, &al.ops), query);
         }
 
         /// The property the codec depends on: replaying an alignment must
