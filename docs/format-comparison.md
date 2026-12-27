@@ -131,11 +131,12 @@ other, not against the lossless rows.
   alignments or NCBI's columnar repository.
 - **Smallest lossless short-read archive** → `fqxv --order shuffle` or `SPRING`;
   `fqxv --order shuffle` is smaller on both benchmark sets under the same
-  reorder+renumber rules, though SPRING still wins the hardest MGI/BGISEQ case in
+  reordering, and so is the `fqxv` default, which keeps read order. SPRING still wins the hardest MGI/BGISEQ case in
   the wider matrix (`bench/RESULTS.md`).
-- **Long reads** → on PacBio HiFi `fqxv` was the smallest on every set measured, by 12%
-  on an ordinary-coverage Revio WGS run and narrowly on a ~300× Sequel II set and a
-  Revio amplicon set. On Nanopore `CoLoRd -p ratio` was about 3% smaller. `fqxv` adds the
+- **Long reads** → on PacBio HiFi `fqxv` was the smallest on every set measured, by 17%
+  on an ordinary-coverage Revio WGS run, 7% on a ~300× Sequel II set and 10% on a
+  Revio amplicon set. On Nanopore the two were within about 1%. `CoLoRd` compresses
+  several times faster and in less memory; `fqxv` adds the
   format properties above. See the [benchmarks](benchmarks.md) and
   [Long-read support](design/longread.md).
 - **Aligned reads with a reference on hand** → `CRAM` is purpose-built for that and

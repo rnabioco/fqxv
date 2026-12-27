@@ -5,7 +5,7 @@ Reads ``docs/charts/sra.tsv`` (one row per SRA run) and writes a light and a
 dark PNG into ``docs/images/`` (``sra_vs_native.light.png`` / ``.dark.png``).
 Grouped horizontal bars: one group per run, three bars per group — the raw
 ``.fastq`` a user downloads, the native ``.sra`` NCBI ships, and the lossless
-``fqxv --max`` archive. Every bar is direct-labelled with its size, so the
+default ``fqxv`` archive. Every bar is direct-labelled with its size, so the
 message ("fqxv is the smallest of the three, on every platform") reads without
 axes.
 
@@ -40,7 +40,7 @@ FONT = "-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-seri
 SERIES = [
     ("fastq", "FASTQ"),
     ("sra", ".sra (NCBI)"),
-    ("fqxv", "fqxv --max"),
+    ("fqxv", "fqxv"),
 ]
 
 # Per-theme palette. Categorical slots blue/orange/aqua, stepped per surface;

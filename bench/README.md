@@ -319,9 +319,9 @@ sbatch slurm/bam_identity.sbatch ecoli_miseq  # any datasets.tsv row with a refe
 ```
 
 On E. coli MiSeq (2.19 M reads): **lossless is byte-identical at the BAM level**
-(content/body/place and the coordinate-sorted file all match); the reorder modes
-preserve output order on real SRA data (`order_changed=no`) so they are identical
-too; and lossy `--quality-bin` never moves a read (`place` matches) — only QUAL
+(content/body/place and the coordinate-sorted file all match); `--order any`
+keeps the order of this input (`order_changed=no`) so it is identical
+too, while `--order shuffle` renames and reorders the reads, as asked, and differs; and lossy `--quality-bin` never moves a read (`place` matches) — only QUAL
 changes, by a bounded amount (`qualdelta`). A `reorder-forced` control shuffles
 the identical read set and realigns: it exposes that **`bwa mem` itself is
 order-sensitive** (~1.2% of reads realign differently — deterministic, not
