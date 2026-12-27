@@ -1,5 +1,6 @@
 //! `fqxv` command-line interface — a thin front-end over the [`fqxv`] library.
 
+mod origin;
 mod output;
 mod password;
 mod progress;
@@ -313,6 +314,21 @@ enum Command {
         /// for unusual name conventions the detector doesn't recognize).
         #[arg(long, value_enum, help_heading = "Advanced")]
         platform: Option<Platform>,
+        /// Keep your own metadata, a JSON file, in the archive.
+        ///
+        /// Any valid JSON, such as sample details, stored compressed and just as it is
+        /// written. `fqxv info` shows it. Encrypted together with the reads by
+        /// `--encrypt`.
+        #[arg(long, value_name = "FILE", conflicts_with = "estimate")]
+        metadata: Option<PathBuf>,
+        /// What to record about the input files.
+        ///
+        /// `all` keeps each file's name (without its folder), size and MD5, and the MD5
+        /// of the FASTQ in it if it is gzipped. `checksums` leaves out the names. `fqxv
+        /// info` shows what was recorded, and `fqxv verify --source` checks the archive
+        /// against it.
+        #[arg(long, value_enum, default_value_t = SourceInfo::All, value_name = "WHAT", help_heading = "Advanced")]
+        source_info: SourceInfo,
         /// Directory for temporary files (default: `$TMPDIR`, or the system's).
         ///
         /// Used only on long reads, only above 2 GiB of FASTQ, and not with `--fast`
@@ -477,6 +493,13 @@ enum Command {
         /// Emit a JSON object instead of the human report.
         #[arg(long)]
         json: bool,
+        /// Passphrase for the encrypted parts of an archive: what it records about its
+        /// source files, and the reads for `--stats`.
+        ///
+        /// Everything else is shown without it. Never prompts; pass this or set
+        /// FQXV_PASSWORD.
+        #[arg(long, value_name = "PATH", help_heading = "Encryption")]
+        password_file: Option<PathBuf>,
     },
     /// Verify archive integrity (CRC checks) without writing output.
     ///
@@ -494,6 +517,14 @@ enum Command {
         /// footer, and inter-block framing bytes.
         #[arg(long)]
         quick: bool,
+        /// Also check that the archive decodes to the FASTQ it was made from.
+        ///
+        /// Decodes the whole archive and compares it with the MD5 of each source file,
+        /// recorded when it was compressed. Skipped, and reported so, if the archive
+        /// has no such record, or if the FASTQ held something archives do not keep:
+        /// text after the `+`, Windows line endings, or whatever a lossy option drops.
+        #[arg(long)]
+        source: bool,
         /// Emit tab-separated per-check rows instead of the human table.
         ///
         /// A batch prepends a `file` column so rows from different archives stay
@@ -514,6 +545,17 @@ enum Command {
         #[arg(long, value_name = "PATH", help_heading = "Encryption")]
         password_file: Option<PathBuf>,
     },
+}
+
+/// What `--source-info` records about the input files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SourceInfo {
+    /// Names, sizes and MD5s (default).
+    All,
+    /// Sizes and MD5s only.
+    Checksums,
+    /// Nothing.
+    None,
 }
 
 /// Read-order guarantee exposed on the CLI. Reordering (`Any`) is a compression
@@ -788,6 +830,8 @@ fn main() -> anyhow::Result<()> {
             quality_bin,
             platform,
             temp_dir,
+            metadata,
+            source_info,
             estimate,
             verify,
             rm_source,
@@ -872,6 +916,11 @@ fn main() -> anyhow::Result<()> {
                 no_rescue,
                 block_reads,
             );
+            let recorder = match source_info {
+                SourceInfo::None => None,
+                _ => Some(origin::Recorder::new(source_info == SourceInfo::All)),
+            }
+            .filter(|_| estimate.is_none());
             // With `--max-lossy`, picked from the first reads. Those of stdin cannot be
             // read twice, so they are kept to be put back in front of the rest.
             let mut head = None;
@@ -884,7 +933,9 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
                 let counter = Arc::new(AtomicU64::new(0));
-                let mut reader = open_input_with_counter(&inputs[0], Arc::clone(&counter))?;
+                // Only stdin is not opened again to be compressed.
+                let recorder = recorder.as_ref().filter(|_| from_stdin);
+                let mut reader = open_input_recorded(&inputs[0], Arc::clone(&counter), recorder)?;
                 let first = first_reads(&mut *reader)?;
                 let binning = coarsest_binning(&first, platform.map(Into::into))?;
                 if from_stdin {
@@ -915,6 +966,8 @@ fn main() -> anyhow::Result<()> {
             // round-trip decode below can reuse the same passphrase with no
             // second prompt.
             let verify_password = encrypt_spec.as_ref().map(|s| s.passphrase.clone());
+            let user_metadata = metadata.as_deref().map(origin::read_user_metadata);
+            let user_metadata = user_metadata.transpose()?;
             let (tile_band, tile_max_refs) = level_to_tile(level);
             let layout = long_read_layout((!best).then_some(level));
             let params = fqxv::Params {
@@ -967,6 +1020,7 @@ fn main() -> anyhow::Result<()> {
                 static_quality: static_quality || shares,
                 compact_names: None,
                 memory: None,
+                metadata: origin::metadata_source(recorder.clone(), user_metadata),
             };
             warn_redundant_binning(&inputs, params.quality_binning);
             // `--estimate` samples the input and reports a projected ratio/size
@@ -1023,7 +1077,9 @@ fn main() -> anyhow::Result<()> {
                     }
                     None => {
                         let counter = Arc::new(AtomicU64::new(0));
-                        let reader = open_input_with_counter(&inputs[0], Arc::clone(&counter))?;
+                        let recorder = recorder.as_ref();
+                        let reader =
+                            open_input_recorded(&inputs[0], Arc::clone(&counter), recorder)?;
                         (reader, counter)
                     }
                 };
@@ -1044,7 +1100,7 @@ fn main() -> anyhow::Result<()> {
                 let total = multi_input_len(&inputs, clusters);
                 let readers: Vec<Box<dyn Read + Send>> = inputs
                     .iter()
-                    .map(|p| open_input_with_counter(p, Arc::clone(&counter)))
+                    .map(|p| open_input_recorded(p, Arc::clone(&counter), recorder.as_ref()))
                     .collect::<anyhow::Result<_>>()?;
                 let bar = progress::Bar::start(spin_msg, cli.quiet, Arc::clone(&counter), total);
                 let stats = fqxv::compress_multi(readers, out, params)?;
@@ -1402,10 +1458,22 @@ fn main() -> anyhow::Result<()> {
             tsv,
             json,
             stats,
-        } => print_info(&inputs, tsv, json, stats, cli.threads)?,
+            password_file,
+        } => {
+            // Never prompts, like `verify`.
+            let password = password::resolve_passphrase_for_decode(password_file.as_deref(), false)
+                .context("resolving passphrase")?;
+            let opts = fqxv::DecodeOptions {
+                threads: cli.threads,
+                password,
+                ..Default::default()
+            };
+            print_info(&inputs, tsv, json, stats, &opts)?
+        }
         Command::Verify {
             inputs,
             quick,
+            source,
             tsv,
             json,
             password_file,
@@ -1414,7 +1482,7 @@ fn main() -> anyhow::Result<()> {
             // --password-file/$FQXV_PASSWORD.
             let password = password::resolve_passphrase_for_decode(password_file.as_deref(), false)
                 .context("resolving passphrase")?;
-            print_verify(&inputs, quick, tsv, json, cli.threads, password)?
+            print_verify(&inputs, quick, source, tsv, json, cli.threads, password)?
         }
     }
     Ok(())
@@ -1495,6 +1563,16 @@ struct InfoReport {
     /// `encrypted` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     encrypted_bytes: Option<u64>,
+    /// The files the archive was made from; present only when it records them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<origin::SourceJson>,
+    /// The JSON given with `compress --metadata`, as it was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<Box<serde_json::value::RawValue>>,
+    /// Whether the archive has either of those two but does not show them, because it is
+    /// encrypted and no passphrase was given, or because they are damaged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata_error: Option<String>,
     /// Content statistics from a full decode; present only with `--stats`.
     #[serde(skip_serializing_if = "Option::is_none")]
     stats: Option<StatsJson>,
@@ -1609,13 +1687,15 @@ struct FileInfo {
     file_size: u64,
     info: fqxv::Info,
     content: Option<fqxv::ContentStats>,
+    /// What the archive records of its origin, or why that cannot be read.
+    metadata: Result<fqxv::Metadata, String>,
     /// Whole-file CRC-32C as lowercase hex, or `None` for the footer-less layouts.
     crc_hex: Option<String>,
 }
 
 /// Inspect one archive's header/footer, and — with `stats` — decode it fully for
 /// content statistics. Shared by every `info` output format.
-fn gather_info(path: &Path, stats: bool, threads: usize) -> anyhow::Result<FileInfo> {
+fn gather_info(path: &Path, stats: bool, opts: &fqxv::DecodeOptions) -> anyhow::Result<FileInfo> {
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let info = fqxv::inspect(
         File::open(path).with_context(|| format!("opening input {}", path.display()))?,
@@ -1626,7 +1706,7 @@ fn gather_info(path: &Path, stats: bool, threads: usize) -> anyhow::Result<FileI
         Some(
             fqxv::content_stats(
                 File::open(path).with_context(|| format!("opening input {}", path.display()))?,
-                threads,
+                opts.clone(),
             )
             .with_context(|| format!("decoding {} for --stats", path.display()))?,
         )
@@ -1634,11 +1714,18 @@ fn gather_info(path: &Path, stats: bool, threads: usize) -> anyhow::Result<FileI
         None
     };
     let crc_hex = info.whole_file_crc.map(|c| format!("{c:08x}"));
+    let file = File::open(path).with_context(|| format!("opening input {}", path.display()))?;
+    let metadata = match fqxv::read_metadata(file, opts.clone()) {
+        Ok(m) => Ok(m.unwrap_or_default()),
+        Err(fqxv::Error::PasswordRequired) => Err("encrypted; needs the passphrase".to_string()),
+        Err(e) => Err(e.to_string()),
+    };
     Ok(FileInfo {
         path: path.to_path_buf(),
         file_size,
         info,
         content,
+        metadata,
         crc_hex,
     })
 }
@@ -1648,7 +1735,7 @@ fn print_info(
     tsv: bool,
     json: bool,
     stats: bool,
-    threads: usize,
+    opts: &fqxv::DecodeOptions,
 ) -> anyhow::Result<()> {
     let (files, batch) = resolve_fqxv_inputs(inputs)?;
 
@@ -1663,7 +1750,7 @@ fn print_info(
         header.push_str(&info_tsv_header(stats));
         println!("{header}");
         for path in &files {
-            let fi = gather_info(path, stats, threads)?;
+            let fi = gather_info(path, stats, opts)?;
             if batch {
                 println!("{}\t{}", path.display(), info_tsv_row(&fi));
             } else {
@@ -1679,11 +1766,11 @@ fn print_info(
         if batch {
             let reports = files
                 .iter()
-                .map(|p| gather_info(p, stats, threads).map(|fi| info_json_report(&fi)))
+                .map(|p| gather_info(p, stats, opts).map(|fi| info_json_report(&fi)))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             println!("{}", serde_json::to_string_pretty(&reports)?);
         } else {
-            let fi = gather_info(&files[0], stats, threads)?;
+            let fi = gather_info(&files[0], stats, opts)?;
             println!("{}", serde_json::to_string_pretty(&info_json_report(&fi))?);
         }
         return Ok(());
@@ -1693,7 +1780,7 @@ fn print_info(
         if i > 0 {
             println!();
         }
-        let fi = gather_info(path, stats, threads)?;
+        let fi = gather_info(path, stats, opts)?;
         print_info_human(&fi);
     }
     Ok(())
@@ -1827,6 +1914,17 @@ fn info_json_report(fi: &FileInfo) -> InfoReport {
         whole_file_crc: fi.crc_hex.clone(),
         encrypted: info.encrypted,
         encrypted_bytes: info.encrypted.then_some(info.encrypted_bytes),
+        sources: match &fi.metadata {
+            Ok(m) => origin::sources_json(info, m),
+            Err(_) => Vec::new(),
+        },
+        metadata: fi
+            .metadata
+            .as_ref()
+            .ok()
+            .and_then(|m| m.user.as_deref())
+            .and_then(|user| origin::user_json(user).ok()),
+        metadata_error: fi.metadata.as_ref().err().cloned(),
         stats: content.as_ref().map(|cs| StatsJson {
             reads: cs.reads,
             bases: cs.bases,
@@ -1979,6 +2077,14 @@ fn print_info_human(fi: &FileInfo) {
             "no".to_string()
         },
     );
+    match &fi.metadata {
+        Ok(m) => {
+            for [k, v] in origin::source_rows(info, m) {
+                meta_row(&k, v);
+            }
+        }
+        Err(e) => meta_row("source metadata", e.clone()),
+    }
     let mut meta = meta.build();
     meta.with(Style::rounded());
 
@@ -2016,6 +2122,9 @@ fn print_info_human(fi: &FileInfo) {
         if let Some(bpr) = bytes_per_read {
             println!("{bpr:.2} bytes/read");
         }
+    }
+    if let Ok(Some(user)) = fi.metadata.as_ref().map(|m| m.user.as_deref()) {
+        println!("metadata\n{}", origin::user_text(user));
     }
     if let Some(cs) = content {
         print!("{}", render_content_stats(cs));
@@ -2151,6 +2260,7 @@ struct VerifyJson {
 fn print_verify(
     inputs: &[PathBuf],
     quick: bool,
+    source: bool,
     tsv: bool,
     json: bool,
     threads: usize,
@@ -2173,9 +2283,20 @@ fn print_verify(
         };
         let r = File::open(path)
             .map_err(|e| format!("opening input {}: {e}", path.display()))
-            .and_then(|f| {
-                fqxv::verify_report(&f, quick, opts)
-                    .map_err(|e| format!("{} is not a readable fqxv archive: {e}", path.display()))
+            .and_then(|mut f| {
+                let mut report = fqxv::verify_report(&f, quick, opts.clone()).map_err(|e| {
+                    format!("{} is not a readable fqxv archive: {e}", path.display())
+                })?;
+                // Damage has been reported by now, and would only be so again.
+                if source && report.passed() {
+                    let found = origin::check_sources(&mut f, opts);
+                    report.checks.push(fqxv::VerifyCheck {
+                        name: "source md5".to_string(),
+                        ok: found.is_ok(),
+                        detail: found.unwrap_or_else(|e| format!("{e:#}")),
+                    });
+                }
+                Ok(report)
             });
         if !batch {
             // Single file: surface the error with context, exactly as before.
@@ -2594,7 +2715,7 @@ fn warn_held_in_memory(inputs: &[PathBuf]) {
 }
 
 fn open_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
-    decode_input(raw_input(path)?)
+    decode_input(raw_input(path)?, None)
 }
 
 /// Whether the decompress input is stdin (`-`). A stream can only be read once and
@@ -2689,23 +2810,35 @@ fn raw_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
 
 /// Wrap a raw source in the right decoder, sniffing gzip/BGZF from the leading
 /// magic bytes (identical decoded stream either way — see the module note above).
-fn decode_input(mut src: Box<dyn Read + Send>) -> anyhow::Result<Box<dyn Read + Send>> {
+/// `recorder` takes note of the file at the path given with it, and of the FASTQ in it.
+fn decode_input(
+    mut src: Box<dyn Read + Send>,
+    recorder: Option<(&origin::Recorder, &Path)>,
+) -> anyhow::Result<Box<dyn Read + Send>> {
     // Peek enough to classify: 2 bytes for gzip magic, 18 for a full BGZF header.
     let mut magic = [0u8; 18];
     let n = read_up_to(&mut src, &mut magic)?;
     let head = io::Cursor::new(magic[..n].to_vec());
-    let chained = head.chain(src);
-    if is_bgzf(&magic[..n]) {
+    let mut chained: Box<dyn Read + Send> = Box::new(head.chain(src));
+    let gzipped = n >= 2 && magic[..2] == [0x1f, 0x8b];
+    if let Some((recorder, path)) = recorder {
+        chained = recorder.file(path, chained, gzipped)?;
+    }
+    let text: Box<dyn Read + Send> = if is_bgzf(&magic[..n]) {
         // A few workers keep ahead of the one thread that parses.
         let workers = rayon::current_num_threads().clamp(1, BGZF_WORKERS);
         let workers = NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN);
-        Ok(Box::new(
-            noodles_bgzf::io::MultithreadedReader::with_worker_count(workers, chained),
+        Box::new(noodles_bgzf::io::MultithreadedReader::with_worker_count(
+            workers, chained,
         ))
-    } else if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-        Ok(Box::new(ReadAhead::new(MultiGzDecoder::new(chained))?))
+    } else if gzipped {
+        Box::new(ReadAhead::new(MultiGzDecoder::new(chained))?)
     } else {
-        Ok(Box::new(chained))
+        chained
+    };
+    match recorder.filter(|_| gzipped) {
+        Some((recorder, _)) => Ok(recorder.text(text)?),
+        None => Ok(text),
     }
 }
 
@@ -2719,11 +2852,21 @@ fn open_input_with_counter(
     path: &Path,
     count: Arc<AtomicU64>,
 ) -> anyhow::Result<Box<dyn Read + Send>> {
+    open_input_recorded(path, count, None)
+}
+
+/// [`open_input_with_counter`] for an input to be archived, which `recorder` takes note
+/// of.
+fn open_input_recorded(
+    path: &Path,
+    count: Arc<AtomicU64>,
+    recorder: Option<&origin::Recorder>,
+) -> anyhow::Result<Box<dyn Read + Send>> {
     let counted: Box<dyn Read + Send> = Box::new(CountingReader {
         inner: raw_input(path)?,
         count,
     });
-    decode_input(counted)
+    decode_input(counted, recorder.map(|r| (r, path)))
 }
 
 /// [`open_input_with_counter`] with a fresh counter returned alongside. `--estimate`

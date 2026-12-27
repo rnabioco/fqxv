@@ -87,6 +87,8 @@ const AAD_SPOOL: &[u8; 8] = b"FQXVTMP1";
 const AAD_SREF: &[u8; 8] = b"FQXVSRF1";
 /// See [`AAD_BLOCK`]; the quality table's domain tag.
 const AAD_QTABLE: &[u8; 8] = b"FQXVQTB1";
+/// See [`AAD_BLOCK`]; the metadata section's domain tag.
+const AAD_METADATA: &[u8; 8] = b"FQXVMTA1";
 
 /// Reserved block index for the footer's authentication tag. Real block
 /// indices are bounded by the container's per-block read/byte budgets, so
@@ -101,9 +103,11 @@ const GREF_INDEX: u64 = u64::MAX - 1;
 const ORDER_INDEX: u64 = u64::MAX - 2;
 /// Reserved block index for the quality table; see [`FOOTER_INDEX`].
 const QTABLE_INDEX: u64 = u64::MAX - 3;
+/// Reserved block index for the metadata section; see [`FOOTER_INDEX`].
+const METADATA_INDEX: u64 = u64::MAX - 4;
 /// Index of the first shared-reference frame; frame `n` has this plus `n`. Everything
 /// shares one key and the nonce depends on the index alone, so no block may have an index
-/// this high. `n` is 32 bits, which keeps frames clear of the four indices above.
+/// this high. `n` is 32 bits, which keeps frames clear of the five indices above.
 const SREF_BASE: u64 = 1 << 63;
 
 /// Errors from key derivation and authenticated encryption/decryption.
@@ -492,6 +496,22 @@ impl ArchiveCipher {
         self.open(AAD_QTABLE, QTABLE_INDEX, ciphertext)
     }
 
+    /// Seal the metadata section, which names the source files. An archive has at most
+    /// one.
+    #[must_use]
+    pub fn seal_metadata(&self, plaintext: &[u8]) -> Vec<u8> {
+        self.seal(AAD_METADATA, METADATA_INDEX, plaintext)
+    }
+
+    /// Open the section sealed by [`ArchiveCipher::seal_metadata`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Open`] on authentication failure.
+    pub fn open_metadata(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        self.open(AAD_METADATA, METADATA_INDEX, ciphertext)
+    }
+
     /// Seal frame `ordinal` of a short-read shared reference. The frames of an archive
     /// are counted from 0 in file order, whatever they hold, so each is bound to its
     /// place among them.
@@ -740,6 +760,18 @@ mod tests {
     }
 
     #[test]
+    fn the_metadata_is_nothing_else() {
+        let c = shared_cipher();
+        let ct = c.seal_metadata(b"names");
+        assert_eq!(c.open_metadata(&ct).unwrap(), b"names");
+        assert!(c.open_quality_table(&ct).is_err());
+        assert!(c.open_order_frame(&ct).is_err());
+        assert!(c.open_block(METADATA_INDEX, &ct).is_err());
+        assert!(c.open_metadata(&c.seal_quality_table(b"x")).is_err());
+        assert!(c.open_metadata(&c.seal_block(0, b"x")).is_err());
+    }
+
+    #[test]
     fn blocks_of_a_grouped_archive_open_only_in_one() {
         let plain = cipher_for(b"pw", [1; SALT_LEN], [2; NONCE_ID_LEN]);
         let grouped = cipher_for(b"pw", [1; SALT_LEN], [2; NONCE_ID_LEN]).for_grouped_archive();
@@ -776,6 +808,8 @@ mod tests {
             SREF_BASE - 1,
             frame(0),
             frame(u32::MAX),
+            METADATA_INDEX,
+            QTABLE_INDEX,
             ORDER_INDEX,
             GREF_INDEX,
             FOOTER_INDEX,

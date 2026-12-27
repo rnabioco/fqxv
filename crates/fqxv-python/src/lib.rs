@@ -24,7 +24,7 @@ use flate2::read::MultiGzDecoder;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyIOError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use fqxv_core::{
     Index, Params, Platform, QualityBinning, QualityTable, SequenceReader, Stream, StreamSelection,
@@ -1040,6 +1040,46 @@ fn inspect(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<PyInfo> {
     Ok(PyInfo { inner: info })
 }
 
+/// What an archive records about its origin: a dict with `sources`, one dict a source
+/// file, and `user`, the JSON given with `compress --metadata` (or `None`). `None` if it
+/// records nothing. An encrypted archive needs `password`.
+#[pyfunction]
+#[pyo3(signature = (source, *, password=None))]
+fn read_metadata<'py>(
+    py: Python<'py>,
+    source: &Bound<'_, PyAny>,
+    password: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let reader = open_source(source)?;
+    let opts = fqxv_core::DecodeOptions {
+        password: password_bytes(password)?,
+        ..Default::default()
+    };
+    let found = py
+        .detach(move || fqxv_core::read_metadata(reader, opts))
+        .map_err(map_err)?;
+    let Some(m) = found else {
+        return Ok(None);
+    };
+    let sources = m.sources.iter().map(|s| {
+        let d = PyDict::new(py);
+        d.set_item("name", s.name.as_deref())?;
+        d.set_item("bytes", s.file.map(|c| c.bytes))?;
+        d.set_item("md5", s.file.map(|c| c.md5_hex()))?;
+        d.set_item("fastq_bytes", s.text.map(|c| c.bytes))?;
+        d.set_item("fastq_md5", s.text.map(|c| c.md5_hex()))?;
+        Ok(d)
+    });
+    let user = match &m.user {
+        Some(text) => Some(py.import("json")?.call_method1("loads", (text,))?),
+        None => None,
+    };
+    let out = PyDict::new(py);
+    out.set_item("sources", sources.collect::<PyResult<Vec<_>>>()?)?;
+    out.set_item("user", user)?;
+    Ok(Some(out))
+}
+
 /// Parse the footer row-group index (plain layout only; rejects reorder archives).
 #[pyfunction]
 fn open_index(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<PyIndex> {
@@ -1481,6 +1521,7 @@ fn _fqxv(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decompress_to_path, m)?)?;
     m.add_function(wrap_pyfunction!(decompress_to_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
+    m.add_function(wrap_pyfunction!(read_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(open_index, m)?)?;
     m.add_function(wrap_pyfunction!(read_names, m)?)?;
     m.add_function(wrap_pyfunction!(read_sequences, m)?)?;

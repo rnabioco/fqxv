@@ -35,6 +35,7 @@ preserved for the split.
 | `--fast` | Compress quickly and in less memory, for a larger archive. Still lossless. The same as `--level 5`. See [Choosing a mode](#choosing-a-mode). |
 | `--max-lossy` | Smallest archive, at the cost of quality detail: **changes the data**. Rounds quality scores to the coarsest table for the platform (2 levels for short reads, 4 for Nanopore, 5 for PacBio) and otherwise compresses as the default does. See [Choosing a mode](#choosing-a-mode). |
 | `--estimate [<FORMAT>]` | Predict the archive size and compression ratio from a sample of the input, then exit **without writing anything**. Bare `--estimate` prints the human report; `--estimate tsv` prints a two-line table (`file`, `input_bytes`, `est_fqxv_bytes`, `ratio`). Conflicts with `--verify`. See [Estimating compression](#estimating-compression). |
+| `--metadata <FILE>` | Store a JSON document of your own in the archive, compressed. `fqxv info` prints it. See [Source files and metadata](#source-files-and-metadata). |
 | `--threads <N>` | Worker threads (default 0 = all available cores). |
 
 ### Advanced options
@@ -49,6 +50,7 @@ preserved for the split.
 | `--no-rescue` | With `--order any` or `shuffle`, cluster the reads and use the faster single-contig sequence codec only, without a shared reference or the adaptive assembly codecs. Holds the whole input in memory: at least twice the size of the uncompressed FASTQ, and often much more. Without reordering it does nothing, and warns. |
 | `--quality-bin <MODE>` | `lossless` (default), or a lossy table: `bin8`, `bin4`, `bin2` (Illumina), `ont`, `hifi` (long read). See [Lossy quality binning](#lossy-quality-binning). |
 | `--platform <NAME>` | Sequencing platform to record: `illumina`, `nanopore`, `pacbio`, `mgi`. Auto-detected from read names by default; pass to override. |
+| `--source-info <WHAT>` | What to record about the input files: `all` (default: names, sizes and MD5s), `checksums` (no names) or `none`. See [Source files and metadata](#source-files-and-metadata). |
 | `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system's). Used only on more than 2 GiB of long reads, and not with `--fast` or `--level`. |
 
 ### Encryption options
@@ -109,6 +111,37 @@ discarding their order and names.
     Maximum lossless compression used to need `--max`. It is now the default, and
     `--max` still works, still lossless, with a warning. It does not mean
     `--max-lossy`.
+
+## Source files and metadata
+
+Every archive records, for each input file:
+
+- its name, without the folder it was in;
+- the size and MD5 of the file as it was given, which is what `md5sum reads.fastq.gz` prints;
+- the size and MD5 of the FASTQ text inside it, which is what `md5sum` prints for the decompressed
+  file. [`verify --source`](verify.md#checking-against-the-source) decodes the archive and compares.
+
+Standard input has no name and is recorded without one. The MD5s are taken while the
+input is read, on threads of their own.
+
+`--metadata` adds a JSON document of your own:
+
+```bash
+echo '{"sample": "HG002", "instrument": "NovaSeq X", "run": "20261227_A01"}' > run.json
+fqxv compress reads_R1.fastq.gz reads_R2.fastq.gz -o reads.fqxv --metadata run.json
+fqxv info reads.fqxv
+```
+
+Any valid JSON up to 15 MiB is accepted, and it is kept as written. All of this is stored compressed
+at the end of the archive. In an [encrypted](#encryption) archive it is encrypted too.
+
+The name is part of the archive, so compressing the same reads from a renamed file gives an archive that
+differs in those bytes. Use `--source-info checksums` to leave names out, for
+archives that are compared byte for byte or that others should not learn a file name from.
+
+The MD5 of the `.gz` tells you which file the archive came from. It does not mean that fqxv can write
+that `.gz` again: `decompress` restores the FASTQ, and compressing it again usually gives
+different bytes.
 
 ## Examples
 

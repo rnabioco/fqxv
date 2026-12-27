@@ -412,6 +412,7 @@ pub(super) struct Archive<W: Write> {
     index: FooterIndex,
     stats: Stats,
     chain: Chain,
+    metadata: Option<MetadataSource>,
     /// Seals every frame and block, if the archive is to be encrypted.
     cipher: Option<fqxv_crypt::ArchiveCipher>,
 }
@@ -441,7 +442,7 @@ impl<W: Write> Archive<W> {
         };
         let header = if let Some(mut required_features) = shared {
             required_features |= params.names_feature();
-            let mut ext = encode_member_labels(&params.member_labels, group_size);
+            let mut ext = params.descriptive_ext(group_size);
             if let Some(e) = &encryption {
                 required_features |= crate::feature::ENCRYPTED;
                 ext.extend_from_slice(&encode_encryption_ext(e));
@@ -486,6 +487,7 @@ impl<W: Write> Archive<W> {
             },
             index,
             chain: Chain::default(),
+            metadata: params.metadata.clone(),
             cipher,
         })
     }
@@ -506,7 +508,8 @@ impl<W: Write> Archive<W> {
     /// Write the footer.
     pub(super) fn finish(mut self) -> Result<Stats> {
         let (index, reads) = (&self.index, self.stats.reads);
-        let footer = write_footer(&mut self.out, index, reads, self.cipher.as_ref())?;
+        let (metadata, cipher) = (self.metadata.as_ref(), self.cipher.as_ref());
+        let footer = write_footer(&mut self.out, index, reads, metadata, cipher)?;
         self.out.flush()?;
         self.stats.out_bytes += footer;
         Ok(self.stats)

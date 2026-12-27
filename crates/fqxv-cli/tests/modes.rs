@@ -158,7 +158,9 @@ fn max_lossy_rounds_quality_and_nothing_else() {
         let input = tmp(&format!("m5_{name}.fastq"));
         fs::write(&input, &fastq).unwrap();
         let file = format!("m5_{name}.fqxv");
-        let (bytes, said) = archive(input.to_str().unwrap(), &file, &["--max-lossy"]);
+        // A stream has no name to record, and the archives are compared below.
+        let args = ["--max-lossy", "--source-info", "checksums"];
+        let (bytes, said) = archive(input.to_str().unwrap(), &file, &args);
         assert!(
             said.contains(&format!("to {levels} levels")),
             "{name}: {said}"

@@ -872,7 +872,7 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
     {
         required_features |= crate::feature::COMPACT_NAMES;
     }
-    let mut ext = encode_member_labels(&params.member_labels, g);
+    let mut ext = params.descriptive_ext(g);
     if let Some(t) = &table {
         required_features |= crate::feature::STATIC_QUALITY;
         ext.extend_from_slice(&encode_quality_table_ext(t));
@@ -948,6 +948,8 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
     }
     let output_digest = od.finish();
     write_framed(&mut w, &output_digest.to_le_bytes())?;
+    let metadata = metadata_section(params.metadata.as_ref(), None)?;
+    w.write_all(&metadata)?;
     w.flush()?;
 
     // Each framed slice is [4 len][4 crc][bytes]; n_blocks is a bare [4].
@@ -968,7 +970,8 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
                 .iter()
                 .map(|(nm, q)| frame(nm.len()) + frame(q.len()))
                 .sum::<usize>()
-            + frame(DIGEST_LEN)) as u64;
+            + frame(DIGEST_LEN)
+            + metadata.len()) as u64;
     Ok(Stats {
         reads: n as u64,
         blocks: ranges.len() as u64,

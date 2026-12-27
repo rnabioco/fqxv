@@ -5729,3 +5729,153 @@ fn names_stay_readable_by_older_releases_unless_it_pays() {
         assert!(!fqxv_tokenizer::is_compact(&archive[r.start as usize..]));
     }
 }
+
+/// One archive of every layout, and the options that make it.
+fn every_layout() -> Vec<(&'static str, Vec<u8>, Params)> {
+    let short = synth_reads(300, 80, b'I');
+    let (deep, deep_params) = reference_wins_fixture();
+    let shared = super::shared_tests::files(1, 3000, 5).remove(0);
+    let plain = Params {
+        threads: 2,
+        block_reads: 100,
+        ..Params::default()
+    };
+    let sealed = Params {
+        encrypt: Some(encrypt_params(SEALED)),
+        ..plain.clone()
+    };
+    vec![
+        ("empty", Vec::new(), plain.clone()),
+        ("plain", short.clone(), plain),
+        ("sealed", short.clone(), sealed),
+        ("grouped", dealt_longreads(30), grouped_params(2)),
+        ("sealed grouped", dealt_longreads(30), sealed_params(2)),
+        ("reference", deep, deep_params(2)),
+        ("shared", shared, super::shared_tests::params()),
+    ]
+}
+
+/// What an archive with `params` and metadata has to be compared with, and itself.
+fn with_metadata(input: &[u8], params: &Params, m: &Metadata) -> (Vec<u8>, Vec<u8>) {
+    let write = |metadata: Option<MetadataSource>| {
+        let params = Params {
+            metadata,
+            ..params.clone()
+        };
+        let mut out = Vec::new();
+        let stats = compress_auto(input, &mut out, params).unwrap();
+        assert_eq!(stats.out_bytes, out.len() as u64);
+        out
+    };
+    (write(None), write(Some(m.clone().into())))
+}
+
+fn some_metadata() -> Metadata {
+    Metadata {
+        sources: vec![SourceFile {
+            name: Some("secret_name.fastq.gz".into()),
+            text: Some(Checksum {
+                bytes: 12,
+                md5: [3; 16],
+            }),
+            ..SourceFile::default()
+        }],
+        user: Some(r#"{"tissue": "liver"}"#.into()),
+    }
+}
+
+#[test]
+fn every_layout_keeps_metadata_beside_the_same_reads() {
+    let m = some_metadata();
+    let opts = DecodeOptions {
+        threads: 2,
+        password: Some(SEALED.to_vec()),
+        ..DecodeOptions::default()
+    };
+    for (what, input, params) in every_layout() {
+        let (without, with) = with_metadata(&input, &params, &m);
+        let read = |a: &[u8]| read_metadata(io::Cursor::new(a), opts.clone());
+        assert_eq!(read(&without).unwrap(), None, "{what}");
+        assert_eq!(read(&with).unwrap().as_ref(), Some(&m), "{what}");
+        assert_eq!(features_of(&with), features_of(&without), "{what}");
+
+        let mut out = Vec::new();
+        decompress(&with[..], &mut out, opts.clone()).unwrap();
+        assert!(out == input, "{what}");
+        verify(io::Cursor::new(&with), opts.clone()).unwrap();
+        let report = verify_report(&in_a_file(&with), false, opts.clone()).unwrap();
+        assert!(report.passed(), "{what}: {report:?}");
+        verify_quick(&in_a_file(&with), 2).unwrap();
+        let (a, b) = (
+            inspect(io::Cursor::new(&without)).unwrap(),
+            inspect(io::Cursor::new(&with)).unwrap(),
+        );
+        assert_eq!((a.reads, a.blocks), (b.reads, b.blocks), "{what}");
+        assert_eq!(a.seq_bytes, b.seq_bytes, "{what}");
+
+        let mut out = Vec::new();
+        let found = decompress_recover(io::Cursor::new(&with), &mut out, opts.clone()).unwrap();
+        assert!(out == input, "{what}: recovery {found:?}");
+
+        if params.encrypt.is_some() {
+            assert!(!contains_sub(&with, b"secret_name"), "{what}");
+            let err = read_metadata(io::Cursor::new(&with), 1).unwrap_err();
+            assert!(matches!(err, Error::PasswordRequired), "{what}: {err}");
+        }
+    }
+}
+
+#[test]
+fn the_clustered_layout_keeps_metadata_at_its_end() {
+    let m = some_metadata();
+    let input = synth_reads(300, 80, b'I');
+    let params = |metadata| Params {
+        reorder: true,
+        keep_order: true,
+        threads: 2,
+        metadata,
+        ..Params::default()
+    };
+    let without = compress_reorder_clustered(&input, params(None));
+    let with = compress_reorder_clustered(&input, params(Some(m.clone().into())));
+    assert_eq!(read_metadata(io::Cursor::new(&without), 1).unwrap(), None);
+    assert_eq!(read_metadata(io::Cursor::new(&with), 1).unwrap(), Some(m));
+    let mut out = Vec::new();
+    decompress(&with[..], &mut out, 2).unwrap();
+    assert!(out == input);
+    verify(io::Cursor::new(&with), 2).unwrap();
+    inspect(io::Cursor::new(&with)).unwrap();
+
+    // Losing it, or part of it, is noticed and costs no reads. The header's record of it
+    // takes the other three bytes.
+    for cut in [1, 30, with.len() - without.len() - 3] {
+        let cut = &with[..with.len() - cut];
+        assert!(read_metadata(io::Cursor::new(cut), 1).is_err());
+        assert!(verify(io::Cursor::new(cut), 2).is_err());
+        let mut out = Vec::new();
+        decompress(cut, &mut out, 2).unwrap();
+        assert!(out == input);
+    }
+}
+
+#[test]
+fn damaged_metadata_is_noticed_and_costs_no_reads() {
+    let m = some_metadata();
+    let input = synth_reads(300, 80, b'I');
+    let (_, archive) = with_metadata(&input, &Params::default(), &m);
+    let end = super::shared_tests::footer_of(&archive).start as usize;
+    let len = u32::from_le_bytes(archive[end - 8..end - 4].try_into().unwrap()) as usize;
+    for at in end - len..end {
+        let mut bad = archive.clone();
+        bad[at] ^= 0x10;
+        assert!(read_metadata(io::Cursor::new(&bad), 1).is_err(), "{at}");
+        assert!(verify_quick(&in_a_file(&bad), 1).is_err(), "{at}");
+        let report = verify_report(&in_a_file(&bad), true, 1).unwrap();
+        let failed: Vec<_> = report.checks.iter().filter(|c| !c.ok).collect();
+        assert_eq!(failed.len(), 1, "{at}");
+        assert_eq!(failed[0].name, "source metadata");
+        let mut out = Vec::new();
+        decompress(&bad[..], &mut out, 1).unwrap();
+        assert!(out == input, "{at}");
+    }
+}

@@ -168,6 +168,17 @@ print(info.reads, info.blocks, info.format_version, info.platform)
 `required_features`, `member_labels`, `grouped`, `encrypted`, `encrypted_bytes`, and, for
 the experimental [fitted quality table](../design/static-quality.md), `static_quality`,
 `quality_table_bytes` and `static_quality_blocks`.
+`read_metadata()` returns what `compress` recorded about the
+[source files](../cli/compress.md#source-files-and-metadata), and the JSON stored with `--metadata`,
+or `None` for an archive without either:
+
+```python
+meta = fqxv.read_metadata("reads.fqxv")
+for source in meta["sources"]:
+    print(source)
+print(meta["user"])
+```
+
 `inspect()` never needs a passphrase; `decompress_to_path`/
 `decompress_to_bytes` take a `password=` keyword for an
 [encrypted](#reading-encrypted-archives) archive, same as `fqxv.open()`.
@@ -424,6 +435,7 @@ except OSError as e:
 | `decompress_to_path(source, dest, *, threads=0, fasta=False, password=None, any_order=False)` | `int` | Read count; interleaved FASTQ, or single-line FASTA with `fasta=True` (quality skipped) |
 | `decompress_to_bytes(source, *, threads=0, fasta=False, password=None, any_order=False)` | `bytes` | Interleaved FASTQ, or single-line FASTA with `fasta=True` |
 | `inspect(source)` | `Info` | Header + footer metadata; no password needed, even for an encrypted archive |
+| `read_metadata(source, *, password=None)` | `dict` or `None` | Source file names and MD5s, and the user's JSON; an encrypted archive needs `password=` |
 | `open_index(source)` | `Index` | Footer row-group index (plain layout); raises on an encrypted archive |
 | `read_names(source, groups=None)` | `list[bytes]` | Names for the groups (or all) |
 | `read_sequences(source, groups=None)` | `list[bytes]` | Sequences for the groups (or all) |

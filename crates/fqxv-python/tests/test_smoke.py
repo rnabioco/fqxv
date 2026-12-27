@@ -8,6 +8,7 @@ at the repo root. Overrides:
   FQXV_FIXTURE  path to an existing archive to test instead of the built one
   FQXV_BIN      path to the `fqxv` CLI (else PATH, else target/{release,debug})
 """
+import hashlib
 import os
 import pathlib
 import shutil
@@ -98,6 +99,24 @@ def test_break_does_not_hang(archive):
     first = next(it)
     assert first is not None
     del it  # early drop must not deadlock the decode thread
+
+
+def test_read_metadata(tmp_path):
+    archive = _build_fixture(tmp_path)
+    raw = (tmp_path / "tiny.fastq").read_bytes()
+    md5 = hashlib.md5(raw).hexdigest()
+    assert fqxv.read_metadata(archive) == {
+        "sources": [
+            {
+                "name": "tiny.fastq",
+                "bytes": len(raw),
+                "md5": md5,
+                "fastq_bytes": len(raw),
+                "fastq_md5": md5,
+            }
+        ],
+        "user": None,
+    }
 
 
 @pytest.mark.parametrize("n", [1, 3, 10**6])
