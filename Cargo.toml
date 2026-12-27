@@ -65,7 +65,7 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "zero
 getrandom = "0.4"
 zeroize = { version = "1", features = ["derive"] }
 # fqxv-cli only: hidden-terminal-input passphrase prompt.
-rpassword = "7"
+rpassword = "8"
 
 # Dev/bench deps.
 proptest = "1"
