@@ -115,7 +115,11 @@ jobs:
           fi
           mkdir -p fuzz/corpus/container
           cp "$fixtures"/*.fqxv fuzz/corpus/container/
-          echo "Seeded the container corpus with $count archive(s):"
+          # Some archives decode to tens of megabytes, which takes the sanitized
+          # build longer than `-timeout` and so fails the run before it starts.
+          awk -F'\t' '!/^#/ && $2 > 16e6 {print $1}' "$fixtures/manifest.tsv" |
+            while read -r name; do rm "fuzz/corpus/container/$name.fqxv"; done
+          echo "Seeded the container corpus from $count archive(s):"
           ls -l fuzz/corpus/container/
       # `-malloc_limit_mb=0` (with ASAN_OPTIONS=allocator_may_return_null=1) stops
       # the sanitizer aborting when a decoder's `try_reserve` asks the allocator
