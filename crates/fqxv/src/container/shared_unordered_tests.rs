@@ -126,6 +126,115 @@ fn the_same_bytes_at_any_thread_count() {
     }
 }
 
+/// [`shuffled`], with the reference built from `spots` spots before any is coded.
+fn building_first(mut p: Params, spots: u64) -> Params {
+    p.shared_reference.as_mut().unwrap().build_first_spots = spots;
+    shuffled(p)
+}
+
+/// How many frames of a kind an archive has.
+fn frames(archive: &[u8], kind: FrameKind) -> usize {
+    let frames = shared::footer_of(archive).frames.unwrap();
+    frames.iter().filter(|f| f.kind == kind as u8).count()
+}
+
+#[test]
+fn a_reference_built_first_makes_it_smaller() {
+    for g in 1..=4 {
+        let input = shared::files(g, 6000, 60 + g as u64);
+        let whole = interleaved(&input);
+        let as_it_comes = pack(&input, shuffled(shared::params())).len();
+        // From everything, and from about half: the rest are then coded as they come.
+        for some in [u64::MAX, 2500] {
+            let params = |threads| Params {
+                threads,
+                ..building_first(shared::params(), some)
+            };
+            let archive = pack(&input, params(2));
+            assert!(archive.len() < as_it_comes, "group {g}, {some}");
+            assert!(!info(&archive).keep_order);
+            assert!(frames(&archive, FrameKind::Rewrite) <= usize::from(some == 2500));
+            // What was held is coded in chunks of the first one's size, 1500 spots, which
+            // blocks of three reads a spot do not divide.
+            let chunks = if some == 2500 { 2 + 7 } else { 4 };
+            assert!(g == 3 || frames(&archive, FrameKind::Extend) == chunks);
+            for threads in [1, 7, 32] {
+                assert!(
+                    archive == pack(&input, params(threads)),
+                    "{threads} threads"
+                );
+            }
+            let out = unpack(&archive, 3);
+            assert!(spots(&out, g) == spots(&whole, g), "group {g}, {some}");
+            for (n, r) in records(&archive, 2).iter().enumerate() {
+                let name = format!("r:{} {}:N:0", n / g, n % g + 1);
+                assert_eq!(r.name, name.as_bytes());
+            }
+            verify_roundtrip(IoCursor::new(&archive[..]), 2).unwrap();
+        }
+        // The limit on memory ends it too.
+        let mut p = building_first(shared::params(), u64::MAX);
+        p.shared_reference.as_mut().unwrap().build_first_memory = 1;
+        let archive = pack(&input, p);
+        assert!(spots(&unpack(&archive, 2), g) == spots(&whole, g));
+        assert!(archive != pack(&input, building_first(shared::params(), u64::MAX)));
+    }
+}
+
+#[test]
+fn one_chunk_is_coded_as_before() {
+    let one = shared::files(2, 1500, 65);
+    let archive = pack(&one, building_first(shared::params(), u64::MAX));
+    assert!(is_shared(&archive));
+    assert!(archive == pack(&one, shuffled(shared::params())));
+    // One more block, and it is not.
+    let more = shared::files(2, 1750, 65);
+    let archive = pack(&more, building_first(shared::params(), u64::MAX));
+    assert!(archive != pack(&more, shuffled(shared::params())));
+    assert!(spots(&unpack(&archive, 2), 2) == spots(&interleaved(&more), 2));
+}
+
+#[test]
+fn any_qualities_are_held() {
+    for g in [1, 2] {
+        // Four values, but for one block with a fifth, and coded from a table.
+        let input = statics::files(g, 28_000 / g, 66, 16_100 / g..16_200 / g);
+        let first = |threads| Params {
+            threads,
+            ..building_first(statics::params(g), 20_000 / g as u64)
+        };
+        let archive = pack(&input, first(2));
+        let i = info(&archive);
+        assert!(i.static_quality && i.static_quality_blocks > 0 && !i.keep_order);
+        assert!(spots(&unpack(&archive, 2), g) == spots(&interleaved(&input), g));
+        assert!(archive == pack(&input, first(1)) && archive == pack(&input, first(8)));
+
+        // Forty, as from older instruments, most of them high.
+        let mut r = Rng(67);
+        let mut input = shared::files(g, 5000, 68);
+        for f in &mut input {
+            let mut line = 0;
+            for b in f.iter_mut() {
+                match *b {
+                    b'\n' => line += 1,
+                    _ if line % 4 == 3 && r.below(20) == 0 => *b = 34 + r.below(40) as u8,
+                    _ => {}
+                }
+            }
+        }
+        let archive = pack(&input, building_first(statics::params(g), u64::MAX));
+        assert!(!info(&archive).keep_order);
+        let archive = [
+            archive,
+            pack(&input, building_first(shared::params(), u64::MAX)),
+        ];
+        assert_eq!(frames(&archive[1], FrameKind::Rewrite), 0);
+        for a in archive {
+            assert!(spots(&unpack(&a, 2), g) == spots(&interleaved(&input), g));
+        }
+    }
+}
+
 /// Spots keep order and names where the reference does not pay, as they do by default.
 #[test]
 fn pairs_it_does_not_help_get_the_plain_layout() {
@@ -140,6 +249,7 @@ fn pairs_it_does_not_help_get_the_plain_layout() {
     let input = [file(), file()];
     let archive = pack(&input, shuffled(shared::params()));
     assert!(archive == pack(&input, shared::params()));
+    assert!(archive == pack(&input, building_first(shared::params(), u64::MAX)));
     assert!(unpack(&archive, 2) == interleaved(&input));
 }
 
@@ -225,7 +335,7 @@ fn names_that_do_not_count_become_numbers() {
                 format!("@x.{n}\n").into_bytes()
             })
             .collect();
-        let archive = pack(&[input], shuffled(shared::params()));
+        let archive = pack(std::slice::from_ref(&input), shuffled(shared::params()));
         assert!(!info(&archive).keep_order);
         for (i, r) in records(&archive, 2).iter().enumerate() {
             let n = i + 1;
@@ -235,6 +345,11 @@ fn names_that_do_not_count_become_numbers() {
                 n.to_string()
             };
             assert_eq!(r.name, want.as_bytes(), "from {from}");
+        }
+        // Spots held together are named alike.
+        let archive = pack(&[input], building_first(shared::params(), u64::MAX));
+        for (i, r) in records(&archive, 2).iter().enumerate() {
+            assert_eq!(r.name, (i + 1).to_string().as_bytes(), "from {from}");
         }
     }
 }
@@ -319,13 +434,17 @@ fn it_is_refused_with_encryption() {
 fn errors_end_compression() {
     use super::tests::FailsAfter;
     let input = shared::files(1, 6000, 49).remove(0);
-    let whole = pack(std::slice::from_ref(&input), shuffled(shared::params())).len();
+    let whole = pack(
+        std::slice::from_ref(&input),
+        building_first(shared::params(), u64::MAX),
+    )
+    .len();
     let mut cut = input.clone();
     cut.truncate(input.len() - 150);
-    for threads in [1, 8] {
+    for (threads, first) in [(1, 0), (8, 0), (1, 3000), (8, u64::MAX)] {
         let params = || Params {
             threads,
-            ..shuffled(shared::params())
+            ..building_first(shared::params(), first)
         };
         let run = |input: Vec<u8>, left: usize| {
             let (tx, rx) = std::sync::mpsc::channel();

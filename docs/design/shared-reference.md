@@ -505,13 +505,41 @@ Three choices follow from the measurements:
 - *Whole spots are sorted*, so mates stay together and in order. Up to release 0.8
   `--order shuffle` kept the order and names of pairs, which cost more than it saved.
 - *Each chunk is sorted alone*, so memory does not grow with the file. A chunk's
-  qualities and bases are held until it has been placed: on 40 million human pairs the
-  peak was 47 GB at 16 threads and 53 GB at 32.
-- *The reference is not [built first](#building-the-reference-first).* Each chunk is
-  coded as it comes, and rewrites are stored. So the lead over the default is smaller on
-  inputs of more than one chunk: 1,682 MB for 40 million human pairs, against 1,716.
-  Building it first would make that sequence 104 to 113 MB smaller, by a run of the
-  encoder alone.
+  qualities and bases are held, packed, until it has been placed.
+
+The reference is [built first](#building-the-reference-first) here too, with three
+differences:
+
+- *Qualities wait uncoded*, because they are coded in the new order. They are packed (four
+  to a byte if they take at most four values, two if at most 16, else one) and then rANS
+  coded, which on the human genome brings a spot to about 101 bytes with its bases. So
+  112M spots take 12.0 GB. The limit of 16 GiB holds fewer spots of data with more
+  quality values.
+- *Held spots are coded in chunks as large as the first*, 24M spots, since small chunks save
+  less from sorting: on 40 million human pairs, chunks of 2M gave 969 MB of sequence and
+  large ones 960 (the encoder alone). If more than half the memory limit is held, chunks have
+  6M spots, because each is unpacked to be coded.
+- *Later chunks have 6M spots too*. One of 2M is only two or three blocks of pairs, too few
+  to keep the threads busy with quality.
+
+Measured with 32 threads, one run each, sizes in MB and memory in million KiB. The new
+archives were decoded by the code from before this change, and every spot matched the
+input. The genome's new archive was made on another node, of the same kind.
+
+| NA12878 | default | sorted, as it comes | **sorted, reference first** |
+| --- | --- | --- | --- |
+| 361M pairs, archive | 10,200 | 9,585 | **8,895** |
+| sequence | 4,286 | 3,903 | **3,233** |
+| compress | 1,016 s | 1,820 s | 1,278 s |
+| peak memory | 39.4 | 69.0 | 40.7 |
+
+It does not always pay. Two inputs only a little over one chunk came out slightly larger
+than as it comes, and took longer. Nothing checks for this yet:
+
+| | default | sorted, as it comes | sorted, reference first |
+| --- | --- | --- | --- |
+| SRR11361902, human ATAC, 27.6M pairs of 75 | 804.9 | **702.0**, 173 s | 704.6, 220 s |
+| SRR1045806, human ChIP, 30.6M reads of 36 | 592.3 | **462.2**, 70 s | 462.6, 95 s |
 
 If the first chunk is not smaller this way than without a reference, single reads are
 clustered as before and pairs get the plain layout, with their order and names.
