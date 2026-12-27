@@ -156,7 +156,7 @@ impl<W: Write> Salvage<'_, W> {
                 }
                 None => decode_block_parts(&p.payload, Shared::new(None, table))?,
             };
-            fastq_of(parts)
+            fastq_of(parts, Vec::new())
         };
         let decoded: Vec<_> = self
             .pool

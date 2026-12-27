@@ -1,13 +1,61 @@
 //! Following the encoder's reference.
 
 use crate::bases::decode_parts;
-use crate::copies::{Target, decode};
+use crate::copies::{Target, Uncopied, decode};
 use crate::histogram::Histogram;
 use crate::packed::PackedSeq;
 use crate::patch;
 use crate::reference::{MAX_REFERENCE, Reference};
 use crate::slice::Literals;
 use crate::{ByteReader, Error, Result};
+
+/// What of an extension or a rewrite can be decoded without the reference it is for,
+/// which is most of the work. It can be done well before the piece is applied.
+#[derive(Debug)]
+pub struct Ahead(Uncopied);
+
+/// How much a piece adds to a reference, as it states itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Added {
+    /// Bases of new sequence.
+    pub bases: u64,
+    /// Those of them that [`Ahead::decode`] would decode.
+    pub ahead: u64,
+}
+
+impl Ahead {
+    /// Get past what precedes the new sequence, and read its length.
+    fn start(src: &[u8], rewrite: bool) -> Result<(ByteReader<'_>, u64)> {
+        let mut r = ByteReader::new(src);
+        if !rewrite {
+            r.take_stream()?; // patches
+        }
+        let n = r.varint()?;
+        Ok((r, n))
+    }
+
+    /// Read how much `src` adds, decoding nothing. `rewrite` says which kind it is.
+    ///
+    /// # Errors
+    /// If the data is damaged.
+    pub fn size(src: &[u8], rewrite: bool) -> Result<Added> {
+        let (mut r, bases) = Self::start(src, rewrite)?;
+        r.take_stream()?;
+        let ahead = r.varint()?;
+        Ok(Added { bases, ahead })
+    }
+
+    /// Decode what can be. The caller must have found the result of [`Ahead::size`]
+    /// acceptable, since it decides how much memory this takes.
+    ///
+    /// # Errors
+    /// If the data is damaged.
+    pub fn decode(src: &[u8], rewrite: bool) -> Result<Self> {
+        let (mut r, n) = Self::start(src, rewrite)?;
+        let n = usize::try_from(n).map_err(|_| Error::Malformed("bad reference tokens"))?;
+        Uncopied::decode(&mut r, n).map(Ahead)
+    }
+}
 
 /// The decoder's copy of the shared reference. Give it every
 /// [`EncodedChunk::extend`](crate::EncodedChunk::extend) and every rewrite in the
@@ -67,12 +115,25 @@ impl ReferenceDecoder {
     /// If the data is damaged or the reference would exceed its limit. The reference
     /// is unusable afterwards, and every later call fails.
     pub fn extend(&mut self, src: &[u8]) -> Result<Histogram> {
+        self.extend_with(src, None)
+    }
+
+    /// [`extend`](Self::extend), given what [`Ahead::decode`] made of `src`.
+    ///
+    /// # Errors
+    /// As for [`extend`](Self::extend).
+    pub fn extend_with(&mut self, src: &[u8], ahead: Option<Ahead>) -> Result<Histogram> {
         self.start()?;
         let mut r = ByteReader::new(src);
         patch::decode_onto(r.take_stream()?, &mut self.rf)?;
         let n = self.new_bases(&mut r, self.rf.len())?;
         self.rf.open();
-        decode(&mut r, Target::Extend(&mut self.rf.seq), n)?;
+        decode(
+            &mut r,
+            Target::Extend(&mut self.rf.seq),
+            n,
+            ahead.map(|a| a.0),
+        )?;
         self.rf.close();
         let hist = Histogram::decode(r.rest(), &self.rf)?;
         self.broken = false;
@@ -84,12 +145,25 @@ impl ReferenceDecoder {
     /// # Errors
     /// As for [`extend`](Self::extend).
     pub fn rewrite(&mut self, src: &[u8]) -> Result<()> {
+        self.rewrite_with(src, None)
+    }
+
+    /// [`rewrite`](Self::rewrite), given what [`Ahead::decode`] made of `src`.
+    ///
+    /// # Errors
+    /// As for [`extend`](Self::extend).
+    pub fn rewrite_with(&mut self, src: &[u8], ahead: Option<Ahead>) -> Result<()> {
         self.start()?;
         let mut r = ByteReader::new(src);
         let mut new = Reference::new();
         let n = self.new_bases(&mut r, new.len())?;
         new.open();
-        decode(&mut r, Target::Rewrite(&mut new.seq, &self.rf), n)?;
+        decode(
+            &mut r,
+            Target::Rewrite(&mut new.seq, &self.rf),
+            n,
+            ahead.map(|a| a.0),
+        )?;
         new.close();
         if !r.rest().is_empty() {
             return Err(Error::Malformed("bytes after a reference rewrite"));

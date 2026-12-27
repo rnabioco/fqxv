@@ -8,6 +8,8 @@
 //! Everything is ordered by content and by read number, never by arrival, so the
 //! result does not depend on thread count.
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
 use fqxv_dna::{NON_ACGT, SYM2BASE};
 use rayon::prelude::*;
 
@@ -22,12 +24,48 @@ const PLACE_ROUNDS: usize = 3;
 const ROUNDS: usize = 5;
 /// K-mer records sorted at once, which bounds memory.
 const RECORDS_AT_ONCE: usize = 1 << 26;
+/// Overlaps checked side by side before those left are taken up in turn. Fewer means
+/// that more of them are found to be hopeless while that is still cheap.
+const EDGES_AT_ONCE: usize = 1 << 17;
+/// Sets of reads whose contigs are built by one task.
+const SETS_AT_ONCE: usize = 256;
 /// Offsets within a contig stay below this, so that sums of two fit an `i32`.
 const MAX_OFFSET: i64 = 1 << 30;
 
 /// The contig a read went to, and whether it is reversed there. `None` for a read
 /// whose contig was not kept.
 pub(crate) type Member = Option<(u32, bool)>;
+
+/// [`Member`]s that threads can fill in side by side.
+struct Members(Vec<AtomicU64>);
+
+impl Members {
+    const NONE: u64 = u64::MAX;
+
+    fn new(n: usize) -> Self {
+        Members(
+            (0..n)
+                .into_par_iter()
+                .map(|_| AtomicU64::new(Self::NONE))
+                .collect(),
+        )
+    }
+
+    fn set(&self, x: u32, contig: u32, rc: bool) {
+        let m = u64::from(contig) << 1 | u64::from(rc);
+        self.0[x as usize].store(m, Relaxed);
+    }
+
+    fn finish(self) -> Vec<Member> {
+        self.0
+            .into_par_iter()
+            .map(|m| match m.into_inner() {
+                Self::NONE => None,
+                m => Some(((m >> 1) as u32, m & 1 == 1)),
+            })
+            .collect()
+    }
+}
 
 /// Contigs, and where each input sequence went.
 pub(crate) struct Layout {
@@ -340,6 +378,16 @@ impl Layouts {
         (root, s)
     }
 
+    /// [`find`](Self::find) without shortening the way for the next search.
+    fn locate(&self, mut x: u32) -> (u32, Shift) {
+        let mut s = Shift::NONE;
+        while self.parent[x as usize] != x {
+            s = self.shift_of(x).after(s);
+            x = self.parent[x as usize];
+        }
+        (x, s)
+    }
+
     /// Join the sets of `a` and `b` given the overlap `s` between them. False if
     /// they already are one set, or it would grow too long to index.
     fn join(&mut self, a: u32, b: u32, s: Shift) -> bool {
@@ -395,21 +443,38 @@ fn lay_out(seqs: &[&[u8]], ids: &[u32], sample_bits: u32) -> Vec<Placed> {
     let mut sets = Layouts::new(ids.len());
     let mut used = vec![[false; 2]; ids.len()];
     let clash = |used: [bool; 2], want: [bool; 2]| (used[0] && want[0]) || (used[1] && want[1]);
-    for e in &edges {
-        let (a, b, s) = e.unpack();
-        let (ea, eb) = ends_used(len(a), len(b), s);
-        if clash(used[a as usize], ea) || clash(used[b as usize], eb) || !sets.join(a, b, s) {
-            continue;
-        }
-        for (x, e) in [(a, ea), (b, eb)] {
-            used[x as usize][0] |= e[0];
-            used[x as usize][1] |= e[1];
+    for edges in edges.chunks(EDGES_AT_ONCE) {
+        // Most overlaps come too late: an end they need is taken, or their sequences are
+        // in one set already. Neither is ever undone, so those can be dropped ahead of
+        // their turn, by many threads. What is left goes strictly in order.
+        let left: Vec<_> = edges
+            .par_iter()
+            .with_min_len(1024)
+            .filter_map(|e| {
+                let (a, b, s) = e.unpack();
+                let (ea, eb) = ends_used(len(a), len(b), s);
+                let late = clash(used[a as usize], ea)
+                    || clash(used[b as usize], eb)
+                    || sets.locate(a).0 == sets.locate(b).0;
+                (!late).then_some((a, b, s, ea, eb))
+            })
+            .collect();
+        for (a, b, s, ea, eb) in left {
+            if clash(used[a as usize], ea) || clash(used[b as usize], eb) || !sets.join(a, b, s) {
+                continue;
+            }
+            for (x, e) in [(a, ea), (b, eb)] {
+                used[x as usize][0] |= e[0];
+                used[x as usize][1] |= e[1];
+            }
         }
     }
     drop((edges, used));
     let mut placed: Vec<Placed> = (0..ids.len() as u32)
+        .into_par_iter()
+        .with_min_len(4096)
         .map(|id| {
-            let (set, s) = sets.find(id);
+            let (set, s) = sets.locate(id);
             Placed {
                 set,
                 start: s.span(len(id)).0 as i32,
@@ -426,11 +491,11 @@ fn lay_out(seqs: &[&[u8]], ids: &[u32], sample_bits: u32) -> Vec<Placed> {
 /// Votes for each base of a contig being built.
 type Votes = Vec<[u16; 4]>;
 
-/// The contigs of one set.
+/// The contigs of some sets.
 #[derive(Default)]
 struct Consensus {
     contigs: Vec<Vec<u8>>,
-    /// Sequence, contig within this set, and strand.
+    /// Sequence, contig among these, and strand.
     members: Vec<(u32, u32, bool)>,
     /// Sequences that disagree with the rest where they were placed.
     rejected: Vec<u32>,
@@ -450,9 +515,9 @@ impl Consensus {
         votes.clear();
     }
 
-    /// Vote on the bases of a set laid out in order.
-    fn build(seqs: &[&[u8]], ids: &[u32], weights: &[u16], set: &[Placed]) -> Self {
-        let mut out = Self::default();
+    /// Vote on the bases of a set laid out in order, and add its contigs.
+    fn add(&mut self, seqs: &[&[u8]], ids: &[u32], weights: &[u16], set: &[Placed]) {
+        let out = self;
         let mut votes: Votes = Vec::new();
         let mut codes: Vec<u8> = Vec::new();
         let mut base = set[0].start;
@@ -512,7 +577,6 @@ impl Consensus {
             out.members.push((x, out.contigs.len() as u32, p.rc));
         }
         out.finish(&mut votes);
-        out
     }
 }
 
@@ -520,32 +584,42 @@ impl Consensus {
 /// are votes per sequence, one each if absent.
 fn round(seqs: &[&[u8]], weights: &[u16], sample_bits: u32) -> Layout {
     let mut contigs: Vec<Vec<u8>> = Vec::new();
-    let mut members: Vec<Member> = vec![None; seqs.len()];
+    let members = Members::new(seqs.len());
     let mut ids: Vec<u32> = (0..seqs.len() as u32).collect();
     for _ in 0..PLACE_ROUNDS {
         if ids.is_empty() {
             break;
         }
         let placed = lay_out(seqs, &ids, sample_bits);
-        let sets: Vec<&[Placed]> = placed.chunk_by(|a, b| a.set == b.set).collect();
-        let built: Vec<Consensus> = sets
-            .par_iter()
-            .with_min_len(64)
-            .map(|set| Consensus::build(seqs, &ids, weights, set))
+        let sets: Vec<&[Placed]> = placed.par_chunk_by(|a, b| a.set == b.set).collect();
+        let mut built: Vec<Consensus> = sets
+            .par_chunks(SETS_AT_ONCE)
+            .map(|sets| {
+                let mut out = Consensus::default();
+                for set in sets {
+                    out.add(seqs, &ids, weights, set);
+                }
+                out
+            })
             .collect();
+        drop(sets);
+        // Contigs are numbered through, in the order of the sets.
+        let mut firsts = Vec::with_capacity(built.len());
         let mut rejected = Vec::new();
-        for c in built {
-            let first = contigs.len() as u32;
-            for (x, k, rc) in c.members {
-                members[x as usize] = Some((first + k, rc));
-            }
-            contigs.extend(c.contigs);
-            rejected.extend(c.rejected);
+        for c in &mut built {
+            firsts.push(contigs.len() as u32);
+            contigs.append(&mut c.contigs);
+            rejected.append(&mut c.rejected);
         }
+        built.into_par_iter().zip(firsts).for_each(|(c, first)| {
+            for (x, k, rc) in c.members {
+                members.set(x, first + k, rc);
+            }
+        });
         ids = rejected;
     }
     for x in ids {
-        members[x as usize] = Some((contigs.len() as u32, false));
+        members.set(x, contigs.len() as u32, false);
         let s = seqs[x as usize];
         contigs.push(
             s.iter()
@@ -553,6 +627,7 @@ fn round(seqs: &[&[u8]], weights: &[u16], sample_bits: u32) -> Layout {
                 .collect(),
         );
     }
+    let members = members.finish();
     Layout { contigs, members }
 }
 
@@ -565,20 +640,20 @@ pub(crate) fn assemble(seqs: &[&[u8]], sample_bits: u32) -> Layout {
         if n < 2 {
             break;
         }
-        let mut weights = vec![0u16; n];
-        for (c, _) in all.members.iter().flatten() {
-            let w = &mut weights[*c as usize];
-            *w = (*w + 1).min(2000);
-        }
+        let weights: Vec<u16> = all
+            .sizes()
+            .into_par_iter()
+            .map(|n| n.min(2000) as u16)
+            .collect();
         let next = {
             let seqs: Vec<&[u8]> = all.contigs.iter().map(Vec::as_slice).collect();
             round(&seqs, &weights, sample_bits)
         };
-        for m in all.members.iter_mut().flatten() {
+        all.members.par_iter_mut().flatten().for_each(|m| {
             if let Some((c, rc)) = next.members[m.0 as usize] {
                 *m = (c, m.1 != rc);
             }
-        }
+        });
         all.contigs = next.contigs;
         // Stop when a round joins fewer than 3% of the contigs.
         if all.contigs.len() * 100 > n * 97 {
@@ -604,18 +679,18 @@ impl Layout {
             i += 1;
             new_id[i - 1].is_some()
         });
-        for m in &mut self.members {
+        self.members.par_iter_mut().for_each(|m| {
             *m = m.and_then(|(c, rc)| Some((new_id[c as usize]?, rc)));
-        }
+        });
     }
 
     /// How many input sequences each contig holds.
     pub(crate) fn sizes(&self) -> Vec<u32> {
-        let mut n = vec![0; self.contigs.len()];
-        for (c, _) in self.members.iter().flatten() {
-            n[*c as usize] += 1;
-        }
-        n
+        let n: Vec<AtomicU32> = self.contigs.iter().map(|_| AtomicU32::new(0)).collect();
+        self.members.par_iter().flatten().for_each(|&(c, _)| {
+            n[c as usize].fetch_add(1, Relaxed);
+        });
+        n.into_iter().map(AtomicU32::into_inner).collect()
     }
 }
 
@@ -663,21 +738,15 @@ pub(crate) fn scaffold(contigs: Vec<Vec<u8>>, links: &[(Member, Member)]) -> Vec
         }
     }
     let mut contigs: Vec<Option<Vec<u8>>> = contigs.into_iter().map(Some).collect();
-    let mut out = Vec::with_capacity(contigs.len());
+    let mut out: Vec<(Vec<u8>, bool)> = Vec::with_capacity(contigs.len());
     for c in 0..contigs.len() {
         // Start each chain from an end that nothing is joined to.
         let Some(free) = [2 * c, 2 * c + 1].into_iter().find(|&e| next[e] == FREE) else {
             continue;
         };
         let mut enter = free as u32;
-        while let Some(mut s) = contigs[enter as usize / 2].take() {
-            if enter & 1 == 1 {
-                s.reverse();
-                for b in &mut s {
-                    *b = complement(*b);
-                }
-            }
-            out.push(s);
+        while let Some(s) = contigs[enter as usize / 2].take() {
+            out.push((s, enter & 1 == 1));
             let leave = next[enter as usize ^ 1];
             if leave == FREE {
                 break;
@@ -685,7 +754,17 @@ pub(crate) fn scaffold(contigs: Vec<Vec<u8>>, links: &[(Member, Member)]) -> Vec
             enter = leave;
         }
     }
-    out
+    out.into_par_iter()
+        .map(|(mut s, reversed)| {
+            if reversed {
+                s.reverse();
+                for b in &mut s {
+                    *b = complement(*b);
+                }
+            }
+            s
+        })
+        .collect()
 }
 
 #[cfg(test)]

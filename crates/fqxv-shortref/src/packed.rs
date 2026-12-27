@@ -1,6 +1,7 @@
 //! Bases packed two bits each, 32 to a word.
 
 use fqxv_dna::{NON_ACGT, SYM2BASE, code_strict};
+use rayon::prelude::*;
 
 /// Bases per word.
 pub(crate) const WORD: usize = 32;
@@ -28,6 +29,15 @@ pub(crate) fn revcomp_word(w: u64, n: usize) -> u64 {
     x = ((x >> 4) & 0x0F0F_0F0F_0F0F_0F0F) | ((x & 0x0F0F_0F0F_0F0F_0F0F) << 4);
     x = ((x >> 2) & 0x3333_3333_3333_3333) | ((x & 0x3333_3333_3333_3333) << 2);
     x >> (2 * (WORD - n))
+}
+
+/// Up to 32 ASCII bases as a word. Anything but uppercase A/C/G/T becomes `A`.
+#[inline]
+fn pack(bases: &[u8]) -> u64 {
+    bases.iter().enumerate().fold(0u64, |w, (i, &b)| {
+        let code = code_strict(b);
+        w | u64::from(if code == NON_ACGT { 0 } else { code }) << (2 * i)
+    })
 }
 
 /// Mask covering the low `n` bases of a word.
@@ -111,11 +121,51 @@ impl PackedSeq {
     pub fn extend_bases(&mut self, bases: &[u8]) {
         self.reserve(bases.len());
         for c in bases.chunks(WORD) {
-            let w = c.iter().enumerate().fold(0u64, |w, (i, &b)| {
-                let code = code_strict(b);
-                w | u64::from(if code == NON_ACGT { 0 } else { code }) << (2 * i)
+            self.push_word(pack(c), c.len());
+        }
+    }
+
+    /// [`extend_bases`](Self::extend_bases) for each of `seqs` in order, packed by many
+    /// threads.
+    pub(crate) fn extend_all(&mut self, seqs: &[&[u8]]) {
+        /// Words filled by one task.
+        const PIECE: usize = 1 << 15;
+        // Where each starts, with the first moved back to the start of a word.
+        let lead = self.len % WORD;
+        let mut starts = Vec::with_capacity(seqs.len() + 1);
+        let mut end = lead;
+        for s in seqs {
+            starts.push(end);
+            end += s.len();
+        }
+        self.reserve(end - lead);
+        let first = self.len / WORD;
+        let kept = self.words.get(first).copied().unwrap_or(0);
+        self.len += end - lead;
+        self.words.resize(self.len.div_ceil(WORD), 0);
+        self.words[first..]
+            .par_chunks_mut(PIECE)
+            .enumerate()
+            .for_each(|(k, words)| {
+                let from = k * PIECE * WORD;
+                let (mut at, to) = (from.max(lead), (from + words.len() * WORD).min(end));
+                // The last that starts at or before `at`. Empty ones are stepped over.
+                let mut i = starts.partition_point(|&s| s <= at).max(1) - 1;
+                while at < to {
+                    let mut rest = &seqs[i][at - starts[i]..];
+                    rest = &rest[..rest.len().min(to - at)];
+                    while !rest.is_empty() {
+                        let room = WORD - at % WORD;
+                        let (c, left) = rest.split_at(rest.len().min(room));
+                        words[(at - from) / WORD] |= pack(c) << (2 * (at % WORD));
+                        at += c.len();
+                        rest = left;
+                    }
+                    i += 1;
+                }
             });
-            self.push_word(w, c.len());
+        if let Some(w) = self.words.get_mut(first) {
+            *w |= kept;
         }
     }
 
@@ -277,6 +327,25 @@ mod tests {
         let mut v = Vec::new();
         p.unpack_into(0, p.len(), &mut v);
         v
+    }
+
+    #[test]
+    fn many_at_once_equal_one_after_another() {
+        // Long enough for more than one task, and empty ones where they may matter.
+        let long = b"ACGTTGCAGGTCA".repeat(100_000);
+        for lead in [0, 1, 31, 32, 45] {
+            for seqs in [
+                &[][..],
+                &[&b""[..]],
+                &[b"", b"ACG", b"", b"", &long, b"T", &long[5..], b""],
+            ] {
+                let mut one = PackedSeq::from_bases(&long[..lead]);
+                let mut all = one.clone();
+                seqs.iter().for_each(|s| one.extend_bases(s));
+                all.extend_all(seqs);
+                assert!(one == all, "{lead} {}", seqs.len());
+            }
+        }
     }
 
     proptest! {

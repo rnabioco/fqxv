@@ -77,7 +77,7 @@ mod slice;
 mod testutil;
 
 pub use align::{Alignment, MAX_PLACED, Placement};
-pub use decoder::{ChunkLiterals, ReferenceDecoder};
+pub use decoder::{Added, Ahead, ChunkLiterals, ReferenceDecoder};
 pub use encoder::{
     CHUNK_SPOTS, ChunkBases, EncodedChunk, Encoder, FIRST_CHUNK_SPOTS, Params, PendingChunk,
 };
