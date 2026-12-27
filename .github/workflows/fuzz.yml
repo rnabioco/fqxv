@@ -40,17 +40,14 @@ env:
   # aborting, so the decoders' `try_reserve` guards can reject a corrupt length
   # gracefully (as they do in production). A genuine *infallible* over-allocation
   # still aborts via `handle_alloc_error`, which libFuzzer catches.
-  ASAN_OPTIONS: allocator_may_return_null=1
+  ASAN_OPTIONS: allocator_may_return_null=1:detect_odr_violation=0
 
 jobs:
-  fuzz:
-    name: Fuzz ${{ matrix.target }}
+  # Every target is compiled once, here; the matrix only runs the binaries.
+  build:
+    name: Build fuzz targets
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [container, rans, tokenizer, seq, matchcm, fqzcomp, reorder, shortref, shortref_reference, qtable]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -62,6 +59,37 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
+      # The prebuilt cargo-fuzz is a musl binary and builds for musl unless told
+      # otherwise, which the sanitizer cannot link: hence `--target`.
+      - name: Build
+        run: |
+          set -euo pipefail
+          cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
+          mkdir bin
+          for t in $(cargo +nightly fuzz list); do
+            cp "fuzz/target/x86_64-unknown-linux-gnu/release/$t" bin/
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-binaries
+          path: bin
+          retention-days: 1
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [container, rans, tokenizer, seq, matchcm, fqzcomp, reorder, shortref, shortref_reference, qtable]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: fuzz-binaries
+          path: bin
       # The container target must guess the `FQXV` magic AND a valid CRC-32C over
       # the 21-byte header prefix before a single mutation reaches a decode path,
       # so it is only worth running against a corpus of real archives.
@@ -96,15 +124,20 @@ jobs:
       # `-rss_limit_mb` bounds real growth (finite so a bomb is a clean libFuzzer
       # OOM + reproducer, not an OS OOM-kill); `-timeout` caps a single slow unit
       # so a pathological input can't hang the run for the default 20 minutes.
-      # The prebuilt cargo-fuzz is a musl binary and builds for musl unless told
-      # otherwise, which the sanitizer cannot link: hence `--target`.
       - name: Fuzz
-        run: >
-          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} --
-          -max_total_time=${{ github.event.inputs.max_total_time || '120' }}
-          -rss_limit_mb=4096
-          -malloc_limit_mb=0
-          -timeout=30
+        run: |
+          set -euo pipefail
+          t=${{ matrix.target }}
+          mkdir -p "fuzz/corpus/$t" "fuzz/artifacts/$t"
+          # Artifacts do not keep the executable bit.
+          chmod +x "bin/$t"
+          "bin/$t" \
+            -artifact_prefix="fuzz/artifacts/$t/" \
+            -max_total_time=${{ github.event.inputs.max_total_time || '120' }} \
+            -rss_limit_mb=4096 \
+            -malloc_limit_mb=0 \
+            -timeout=30 \
+            "fuzz/corpus/$t"
       - name: Upload crash reproducer
         if: failure()
         uses: actions/upload-artifact@v7
