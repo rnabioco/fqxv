@@ -15,6 +15,7 @@ fn params(g: usize) -> Params {
             first_chunk_spots: 12_000 / g,
             chunk_spots: 4000 / g,
             rewrite_after: vec![16_000 / g as u64],
+            build_first_spots: 0,
             ..SharedReference::default()
         }),
         ..shared::params()
@@ -178,6 +179,38 @@ fn only_the_quality_changes() {
         plain.len() - tabled.len(),
         (p.qual_bytes - t.qual_bytes) as usize - QUALITY_TABLE_EXT_BYTES - FOOTER_TABLE_BYTES
     );
+}
+
+#[test]
+fn a_reference_built_first_leaves_the_quality_alone() {
+    for g in [1, 2] {
+        // One block has a fifth value, so not every block uses the table.
+        let input = files(g, 28_000 / g, 90 + g as u64, 16_100 / g..16_200 / g);
+        let first = |threads, static_quality| {
+            let mut p = params(g);
+            p.shared_reference.as_mut().unwrap().build_first_spots = 20_000 / g as u64;
+            Params {
+                threads,
+                static_quality,
+                ..p
+            }
+        };
+        let archive = pack(&input, first(2, true));
+        assert!(unpack(&archive).unwrap() == interleaved(&input));
+        for threads in [1, 7] {
+            assert!(archive == pack(&input, first(threads, true)));
+        }
+        let (a, b) = (info(&archive), info(&pack(&input, params(g))));
+        assert!(a.shared_reference && a.static_quality);
+        assert_eq!((a.blocks, a.static_quality_blocks), (7, 6));
+        assert_eq!(
+            (a.names_bytes, a.qual_bytes, a.static_quality_blocks),
+            (b.names_bytes, b.qual_bytes, b.static_quality_blocks)
+        );
+        assert_ne!(a.seq_bytes, b.seq_bytes);
+        let c = info(&pack(&input, first(2, false)));
+        assert_eq!(a.seq_bytes, c.seq_bytes);
+    }
 }
 
 #[test]

@@ -634,7 +634,32 @@ fn round(seqs: &[&[u8]], weights: &[u16], sample_bits: u32) -> Layout {
 /// Assemble `seqs`, which hold uppercase A/C/G/T/N. Every one ends up in a contig,
 /// though a base of it may have been outvoted.
 pub(crate) fn assemble(seqs: &[&[u8]], sample_bits: u32) -> Layout {
-    let mut all = round(seqs, &[], sample_bits);
+    join_contigs(round(seqs, &[], sample_bits), sample_bits)
+}
+
+/// [`assemble`] the sequences `seqs` and those in `more`, which end at `ends`. They are
+/// dropped once they are not needed, before the memory for later rounds is.
+pub(crate) fn assemble_owned(
+    seqs: Vec<Vec<u8>>,
+    more: Vec<u8>,
+    ends: &[usize],
+    sample_bits: u32,
+) -> Layout {
+    let first = {
+        let mut all: Vec<&[u8]> = seqs.iter().map(Vec::as_slice).collect();
+        let mut from = 0;
+        for &e in ends {
+            all.push(&more[from..e]);
+            from = e;
+        }
+        round(&all, &[], sample_bits)
+    };
+    drop((seqs, more));
+    join_contigs(first, sample_bits)
+}
+
+/// The rounds of assembly after the first, over its contigs.
+fn join_contigs(mut all: Layout, sample_bits: u32) -> Layout {
     for _ in 1..ROUNDS {
         let n = all.contigs.len();
         if n < 2 {

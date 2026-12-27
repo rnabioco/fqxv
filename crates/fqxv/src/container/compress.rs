@@ -217,7 +217,7 @@ pub struct Params {
     /// makes the archive smaller ([`crate::feature::SHARED_REFERENCE`]). Read order is
     /// kept. Ignored for long reads, for more than four reads per spot, and together with
     /// [`Params::reorder`]. The CLI sets it by default. Writing a human genome takes
-    /// about 35 GB of memory (60 GB at the CLI's top level), and reading it about 19 GB.
+    /// about 40 GB of memory, and reading it about 21 GB.
     pub shared_reference: Option<SharedReference>,
     /// Fit a table to the file's qualities and code from it every block whose quality
     /// stream comes out smaller that way ([`crate::feature::STATIC_QUALITY`]). It

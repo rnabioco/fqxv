@@ -181,6 +181,10 @@ saved split read per contig junction. Code the new reference as copies of the ol
 one, then drop the old. On the human run this took the reference from 3.68 to 2.91
 Gbases, and later from 3.54 to 3.10, for 194 MB in total.
 
+Steps 1 to 6 describe input coded as it arrives. Input of more than one chunk is now
+[held back until the reference is built](#building-the-reference-first), and rewrites
+within that part are not stored.
+
 **7. Code the reference.** Find copies of at least 28 bases in the existing
 reference on either strand, continuing over single substitutions. Code what is
 left with `fqxv-seq` (order 11 plus a hashed order 16).
@@ -213,6 +217,61 @@ Three rules for the implementation:
 - **Clean room.** The ideas of assembling a reference and coding against it are
   from the SPRING and PgRC papers. Implement from this page and the papers, never
   from their source, and update `THIRD-PARTY-NOTICES.md`.
+
+### Building the reference first
+
+Coding each chunk as it arrives stores reference that a rewrite then replaces, and codes
+the early chunks against a poor one. On the human run 4.71 Gbases were stored as new
+sequence and 185 MB as rewrites, for a reference of 3.52 Gbases, and spots took 10 to 12
+bytes until the rewrite at 112M against 9 after it.
+
+So if a second chunk follows the first, the encoder holds reads back:
+
+1. Encode the first chunk and decide whether the reference pays, as before. If there is
+   no second chunk, that is the archive.
+2. Otherwise discard what was coded and keep the reference. Extend it from later chunks,
+   with the usual rewrites but coding nothing, until 112M spots are held or they take
+   16 GiB.
+3. Merge once more. Encode the held spots, in chunks of the usual later size, against the
+   result. The first extend frame stores all of it. Held reads add nothing further; they
+   have had their chance.
+4. Go on with the rest of the input as it arrives.
+
+The format does not change: these are the frames any writer could have written. Limits
+count spots and coded bytes, so the output does not depend on threads or free memory.
+
+**Why hold part of the input in memory.** A second pass over the input cannot serve
+pipes, and inflates and parses everything twice. A temporary file for a human genome
+would need about 34 GB (computed). Neither buys much: on a 1/64-scale model of the human run
+(chr21, every size divided by 64), a prototype's sequence went from 57.79 MB to 51.63 MB with
+the equivalent of 112M spots held and to 51.23 MB with all of them. 48M spots gave
+54.53 MB. Held spots take about 12.9 GB for human: bases at two bits, names and quality as they
+will be stored. That is less than assembling the first chunk needed, so the peak stays
+there or at the last merge.
+
+**Measured**, whole human genome with a quality table, 32 threads, one run each on the
+same node. The new archive was decoded by the code from before this change, and matched
+the input.
+
+| | as it arrives | **reference first** |
+| --- | --- | --- |
+| archive | 10.983 GB | **10.363 GB** (-5.6%) |
+| sequence | 4.894 GB | **4.286 GB** (-12.4%) |
+| compress, wall and CPU | 874 s, 19,776 s | 939 s, 21,948 s |
+| compress, peak memory | 42.0 million KiB | 39.9 million KiB |
+| decompress to a pipe, wall and CPU | 255 s, 3,483 s | 205 s, 3,418 s |
+| decompress, peak memory | 26.2 million KiB | 20.8 million KiB |
+
+Peak memory fell because blocks waiting for the encoder are now held at two bits a base,
+which both layouts would gain from. Without that, holding the spots took 49 million KiB.
+
+An input just over one chunk pays the most time, as its first chunk is coded twice. The
+first 40M spots of the same set, read from pipes, took 404 s for 283 s, and 5,993 CPU
+seconds for 3,780. The archive went from 1.846 GB to 1.734 GB (-6.1%).
+
+One cost is latency: nothing is written until the held part is in, instead of the first
+chunk. Another is access: a reader that wants a block near the start now decodes the
+whole reference first, though one that wants the last block decodes less than before.
 
 ### Sampling for short reads
 
@@ -376,6 +435,10 @@ The peak comes from assembling the first chunk. Between peaks the suggested
 setting holds about 2.4-3.5 GB. Names and quality of buffered reads can be coded at
 once and held compressed, but their effect on the peak is not measured.
 
+That was the prototype. In `fqxv` blocks waiting for the encoder hold their bases at two
+bits each, which made room for the spots
+[held while the reference is built](#building-the-reference-first).
+
 **Encoder limits.**
 
 - *Reference length.* At most 2^32 bases, or a lower number the user sets. At the
@@ -402,7 +465,7 @@ the user set a lower one.
 | --- | --- |
 | Random access | Names, and quality not coded from a table: unchanged. Sequence, and quality coded from one, through `SequenceReader`: needs every extend and rewrite frame before the block, and its chunk's literals. For the last block of the human run that is 1.1 GB and about 3 minutes, mostly serial. A reader going through blocks in order pays once. Python's `read_sequences`, `read_block` and `fqxv.remote` use it. |
 | Streaming decode | Works from a pipe. Memory rises from a few blocks to the figures above. |
-| Streaming encode | Works from a pipe, but writes nothing until the first chunk is in. |
+| Streaming encode | Works from a pipe, but writes nothing until the first chunk is in, or the first 112M spots if there are more chunks. |
 | Encryption | Each frame is sealed on its own, with a new domain tag. **All domains share one key and build the nonce from the index alone, so frames need indexes that blocks can never use**: 2^63 + ordinal. Parity covers the sealed bytes. With step 5 this would also allow `--max --encrypt` for short reads, which is refused today. |
 | Paired reads | Mates are coded together, as measured. |
 | Single-end | Measured with the earlier prototype only: 99.3 MB against 118.9 for `--max` on DRR174812 read 1. |

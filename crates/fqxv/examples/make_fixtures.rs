@@ -467,6 +467,7 @@ fn shared_pairs(encrypt: Option<EncryptSpec>) -> (Vec<u8>, Vec<u8>) {
                 first_chunk_spots: 1_000,
                 chunk_spots: 1_000,
                 rewrite_after: vec![3_000],
+                build_first_spots: 0,
                 ..SharedReference::default()
             }),
             encrypt,
@@ -506,6 +507,7 @@ fn shared_static(encrypt: Option<EncryptSpec>) -> (Vec<u8>, Vec<u8>) {
             shared_reference: Some(SharedReference {
                 first_chunk_spots: 6_000,
                 chunk_spots: 1_500,
+                build_first_spots: 0,
                 ..SharedReference::default()
             }),
             encrypt,

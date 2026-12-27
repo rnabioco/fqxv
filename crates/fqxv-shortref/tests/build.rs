@@ -72,12 +72,39 @@ enum Piece {
 
 /// Encode in chunks of `chunk` spots and blocks of `block`.
 fn encode(
-    (seq, lens, errors): &(Vec<u8>, Vec<u32>, Vec<u32>),
+    input: &(Vec<u8>, Vec<u32>, Vec<u32>),
+    group: usize,
+    params: &Params,
+    sizes: (usize, usize),
+) -> (Vec<Piece>, usize) {
+    encode_after_learning(0, input, group, params, sizes)
+}
+
+/// [`encode`], with the reference built from the first `learn` chunks beforehand.
+fn encode_after_learning(
+    learn: usize,
+    input: &(Vec<u8>, Vec<u32>, Vec<u32>),
     group: usize,
     params: &Params,
     (chunk, block): (usize, usize),
 ) -> (Vec<Piece>, usize) {
+    let (seq, lens, errors) = input;
     let mut enc = Encoder::new(params.clone()).unwrap();
+    let mut at = 0;
+    let chunks = lens.chunks(chunk * group).zip(errors.chunks(chunk * group));
+    for (i, (lens, errors)) in chunks.take(learn).enumerate() {
+        let bases = lens.iter().map(|&l| l as usize).sum::<usize>();
+        let reads = Reads::new(seq[at..at + bases].to_vec(), lens, group).unwrap();
+        at += bases;
+        // Having encoded the first already makes no difference to what is allowed.
+        if i == 0 && learn.is_multiple_of(2) && lens.len() < input.1.len() {
+            let blocks = [reads.spots()];
+            enc.encode_chunk(&reads, errors, &blocks).unwrap();
+        } else {
+            enc.learn(&reads, errors).unwrap();
+        }
+    }
+    enc.end_learning();
     let mut out = Vec::new();
     let mut at = 0;
     for (lens, errors) in lens.chunks(chunk * group).zip(errors.chunks(chunk * group)) {
@@ -181,6 +208,7 @@ proptest! {
         limit in prop_oneof![Just(1usize << 30), 2048usize..30_000],
         memory in prop_oneof![Just(1usize << 30), 1usize..100_000],
         rewrite_after in proptest::collection::vec(1u64..1500, 0..3),
+        learn in 0usize..10,
     ) {
         let run = Run { seed, group, spots, len: (min, min + spread), error_every };
         let reads = sequence(&Rng(seed | 1).bases(genome), &run);
@@ -196,7 +224,8 @@ proptest! {
         };
         // Many chunks of few spots are slow and no harder.
         let chunk = chunk.max(spots / 8 + 1);
-        let (pieces, reference) = encode(&reads, group, &params, (chunk, block));
+        let sizes = (chunk, block);
+        let (pieces, reference) = encode_after_learning(learn, &reads, group, &params, sizes);
         prop_assert!(reference <= limit);
         let (seq, lens) = decode(&pieces, group, limit).unwrap();
         prop_assert!(seq == reads.0 && lens == reads.1);
@@ -220,6 +249,35 @@ fn a_small_genome_is_assembled_and_rewritten() {
     assert!(n < 75_000, "{n} bytes");
     let (seq, lens) = decode(&pieces, 2, reference * 2).unwrap();
     assert!(seq == reads.0 && lens == reads.1);
+}
+
+#[test]
+fn a_reference_learned_first_is_smaller() {
+    let genome = Rng(77).bases(60_000);
+    let reads = sequence(&genome, &paired(3, 6000));
+    let (as_it_comes, _) = encode(&reads, 2, &small(), (1000, 1000));
+    let (pieces, reference) = encode_after_learning(5, &reads, 2, &small(), (1000, 1000));
+    assert!(pieces.iter().all(|p| matches!(p, Piece::Chunk(..))));
+    assert!(size(&pieces) < size(&as_it_comes));
+    let (seq, lens) = decode(&pieces, 2, reference * 2).unwrap();
+    assert!(seq == reads.0 && lens == reads.1);
+}
+
+#[test]
+fn learned_reads_must_be_encoded_before_others() {
+    let mut enc = Encoder::new(small()).unwrap();
+    let seq = Rng(83).bases(3000);
+    let reads = |n: usize| Reads::new(seq[..100 * n].to_vec(), &vec![100; n], 1).unwrap();
+    enc.end_learning(); // nothing to end
+    enc.learn(&reads(20), &[]).unwrap();
+    assert!(enc.learn(&reads(20), &[0]).is_err());
+    assert!(enc.encode_chunk(&reads(20), &[], &[20]).is_err());
+    assert!(enc.rewrite().unwrap().is_none());
+    enc.end_learning();
+    assert!(enc.learn(&reads(20), &[]).is_err());
+    assert!(enc.encode_chunk(&reads(30), &[], &[30]).is_err());
+    assert!(enc.encode_chunk(&reads(20), &[], &[20]).is_ok());
+    assert!(enc.encode_chunk(&reads(30), &[], &[30]).is_ok());
 }
 
 #[test]
