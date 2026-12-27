@@ -419,7 +419,7 @@ pub(crate) fn write_header<W: Write>(
     // recorded by the sequence stream's method byte and rejected per block on
     // decode, not gated here.
     let mut ext = encode_member_labels(&params.member_labels, group_size);
-    let mut required_features = quality_feature(quality_ctxmix);
+    let mut required_features = quality_feature(quality_ctxmix) | params.names_feature();
     if let Some(enc) = encryption {
         required_features |= crate::feature::ENCRYPTED;
         ext.extend_from_slice(&encode_encryption_ext(enc));
@@ -855,7 +855,8 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
 
     // Grouping is defined only for the plain single-end layout, encrypted or not. A
     // writer that combines it with anything else is newer than this build.
-    let beside_grouping = crate::feature::QUALITY_CTXMIX | crate::feature::ENCRYPTED;
+    let beside_grouping =
+        crate::feature::QUALITY_CTXMIX | crate::feature::ENCRYPTED | crate::feature::COMPACT_NAMES;
     if required_features & crate::feature::GROUPED != 0
         && (required_features & !beside_grouping != crate::feature::GROUPED
             || prefix[16] != FLAG_PLUS_NORMALIZED
@@ -864,8 +865,9 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         return Err(Error::UnsupportedFeature(required_features));
     }
     // Likewise a shared reference, for spots of up to four reads, encrypted or not, with
-    // or without a quality table.
-    let beside_shared = crate::feature::ENCRYPTED | crate::feature::STATIC_QUALITY;
+    // or without a quality table, and with names in either form.
+    let beside_shared =
+        crate::feature::ENCRYPTED | crate::feature::STATIC_QUALITY | crate::feature::COMPACT_NAMES;
     if required_features & crate::feature::SHARED_REFERENCE != 0
         && (required_features & !beside_shared != crate::feature::SHARED_REFERENCE
             || prefix[16] != FLAG_PLUS_NORMALIZED
@@ -885,9 +887,10 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     // long-read reference. The clustered layout may have its own reference beside it,
     // and the plain one encryption, and either the short-read shared reference or
     // blocks of long reads in quality mode 7. A writer that combines the table with
-    // anything else is newer than this build.
+    // anything else is newer than this build. Names may be in either form.
     if has_table {
-        let others = required_features & !crate::feature::STATIC_QUALITY;
+        let others =
+            required_features & !(crate::feature::STATIC_QUALITY | crate::feature::COMPACT_NAMES);
         let layout_ok = if prefix[16] & FLAG_GLOBAL_REORDER != 0 {
             others & !crate::feature::GLOBAL_REFERENCE == 0
         } else {

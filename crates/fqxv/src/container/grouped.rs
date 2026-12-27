@@ -594,7 +594,7 @@ fn write_grouped<W: Write>(
         None => None,
     };
     let mut ext = encode_member_labels(&params.member_labels, 1);
-    let mut required_features = quality_feature(ctxmix);
+    let mut required_features = quality_feature(ctxmix) | params.names_feature();
     let cipher = setup.map(|(cipher, header)| {
         required_features |= crate::feature::ENCRYPTED;
         ext.extend_from_slice(&encode_encryption_ext(&header));

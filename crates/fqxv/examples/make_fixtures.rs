@@ -1087,6 +1087,51 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
         },
     );
     f.emit(
+        "names_compact",
+        Expect::Exact,
+        "G=2 names with flowcell coordinates on a grid; the middle block has other names",
+        || {
+            let mut r = rng(33);
+            let reference = genome(&mut r, 20_000);
+            let mut names = Vec::new();
+            let (mut x, mut y) = (0, 0);
+            for i in 0..9_000 {
+                x += 1 + r.below(12) * r.below(4);
+                if x > 3_000 {
+                    (x, y) = (r.below(9), y + 1);
+                }
+                let index = [
+                    "ATCACGTT+GGCTCTGA",
+                    "ATCACGTT+GGCTCAGA",
+                    "ATCNCGTT+GGCTCTGA",
+                ][r.below(30).saturating_sub(27)];
+                names.push(if (4_000..8_000).contains(&i) {
+                    format!("@other.{i}")
+                } else {
+                    // A pitch of 9.04 by 15.66, and a few reads off the grid.
+                    let stray = usize::from(r.below(500) == 0) * 4;
+                    let (x, y) = (1000 + x * 904 / 100 + stray, 1000 + y * 1566 / 100);
+                    format!("@A7:46:HV3:2:1101:{x}:{y} {{}}:N:0:{index}")
+                });
+            }
+            let name = |m: &'static str| |i: usize| names[i].replace("{}", m);
+            let r1 = flat_reads(&mut r, 9_000, 40, &reference, 1, name("1"));
+            let r2 = flat_reads(&mut r, 9_000, 40, &reference, 1, name("2"));
+            let mut out = Vec::new();
+            compress_multi(
+                vec![Box::new(&r1[..]), Box::new(&r2[..])],
+                &mut out,
+                Params {
+                    block_reads: 8_000,
+                    compact_names: Some(true),
+                    ..Params::default()
+                },
+            )
+            .expect("names_compact");
+            (out, interleave(&r1, &r2))
+        },
+    );
+    f.emit(
         "encrypted_grouped",
         Expect::Exact,
         "the reads of `grouped` encrypted: sealed read order",

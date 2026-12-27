@@ -19,6 +19,9 @@
 //! and the smaller kept (the order is self-describing in the stream header, so
 //! the decoder needs no side channel). Round-trips are byte-exact.
 //!
+//! [`encode_compact`] goes further where it pays: flowcell coordinates are coded as
+//! steps on the flowcell's grid of wells, and strings that recur are stored once.
+//!
 //! ```
 //! use fqxv_tokenizer::{encode, decode};
 //! let names: Vec<&[u8]> = vec![
@@ -30,6 +33,14 @@
 //! assert_eq!(out, names);
 //! ```
 
+// Floating point could differ between platforms, and decoding must not.
+#![deny(clippy::float_arithmetic)]
+
+mod coords;
+
+use std::collections::HashMap;
+
+use coords::{Column, Y_OFFSET};
 use fqxv_bytes::{ReaderError, unzigzag, write_varint, zigzag};
 use fqxv_rans::Order;
 use thiserror::Error;
@@ -50,6 +61,16 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 const FORMAT_VERSION: u8 = 1;
+/// The stream of [`encode_compact`]: `[2][flags]`, `[column of x]` if [`WITH_COORDS`],
+/// then as version 1, and the parts that the flags name, in the order they are listed.
+const COMPACT_VERSION: u8 = 2;
+/// The string literals are the distinct strings, and which of them each `STR` op takes
+/// follows, in the form of one column's delta planes.
+const WITH_LIST: u8 = 1;
+/// The columns of `x` and `y` have no delta planes, and the pair follows (see [`coords`]).
+const WITH_COORDS: u8 = 2;
+/// Most distinct strings a [`WITH_LIST`] stream has.
+const MAX_LIST: usize = 1 << 16;
 // Op codes. Ops are bucketed per token column, and a per-record token count
 // delimits records, so no in-band end-of-record marker is needed.
 const MATCH: u8 = 0;
@@ -167,34 +188,29 @@ fn read_stream(r: &mut Cursor<'_>, max_out: usize) -> Result<Vec<u8>> {
     Ok(fqxv_rans::decode_bounded(r.take(len)?, max_out)?)
 }
 
-/// Append the per-column numeric deltas as fixed-width little-endian byte
-/// planes: for each column, `[varint width]` then one best-order stream per
-/// byte plane. Splitting a value's low/high bytes into separate streams lets
+/// One column's numeric deltas as fixed-width little-endian byte planes:
+/// `[varint width]` then one best-order stream per byte plane. Splitting a value's low/high bytes into separate streams lets
 /// each plane model its own distribution — the high planes of x/y coordinate
 /// deltas are near-zero and compress away, which coding the packed varints in
 /// one model cannot reach. `width == 0` marks an empty column.
-fn push_delta_planes(out: &mut Vec<u8>, cols: &[Vec<u64>]) -> Result<()> {
-    for col in cols {
-        if col.is_empty() {
-            write_varint(out, 0);
-            continue;
-        }
-        let maxv = col.iter().copied().max().unwrap();
-        let width = (64 - maxv.leading_zeros()).div_ceil(8).max(1) as usize;
-        write_varint(out, width as u64);
-        for plane in 0..width {
-            let s: Vec<u8> = col.iter().map(|&v| (v >> (8 * plane)) as u8).collect();
-            let c = encode_best(&s)?;
-            write_varint(out, c.len() as u64);
-            out.extend_from_slice(&c);
-        }
+fn delta_planes(col: &[u64]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let Some(maxv) = col.iter().copied().max() else {
+        write_varint(&mut out, 0);
+        return Ok(out);
+    };
+    let width = (64 - maxv.leading_zeros()).div_ceil(8).max(1) as usize;
+    write_varint(&mut out, width as u64);
+    for plane in 0..width {
+        let s: Vec<u8> = col.iter().map(|&v| (v >> (8 * plane)) as u8).collect();
+        push_stream(&mut out, &s)?;
     }
-    Ok(())
+    Ok(out)
 }
 
-/// Inverse of [`push_delta_planes`]. `n_delta[col]` (derived from the op stream:
-/// one delta per `DELTA` op in that column) gives each column's value count, so
-/// no per-column length is stored; it also bounds the per-column allocation.
+/// Inverse of [`delta_planes`], for every column in turn. `n_delta[col]` (derived from
+/// the op stream: one delta per `DELTA` op in that column) gives each column's value
+/// count, so no per-column length is stored; it also bounds the per-column allocation.
 fn read_delta_planes(r: &mut Cursor<'_>, n_delta: &[usize]) -> Result<Vec<Vec<u64>>> {
     let mut cols = Vec::with_capacity(MAX_COL + 1);
     for &n in n_delta.iter().take(MAX_COL + 1) {
@@ -202,6 +218,9 @@ fn read_delta_planes(r: &mut Cursor<'_>, n_delta: &[usize]) -> Result<Vec<Vec<u6
         if width == 0 {
             cols.push(Vec::new());
             continue;
+        }
+        if width > 8 {
+            return Err(Error::Malformed("delta plane too wide"));
         }
         // `n` derives from the untrusted `n_records` header, so reserve fallibly:
         // a corrupt count must error, not abort on a huge infallible allocation.
@@ -544,11 +563,152 @@ pub fn detect_template(names: &[&[u8]]) -> Option<NameTemplate> {
 /// deltas — each entropy coded on its own so rANS models a clean distribution
 /// per stream (in particular the incrementing x/y-coordinate deltas compress far
 /// better apart from string bytes, and per column rather than mixed together).
+///
+/// Every release can decode the result. [`encode_compact`] makes a smaller one.
 pub fn encode(names: &[&[u8]]) -> Result<Vec<u8>> {
+    encode_names(names, false)
+}
+
+/// Like [`encode`], but never larger, and smaller for names with flowcell coordinates or
+/// with strings that recur, such as sample indexes. Coordinates are coded as steps on
+/// the flowcell's grid, and a string that recurs is stored once.
+///
+/// Where neither helps the result is that of [`encode`]. Otherwise [`is_compact`] is
+/// true of it, and releases up to 0.8 cannot decode it.
+pub fn encode_compact(names: &[&[u8]]) -> Result<Vec<u8>> {
+    encode_names(names, true)
+}
+
+/// Whether a stream is one that only [`encode_compact`] makes.
+#[must_use]
+pub fn is_compact(stream: &[u8]) -> bool {
+    stream.first() == Some(&COMPACT_VERSION)
+}
+
+/// The string literals of a block, as the streams that go where version 1 has them, and
+/// for [`WITH_LIST`] the choice of each `STR` op.
+struct Strings {
+    flat: Vec<u8>,
+    choices: Vec<u8>,
+}
+
+impl Strings {
+    fn flat<'a>(strs: impl IntoIterator<Item = &'a [u8]>) -> Result<Vec<u8>> {
+        let (mut lens, mut data) = (Vec::new(), Vec::new());
+        for s in strs {
+            write_varint(&mut lens, s.len() as u64);
+            data.extend_from_slice(s);
+        }
+        let mut out = Vec::new();
+        push_stream(&mut out, &lens)?;
+        push_stream(&mut out, &data)?;
+        Ok(out)
+    }
+
+    /// Every string in full.
+    fn plain(strs: &[&[u8]]) -> Result<Self> {
+        Ok(Strings {
+            flat: Self::flat(strs.iter().copied())?,
+            choices: Vec::new(),
+        })
+    }
+
+    /// The distinct strings, in order of appearance. `None` if there are too many.
+    fn listed(strs: &[&[u8]]) -> Result<Option<Self>> {
+        let mut seen: HashMap<&[u8], u64> = HashMap::new();
+        let mut list = Vec::new();
+        let mut choices = Vec::with_capacity(strs.len());
+        for &s in strs {
+            let id = *seen.entry(s).or_insert_with(|| {
+                list.push(s);
+                list.len() as u64 - 1
+            });
+            if list.len() > MAX_LIST {
+                return Ok(None);
+            }
+            choices.push(id);
+        }
+        Ok(Some(Strings {
+            flat: Self::flat(list)?,
+            choices: delta_planes(&choices)?,
+        }))
+    }
+
+    fn len(&self) -> usize {
+        self.flat.len() + self.choices.len()
+    }
+}
+
+/// The best pair of columns to code as coordinates, as the column of `x` and the coded
+/// pair, if that is smaller than their delta planes in `planes`.
+fn fit_coords(
+    names: &[&[u8]],
+    op_cols: &[Vec<u8>],
+    delta_vals: &[Vec<u64>],
+    planes: &[Vec<u8>],
+) -> Result<Option<(usize, Vec<u8>)>> {
+    // A column that every name has, as a number. Its ops then line up with the names.
+    let numeric = |c: usize| {
+        let ops = &op_cols[c];
+        ops.len() == names.len()
+            && ops.first() == Some(&NUM)
+            && ops[1..].iter().all(|&o| o == MATCH || o == DELTA)
+    };
+    let first = names.first().map_or(Vec::new(), |n| tokenize(n));
+    let column = |c: usize| {
+        let mut value = first[c].value;
+        let values = delta_vals[c].iter().map(|&d| {
+            value += unzigzag(d);
+            value
+        });
+        values.collect::<Vec<i64>>()
+    };
+    // The costliest column goes in the pair, with the one after it or the one before,
+    // which may never change: a number with nothing to go with it gains as well.
+    let Some(top) = (0..MAX_COL)
+        .filter(|&c| !delta_vals[c].is_empty() && numeric(c))
+        .max_by_key(|&c| planes[c].len())
+    else {
+        return Ok(None);
+    };
+    let mut best: Option<(usize, Vec<u8>, usize)> = None;
+    for cx in [Some(top), top.checked_sub(Y_OFFSET)].into_iter().flatten() {
+        let cy = cx + Y_OFFSET;
+        if cy >= MAX_COL || !numeric(cx) || !numeric(cy) {
+            continue;
+        }
+        let x = Column {
+            values: column(cx),
+            new_row: new_rows(&op_cols[cx], &op_cols[cy]),
+        };
+        let y = Column {
+            values: column(cy),
+            new_row: Vec::new(),
+        };
+        let Some(pair) = coords::encode_pair(&x, &y)? else {
+            continue;
+        };
+        // What such a stream has besides: flags, the column, and two empty planes.
+        const EXTRA: usize = 4;
+        let old = planes[cx].len() + planes[cy].len();
+        let saving = old.saturating_sub(pair.len() + EXTRA);
+        if saving > best.as_ref().map_or(0, |b| b.2) {
+            best = Some((cx, pair, saving));
+        }
+    }
+    Ok(best.map(|(cx, pair, _)| (cx, pair)))
+}
+
+/// For each `DELTA` in `x`, whether the same record has one in `y`.
+fn new_rows(x: &[u8], y: &[u8]) -> Vec<bool> {
+    let changed = x.iter().zip(y).filter(|&(&x, _)| x == DELTA);
+    changed.map(|(_, &y)| y == DELTA).collect()
+}
+
+fn encode_names(names: &[&[u8]], compact: bool) -> Result<Vec<u8>> {
     let mut counts: Vec<u8> = Vec::new();
     let mut op_cols: Vec<Vec<u8>> = vec![Vec::new(); MAX_COL + 1];
-    let mut str_lens: Vec<u8> = Vec::new();
-    let mut str_data: Vec<u8> = Vec::new();
+    let mut strs: Vec<&[u8]> = Vec::new();
     let mut num_vals: Vec<u8> = Vec::new();
     // Leading-zero padding per numeric token: width minus the token's natural
     // digit count. Almost always 0 (names rarely zero-pad), so this stream is
@@ -580,35 +740,120 @@ pub fn encode(names: &[&[u8]]) -> Result<Vec<u8>> {
                 pads.push(pad as u8);
             } else {
                 op_cols[col].push(STR);
-                write_varint(&mut str_lens, t.bytes.len() as u64);
-                str_data.extend_from_slice(t.bytes);
+                strs.push(t.bytes);
             }
         }
         write_varint(&mut counts, toks.len() as u64);
         prev = toks;
     }
 
+    let mut planes = Vec::with_capacity(delta_vals.len());
+    for col in &delta_vals {
+        planes.push(delta_planes(col)?);
+    }
+    let mut strings = Strings::plain(&strs)?;
+    let mut pair = None;
+    let mut flags = 0;
+    if compact {
+        // The flags cost a byte, which each part is charged here.
+        let listed = Strings::listed(&strs)?;
+        if let Some(listed) = listed.filter(|l| l.len() + 1 < strings.len()) {
+            strings = listed;
+            flags |= WITH_LIST;
+        }
+        pair = fit_coords(names, &op_cols, &delta_vals, &planes)?;
+    }
+
     let mut out = Vec::new();
-    out.push(FORMAT_VERSION);
+    if let Some((cx, _)) = &pair {
+        flags |= WITH_COORDS;
+        for c in [*cx, *cx + Y_OFFSET] {
+            planes[c] = delta_planes(&[])?;
+        }
+    }
+    if flags == 0 {
+        out.push(FORMAT_VERSION);
+    } else {
+        out.extend_from_slice(&[COMPACT_VERSION, flags]);
+        out.extend(pair.iter().map(|(cx, _)| *cx as u8));
+    }
     write_varint(&mut out, names.len() as u64);
     // Flat streams first; order must match `decode`.
     push_stream(&mut out, &counts)?;
-    push_stream(&mut out, &str_lens)?;
-    push_stream(&mut out, &str_data)?;
+    out.extend_from_slice(&strings.flat);
     push_stream(&mut out, &num_vals)?;
     push_stream(&mut out, &pads)?;
     // Ops are RLE'd (near-periodic runs); deltas keep their raw per-column
     // coding (they carry the genuine coordinate entropy, not runs).
     push_op_rle(&mut out, &op_cols)?;
-    push_delta_planes(&mut out, &delta_vals)?;
+    for p in &planes {
+        out.extend_from_slice(p);
+    }
+    out.extend_from_slice(&strings.choices);
+    if let Some((_, pair)) = &pair {
+        out.extend_from_slice(pair);
+    }
     Ok(out)
 }
 
-/// Decode a stream produced by [`encode`], returning the read names.
+/// Where a string of `len` bytes from `start` ends.
+fn end_of_string(start: usize, len: u64) -> Result<usize> {
+    let end = usize::try_from(len).ok().and_then(|l| start.checked_add(l));
+    end.ok_or(Error::Malformed("string data underrun"))
+}
+
+/// The strings of a [`WITH_LIST`] stream, in the order the `STR` ops take them.
+struct StringChoices {
+    /// Where in the string data each listed string is.
+    list: Vec<std::ops::Range<usize>>,
+    choices: std::vec::IntoIter<u64>,
+}
+
+impl StringChoices {
+    fn new(lens: &[u8], choices: Vec<u64>) -> Result<Self> {
+        let mut lens = Cursor::new(lens);
+        let mut list = Vec::new();
+        let mut at = 0;
+        while !lens.rest().is_empty() {
+            if list.len() == MAX_LIST {
+                return Err(Error::Malformed("too many listed strings"));
+            }
+            let end = end_of_string(at, lens.varint()?)?;
+            list.push(at..end);
+            at = end;
+        }
+        Ok(StringChoices {
+            list,
+            choices: choices.into_iter(),
+        })
+    }
+
+    fn next(&mut self) -> Result<std::ops::Range<usize>> {
+        let choice = self.choices.next();
+        choice
+            .and_then(|c| self.list.get(usize::try_from(c).ok()?).cloned())
+            .ok_or(Error::Malformed("unknown listed string"))
+    }
+}
+
+/// Decode a stream produced by [`encode`] or [`encode_compact`], returning the read names.
 pub fn decode(src: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut r = Cursor::new(src);
-    if r.u8()? != FORMAT_VERSION {
-        return Err(Error::Malformed("unsupported version"));
+    let flags = match r.u8()? {
+        FORMAT_VERSION => 0,
+        COMPACT_VERSION => r.u8()?,
+        _ => return Err(Error::Malformed("unsupported version")),
+    };
+    if flags & !(WITH_LIST | WITH_COORDS) != 0 {
+        return Err(Error::Malformed("unknown name stream flags"));
+    }
+    // The column of `x`, if two columns are coded as coordinates.
+    let cx = match flags & WITH_COORDS {
+        0 => None,
+        _ => Some(usize::from(r.u8()?)),
+    };
+    if cx.is_some_and(|c| c + Y_OFFSET >= MAX_COL) {
+        return Err(Error::Malformed("bad coordinate column"));
     }
     let n_records = r.varint()? as usize;
 
@@ -642,11 +887,33 @@ pub fn decode(src: &[u8]) -> Result<Vec<Vec<u8>>> {
     let op_data = read_op_rle(&mut r, n_records, n_tokens, max_out)?;
     // Each column holds one delta per DELTA op in it; that count sizes the byte
     // planes, so it need not be stored.
-    let n_delta: Vec<usize> = op_data
+    let mut n_delta: Vec<usize> = op_data
         .iter()
         .map(|col| col.iter().filter(|&&o| o == DELTA).count())
         .collect();
+    let mut n_y = 0;
+    if let Some(cx) = cx {
+        n_y = std::mem::take(&mut n_delta[cx + Y_OFFSET]);
+        n_delta[cx] = 0;
+    }
     let delta_vals = read_delta_planes(&mut r, &n_delta)?;
+    let mut choices = if flags & WITH_LIST != 0 {
+        let n = op_data.iter().flatten().filter(|&&o| o == STR).count();
+        let chosen = read_delta_planes(&mut r, &[n])?.swap_remove(0);
+        Some(StringChoices::new(&str_lens, chosen)?)
+    } else {
+        None
+    };
+    let mut pair = [(usize::MAX, Vec::new()), (usize::MAX, Vec::new())];
+    if let Some(cx) = cx {
+        let cy = cx + Y_OFFSET;
+        if op_data[cx].len() != n_records || op_data[cy].len() != n_records {
+            return Err(Error::Malformed("coordinate column with gaps"));
+        }
+        let new_row = new_rows(&op_data[cx], &op_data[cy]);
+        let (x, y) = coords::decode_pair(&mut r, &new_row, n_y)?;
+        pair = [(cx, x), (cy, y)];
+    }
 
     let mut op_cursors: Vec<Cursor> = op_data.iter().map(|v| Cursor::new(v)).collect();
     let mut delta_pos = vec![0usize; MAX_COL + 1];
@@ -679,16 +946,31 @@ pub fn decode(src: &[u8]) -> Result<Vec<Vec<u8>>> {
                     cur.end_token(t.num);
                 }
                 STR => {
-                    let len = c_str_lens.varint()? as usize;
+                    let range = match &mut choices {
+                        Some(c) => c.next()?,
+                        None => {
+                            let start = str_pos;
+                            str_pos = end_of_string(start, c_str_lens.varint()?)?;
+                            start..str_pos
+                        }
+                    };
                     let bytes = str_data
-                        .get(str_pos..str_pos + len)
+                        .get(range)
                         .ok_or(Error::Malformed("string data underrun"))?;
-                    str_pos += len;
                     cur.bytes.extend_from_slice(bytes);
                     cur.end_token(None);
                 }
                 NUM => {
                     let value = c_num.varint()? as i64;
+                    let width = natural_digits(value) + next_pad(&mut pad_pos)?;
+                    cur.push_num(value, width);
+                }
+                DELTA if col == pair[0].0 || col == pair[1].0 => {
+                    let values = &pair[usize::from(col != pair[0].0)].1;
+                    let value = *values
+                        .get(delta_pos[col])
+                        .ok_or(Error::Malformed("coordinate underrun"))?;
+                    delta_pos[col] += 1;
                     let width = natural_digits(value) + next_pad(&mut pad_pos)?;
                     cur.push_num(value, width);
                 }
@@ -1132,6 +1414,7 @@ mod tests {
                 .collect();
             let refs: Vec<_> = names.iter().map(Vec::as_slice).collect();
             roundtrip(&refs);
+            compact_sizes(&names);
         }
     }
 
@@ -1156,6 +1439,280 @@ mod tests {
         for &n in &[MAX_COL - 1, MAX_COL, MAX_COL + 1] {
             let name = name_of(n);
             roundtrip(&[name.as_slice()]);
+        }
+    }
+
+    /// Names of reads from a flowcell whose wells are `pitch` tenths apart, in rows.
+    /// `noise` maps a value to one that need not lie on the grid.
+    fn flowcell(
+        n: usize,
+        pitch: i64,
+        mates: usize,
+        noise: impl Fn(usize, i64) -> i64,
+    ) -> Vec<Vec<u8>> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) % n
+        };
+        let (mut x, mut y) = (0i64, 0i64);
+        let mut names = Vec::new();
+        for i in 0..n {
+            x += 1 + (below(20) * below(3) / 2) as i64;
+            if x > 3000 {
+                (x, y) = (below(9) as i64, y + 1);
+            }
+            let at = |v: i64, k: usize| noise(k, 1000 + (v * pitch + 5) / 10);
+            let index = if below(40) == 0 {
+                "ACGTACTT"
+            } else {
+                "ACGTACGT"
+            };
+            for m in 1..=mates {
+                let (x, y) = (at(x, 2 * i), at(y, 2 * i + 1));
+                names.push(format!("A7:46:HV3:2:1101:{x}:{y} {m}:N:0:{index}").into_bytes());
+            }
+        }
+        names
+    }
+
+    fn refs(names: &[Vec<u8>]) -> Vec<&[u8]> {
+        names.iter().map(Vec::as_slice).collect()
+    }
+
+    /// Round-trip through the compact form, which must not be larger than the other.
+    /// Returns both sizes.
+    fn compact_sizes(names: &[Vec<u8>]) -> (usize, usize) {
+        let old = encode(&refs(names)).unwrap();
+        let new = encode_compact(&refs(names)).unwrap();
+        assert!(!is_compact(&old));
+        assert!(new.len() <= old.len(), "{} > {}", new.len(), old.len());
+        assert_eq!(is_compact(&new), new != old);
+        assert_eq!(decode(&new).unwrap(), names);
+        (old.len(), new.len())
+    }
+
+    #[test]
+    fn coordinates_on_a_grid_take_fewer_bytes() {
+        for mates in [1, 2] {
+            let names = flowcell(40_000, 90, mates, |_, v| v);
+            let (old, new) = compact_sizes(&names);
+            assert!(new * 20 < old * 17, "{old} -> {new}");
+            // The grid's steps vary by one once rounded, which it takes care of too.
+            let rounded = compact_sizes(&flowcell(40_000, 94, mates, |_, v| v)).1;
+            assert!(rounded * 20 < new * 21, "{new} -> {rounded}");
+        }
+    }
+
+    #[test]
+    fn coordinates_off_the_grid_round_trip() {
+        // A few strays, some far outside; all of them; and past what is coded as a pair.
+        let grid = flowcell(5_000, 90, 1, |i, v| if i % 97 == 0 { v + 3 } else { v });
+        assert!(is_compact(&encode_compact(&refs(&grid)).unwrap()));
+        compact_sizes(&grid);
+        compact_sizes(&flowcell(
+            5_000,
+            90,
+            1,
+            |i, v| if i == 77 { 3_999_999 } else { v },
+        ));
+        compact_sizes(&flowcell(5_000, 90, 1, |i, v| v + (i * i % 11) as i64));
+        for far in [1 << 40, (1 << 40) + 1000, 999_999_999_999_999_999] {
+            compact_sizes(&flowcell(
+                5_000,
+                90,
+                1,
+                |i, v| if i == 77 { far } else { v },
+            ));
+        }
+        // Too many digits to be a number at all.
+        let mut names = grid;
+        names[9] = b"A7:46:HV3:2:1101:9999999999999999999999:1000 1:N:0:ACGTACGT".to_vec();
+        compact_sizes(&names);
+    }
+
+    #[test]
+    fn coordinates_in_any_order_round_trip() {
+        let sorted = flowcell(20_000, 90, 1, |_, v| v);
+        let shuffled: Vec<_> = (0..20_000)
+            .map(|i| sorted[i * 7919 % 20_000].clone())
+            .collect();
+        let (old, new) = compact_sizes(&shuffled);
+        assert!(new * 10 < old * 9, "{old} -> {new}");
+        compact_sizes(&sorted.iter().rev().cloned().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn zero_padded_coordinates_round_trip() {
+        let pad = |i: usize| {
+            let (x, y) = (i * 37 % 1000 * 9, i / 1000 * 16);
+            // The same value at another width is a change of zero.
+            let width = if i.is_multiple_of(101) { 7 } else { 5 };
+            format!("FC:1:{x:0width$}:{y:05}#0").into_bytes()
+        };
+        let names: Vec<_> = (0..8_000).map(pad).collect();
+        compact_sizes(&names);
+        let same: Vec<_> = (0..600)
+            .map(|i| format!("FC:1:{:0w$}:{:0w$}#0", 7, 8, w = 1 + i % 5).into_bytes())
+            .collect();
+        compact_sizes(&same);
+    }
+
+    #[test]
+    fn a_number_alone_is_coded_as_a_pair_with_its_neighbour() {
+        // As on BGI/MGI flowcells: a field of view that rarely changes, and a number that
+        // runs on, before or after the mate.
+        let mut at = 0;
+        let mut names = Vec::new();
+        for i in 0..20_000 {
+            at += 1 + (i * i % 1009) * (i % 5);
+            for mate in 1..=2 {
+                names.push(format!("V35L3C001R{at:010}/{mate}").into_bytes());
+            }
+        }
+        let (old, new) = compact_sizes(&names);
+        assert!(new < old, "{old} -> {new}");
+        let single: Vec<_> = names.into_iter().step_by(2).collect();
+        let (old, new) = compact_sizes(&single);
+        assert!(new < old, "{old} -> {new}");
+    }
+
+    #[test]
+    fn blocks_with_other_names_in_them_round_trip() {
+        let mut names = flowcell(3_000, 90, 1, |_, v| v);
+        names[1500] = b"spliced in".to_vec();
+        compact_sizes(&names);
+        names.insert(0, Vec::new());
+        compact_sizes(&names);
+    }
+
+    #[test]
+    fn recurring_strings_are_stored_once() {
+        let index = |i: usize| ["ACGTACGTAC", "GGTTCCAAGG", "TTTTACACAC"][i * i % 7 % 3];
+        let names: Vec<_> = (0..4_000)
+            .map(|i| format!("read:{}", index(i)).into_bytes())
+            .collect();
+        let (old, new) = compact_sizes(&names);
+        assert!(new * 2 < old, "{old} -> {new}");
+        // All of them distinct, and more than are listed.
+        let names: Vec<_> = (0..MAX_LIST + 10)
+            .map(|i| {
+                let c = |s: usize| char::from(b'A' + (i >> s & 15) as u8);
+                format!("{}{}{}{}{}", c(0), c(4), c(8), c(12), c(16)).into_bytes()
+            })
+            .collect();
+        compact_sizes(&names);
+    }
+
+    #[test]
+    fn a_tiny_stream_cannot_ask_for_many_coordinates() {
+        // The ops of a million reads whose coordinates always change take a few bytes.
+        let n = 1 << 20;
+        let ops = |first: u8, rest: u8| {
+            let mut col = vec![rest; n];
+            col[0] = first;
+            col
+        };
+        let mut out = vec![COMPACT_VERSION, WITH_COORDS, 0];
+        write_varint(&mut out, n as u64);
+        push_stream(&mut out, &vec![3u8; n]).unwrap();
+        let mut colon = Vec::new();
+        write_varint(&mut colon, 1);
+        push_stream(&mut out, &colon).unwrap();
+        push_stream(&mut out, b":").unwrap();
+        push_stream(&mut out, &[1, 1]).unwrap(); // num_vals
+        push_stream(&mut out, &vec![0u8; 2 * n]).unwrap(); // pads
+        let mut cols = vec![Vec::new(); MAX_COL + 1];
+        cols[0] = ops(NUM, DELTA);
+        cols[1] = ops(STR, MATCH);
+        cols[2] = ops(NUM, DELTA);
+        push_op_rle(&mut out, &cols).unwrap();
+        out.extend(std::iter::repeat_n(0, MAX_COL + 1)); // no planes
+        // Two offset maps, one value each, and empty streams.
+        out.extend_from_slice(&[0, 1, 1, 1, 0, 0, 1, 1, 1, 0]);
+        let err = decode(&out).expect_err("must be refused");
+        assert!(
+            matches!(
+                err,
+                Error::Malformed("more coordinates than the stream can hold")
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_flags_and_columns_are_refused() {
+        let enc = encode_compact(&refs(&flowcell(9_000, 90, 1, |_, v| v))).unwrap();
+        assert_eq!(enc[..2], [COMPACT_VERSION, WITH_LIST | WITH_COORDS]);
+        for (at, bad) in [(0, 3), (1, 7), (2, MAX_COL as u8), (2, 255), (2, 0)] {
+            let mut enc = enc.clone();
+            enc[at] = bad;
+            assert!(decode(&enc).is_err(), "byte {at} = {bad}");
+        }
+        for end in (0..enc.len()).step_by(13) {
+            assert!(decode(&enc[..end]).is_err(), "cut to {end}");
+        }
+    }
+
+    /// Names with a coordinate pair of any shape: sorted or not, on a grid or off it,
+    /// padded, huge, and now and then not a number.
+    fn arb_coordinates() -> impl proptest::strategy::Strategy<Value = Vec<Vec<u8>>> {
+        use proptest::prelude::*;
+        let value = prop_oneof![
+            8 => (0u64..400).prop_map(|k| (1000 + k * 9 + k / 10).to_string()),
+            2 => (0u64..30_000).prop_map(|v| v.to_string()),
+            1 => (0u64..3000, 1usize..9).prop_map(|(v, w)| format!("{v:0w$}")),
+            1 => any::<u64>().prop_map(|v| v.to_string()),
+        ];
+        let odd = proptest::sample::select(vec!["", "x", "1:2:3", "7:", ":::", "0:0:0:0:0"]);
+        let name = prop_oneof![
+            60 => (value.clone(), value, 0..3).prop_map(|(x, y, i)| format!("F:1:{x}:{y} {}", ["AC", "GT", "N"][i as usize])),
+            1 => odd.prop_map(str::to_string),
+        ];
+        proptest::collection::vec((name, 1usize..3), 0..400).prop_map(|v| {
+            let repeated = v
+                .into_iter()
+                .flat_map(|(n, k)| std::iter::repeat_n(n.into_bytes(), k));
+            repeated.collect()
+        })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn compact_roundtrip_arbitrary(
+            names in proptest::collection::vec(
+                proptest::collection::vec(
+                    proptest::sample::select(b"AB:._-0129 ".to_vec()), 0..40),
+                0..60)
+        ) {
+            compact_sizes(&names);
+        }
+
+        #[test]
+        fn compact_roundtrip_coordinates(names in arb_coordinates()) {
+            compact_sizes(&names);
+        }
+
+        #[test]
+        fn compact_decode_survives_mutation(
+            n in 200usize..1500,
+            pitch in 10i64..200,
+            subs in proptest::collection::vec((proptest::num::usize::ANY, proptest::num::u8::ANY), 0..6),
+            wipe in proptest::option::of((proptest::num::usize::ANY, 1usize..9)),
+            trunc in proptest::option::of(proptest::num::usize::ANY),
+        ) {
+            let enc = encode_compact(&refs(&flowcell(n, pitch, 1, |_, v| v))).unwrap();
+            let _ = decode(&corrupt(enc, &subs, wipe, trunc));
+        }
+
+        #[test]
+        fn compact_decode_never_aborts_on_garbage(
+            flags in 0u8..4,
+            bytes in proptest::collection::vec(0u8..=255, 0..256),
+        ) {
+            let _ = decode(&[&[COMPACT_VERSION, flags][..], &bytes].concat());
         }
     }
 }

@@ -233,6 +233,12 @@ pub struct Params {
     /// it has one ([`Params::shared_reference`]). `docs/design/static-quality.md` has the
     /// design.
     pub static_quality: bool,
+    /// Code read names in the tokenizer's compact form
+    /// ([`crate::feature::COMPACT_NAMES`]) in every block that comes out smaller that
+    /// way. Releases up to 0.8 cannot read such an archive, so `None`, the default,
+    /// allows it only if it saves enough on the first names of the input. `Some` settles
+    /// it: with `Some(false)`, names stay readable by every release.
+    pub compact_names: Option<bool>,
     /// Memory, in bytes, that blocks of long reads may take together: fewer are coded
     /// at once if they would need more, but always one. `None` allows three quarters of
     /// what the machine and its control groups leave the process, read once at the
@@ -289,7 +295,56 @@ impl Default for Params {
             encrypt: None,
             shared_reference: None,
             static_quality: false,
+            compact_names: None,
             memory: None,
+        }
+    }
+}
+
+/// Names on which [`Params::settle_names`] tries the compact form.
+pub(crate) const NAMES_SAMPLE: usize = 1 << 16;
+/// How many bytes that has to save, half a bit a name for a full sample. It is not worth an
+/// archive that earlier releases cannot read for less: names that are only counters save
+/// a frequency table or two, whatever their number.
+const NAMES_MIN_SAVING: usize = 1 << 12;
+
+impl Params {
+    /// Decide [`Params::compact_names`] on the reads `first` returns, unless it is
+    /// settled already. Has to happen before a name is coded or the header written.
+    pub(crate) fn settle_names(&mut self, first: impl FnOnce() -> RawBlock) -> Result<()> {
+        match self.compact_names {
+            Some(_) => Ok(()),
+            None => self.settle_names_of(&first()),
+        }
+    }
+
+    /// [`Params::settle_names`] on a block that is at hand.
+    pub(crate) fn settle_names_of(&mut self, first: &RawBlock) -> Result<()> {
+        if self.compact_names.is_none() {
+            let n = first.n_reads().min(NAMES_SAMPLE);
+            let names: Vec<&[u8]> = (0..n).map(|i| first.header(i)).collect();
+            let old = fqxv_tokenizer::encode(&names)?.len();
+            let saving = old - fqxv_tokenizer::encode_compact(&names)?.len();
+            let compact = saving >= NAMES_MIN_SAVING;
+            debug!(old, saving, compact, "name coding settled");
+            self.compact_names = Some(compact);
+        }
+        Ok(())
+    }
+
+    /// Code a block's names in the form that was settled on.
+    pub(crate) fn code_names(&self, names: &[&[u8]]) -> fqxv_tokenizer::Result<Vec<u8>> {
+        match self.compact_names {
+            Some(true) => fqxv_tokenizer::encode_compact(names),
+            _ => fqxv_tokenizer::encode(names),
+        }
+    }
+
+    /// The [`crate::feature::COMPACT_NAMES`] bit, if a block's names may need it.
+    pub(crate) fn names_feature(&self) -> u64 {
+        match self.compact_names {
+            Some(true) => crate::feature::COMPACT_NAMES,
+            _ => 0,
         }
     }
 }
@@ -1114,6 +1169,13 @@ pub(crate) fn write_plain_layout<W: Write>(
         Some((c, h)) => (Some(c), Some(h)),
         None => (None, None),
     };
+    let mut params = params.clone();
+    if let Some(&(gs, ge)) = ranges.first() {
+        // Whole spots, as everywhere.
+        let head = ge.min(gs + NAMES_SAMPLE.next_multiple_of(usize::from(group_size.max(1))));
+        params.settle_names(|| source.build(gs, head))?;
+    }
+    let params = &params;
     let ctxmix = source.any_takes_ctxmix(ranges);
     // The quality table, fitted to an even sample of the whole input, and the first
     // block's quality coded from it: only if that block pays for the table.
@@ -1628,7 +1690,8 @@ fn compress_longread_shared_ref<W: Write>(
     };
     let mut w = CrcWriter::new(BufWriter::new(writer));
     let flags = FLAG_PLUS_NORMALIZED | FLAG_GLOBAL_REFERENCE;
-    let mut required_features = crate::feature::GLOBAL_REFERENCE | quality_feature(ctxmix);
+    let mut required_features =
+        crate::feature::GLOBAL_REFERENCE | quality_feature(ctxmix) | params.names_feature();
     let mut ext = encode_member_labels(&params.member_labels, group_size);
     if let Some(enc) = enc_header {
         required_features |= crate::feature::ENCRYPTED;
@@ -1766,7 +1829,7 @@ impl BlockJob {
             BlockJob::finish(qual_job, params);
         });
         tasks.spawn(move |_| {
-            let coded = fqxv_tokenizer::encode(&job.block.header_refs());
+            let coded = params.code_names(&job.block.header_refs());
             let _ = job.names.set(coded);
             BlockJob::finish(job, params);
         });
@@ -1799,7 +1862,7 @@ impl BlockJob {
 /// stretch that left cores idle and capped utilization.
 pub(crate) fn drive<W, F>(
     writer: W,
-    params: Params,
+    mut params: Params,
     group_size: u8,
     platform: Platform,
     mut fill: F,
@@ -1827,6 +1890,10 @@ where
     // that turn up later are coded in the older modes.
     let mut first = RawBlock::default();
     let mut first = (fill(&mut first)? != 0).then_some(first);
+    // So does the names' form.
+    if let Some(b) = &first {
+        params.settle_names_of(b)?;
+    }
     let ctxmix = first
         .as_ref()
         .is_some_and(|b| takes_ctxmix(b.lens.iter().copied()));

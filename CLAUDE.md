@@ -80,8 +80,11 @@ ones. Build understanding bottom-up:
 - **`fqxv-fqzcomp`** (→ range) — quality-score context model; owns
   `QualityBinning` (lossless default; `Bin8/Bin4/Bin2` lossy). Re-exported as
   `fqxv::QualityBinning`.
-- **`fqxv-tokenizer`** (→ rans) — positional read-name tokenizer with per-column
-  delta bucketing; entropy backend is rANS.
+- **`fqxv-tokenizer`** (→ bytes, range, rans) — positional read-name tokenizer with
+  per-column delta bucketing; entropy backend is rANS. `encode_compact` (`coords.rs`) also
+  codes flowcell coordinates on the flowcell's grid with the range coder, and stores
+  recurring strings once; the container uses it when `Params::compact_names` settles on
+  it (`feature::COMPACT_NAMES`).
 - **`fqxv-seq`** (→ dna, range) — order-k adaptive context model over 2-bit ACGT
   symbols (range-coded, variable read lengths); non-ACGT bytes go to an
   exception list. Not a raw 2-bit *packing* path — every base is context-coded.

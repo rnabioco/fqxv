@@ -179,7 +179,7 @@ fn lr_residual_bits(platform: Platform) -> f64 {
 /// sequence order and quality binning; `params.reorder` is ignored (the estimate is
 /// a lower bound for reorder). An empty input yields a zero estimate (0 reads,
 /// `exhausted`), mirroring `compress`.
-pub fn estimate<R: Read>(reader: R, params: Params, sample_reads: usize) -> Result<Estimate> {
+pub fn estimate<R: Read>(reader: R, mut params: Params, sample_reads: usize) -> Result<Estimate> {
     // Short reads: bound by count (entropy converges fast; coverage is irrelevant on
     // the pure order-k path). Long reads: bound by one block's worth of bases, so the
     // sketch sees the same cross-read coverage a real block would.
@@ -207,13 +207,19 @@ pub fn estimate<R: Read>(reader: R, params: Params, sample_reads: usize) -> Resu
     // only the leading records.
     let platform = resolve_platform_block(params.platform, &blk);
 
+    params.settle_names_of(&blk)?;
+
     // The three per-stream analyses are independent; run them concurrently. Names
     // are coded exactly with the real tokenizer (small stream; its delta-column
     // structure makes any raw-byte entropy proxy wildly pessimistic). Sequence and
     // quality are predicted from measured entropy.
     let k = SEQ_PROXY_ORDER.min(params.seq_order as usize).max(1);
     let (names_r, (seq_bits, qual_bits)) = rayon::join(
-        || fqxv_tokenizer::encode(&blk.header_refs()).map(|c| c.len() as u64),
+        || {
+            params
+                .code_names(&blk.header_refs())
+                .map(|c| c.len() as u64)
+        },
         || {
             rayon::join(
                 // Sequence: mirror the real codec's own branch. Short reads take pure

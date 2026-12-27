@@ -15,7 +15,8 @@ seek to any of them without scanning the file.
                                  refused rather than mis-decoded; bit0
                                  GLOBAL_REFERENCE, bit1 ENCRYPTED,
                                  bit2 GROUPED, bit3 SHARED_REFERENCE,
-                                 bit4 QUALITY_CTXMIX, bit5 STATIC_QUALITY)
+                                 bit4 QUALITY_CTXMIX, bit5 STATIC_QUALITY,
+                                 bit6 COMPACT_NAMES)
 [1]  sequence context order (k)
 [1]  quality binning tag        (0 lossless, 1 bin8, 2 bin4, 3 bin2,
                                  4 ont, 5 hifi)
@@ -133,6 +134,34 @@ reject the block rather than decode the three it recognizes. Otherwise a payload
 carrying a fourth stream would decode and pass every CRC and every content digest
 while silently discarding data. Adding a stream within format major 1 is not
 permitted; see [the gating rule](#versioning-and-evolution-policy).
+
+### Name stream versions
+
+The first byte of a `names` stream is its version. `1` is the form every release reads.
+`2` is the compact form, `[2] [flags]` and then the streams of version 1, less what the
+flags say is coded otherwise at the end:
+
+| flag | what |
+| --- | --- |
+| `1` | each distinct string is stored once, and the string tokens by number. For sample indexes with sequencing errors |
+| `2` | two numeric columns, two tokens apart, are a pair of flowcell coordinates; the column of `x` follows the flags |
+
+A coordinate column is stored as the sorted list of the values that occur in the block, or
+as their minimum where they fill most of their range, and then each value's position in
+it. On a patterned flowcell the list is the grid of wells, so positions step by a well
+rather than by 9 or 10. A position is predicted from the previous one, from the start of
+the row where `y` has changed, from a running average, or from nothing, whichever a
+trial on the block finds smallest. The residual is range-coded with integer adaptive
+models. Values off the grid need no escape, being in the list like any other. Any name
+round-trips, padded or not: the pair must be numeric in every name of the block, or
+the block is not coded this way.
+
+The encoder codes a block both ways and keeps the smaller. A stream of version 2 is only
+written in an archive with the `COMPACT_NAMES` feature bit, so that older releases ask for
+an upgrade instead of reporting a malformed stream. A reader that knows the form does not
+need the bit. The first 65,536 names decide whether to set it: only if they shrink by
+4 KiB, or half a bit each. In the reorder layout it is set only if a block then uses the form.
+`Params::compact_names` overrides the choice.
 
 ### Sequence method bytes
 
@@ -730,7 +759,8 @@ one question: *what must an old reader do when it meets this?*
   [quality mode](#quality-mode-bytes) rather than structure, so that old releases
   ask for an upgrade instead of reporting a malformed stream. `STATIC_QUALITY` gates
   both: an old reader would take the [quality table](#quality-tables)'s frames for
-  the first block. (An unknown *flags* bit
+  the first block. `COMPACT_NAMES` gates a [name stream version](#name-stream-versions),
+  for the same reason as `QUALITY_CTXMIX`. (An unknown *flags* bit
   is refused the same way, as `UnsupportedFlags` — every flag changes how the
   archive is read, so a bit a reader does not act on must not be ignored — but the
   flags byte has only two free bits, so it is not an evolution mechanism. A new flag
@@ -776,7 +806,7 @@ plausible-looking newer archive now stops at a clear error instead of being
 mis-read as valid.
 
 **On major bumps.** A major bump is a last resort. The extension mechanisms are
-sized so it should not be needed: 58 unused `required_features` bits, a TLV
+sized so it should not be needed: 57 unused `required_features` bits, a TLV
 extension region that can hold up to 64 KiB of skippable or critical header
 records, and 249 unused sequence method-byte values. Between them, foreseeable
 evolution — new codecs, new metadata, new whole-file structures — fits inside

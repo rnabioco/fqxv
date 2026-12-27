@@ -16,7 +16,7 @@ explore the raw byte space with coverage feedback (finding cases mutation won't)
 | --- | --- |
 | `container` | `fqxv::{decompress, decompress_recover, inspect, expected_reads}` |
 | `rans` | `fqxv_rans::decode` |
-| `tokenizer` | `fqxv_tokenizer::decode` |
+| `tokenizer` | `fqxv_tokenizer::decode`, and the round trip of `encode` and `encode_compact` |
 | `seq` | `fqxv_seq::decode` |
 | `matchcm` | `fqxv_seq::matchcm::decode` |
 | `fqzcomp` | `fqxv_fqzcomp::decode` |

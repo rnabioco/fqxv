@@ -13,7 +13,8 @@
 //!     ride the sequence stream's method byte (UnsupportedMethod on decode).
 //!     The exception is bit4 (QUALITY_CTXMIX): set iff a block's quality is in
 //!     mode byte 7, because releases before 0.7 call an unknown quality mode
-//!     malformed rather than new. Bit5 (STATIC_QUALITY) is set iff the quality
+//!     malformed rather than new. Bit6 (COMPACT_NAMES) likewise covers names in
+//!     the tokenizer's compact form. Bit5 (STATIC_QUALITY) is set iff the quality
 //!     table frames below are there.
 //! [1] sequence context order (k)
 //! [1] quality binning tag

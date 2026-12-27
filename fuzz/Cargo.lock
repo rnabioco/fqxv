@@ -305,7 +305,6 @@ dependencies = [
  "fqxv-dna",
  "fqxv-range",
  "fqxv-rans",
- "fqxv-seq",
  "rayon",
  "thiserror",
 ]
@@ -372,6 +371,7 @@ name = "fqxv-tokenizer"
 version = "0.8.1"
 dependencies = [
  "fqxv-bytes",
+ "fqxv-range",
  "fqxv-rans",
  "thiserror",
 ]

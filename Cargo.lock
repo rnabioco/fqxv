@@ -784,6 +784,7 @@ version = "0.8.1"
 dependencies = [
  "criterion",
  "fqxv-bytes",
+ "fqxv-range",
  "fqxv-rans",
  "proptest",
  "thiserror",

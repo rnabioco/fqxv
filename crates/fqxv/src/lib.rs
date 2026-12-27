@@ -143,6 +143,11 @@ pub mod feature {
     /// frames, and could not decode such a stream. See
     /// `docs/design/static-quality.md`.
     pub const STATIC_QUALITY: u64 = 1 << 5;
+    /// Name streams may be in the tokenizer's compact form, with flowcell coordinates
+    /// coded on the flowcell's grid and recurring strings stored once. The stream says so
+    /// itself; the bit is there so that releases without it refuse the archive at the
+    /// header, asking for an upgrade, instead of calling the stream malformed.
+    pub const COMPACT_NAMES: u64 = 1 << 6;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
@@ -153,7 +158,8 @@ pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE
     | feature::GROUPED
     | feature::SHARED_REFERENCE
     | feature::QUALITY_CTXMIX
-    | feature::STATIC_QUALITY;
+    | feature::STATIC_QUALITY
+    | feature::COMPACT_NAMES;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]
