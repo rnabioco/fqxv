@@ -8,7 +8,7 @@ live in a pixi env; data and results live on `$SCRATCH` (never in the repo).
 ```
 bench/
   scripts/   the drivers        run_bench.sh, corpus.sh, edgecases.sh, sra_compare.sh,
-                               bam_identity.sh, concordance.sh, fetch.sh, report.py, …
+                               release_check.sh, bam_identity.sh, concordance.sh, fetch.sh, report.py, …
   slurm/     batch job files    bench.sbatch, bench_cell.sbatch, prep.sbatch, merge.sbatch, …
   panels/    input tables       datasets.tsv (ratio matrix), sra_panel.tsv (vs .sra)
   tools/     rustc helpers      fqdigest.rs (round-trip digest), bamcmp.rs (BAM digests),
@@ -189,6 +189,40 @@ compare to `fqxv-bin8`) and `spring-binary` (`-q binary 25 37 15`, 2-level —
 compare to `fqxv-bin2`). SPRING is the only field tool with Illumina-comparable
 binning; `fqz_comp`/`fqzcomp5` have no such mode, so they run lossless only and
 `fqxv-bin4` has no competitor row.
+
+## Before a release (`scripts/release_check.sh`)
+
+The Criterion benches (`cargo bench`) time one codec at a time, and nothing in CI
+times a whole run, so do this before tagging a release. It compresses and
+decompresses one dataset per platform, by default and with `--fast`, checks that
+the reads come back unchanged and in order, and compares wall time, peak memory and
+archive size with the previous run.
+
+```bash
+# once: stage the inputs in $FQXV_DATA_DIR (about 9 GB)
+pixi run -e bench bash scripts/fetch.sh SRR453566 SRR36938642 DRR205413 SRR11412616
+
+sbatch slurm/release_check.sbatch     # builds this checkout, then runs the check
+```
+
+| platform | accession | why this one |
+| --- | --- | --- |
+| Illumina | SRR453566 | paired, full-range quality |
+| PacBio HiFi | SRR36938642 | Revio, and over the 2 GiB at which long reads go through a temporary file |
+| Nanopore | DRR205413 | MinION |
+| BGI/MGI | SRR11412616 | 22 bp reads, and enough of them for several blocks |
+
+The table is at the end of the job's log, each value followed by its change since
+the previous run. Results stay in `$FQXV_RESULTS_DIR/release_check/`, one TSV per
+run; `release_check.sh compare OLD.tsv NEW.tsv` compares any two. To compare with
+a release that has no result yet, run its binary first with
+`FQXV_BIN=/path/to/fqxv sbatch slurm/release_check.sbatch`.
+
+The job fails only if a cell fails or does not round-trip. A slower, larger or
+hungrier cell is for you to judge: sizes are exact, but a few percent of time is
+noise with one run per cell (`FQXV_REPS=3` takes the fastest of three). Times
+compare only on the same CPU model and thread count, so the batch file keeps to one
+node type and the comparison warns if they differ.
 
 ## Baselines
 
