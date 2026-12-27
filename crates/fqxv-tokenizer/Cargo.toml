@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 fqxv-bytes.workspace = true
+fqxv-range.workspace = true
 fqxv-rans.workspace = true
 thiserror.workspace = true
 

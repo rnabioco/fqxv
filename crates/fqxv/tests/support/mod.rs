@@ -131,6 +131,20 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
             "shared_reference",
         ],
     ),
+    // Flowcell coordinates and sample indexes in the names' compact form, with a block
+    // of other names among them.
+    (
+        "names_compact",
+        &[
+            "group:2",
+            "names_feature",
+            "names:1",
+            "names:2",
+            "string_list",
+            "coordinates",
+            "multiblock",
+        ],
+    ),
     // Encryption.
     ("encrypted", &["encrypted", "ext:0x81"]),
     (
@@ -280,6 +294,9 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
     if features & 16 != 0 {
         out.insert("quality_feature".to_string());
     }
+    if features & 64 != 0 {
+        out.insert("names_feature".to_string());
+    }
     if features & 8 != 0 {
         out.insert("shared_reference".to_string());
     }
@@ -351,7 +368,15 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
         let mut p = Cur(c.take(len), 0);
         p.take(24 + 4); // stream digests, n_reads
         let names_len = p.u32();
-        p.take(names_len);
+        let names = p.take(names_len);
+        out.insert(format!("names:{}", names[0]));
+        if names[0] == 2 {
+            for (bit, name) in [(1, "string_list"), (2, "coordinates")] {
+                if names[1] & bit != 0 {
+                    out.insert(name.to_string());
+                }
+            }
+        }
         let seq_len = p.u32();
         let seq = p.take(seq_len);
         out.insert(format!("seq:{}", seq[0]));

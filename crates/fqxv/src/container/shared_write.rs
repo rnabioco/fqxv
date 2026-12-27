@@ -109,7 +109,7 @@ impl Part {
         // In turn, not joined: a worker waiting in a join takes up other work, a
         // whole block or a step of the encoder's, and buries this one beneath it.
         // Blocks are coded side by side as it is.
-        let names = fqxv_tokenizer::encode(&headers);
+        let names = params.code_names(&headers);
         // From the table, by sequence too. A reader of quality then needs the reference,
         // but quality is most of the archive.
         let qual = code_either(table, &b, group, params.quality_binning, || {
@@ -189,7 +189,7 @@ fn alone(lens: &[u32], seq: &[u8], params: &Params, platform: Platform) -> Resul
 /// Which layout is smaller is decided on the first chunk, before anything is written.
 pub(crate) fn compress_shared<W, F>(
     writer: W,
-    params: Params,
+    mut params: Params,
     group_size: u8,
     platform: Platform,
     mut fill: F,
@@ -200,6 +200,7 @@ where
 {
     let mut first = RawBlock::default();
     fill(&mut first)?;
+    params.settle_names_of(&first)?;
     let long = first.n_reads() == 0 || super::reorder::is_long_read(&first.lens);
     let mut first = Some(first);
     let mut fill = move |b: &mut RawBlock| match first.take() {
@@ -352,7 +353,7 @@ impl<W: Write> Archive<W> {
             None => table,
         };
         let header = if shared {
-            let mut required_features = crate::feature::SHARED_REFERENCE;
+            let mut required_features = crate::feature::SHARED_REFERENCE | params.names_feature();
             let mut ext = encode_member_labels(&params.member_labels, group_size);
             if let Some(e) = &encryption {
                 required_features |= crate::feature::ENCRYPTED;

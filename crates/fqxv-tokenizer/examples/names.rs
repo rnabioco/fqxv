@@ -1,6 +1,8 @@
 //! Tokenizer round-trip + ratio on a file of newline-separated read names.
 //!
-//! Usage: `cargo run --release -p fqxv-tokenizer --example names -- <names-file>`
+//! Usage: `cargo run --release -p fqxv-tokenizer --example names -- <names-file> [plain]`
+//!
+//! `plain` codes names as releases up to 0.8 do.
 
 use std::time::Instant;
 
@@ -14,7 +16,13 @@ fn main() {
     let raw: usize = names.iter().map(|n| n.len() + 1).sum();
 
     let t0 = Instant::now();
-    let enc = fqxv_tokenizer::encode(&names).expect("encode");
+    let plain = std::env::args().nth(2).is_some_and(|a| a == "plain");
+    let encode = if plain {
+        fqxv_tokenizer::encode
+    } else {
+        fqxv_tokenizer::encode_compact
+    };
+    let enc = encode(&names).expect("encode");
     let c = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
     let out = fqxv_tokenizer::decode(&enc).expect("decode");

@@ -1212,7 +1212,7 @@ pub(crate) fn compress_block(
     // are fewer blocks than threads (and are near-free when every worker is
     // already busy).
     let (names_c, (seq_c, qual_c)) = rayon::join(
-        || fqxv_tokenizer::encode(&header_refs),
+        || params.code_names(&header_refs),
         || {
             rayon::join(
                 || encode_sequence_stream(&b.lens, &b.seq, params, platform, contenders),
@@ -1249,7 +1249,7 @@ pub(crate) fn compress_block_with_seq(
 ) -> Result<Vec<u8>> {
     let header_refs = b.header_refs();
     let (names_c, qual_c) = rayon::join(
-        || fqxv_tokenizer::encode(&header_refs),
+        || params.code_names(&header_refs),
         // The platform resolves the quality-chunking request exactly as in
         // [`compress_block`].
         || {

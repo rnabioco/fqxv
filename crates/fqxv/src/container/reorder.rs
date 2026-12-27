@@ -171,6 +171,9 @@ pub(crate) fn encode_reordered<W: Write>(
         return compress_buffered(&serialize_block(&all), writer, p, group_size);
     }
 
+    let mut params = params;
+    params.settle_names_of(&all)?;
+
     // Never-worse gate (#196). Reorder wins big on redundant short-read libraries
     // (Illumina RNA-seq, miRNA) but *loses* on low-redundancy ones — on a
     // BGISEQ-500 library `--order any`/`--max` produced a larger archive than the
@@ -231,7 +234,7 @@ pub(crate) fn encode_reordered<W: Write>(
             .par_iter()
             .map(|&(gs, ge)| -> Result<(Vec<u8>, Vec<u8>)> {
                 let blk = source.build(gs, ge);
-                let names_c = fqxv_tokenizer::encode(&blk.header_refs())?;
+                let names_c = plain_params.code_names(&blk.header_refs())?;
                 let seq_c = encode_sequence_stream(
                     &blk.lens,
                     &blk.seq,
@@ -306,9 +309,10 @@ pub(crate) fn encode_reordered<W: Write>(
 fn encode_reordered_clustered<W: Write>(
     all: RawBlock,
     writer: W,
-    params: Params,
+    mut params: Params,
     group_size: u8,
 ) -> Result<Stats> {
+    params.settle_names_of(&all)?;
     let prepared = prepare_reordered_clustered(all, params, group_size)?;
     finish_reordered_clustered(prepared, writer)
 }
@@ -583,7 +587,7 @@ fn prepare_reordered_clustered(
                         .par_iter()
                         .map(|&(s, e)| {
                             let headers: Vec<&[u8]> = (s..e).map(|i| all.header(i)).collect();
-                            Ok(fqxv_tokenizer::encode(&headers)?)
+                            Ok(params.code_names(&headers)?)
                         })
                         .collect()
                 })
@@ -598,7 +602,7 @@ fn prepare_reordered_clustered(
                                 .iter()
                                 .map(|&oi| all.header(oi as usize))
                                 .collect();
-                            Ok(fqxv_tokenizer::encode(&headers)?)
+                            Ok(params.code_names(&headers)?)
                         })
                         .collect()
                 })
@@ -860,6 +864,13 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
     } else {
         0
     };
+    // Every block's names are at hand here, so the bit says what they are.
+    if nq_blocks
+        .iter()
+        .any(|(names, _)| fqxv_tokenizer::is_compact(names))
+    {
+        required_features |= crate::feature::COMPACT_NAMES;
+    }
     let mut ext = encode_member_labels(&params.member_labels, g);
     if let Some(t) = &table {
         required_features |= crate::feature::STATIC_QUALITY;

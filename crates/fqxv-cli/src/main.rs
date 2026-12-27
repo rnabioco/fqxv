@@ -947,6 +947,7 @@ fn main() -> anyhow::Result<()> {
                 shared_reference: (shared_reference || shares).then(fqxv::SharedReference::default),
                 // The library uses it where it applies and pays.
                 static_quality: static_quality || shares,
+                compact_names: None,
                 memory: None,
             };
             warn_redundant_binning(&inputs, params.quality_binning);

@@ -5573,3 +5573,159 @@ fn a_footer_offset_near_the_top_is_out_of_range() {
         }
     }
 }
+
+/// Reads with Illumina names, `x` on a grid of 9.04 and rising along rows of `y`, taken from
+/// one short genome.
+fn flowcell_reads(n: usize, mate: u8) -> Vec<u8> {
+    let mut state = 0x5DEE_CE66u32;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let genome: Vec<u8> = (0..4000)
+        .map(|_| b"ACGT"[(next() >> 9) as usize % 4])
+        .collect();
+    let (mut x, mut y) = (0u32, 0u32);
+    let mut out = Vec::new();
+    for _ in 0..n {
+        x += 1 + (next() >> 9) % 60;
+        if x > 3000 {
+            (x, y) = (0, y + 1);
+        }
+        let at = (next() >> 9) as usize % (genome.len() - 50);
+        let (x, y) = (1000 + x * 904 / 100, 1000 + y * 1566 / 100);
+        out.extend_from_slice(format!("@A7:46:HV3:2:1101:{x}:{y} {mate}:N:0:ACGT\n").as_bytes());
+        out.extend_from_slice(&genome[at..at + 50]);
+        out.extend_from_slice(b"\n+\n");
+        // Qualities that follow the bases pay for a quality table.
+        for &b in &genome[at..at + 50] {
+            let by_base = usize::from(b == b'C') + 2 * usize::from(b == b'G');
+            let odd = (next() >> 9) as usize % 48;
+            out.push(b"F:,#"[if odd < 4 { odd } else { by_base }]);
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+#[test]
+fn compact_names_are_announced_in_every_layout() {
+    use super::shared_tests::{interleaved, unpack};
+    const BIT: u64 = crate::feature::COMPACT_NAMES;
+    let pack = |files: &[Vec<u8>], params: Params| {
+        let mut out = Vec::new();
+        let readers = files
+            .iter()
+            .map(|f| Box::new(&f[..]) as Box<dyn Read + Send>);
+        compress_multi(readers.collect(), &mut out, params).expect("compress");
+        out
+    };
+    // The two mates' names have the same coordinates, as the generator is the same.
+    let files = [flowcell_reads(20_000, 1), flowcell_reads(20_000, 2)];
+    let params = || Params {
+        block_reads: 30_000,
+        ..Params::default()
+    };
+    let shared = Params {
+        shared_reference: Some(SharedReference::default()),
+        ..params()
+    };
+    let table = Params {
+        static_quality: true,
+        ..params()
+    };
+    let sealed = |p: Params| Params {
+        encrypt: Some(EncryptSpec {
+            passphrase: b"pw".to_vec(),
+            kdf: fqxv_crypt::KdfParams {
+                m_cost_kib: 8,
+                t_cost: 1,
+                p_cost: 1,
+            },
+        }),
+        ..p
+    };
+    let reorder = Params {
+        reorder: true,
+        keep_order: true,
+        ..params()
+    };
+    let cases = [
+        ("plain", params(), 0),
+        ("shared", shared.clone(), crate::feature::SHARED_REFERENCE),
+        ("table", table, crate::feature::STATIC_QUALITY),
+        (
+            "shared with a table",
+            Params {
+                static_quality: true,
+                ..shared.clone()
+            },
+            crate::feature::SHARED_REFERENCE | crate::feature::STATIC_QUALITY,
+        ),
+        ("encrypted", sealed(params()), crate::feature::ENCRYPTED),
+        (
+            "encrypted shared",
+            sealed(shared),
+            crate::feature::ENCRYPTED | crate::feature::SHARED_REFERENCE,
+        ),
+        ("reorder", reorder, 0),
+    ];
+    for (what, params, others) in cases {
+        for files in [&files[..1], &files[..]] {
+            let what = format!("{what}, {} files", files.len());
+            let input = interleaved(files);
+            let read = |a: &[u8]| {
+                if params.encrypt.is_none() {
+                    return unpack(a).expect("decompress");
+                }
+                let mut out = Vec::new();
+                decompress(a, &mut out, decode_opts(2, b"pw")).expect("decompress");
+                out
+            };
+            let new = pack(files, params.clone());
+            let plain = Params {
+                compact_names: Some(false),
+                ..params.clone()
+            };
+            let old = pack(files, plain);
+            assert_eq!(features_of(&new) & others, others, "{what}");
+            assert_eq!(features_of(&new), features_of(&old) | BIT, "{what}");
+            assert_eq!(features_of(&old) & BIT, 0, "{what}");
+            assert!(new.len() < old.len(), "{what}");
+            assert!(read(&new) == input, "{what}");
+            assert!(read(&old) == input, "{what}");
+            if params.encrypt.is_none() {
+                let threads = Params {
+                    threads: 1,
+                    ..params.clone()
+                };
+                assert!(pack(files, threads) == new, "{what}: threads");
+            }
+        }
+    }
+}
+
+#[test]
+fn names_stay_readable_by_older_releases_unless_it_pays() {
+    // Too few reads to matter, and names that are only counters.
+    let few = flowcell_reads(100, 1);
+    let counted = synth_reads(5000, 50, b'I');
+    for input in [&few[..], &counted, b""] {
+        let archive = compress_bytes(input, Params::default());
+        assert_eq!(features_of(&archive) & crate::feature::COMPACT_NAMES, 0);
+    }
+    // The first block decides: without the bit, no later block may need it.
+    let input = [&counted[..], &flowcell_reads(20_000, 1)].concat();
+    let params = Params {
+        block_reads: 5000,
+        ..Params::default()
+    };
+    let archive = compress_bytes(&input, params);
+    assert_eq!(features_of(&archive) & crate::feature::COMPACT_NAMES, 0);
+    let index = Index::read(io::Cursor::new(&archive[..])).unwrap();
+    for r in index.byte_ranges(&[1, 2], Stream::Names).unwrap() {
+        assert!(!fqxv_tokenizer::is_compact(&archive[r.start as usize..]));
+    }
+}
