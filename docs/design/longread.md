@@ -399,8 +399,7 @@ These are predictions, not measurements: a file whose later blocks are unlike it
 can come out larger than if every block had been coded every way. Order-k is still coded
 for every block, so none falls behind that. On the four files below the archives are
 byte for byte what full contests gave, except `ecoli_hifi` with `--fast`, which is 0.03%
-smaller because its layout is now thinned (next paragraph). On 300× HiFi that was the first thing to pay: the match model had closed in on the
-reference, and coding everything to confirm it took most of the time.
+smaller because its layout is now thinned (see below).
 
 Compress seconds before and after, with the thinning below and a faster chaining loop
 included (16 threads, Xeon Gold 6240R, one run each):
