@@ -183,6 +183,23 @@ covered by the footer tag.
 What stays visible is the number, kind and size of the frames, as the number and size of
 blocks does in every encrypted archive.
 
+### Quality table: sealed once, stored twice
+
+An archive with a [quality table](container.md#quality-tables)
+(`feature::STATIC_QUALITY`) keeps it in two frames after the header. The table says how
+the file's qualities are distributed, so it is sealed whole with
+`ArchiveCipher::seal_quality_table`, under the domain tag `FQXVQTB1` and an index of its
+own. It is sealed once, and both frames hold the same ciphertext, so no nonce is used
+for two texts. The header's record and the frames' CRC-32C are of the sealed bytes: the
+table's own digest would let anyone test a guess at it. That digest is only named inside
+the blocks, which are sealed. `verify` can check both copies without the passphrase.
+
+Someone who cuts the frames out and clears the header bit gets an archive whose blocks
+open and whose qualities are refused for want of the table.
+
+What stays visible is the table's size, and that the qualities take at most four values
+in most of the file.
+
 ### Grouped long reads: the read order sealed
 
 A [grouped](container.md#grouped-long-reads) archive (`feature::GROUPED`) has a frame
@@ -273,13 +290,14 @@ archive's `nonce_id` and a position index — callers never construct one:
   | --- | --- |
   | `0 … 2^63 - 1` | blocks (a higher one is refused by an assertion) |
   | `2^63 … 2^63 + 2^32 - 1` | short-read reference frames |
+  | `2^64 - 4` | the quality table |
   | `2^64 - 3` | the read-order frame |
   | `2^64 - 2` | the long-read reference frame |
   | `2^64 - 1` | the footer tag |
 
 - `aad(domain, idx) = domain ‖ nonce_id ‖ LE64(idx)`, with distinct 8-byte
-  domain tags for blocks, blocks of a grouped archive, the footer, the read-order frame
-  and each kind of reference frame. This binds
+  domain tags for blocks, blocks of a grouped archive, the footer, the read-order frame,
+  the quality table and each kind of reference frame. This binds
   three things: domain separation (a block ciphertext can't be replayed as a
   footer tag or reference frame even though all three share one key), archive
   identity (`nonce_id`), and — for blocks — *position*.

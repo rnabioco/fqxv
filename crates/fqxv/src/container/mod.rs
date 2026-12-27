@@ -45,14 +45,15 @@
 //!     header, and the minor version does not tell you which, so the extension
 //!     region is parsed unconditionally.
 //! quality table frames (either layout, present iff the STATIC_QUALITY feature bit
-//!   is set, never together with encryption, grouping, the frame below, the
-//!   shared reference or G > 2):
+//!   is set, never together with grouping, the frame below or G > 2):
 //!   two copies, back to back, of
-//!   [4] "FQXT"  [4] CRC-32C of the table (LE)  [ ] table bytes (`fqxv_qtable::Table`)
+//!   [4] "FQXT"  [4] CRC-32C of the table (LE)  [ ] table bytes (`fqxv_qtable::Table`),
+//!       sealed if ENCRYPTED
 //!       The header's critical extension record 0x82 gives the table's length and
-//!       its xxh3-64: `[4] len (LE)  [8] digest (LE)`. A reader uses the first copy
+//!       its xxh3-64, both of the bytes as stored: `[4] len (LE)  [8] digest (LE)`. A reader uses the first copy
 //!       whose marker, CRC and digest hold. A quality stream coded from the table
-//!       opens `[1] 0x40  [8] digest (LE)  [1] reads per spot` where any other
+//!       opens `[1] 0x40  [8] xxh3-64 of the table, never sealed (LE)
+//!       [1] reads per spot` where any other
 //!       opens with fqxv-fqzcomp's version byte, 2; it is decoded with the block's
 //!       read lengths and bases. See `docs/design/static-quality.md`.
 //! optional whole-file reference frame (plain layout only, present iff the flags
@@ -74,8 +75,8 @@
 //!       Read i of the original file is the next unread one of its block, because
 //!       reads keep their file order within a block.
 //! reference frames (between the blocks, present iff the SHARED_REFERENCE feature bit
-//!   is set, never together with any other feature bit but ENCRYPTED, reordering or
-//!   G > 4):
+//!   is set, never together with any other feature bit but ENCRYPTED and STATIC_QUALITY,
+//!   reordering or G > 4):
 //!   [4] "FQXR"  [8] payload length (LE)  [4] CRC-32C of the payload (LE)
 //!   [4] parity length (LE)  [ ] payload, sealed if ENCRYPTED  [ ] parity
 //!     parity: empty, or 2 * ceil(payload length / 64) + 256 bytes that rebuild a
@@ -109,15 +110,15 @@
 //!     request and verify it against `stream_crc32c` (the block content digests
 //!     cover the DECODED streams, so they can't check a projected fetch of coded
 //!     bytes in isolation).
+//!   only with the STATIC_QUALITY feature bit:
+//!     [4] magic "FQXQ"  [8] offset  [4] len  [4] CRC-32C of the first copy's
+//!         table bytes; the second copy's start `len + 8` bytes further on
 //!   only with the GROUPED feature bit:
 //!     [4] magic "FQXO"  [8] offset  [4] len  [4] CRC-32C of the order bytes
 //!   only with the SHARED_REFERENCE feature bit:
 //!     [4] magic "FQXS"  [4] frame count (LE)
 //!     per reference frame: [8] offset of its marker  [8] payload length
 //!                          [4] CRC-32C  [1] kind
-//!   only with the STATIC_QUALITY feature bit:
-//!     [4] magic "FQXQ"  [8] offset  [4] len  [4] CRC-32C of the first copy's
-//!         table bytes; the second copy's start `len + 8` bytes further on
 //!   [8] total_reads (LE)
 //!   [4] whole_file_crc (LE)  -- CRC-32C of the archive from byte 0 through the
 //!       total_reads field; a one-pass end-to-end integrity check (`verify`)
@@ -274,6 +275,8 @@ pub use verify::{
 
 #[cfg(test)]
 mod shared_damage_tests;
+#[cfg(test)]
+mod shared_static_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]

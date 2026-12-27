@@ -36,6 +36,8 @@ struct Salvage<'a, W: Write> {
     w: BufWriter<W>,
     pool: &'a rayon::ThreadPool,
     group: usize,
+    /// The quality table, for blocks whose quality is coded from it.
+    table: Option<&'a QualityTable>,
     follower: Follower,
     shelf: VecDeque<Shelved>,
     /// Blocks to decode together, all in the reference's present state.
@@ -142,7 +144,7 @@ impl<W: Write> Salvage<'_, W> {
     /// Decode and write the blocks waiting. Must happen before the reference changes.
     fn flush(&mut self) -> Result<()> {
         let pending = std::mem::take(&mut self.pending);
-        let (follower, group) = (&self.follower, self.group);
+        let (follower, group, table) = (&self.follower, self.group, self.table);
         let decode = |p: &Pending| {
             let parts = match &p.against {
                 Some((digest, literals)) => {
@@ -150,9 +152,9 @@ impl<W: Write> Salvage<'_, W> {
                         "a reference frame that the block needs is damaged",
                     ))?;
                     let view = BlockView::parse(&p.payload)?;
-                    decode_block_against(&view, reference, literals, group)?
+                    decode_block_against(&view, reference, literals, group, table)?
                 }
-                None => decode_block_parts(&p.payload, Shared::default())?,
+                None => decode_block_parts(&p.payload, Shared::new(None, table))?,
             };
             fastq_of(parts)
         };
@@ -179,6 +181,7 @@ impl<W: Write> Salvage<'_, W> {
 /// where it is listed. Without it, they are found by their markers, which an encrypted
 /// archive does not allow: what a piece is encrypted with depends on how many come
 /// before it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn recover_shared<R: Read + Seek, W: Write>(
     r: &mut BufReader<R>,
     pool: &rayon::ThreadPool,
@@ -187,11 +190,13 @@ pub(crate) fn recover_shared<R: Read + Seek, W: Write>(
     writer: W,
     opts: &DecodeOptions,
     cipher: Option<&fqxv_crypt::ArchiveCipher>,
+    table: Option<&QualityTable>,
 ) -> Result<Recovery> {
     let mut s = Salvage {
         w: BufWriter::new(writer),
         pool,
         group: usize::from(header.group_size.max(1)),
+        table,
         follower: Follower::new(opts.max_reference),
         shelf: VecDeque::new(),
         pending: Vec::new(),
@@ -199,7 +204,7 @@ pub(crate) fn recover_shared<R: Read + Seek, W: Write>(
     };
     match footer {
         Some(footer) => by_footer(&mut s, r, footer, cipher)?,
-        None => by_markers(&mut s, r, header.header_len)?,
+        None => by_markers(&mut s, r, header.frames_end())?,
     }
     s.flush()?;
     s.w.flush()?;

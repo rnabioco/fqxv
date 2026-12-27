@@ -9,7 +9,8 @@
 //! on it. The first two must be applied in order, after the last block that needs the
 //! reference as it was. The third kind depends on nothing. So decoding has three parts:
 //! names, quality and literal bases on the pool as they are read, up to the usual number
-//! of blocks ahead; one thread that follows the reference and hands out the sequence of
+//! of blocks ahead (quality coded from the archive's quality table waits for the block's
+//! sequence, which it needs); one thread that follows the reference and hands out the sequence of
 //! each block as soon as its reference is there; and whichever of a block's two halves
 //! ends last puts them together.
 
@@ -466,7 +467,10 @@ struct Waiting<P> {
 struct Task<'a, F> {
     pool: &'a rayon::ThreadPool,
     sel: StreamSelection,
+    /// Whether sequence is decoded: selected, or needed for the quality that is.
+    sequence: bool,
     group: usize,
+    table: Option<&'a QualityTable>,
     finish: F,
 }
 
@@ -488,9 +492,12 @@ impl<F: Sync> Task<'_, F> {
             return;
         };
         let out = sequence.and_then(|sequence| {
-            let (names, quality) = other?;
+            let (names, mut quality) = other?;
             let view = BlockView::parse(&job.payload)?;
-            let parts = view.finish(self.sel, self.sel.sequence, names, sequence, quality)?;
+            if self.sel.quality && is_static(view.qual) {
+                quality.1 = decode_static(view.qual, self.table, &sequence.0, &sequence.1)?;
+            }
+            let parts = view.finish(self.sel, self.sequence, names, sequence, quality)?;
             (self.finish)(prep, parts)
         });
         // The receiver is gone if decoding has already failed.
@@ -505,6 +512,8 @@ impl<F: Sync> Task<'_, F> {
                 false => Ok(Vec::new()),
             },
             || match self.sel.quality {
+                // Decoded when the sequence is there.
+                true if is_static(view.qual) => Ok((Vec::new(), Vec::new())),
                 true if fqxv_fqzcomp::needs_sequence(view.qual) => Err(Error::Malformed(
                     "quality in a shared-reference archive depends on sequence",
                 )),
@@ -521,6 +530,23 @@ impl<F: Sync> Task<'_, F> {
     where
         P: Send,
         T: Send,
+        F: Fn(P, BlockParts) -> Result<T> + Sync,
+    {
+        // Completing a block is for this scope, not the ones that hold the reference: it
+        // may decode the quality, and the reference need not wait for that.
+        self.pool
+            .in_place_scope(|completing| self.follow_in(completing, steps, limit))
+    }
+
+    fn follow_in<'s, P, T>(
+        &'s self,
+        completing: &rayon::Scope<'s>,
+        steps: &Receiver<Step<P, T>>,
+        limit: usize,
+    ) -> Result<()>
+    where
+        P: Send + 's,
+        T: Send + 's,
         F: Fn(P, BlockParts) -> Result<T> + Sync,
     {
         let mut state = State::new(limit);
@@ -569,7 +595,9 @@ impl<F: Sync> Task<'_, F> {
                                 decode_slices(v.seq, v.n_reads, rf, hist, l, self.group)
                             });
                             drop(literals);
-                            self.hand_in(&job, |w| w.sequence = Some(seq));
+                            completing.spawn(move |_| {
+                                self.hand_in(&job, |w| w.sequence = Some(seq));
+                            });
                         }),
                         Err(e) => self.hand_in(&job, |w| w.sequence = Some(Err(e))),
                     }
@@ -737,17 +765,26 @@ pub(crate) fn decode_block_against(
     (reference, coverage): (&fqxv_shortref::Reference, &Histogram),
     literals: &ChunkLiterals,
     group: usize,
+    table: Option<&QualityTable>,
 ) -> Result<BlockParts> {
+    let from_table = is_static(view.qual);
     let (seq, (names, qual)) = rayon::join(
         || decode_slices(view.seq, view.n_reads, reference, coverage, literals, group),
         || {
             rayon::join(
                 || fqxv_tokenizer::decode(view.names),
-                || decode_block_quality(view.qual, &[]),
+                || match from_table {
+                    true => Ok((Vec::new(), Vec::new())),
+                    false => decode_block_quality(view.qual, &[]),
+                },
             )
         },
     );
-    view.finish(StreamSelection::ALL, true, names?, seq?, qual?)
+    let (seq, mut qual) = (seq?, qual?);
+    if from_table {
+        qual.1 = decode_static(view.qual, table, &seq.0, &seq.1)?;
+    }
+    view.finish(StreamSelection::ALL, true, names?, seq, qual)
 }
 
 /// Decode a block's sequence against the reference.
@@ -790,7 +827,8 @@ pub(crate) fn decode_slices(
 }
 
 /// [`decode_ordered`] for the shared-reference layout. `r` is just past the header, and
-/// `cipher` opens an encrypted archive.
+/// `cipher` opens an encrypted archive. `table` is the archive's quality table, if it
+/// has one.
 ///
 /// `prep(index, reads)` runs on the calling thread in block order, `finish` on the pool
 /// with the decoded block, and `sink` on the calling thread, in order. At most `cap`
@@ -802,6 +840,7 @@ pub(crate) fn decode_shared<R, P, T, Pr, F, S>(
     pool: &rayon::ThreadPool,
     header: &Header,
     cipher: Option<&fqxv_crypt::ArchiveCipher>,
+    table: Option<&QualityTable>,
     opts: &DecodeOptions,
     sel: StreamSelection,
     mut prep: Pr,
@@ -818,14 +857,18 @@ where
 {
     let limit = reference_limit(opts.max_reference);
     let cap = pool.current_num_threads().max(1);
+    // Quality coded from the table needs the sequence it stands beside.
+    let sequence = sel.sequence || sel.quality && table.is_some();
     let task = &Task {
         pool,
         sel,
+        sequence,
+        table,
         group: usize::from(header.group_size.max(1)),
         finish,
     };
     // Without the sequence there is no reference to follow, and no thread.
-    let skip = !sel.sequence;
+    let skip = !sequence;
     std::thread::scope(|threads| {
         let (steps, received) = sync_channel(cap + MAX_LITERALS_WAITING);
         let follower = (!skip).then(|| threads.spawn(move || task.follow(&received, limit)));

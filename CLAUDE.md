@@ -121,9 +121,10 @@ ones. Build understanding bottom-up:
   run one backend by name for tests and `examples/qtable_probe.rs`; the cross-path
   tests skip a path the CPU lacks, so run them with `FQXV_QTABLE_REQUIRE=avx512` on
   an AVX-512 node to know that path was exercised. A block with a read longer than
-  16,384 is coded by the scalar path. The container uses it only when
-  `Params::static_quality` is set (hidden `--static-quality`), and reads what that
-  wrote (`container/static_quality.rs`, `feature::STATIC_QUALITY`); the plan is
+  16,384 is coded by the scalar path. The container uses it when
+  `Params::static_quality` is set, which the CLI does by default together with the shared
+  reference (hidden `--static-quality` for the other modes), and keeps it only where it
+  is smaller (`container/static_quality.rs`, `feature::STATIC_QUALITY`); the plan is
   `docs/design/static-quality.md`. No floating point in the fit, the scalar coder or
   any decoder; the vector encoders divide in `f64` where the quotient is provably
   exact (`div` in `avx2.rs`/`avx512.rs`).

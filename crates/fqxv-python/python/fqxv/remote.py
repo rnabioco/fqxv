@@ -35,9 +35,10 @@ the rows of selected ``groups`` come back as stored; a client driving the primit
 itself finds the order with ``Index.read_order_range``.
 
 Short-read archives may code sequence against a reference that is stored between the row
-groups (``Index.needs_reference``). Names and qualities are read as above. Sequence then
-also needs every part of the reference before the row group, so reading a late one can
-fetch and decode much of what comes before; the archive object keeps the reference, so
+groups (``Index.needs_reference``). Names are read as above. Sequence then also needs
+every part of the reference before the row group, and so does quality coded beside it
+(``fqxv.quality_needs_sequence_bytes``; usual for four-value qualities), so reading a late
+one can fetch and decode much of what comes before; the archive object keeps the reference, so
 going through groups in order fetches each part once. A client driving the primitives
 itself uses ``fqxv.SequenceReader``.
 
@@ -219,30 +220,24 @@ class RemoteArchive:
         group: int,
         qcoded: bytes,
         seqs: Optional[List[bytes]] = None,
-        scoded: Optional[bytes] = None,
     ) -> List[bytes]:
-        """Decode one row group's quality column. ``seqs`` are its decoded sequences
-        and ``scoded`` its sequence column as stored, where they have been fetched
-        already."""
+        """Decode one row group's quality column. ``seqs`` are its decoded sequences,
+        where they have been fetched already."""
         if not _fqxv.quality_needs_sequence_bytes(qcoded):
             return _decode_column("quality", qcoded)
-        if _fqxv.quality_needs_table_bytes(qcoded):
-            # No archive has both a quality table and a shared reference, so the
-            # sequence column decodes by itself here.
-            if scoded is None:
-                scoded = self._column("sequence", group)
-            return self.index.decode_qualities_with_table(qcoded, scoded, self._quality_table())
         if seqs is None:
             seqs = self._sequences(group)
+        if _fqxv.quality_needs_table_bytes(qcoded):
+            return self.index.decode_qualities_with_table(qcoded, seqs, self._quality_table())
         return _decode_column("quality", qcoded, b"".join(seqs))
 
     def qualities(self, groups: Optional[Iterable[int]] = None) -> List[bytes]:
         """Fetch and decode the qualities. Long-read quality is coded against the
-        sequence, and quality coded from the archive's quality table needs the read
-        lengths, so those groups also fetch their sequence column."""
+        sequence, and so is quality coded from the archive's quality table, so those
+        groups also fetch their sequence, and the shared reference if it needs one."""
         out: List[bytes] = []
         for g in self._groups(groups):
-            out.extend(self._qualities_of(g, self._column("quality", g), None))
+            out.extend(self._qualities_of(g, self._column("quality", g)))
         return self._restore(out, groups)
 
     def records(self, groups: Optional[Iterable[int]] = None) -> List[RemoteRecord]:
@@ -251,11 +246,8 @@ class RemoteArchive:
         out: List[RemoteRecord] = []
         for g in self._groups(groups):
             names = _decode_column("names", self._column("names", g))
-            # A shared reference has a reader of its own for sequence; any other archive's
-            # sequence column is fetched once, for the reads and for quality that needs it.
-            scoded = None if self.index.needs_reference else self._column("sequence", g)
-            seqs = self._sequences(g) if scoded is None else _decode_column("sequence", scoded)
-            quals = self._qualities_of(g, self._column("quality", g), seqs, scoded)
+            seqs = self._sequences(g)
+            quals = self._qualities_of(g, self._column("quality", g), seqs)
             out.extend(RemoteRecord(n, s, q) for n, s, q in zip(names, seqs, quals))
         return self._restore(out, groups)
 

@@ -44,7 +44,7 @@ pub fn verify<R: Read + Seek>(reader: R, opts: impl Into<DecodeOptions>) -> Resu
             });
         }
         r.seek(SeekFrom::Start(header.header_len))?;
-        let qtable = read_quality_table(&mut r, &header)?;
+        let qtable = read_quality_table(&mut r, &header, None)?;
         decode_reordered_whole(
             r,
             io::sink(),

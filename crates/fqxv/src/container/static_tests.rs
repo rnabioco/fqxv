@@ -309,7 +309,10 @@ fn inputs_the_table_does_not_pay_for_are_written_as_before() {
             assert_eq!(a, pack_interleaved(f, off(params())));
         }
     }
-    // Encryption is not combined with a table: the flag is ignored.
+}
+
+#[test]
+fn an_encrypted_archive_seals_its_table() {
     let f = files(Shape::new(2, 6000));
     let sealed = Params {
         encrypt: Some(EncryptSpec {
@@ -322,16 +325,36 @@ fn inputs_the_table_does_not_pay_for_are_written_as_before() {
         }),
         ..params()
     };
-    let a = pack(&f, sealed);
-    assert_eq!(header(&a).required_features, crate::feature::ENCRYPTED);
-    let mut out = Vec::new();
-    let opts = DecodeOptions {
+    let opts = |password: &[u8]| DecodeOptions {
         threads: 2,
-        password: Some(b"pass".to_vec()),
+        password: Some(password.to_vec()),
         ..DecodeOptions::default()
     };
-    decompress(&a[..], &mut out, opts).unwrap();
-    assert_eq!(out, interleaved(&f));
+    let (at, len) = table_at(&pack(&f, params()), 0);
+    let open = pack(&f, params())[at..at + len].to_vec();
+    for a in [pack(&f, sealed.clone()), pack_interleaved(&f, sealed)] {
+        assert_eq!(
+            header(&a).required_features,
+            crate::feature::ENCRYPTED | crate::feature::STATIC_QUALITY
+        );
+        let mut out = Vec::new();
+        decompress(&a[..], &mut out, opts(b"pass")).unwrap();
+        assert_eq!(out, interleaved(&f));
+        assert!(decompress(&a[..], io::sink(), opts(b"wrong")).is_err());
+        assert!(decompress(&a[..], io::sink(), 2).is_err());
+        // The stored bytes are not the table, and the header does not give it away.
+        let (at, len) = table_at(&a, 0);
+        assert!(len >= fqxv_crypt::TAG_LEN && QualityTable::from_bytes(&a[at..at + len]).is_err());
+        let digest = header(&a).quality_table.unwrap().digest;
+        assert_ne!(digest, xxhash_rust::xxh3::xxh3_64(&open));
+        // One damaged copy shows without the passphrase, and does no harm.
+        let mut bad = a.clone();
+        bad[at + 7] ^= 1;
+        assert!(verify(IoCursor::new(&bad), 1).is_err());
+        let mut out = Vec::new();
+        decompress(&bad[..], &mut out, opts(b"pass")).unwrap();
+        assert_eq!(out, interleaved(&f));
+    }
 }
 
 #[test]
@@ -699,7 +722,7 @@ fn a_block_that_claims_the_wrong_table_fails_its_checks() {
     assert!(decode_block_parts(&block(&qual), Shared::new(None, Some(&t2))).is_err());
     assert!(decode_block_parts(&block(&qual), Shared::default()).is_err());
     let mut relabelled = qual.clone();
-    relabelled[1..1 + DIGEST_LEN].copy_from_slice(&t2.digest().to_le_bytes());
+    relabelled[1..1 + DIGEST_LEN].copy_from_slice(&t2.stored_digest().to_le_bytes());
     assert!(decode_block_parts(&block(&relabelled), Shared::new(None, Some(&t2))).is_err());
 }
 
@@ -789,41 +812,6 @@ fn projection_reads_quality_with_the_table() {
 }
 
 #[test]
-fn a_table_and_the_shared_reference_are_refused_together() {
-    // That layout keeps quality readable without the bases, which a table-coded
-    // stream needs. Asking for both is an error at every entry point, and nothing
-    // is written.
-    let f = files(Shape::new(2, 40));
-    let both = || Params {
-        shared_reference: Some(SharedReference::default()),
-        ..params()
-    };
-    let refused = |r: Result<Stats>, out: &[u8]| {
-        assert!(
-            matches!(&r, Err(Error::Malformed(m)) if m.contains("shared reference")),
-            "{r:?}"
-        );
-        assert!(out.is_empty());
-    };
-    let whole = interleaved(&f);
-    let mut out = Vec::new();
-    let readers = f
-        .iter()
-        .map(|f| Box::new(&f[..]) as Box<dyn Read + Send>)
-        .collect();
-    refused(compress_multi(readers, &mut out, both()), &out);
-    refused(compress(&f[0][..], &mut out, both()), &out);
-    refused(compress_auto(&whole[..], &mut out, both()), &out);
-    refused(compress_interleaved(&whole[..], &mut out, both(), 2), &out);
-    // Each alone is fine with the other's flag off.
-    let shared_only = Params {
-        static_quality: false,
-        ..both()
-    };
-    assert_eq!(unpack(&pack(&f, shared_only)).unwrap(), whole);
-}
-
-#[test]
 fn headers_that_do_not_add_up_are_refused() {
     let (_, a) = tabled(2);
     let h = header(&a);
@@ -847,12 +835,15 @@ fn headers_that_do_not_add_up_are_refused() {
     assert!(matches!(wide, Err(Error::UnsupportedFeature(_))));
     let grouped = reheaded(&|h| h[6] |= crate::feature::GROUPED as u8);
     assert!(matches!(grouped, Err(Error::UnsupportedFeature(_))));
-    let shared = reheaded(&|h| h[6] |= crate::feature::SHARED_REFERENCE as u8);
-    assert!(matches!(shared, Err(Error::UnsupportedFeature(_))));
+    // With the shared reference it is known, but not with mode 7 as well.
+    let shared = |more: u64| reheaded(&|h| h[6] |= (crate::feature::SHARED_REFERENCE | more) as u8);
+    assert!(shared(0).is_ok());
+    let ctxmix = shared(crate::feature::QUALITY_CTXMIX);
+    assert!(matches!(ctxmix, Err(Error::UnsupportedFeature(_))));
     // A table longer than any table.
     let long = reheaded(&|h| {
         let at = h.len() - QUALITY_TABLE_EXT_LEN;
-        h[at..at + 4].copy_from_slice(&(MAX_TABLE_BYTES as u32 + 1).to_le_bytes());
+        h[at..at + 4].copy_from_slice(&(MAX_STORED_TABLE as u32 + 1).to_le_bytes());
     });
     assert!(matches!(long, Err(Error::Malformed(_))));
     // The release before this one knew two feature bits, and refuses the third.
@@ -889,7 +880,7 @@ fn block_with(b: &RawBlock, qual: &[u8]) -> Vec<u8> {
 #[test]
 fn a_table_frame_has_to_pass_each_of_its_checks() {
     let ((_, t), (_, other)) = (fitted(2, 2000, 1), fitted(2, 2000, 2));
-    assert_ne!(t.digest(), other.digest());
+    assert_ne!(t.stored_digest(), other.stored_digest());
     let frame = |t: &QualityTable, crc: u32| {
         let mut f = TABLE_MAGIC.to_vec();
         f.extend_from_slice(&crc.to_le_bytes());
@@ -898,11 +889,11 @@ fn a_table_frame_has_to_pass_each_of_its_checks() {
     };
     let named = |len: &QualityTable, digest: &QualityTable| QualityTableHeader {
         len: len.bytes().len() as u32,
-        digest: digest.digest(),
+        digest: digest.stored_digest(),
     };
     let good = frame(&t, crc32c(t.bytes()));
     let read = check_table_frame(&good, &named(&t, &t)).expect("an intact frame");
-    assert_eq!(read.digest(), t.digest());
+    assert_eq!(read, t.bytes());
     // The checksum alone: these are the bytes the header names, under a CRC that is
     // not theirs.
     let bad_crc = frame(&t, crc32c(t.bytes()) ^ 1);

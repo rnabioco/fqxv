@@ -105,6 +105,32 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
             "qual:static",
         ],
     ),
+    // The table beside the shared reference.
+    (
+        "shared_static",
+        &[
+            "group:2",
+            "seq:6",
+            "frame:1",
+            "extended_again",
+            "parity",
+            "ext:0x82",
+            "quality_table",
+            "qual:static",
+            "qual:0",
+            "multiblock",
+        ],
+    ),
+    (
+        "encrypted_shared_static",
+        &[
+            "encrypted",
+            "ext:0x81",
+            "ext:0x82",
+            "quality_table",
+            "shared_reference",
+        ],
+    ),
     // Encryption.
     ("encrypted", &["encrypted", "ext:0x81"]),
     (

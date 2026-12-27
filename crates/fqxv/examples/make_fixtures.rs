@@ -477,6 +477,45 @@ fn shared_pairs(encrypt: Option<EncryptSpec>) -> (Vec<u8>, Vec<u8>) {
     (out, interleave(&r1, &r2))
 }
 
+/// Pairs coded against a shared reference, with qualities coded from a table, but for
+/// one block of a later chunk.
+fn shared_static(encrypt: Option<EncryptSpec>) -> (Vec<u8>, Vec<u8>) {
+    let mut r = rng(32);
+    let reference = genome(&mut r, 30_000);
+    let name = |m: u8| move |i: usize| format!("{} {m}:N:0:ATCACG", illumina_name(i));
+    let mut reads = |m| {
+        let mut f = tabled_reads(&mut r, 9_000, &reference, 6_000..7_500, name(m));
+        // Most of the doubtful bases go: with so many, few reads enter the reference.
+        let mut nth = 0;
+        for q in f.iter_mut().filter(|q| **q == b'#') {
+            nth += 1;
+            if nth % 8 != 0 {
+                *q = b'F';
+            }
+        }
+        f
+    };
+    let (r1, r2) = (reads(1), reads(2));
+    let mut out = Vec::new();
+    compress_multi(
+        vec![Box::new(&r1[..]), Box::new(&r2[..])],
+        &mut out,
+        Params {
+            block_reads: 3_000,
+            static_quality: true,
+            shared_reference: Some(SharedReference {
+                first_chunk_spots: 6_000,
+                chunk_spots: 1_500,
+                ..SharedReference::default()
+            }),
+            encrypt,
+            ..Params::default()
+        },
+    )
+    .expect("shared_static");
+    (out, interleave(&r1, &r2))
+}
+
 fn new_fixtures(f: &mut Fixtures<'_>) {
     let encrypt = || {
         Some(EncryptSpec {
@@ -1011,6 +1050,18 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
             .expect("static_paired");
             (out, interleave(&r1, &r2))
         },
+    );
+    f.emit(
+        "shared_static",
+        Expect::Exact,
+        "G=2 short reads against a shared reference, qualities coded from a quality table",
+        || shared_static(None),
+    );
+    f.emit(
+        "encrypted_shared_static",
+        Expect::Exact,
+        "the same reads encrypted: sealed reference frames and quality table",
+        || shared_static(encrypt()),
     );
     f.emit(
         "static_reorder",

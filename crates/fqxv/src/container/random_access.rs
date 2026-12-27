@@ -230,7 +230,8 @@ impl Index {
 
     /// Whether sequence is coded against a reference that the archive stores between its
     /// row groups ([`crate::feature::SHARED_REFERENCE`]). It takes a [`SequenceReader`] to
-    /// decode then. Names and quality are read as in any other archive.
+    /// decode then. Names and quality are read as in any other archive, and quality that
+    /// [needs the sequence](quality_needs_sequence) takes what that reader returns.
     pub fn needs_reference(&self) -> bool {
         self.frames.is_some()
     }

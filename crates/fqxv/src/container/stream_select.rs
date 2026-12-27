@@ -210,7 +210,7 @@ pub(crate) fn decompress_select<R: Read>(
         if header.flags & FLAG_GLOBAL_REORDER != 0 {
             let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
             let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-            let qtable = read_quality_table(&mut r, &header)?;
+            let qtable = read_quality_table(&mut r, &header, None)?;
             // Only a full decode can check the digest over all three streams.
             stats = if sel == StreamSelection::ALL {
                 decode_reordered_each(
@@ -242,7 +242,7 @@ pub(crate) fn decompress_select<R: Read>(
             };
         } else {
             let cipher = cipher_for_header(&header, &opts)?;
-            let qtable = read_quality_table(&mut r, &header)?;
+            let qtable = read_quality_table(&mut r, &header, cipher.as_ref())?;
             // Whole-file shared reference frame (plain layout): only the
             // sequence decoder (and, transitively, sequence-conditioned
             // quality) indexes it, so a names-only pass skips its decode too.
@@ -293,6 +293,7 @@ pub(crate) fn decompress_select<R: Read>(
                     &pool,
                     &header,
                     cipher.as_ref(),
+                    qtable.as_ref(),
                     &opts,
                     sel,
                     |_, _| Ok(()),

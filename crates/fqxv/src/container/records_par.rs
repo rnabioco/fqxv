@@ -363,7 +363,7 @@ where
     I: Fn() -> S + Sync,
     V: Fn(&mut S, u64, RecordRef<'_>) -> Result<()> + Sync,
 {
-    let qtable = read_quality_table(&mut r, header)?;
+    let qtable = read_quality_table(&mut r, header, cipher)?;
     // The whole-file shared reference frame feeds only the sequence decoder
     // (and, transitively, sequence-conditioned long-read quality), so a
     // names-only or empty selection skips its decode too.
@@ -396,7 +396,18 @@ where
             Ok(at)
         };
         let finish = |at, parts| visit_parts(parts, &at, sel, states, visit);
-        decode_shared(&mut r, pool, header, cipher, opts, sel, prep, finish, sink)?;
+        decode_shared(
+            &mut r,
+            pool,
+            header,
+            cipher,
+            qtable.as_ref(),
+            opts,
+            sel,
+            prep,
+            finish,
+            sink,
+        )?;
         return Ok(stats);
     }
     decode_ordered(
@@ -528,7 +539,7 @@ where
 {
     let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
     let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-    let qtable = read_quality_table(&mut r, header)?;
+    let qtable = read_quality_table(&mut r, header, None)?;
     let rr =
         decode_reordered_records_select(r, pool, keep_order, has_reference, qtable.as_ref(), sel)?;
     let n = rr.n;

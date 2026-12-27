@@ -209,7 +209,7 @@ Three rules for the implementation:
   `powf`, whose result may differ between platforms. Use an integer table.
 - **Sequence must not depend on quality.** Quality only decides, in the encoder,
   which reads may enter the reference. That leaves quality free to be coded from
-  sequence later.
+  sequence, as it is where the archive has a quality table.
 - **Clean room.** The ideas of assembling a reference and coding against it are
   from the SPRING and PgRC papers. Implement from this page and the papers, never
   from their source, and update `THIRD-PARTY-NOTICES.md`.
@@ -289,8 +289,10 @@ because only one chunk's literals were known at a time. So a literals frame may 
 any distance ahead of its blocks, up to 16 frames and 2^33 bases, and a reader decodes
 literals as soon as it reads them, chunks before the reference gets there.
 
-**Quality** is coded without sequence in these archives, so that reading names or
-quality never needs the reference.
+**Quality** that takes at most four values is by default coded from a table fitted to
+the file ([static-table quality](static-quality.md#with-the-shared-reference)), which
+needs the block's bases. Reading that quality then needs the reference; reading names
+never does. Any other quality is coded without sequence.
 
 **Footer.** Between the row groups and `total_reads`: `"FQXS"`, a frame count, and
 for each frame its offset, length, CRC and kind. As in #340, the changed size also
@@ -310,8 +312,8 @@ does not strictly rule it out: later reference frames may not pay for themselves
 
 Today a damaged block costs that block. Here, a damaged block or literal frame
 costs at most one chunk's sequence, but a damaged extend or rewrite frame costs the
-**sequence of every later block** until a standalone frame. Names and quality
-survive. Truncation costs nothing extra, because a block needs only what comes
+**sequence of every later block** until a standalone frame. Names survive, and quality
+that is not coded from a table. Truncation costs nothing extra, because a block needs only what comes
 before it.
 
 Extend and rewrite frames total about 1.11 GB of the 4.95 GB on the human run.
@@ -398,7 +400,7 @@ the user set a lower one.
 
 | area | effect |
 | --- | --- |
-| Random access | Names and quality: unchanged. Sequence, through `SequenceReader`: needs every extend and rewrite frame before the block, and its chunk's literals. For the last block of the human run that is 1.1 GB and about 3 minutes, mostly serial. A reader going through blocks in order pays once. Python's `read_sequences`, `read_block` and `fqxv.remote` use it. |
+| Random access | Names, and quality not coded from a table: unchanged. Sequence, and quality coded from one, through `SequenceReader`: needs every extend and rewrite frame before the block, and its chunk's literals. For the last block of the human run that is 1.1 GB and about 3 minutes, mostly serial. A reader going through blocks in order pays once. Python's `read_sequences`, `read_block` and `fqxv.remote` use it. |
 | Streaming decode | Works from a pipe. Memory rises from a few blocks to the figures above. |
 | Streaming encode | Works from a pipe, but writes nothing until the first chunk is in. |
 | Encryption | Each frame is sealed on its own, with a new domain tag. **All domains share one key and build the nonce from the index alone, so frames need indexes that blocks can never use**: 2^63 + ordinal. Parity covers the sealed bytes. With step 5 this would also allow `--max --encrypt` for short reads, which is refused today. |

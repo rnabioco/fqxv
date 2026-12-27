@@ -1,12 +1,13 @@
 # Static-table quality coding for four-value Illumina qualities
 
-> **Status: steps 1 to 3 of the [plan](#implementation-plan) are implemented.** The
-> coder is `fqxv-qtable`. The container reads archives that use it, and writes them
-> only with the hidden `--static-quality` (`Params::static_quality`); nothing
-> changes by default until step 4. The sizes and speeds under
-> [Evidence](#evidence) come from a prototype that codes only the quality stream of
+> **Status: implemented, and on by default for short reads in their original order.**
+> The coder is `fqxv-qtable`. The default mode uses it together with the [shared
+> reference](shared-reference.md); see [With the shared
+> reference](#with-the-shared-reference). `--fast`, `--level` and `--order any` use it
+> only with the hidden `--static-quality` (`Params::static_quality`). The sizes and
+> speeds under [Evidence](#evidence) come from a prototype that codes only the quality stream of
 > paired NovaSeq reads. [In the container](#in-the-container) has what was measured
-> on the code that is here, including two things that step 4 has to deal with.
+> on step 3, before the shared reference had a table.
 
 On this page `--max` is what it was up to 0.8: reads reordered into the clustered layout.
 That is now `--order any`; `--max` is a deprecated name for the default, which codes short
@@ -253,24 +254,16 @@ What was decided, and why:
 | In the clustered layout, quality keeps the read's own direction | That layout stores some reads reverse-complemented and, today, their qualities reversed. A block coded from the table is coded forwards with the read's own bases, since the table knows cycles; the decoder turns the stored read back first. See [the clustered layout](#the-clustered-layout). |
 | A footer entry as well | A reader that sees only the archive's tail (`Index::from_suffix`) finds the table there, and one from before this change refuses the footer by its size. |
 
-Not combined with: encryption (the table would have to be sealed, which needs a
-nonce index and a domain tag of its own in `fqxv-crypt`, as the shared reference's
-frames have; the flag is ignored and the CLI refuses the pair),
-more than two reads per spot, long reads (mean length over 500), and the long-read
+In an encrypted archive the table is [sealed](encryption.md), and the length, digest and
+CRC-32C outside the blocks are those of the sealed bytes.
+
+Not combined with: more than two reads per spot, long reads (mean length over 500), and the long-read
 layouts. A block with a fifth quality value keeps today's coder. So does a whole
 file whose first block has more than four values. Blocks of long reads can share an
 archive with the table when the input is buffered: they keep today's coder, mode 7
 included, and the header then carries both feature bits. A table's size grows with
 the longest read (67 KB for 600-base reads in the test suite), which the first
 block has to pay for like any other.
-
-Asking for the [shared reference](shared-reference.md) as well is an error, from
-the library and the CLI. That layout codes quality without the bases on purpose,
-so that quality can be read without the reference, and a stream coded from the
-table needs its block's bases. It also has its own block writer, and readers of its
-own for decoding, recovery and random access, none of which know the table. Making
-the two work together is a decision for whichever of them is turned on by default
-second, since quality is half of a shared-reference archive.
 
 ### The clustered layout
 
@@ -328,10 +321,31 @@ So with small row groups the flag does nothing but cost time. The DRR174812 pair
   the archive, against a table of 75 KB.
 - The default row group is 2^20 reads, six times the break-even here. Levels 1 and
   2 use smaller ones, and a table was kept at level 1 on SRR30762237 (62 blocks).
-- **Open for step 4,** which decides who gets this coder: the gate could weigh the
-  table against an estimate of the whole file's saving, and the buffered plain
-  path, which holds every block before it writes the header, could add up all of
-  them as the clustered layout does. Neither is done here.
+- With the shared reference the gate asks more blocks; see [below](#with-the-shared-reference).
+  The plain layout still asks one, which matters only for `--static-quality` with
+  `--fast` or `--level`. The buffered plain path, which holds every block before it
+  writes the header, could add up all of them as the clustered layout does.
+
+### With the shared reference
+
+The default mode codes short reads against a [shared reference](shared-reference.md),
+and qualities from a table where that is smaller. Both feature bits are then set, and an
+archive holds the table's two frames, then the reference's frames and the blocks.
+Nothing in either format changed. Releases up to 0.8.1 know neither bit.
+
+- **The table is fitted to the first block,** as in the plain layout.
+- **The whole first chunk decides whether it is kept.** The writer holds the first
+  24 million spots before the header anyway, to choose between the reference and the plain
+  layout. Every block is coded both ways, and the table is kept if the blocks of the
+  chunk together save more than it costs. So a file with small row groups gets a table
+  too, and the choice covers all of a file up to that size. If the table is given up, or
+  the plain layout is chosen, the blocks are the bytes they would have been.
+- **Never larger.** Every later block also keeps the smaller stream.
+- **Quality needs the reference.** A block's quality is decoded once its bases are, on
+  whichever thread is free, while the reference goes on to the next chunk. Reading only
+  names still skips the reference. Reading only quality no longer does.
+- **Damage.** A lost piece of the reference now takes the quality of the blocks that
+  need it as well as their sequence. `--recover` already skipped those blocks whole.
 
 ## In the container
 
@@ -370,8 +384,9 @@ gives the same bytes as the first column (`fqxv info`: 84,639,936 and 35,563,476
   (2,145,876 against 2,430,725 bytes in the worst), and the keep-the-smaller rule
   guarantees no block does worse, but most of the gain in those blocks is gone.
 - **No input here is a whole run,** so how often a run drifts like that over its
-  full length is not known. The first block of most of these inputs is also most
-  of the input. This is the open question for step 4. If it matters, the fix is in
+  full length is not known from them. The first block of most of these inputs is also
+  most of the input. [Two whole runs](#whole-runs-with-the-shared-reference) did not
+  drift. If it matters, the fix is in
   the encoder and the format has room for it: blocks already name their table, so a
   later table frame between the blocks would need one more feature bit and no
   change to a block.
@@ -434,7 +449,6 @@ Checked, in the test suite unless a command is named:
   that mix the two coders, a table beside long-read blocks in mode 7, empty and
   tiny input, variable and zero-length reads, lossy binning, and the clustered
   layout in original and clustered order;
-- the flag with `--shared-reference` is refused, by the library and by the CLI;
 - every reader: streaming, split, record and parallel-record readers, quality-only
   selection, recovery, `verify`, `inspect`, the projection API and the Python
   bindings, local and over HTTP ranges;
@@ -459,8 +473,32 @@ Checked, in the test suite unless a command is named:
   coders take, and a clustered quality block beside reads, a flip bitmap or a
   permutation that do not fit it.
 
-Not checked: a whole run; NovaSeq X as a whole file (the 48 runs include it, as
-slices); ARM; `--estimate`, which does not model the table.
+Not checked: ARM; `--estimate`, which does not model the table.
+
+### Whole runs, with the shared reference
+
+The default mode before and after the table came to it, 32 threads, one run each.
+ERR13510779 is NovaSeq X DNA (15.2 million pairs, 2x151), DRR174812 NovaSeq 6000 RNA
+(14.7 million pairs, 2x150), both whole. SRR453566 has full-range qualities.
+
+| input | | archive | quality | compress: wall, CPU, RSS | decompress: wall, CPU, RSS |
+| --- | --- | --- | --- | --- | --- |
+| ERR13510779 | before | 582,245,242 | 159,614,847 | 145 s, 1,657 s, 22.6 GB | 24.1 s, 304 s, 16.5 GB |
+| | after | 570,782,320 (-1.97%) | 148,151,890 (-7.18%) | 118 s, 1,680 s, 22.4 GB | 26.2 s, 218 s, 17.5 GB |
+| DRR174812 | before | 425,509,616 | 266,770,763 | 111 s, 1,126 s, 16.8 GB | 15.9 s, 203 s, 14.9 GB |
+| | after | 412,258,824 (-3.11%) | 253,519,936 (-4.97%) | 87 s, 1,153 s, 16.9 GB | 17.9 s, 129 s, 16.1 GB |
+| SRR453566 | before | 357,966,695 | 284,258,851 | 31 s, 292 s, 6.8 GB | 14.1 s, 78 s, 6.1 GB |
+| | after | the same bytes | | 30 s, 286 s, 6.9 GB | 13.9 s, 78 s, 6.0 GB |
+
+- **A first-block table lasts a whole run.** By tenths of the file, quality took 92.5 to
+  92.9% of the adaptive coder's bytes on ERR13510779 and 94.8 to 95.3% on DRR174812,
+  with no trend; the worst single block took 93.0% and 95.3%. Each is one sample's
+  reads. A file of several hundred million pairs, or one joined from several lanes, was
+  not measured. There the per-block choice still keeps every block no larger.
+- **Compression costs about 2% more CPU.** The wall times are single runs and differ by
+  more than the table can explain.
+- **Decompression takes 28 to 36% less CPU but 2 s more wall time** on 32 threads,
+  because quality now waits for its block's bases, and about 1 GB more memory.
 
 ## Costs and limits
 
@@ -498,8 +536,7 @@ qualities were not tried.
 
 ## Implementation plan
 
-Each step is a pull request that can be reviewed alone. No user-visible change
-until step 4.
+Each step is a pull request that can be reviewed alone.
 
 1. **Codec crate:** the scalar coder and the fitter with a fixed-point
    sigmoid. Done.
@@ -515,16 +552,15 @@ until step 4.
    *Accept:* the previous release refuses the archive cleanly; existing modes
    give the same bytes; a damaged table frame is an error, never wrong
    qualities.
-4. **Opt-in flag, then the default for four-value input,** with benchmarks on
-   whole files.
+4. **The default for four-value input,** with benchmarks on whole files. Done for short
+   reads in their original order, except for CPUs without AVX2: the method is chosen
+   whatever the CPU, so that the same input gives the same archive everywhere, and those
+   CPUs decode it more slowly than before until they have a vector path.
    *Accept:* never larger than today's quality stream on the 48-run corpus;
    decode no slower than today on a CPU without AVX2, or the method is not
-   chosen there. Step 3 leaves it these to settle: whole runs whose qualities
-   drift away from the first block's table; [the first-block
-   gate](#the-first-block-gate), which gives the table up for small row groups
-   and could look at every block where the input is buffered; whether to keep
-   coding every block twice; and decompression that is no faster in wall time
-   when cores are idle.
+   chosen there. What step 3 left to settle is under [With the shared
+   reference](#with-the-shared-reference) and [Whole
+   runs](#whole-runs-with-the-shared-reference). Every block is still coded twice.
 
 ## Decisions needed
 
@@ -545,7 +581,7 @@ default; single-end and paired input both. As they were put:
 
 ## Not measured
 
-A whole run (the largest input so far is the first 4 million spots of one); ARM;
+A file of hundreds of millions of pairs, or joined from several lanes; ARM;
 any binned alphabet other than four values; the cost of fitting with a fixed-point
 sigmoid. Single-end and variable-length input and the interaction with `--max` are
 now covered by tests, and `--max` by the measurements above.

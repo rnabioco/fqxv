@@ -38,6 +38,8 @@ pub struct SequenceReader {
     follower: Follower,
     /// Frames of the index gone past.
     passed: usize,
+    /// The quality table, once a row group has needed it.
+    table: Option<QualityTable>,
     /// The literals used last, and their frame.
     literals: Option<(u32, ChunkLiterals)>,
 }
@@ -71,6 +73,7 @@ impl SequenceReader {
             limit: max_reference,
             follower: Follower::new(max_reference),
             passed: 0,
+            table: None,
             literals: None,
         })
     }
@@ -124,14 +127,34 @@ impl SequenceReader {
                 "footer and block disagree about the reads",
             ));
         }
+        if is_static(view.qual) && self.table.is_none() {
+            self.table = Some(self.fetch_table(&mut fetch)?);
+        }
         if view.seq.first() != Some(&SEQ_METHOD_SHARED) {
-            return decode_block_contents(&payload);
+            return decode_block_contents_with_table(&payload, self.table.as_ref());
         }
         let refs = BlockRefs::parse(view.seq)?.0;
         self.prepare(loc.block_offset, &refs, &mut fetch)?;
         let (rf, hist, literals) = self.at(&refs)?;
-        let parts = decode_block_against(&view, (rf, hist), literals, self.group)?;
+        let table = self.table.as_ref();
+        let parts = decode_block_against(&view, (rf, hist), literals, self.group, table)?;
         Ok(BlockContents::from(parts))
+    }
+
+    /// The archive's quality table, from whichever copy is intact.
+    fn fetch_table(
+        &self,
+        fetch: &mut impl FnMut(Range<u64>) -> io::Result<Vec<u8>>,
+    ) -> Result<QualityTable> {
+        let mut failed = Error::Malformed("the archive has no quality table");
+        for range in self.index.quality_table_ranges().into_iter().flatten() {
+            match self.index.decode_quality_table(&fetch(range)?) {
+                // The index may not have seen the header, but this has.
+                Ok(table) => return Ok(table.for_group(self.group as u8)),
+                Err(e) => failed = e,
+            }
+        }
+        Err(failed)
     }
 
     fn loc(&self, group: usize) -> Result<GroupLoc> {

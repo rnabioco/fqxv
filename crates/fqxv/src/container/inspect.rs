@@ -594,7 +594,10 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
         quality_table_bytes: header.quality_table.map_or(0, |t| t.frames_len()),
         ..Info::default()
     };
-    info.qual_bytes += info.quality_table_bytes;
+    match info.encrypted {
+        true => info.encrypted_bytes += info.quality_table_bytes,
+        false => info.qual_bytes += info.quality_table_bytes,
+    }
     // Whole-file global-cluster layout: [u64 n][flip][perm][name template]
     // [global reference?][u32 n_blocks][seq blocks][name+qual blocks]. Permutation
     // is charged to seq; the name template (non-empty only in discard-order mode)

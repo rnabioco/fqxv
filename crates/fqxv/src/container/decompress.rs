@@ -166,7 +166,7 @@ pub fn decompress<R: Read, W: Write>(
     if header.flags & FLAG_GLOBAL_REORDER != 0 {
         let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
         let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-        let qtable = read_quality_table(&mut r, &header)?;
+        let qtable = read_quality_table(&mut r, &header, None)?;
         return decode_reordered_whole(
             r,
             writer,
@@ -180,7 +180,7 @@ pub fn decompress<R: Read, W: Write>(
     let cipher = cipher_for_header(&header, &opts)?;
     // Whole-file shared reference frame (plain layout, issue #168): read it once,
     // right after the header, and thread it into every block's sequence decode.
-    let qtable = read_quality_table(&mut r, &header)?;
+    let qtable = read_quality_table(&mut r, &header, cipher.as_ref())?;
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
     let shared = Shared::new(reference.as_ref(), qtable.as_ref());
     let order = read_order_frame(&mut r, &header, cipher.as_ref())?;
@@ -230,6 +230,7 @@ pub fn decompress<R: Read, W: Write>(
             &pool,
             &header,
             cipher.as_ref(),
+            qtable.as_ref(),
             &opts,
             all,
             |_, _| Ok(()),
@@ -388,7 +389,7 @@ pub fn decompress_split<R: Read, W: Write>(
         let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
         if global && keep_order {
             let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-            let qtable = read_quality_table(&mut r, &header)?;
+            let qtable = read_quality_table(&mut r, &header, None)?;
             return decode_reordered_split(
                 r,
                 writers,
@@ -404,7 +405,7 @@ pub fn decompress_split<R: Read, W: Write>(
     }
 
     let cipher = cipher_for_header(&header, &opts)?;
-    let qtable = read_quality_table(&mut r, &header)?;
+    let qtable = read_quality_table(&mut r, &header, cipher.as_ref())?;
     let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
     let shared = Shared::new(reference.as_ref(), qtable.as_ref());
     // A grouped archive is single-end (`read_header`), so there is nothing to split.
@@ -454,6 +455,7 @@ pub fn decompress_split<R: Read, W: Write>(
             &pool,
             &header,
             cipher.as_ref(),
+            qtable.as_ref(),
             &opts,
             all,
             |_, _| Ok(()),
@@ -555,7 +557,7 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     // its blocks then simply won't decode and are skipped like any other bad block.
     // Without either copy of the quality table, the blocks coded from it will not
     // decode and are skipped like any other bad block; the rest are still recovered.
-    let qtable = read_quality_table(&mut r, &header).unwrap_or_else(|e| {
+    let qtable = read_quality_table(&mut r, &header, cipher.as_ref()).unwrap_or_else(|e| {
         warn!(error = %e, "quality table is damaged; blocks coded from it are lost");
         None
     });
@@ -585,7 +587,8 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     let restore = order.as_ref().filter(|_| !opts.stored_order);
     if header.is_shared() && (footer.is_ok() || cipher.is_none()) {
         let (footer, cipher) = (footer.as_ref().ok(), cipher.as_ref());
-        let rec = recover_shared(&mut r, &pool, &header, footer, writer, &opts, cipher)?;
+        let table = qtable.as_ref();
+        let rec = recover_shared(&mut r, &pool, &header, footer, writer, &opts, cipher, table)?;
         info!(
             recovered = rec.blocks_recovered,
             skipped = rec.blocks_skipped,
