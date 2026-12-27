@@ -1094,7 +1094,10 @@ pub(crate) fn read_footer<R: Read + Seek>(r: &mut R, header: &Header) -> Result<
     let body_end = end - TRAILER_LEN as u64;
     // Body must hold at least n_groups(4) + total_reads(8) + the crc tail.
     if footer_offset < HEADER_LEN as u64
-        || footer_offset + (4 + 8 + footer_crc_tail(encrypted) as u64) > body_end
+        // Subtracted, not added: the offset is any 64-bit value the file holds.
+        || body_end
+            .checked_sub(footer_offset)
+            .is_none_or(|room| room < 4 + 8 + footer_crc_tail(encrypted) as u64)
     {
         return Err(Error::Malformed("footer offset out of range"));
     }
