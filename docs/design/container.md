@@ -34,7 +34,9 @@ seek to any of them without scanning the file.
                                  high bit marks a record as critical — an unknown
                                  critical tag is refused, an unknown non-critical
                                  tag is skipped. Tag 0x01 (non-critical) carries
-                                 the per-member slot labels; tag 0x81 (critical)
+                                 the per-member slot labels; tag 0x02
+                                 (non-critical, empty) says that there is a
+                                 source metadata section; tag 0x81 (critical)
                                  carries passphrase-encryption parameters — see
                                  [encryption.md](encryption.md); tag 0x82
                                  (critical) carries the quality table's length
@@ -65,6 +67,9 @@ repeated until the terminator:
                                 (see [Shared reference for short
                                  reads](#shared-reference-for-short-reads))
 [4]  "FQXB" [8] 0               (zero-length terminator frame)
+source metadata (present iff the header has tag 0x02; a reader may ignore it):
+  [4]  "FQXM"  [ ] body  [4] CRC-32C (LE)  [4] section length (LE)  [4] "FQXM"
+                                (see [Source metadata](#source-metadata))
 footer:
   [4]  n_row_groups (LE)
   per row group: [8] byte_offset (LE)   (points at the group's frame marker)
@@ -617,6 +622,7 @@ CRC-guarded frames (each `[4] len · [4] CRC-32C · payload`):
      per block: sequence payload
      per block: names payload, quality payload
      output digest      (xxh3-64 over the reads in emit order)
+     source metadata    (only with header tag 0x02; see [Source metadata](#source-metadata))
 ```
 
 **Quality blocks.** Quality block `j` holds as many reads as sequence block `j`.
@@ -672,6 +678,47 @@ The encoder codes `4` and `1` and keeps the smaller, so the method byte here is
 also a measured outcome. Method tags `2` (LZ77) and `3` (BWT) were prototypes that
 lost on the raw bases and were removed.
 
+## Source metadata
+
+An archive can say which files it was made from, and carry a JSON document of the
+user's. None of it is needed to decode. It is one section at the end of the archive, because
+the checksums are known only once all input has been read and the output may be a pipe:
+
+```text
+[4]  "FQXM"
+[ ]  body, sealed if ENCRYPTED:
+       [1]  coding of the records       (0 as they are, 1 LZMA)
+       [4]  length of the records (LE)
+       [ ]  records
+[4]  CRC-32C of everything above (LE)
+[4]  length of the whole section (LE)
+[4]  "FQXM"
+```
+
+With a footer, the section lies between the terminator frame and the footer. Without
+one, in the reorder layout, it is the last thing in the file. The marker and length at its end let a
+reader find it from there in both cases. The whole-file CRC covers it.
+
+A record is `[1] tag  [4] length (LE)  [ ] bytes`:
+
+- **1, a source file**, one per input and in input order. Its bytes are fields of the same shape:
+  1 is the name without its folder; 2 the `[8] size (LE)  [16] MD5` of the file as it was given;
+  3 the same for the FASTQ text in it; and 4 whether decoding gives that text back exactly
+  (it does not where the source had text after the `+`, `\r`, or no newline at the end).
+- **2, the user's JSON**, as it was written.
+
+Readers skip tags they do not know, at both levels. A later release can therefore add a field to a source file
+without a format change. The intended one is how a `.gz` was compressed (the
+program and version, level, blocks and gzip header), so that the same file can be written again; its first byte would
+name the compression format, which leaves room for others such as xz.
+
+The records may take 16 MiB at most. **The section has no feature bit**, because a reader that predates it
+still gets every read right: a streaming reader stops at the terminator frame, a seeking one goes by the
+trailer's offset, and a reader of the reorder layout stops at the output digest. The header's tag `0x02` is
+non-critical and has no payload. It is there so that a damaged section is told from one that
+was never written. The section does make the archive depend on the names of the input files. It does not depend on the
+number of threads.
+
 ## Integrity
 
 Every archive carries CRC-32C (Castagnoli) checksums — the same checksum family
@@ -714,7 +761,7 @@ before the costlier AEAD open. See
 for what the position-bound AEAD construction does and does not defeat on its
 own, and what the footer's added authentication tag closes.
 
-[`fqxv verify`](../cli/verify.md) runs without any codec, so it is far cheaper
+[`fqxv verify`](../cli/verify.md) runs without any codec (unless given `--source`), so it is far cheaper
 than a full `decompress`: it validates the header CRC, validates `footer_crc`
 before trusting an offset, and re-hashes the archive prefix against
 `whole_file_crc`. That last digest covers every block payload byte, so it subsumes
@@ -749,7 +796,8 @@ one question: *what must an old reader do when it meets this?*
   Old readers skip the record; the minor is informational (nothing branches on it).
   The per-member slot labels (tag `0x01`) are the worked example: they change only
   what `decompress_split` *names* its outputs, so an archive that carries them
-  decodes to identical reads on a reader that has never heard of them.
+  decodes to identical reads on a reader that has never heard of them. The
+  [source metadata](#source-metadata) (tag `0x02`) is the second.
 - **A `required_features` bit** — the old reader cannot decode the archive at all
   without a capability, and that is knowable before the blocks are written. The bit
   is refused at header-read (`UnsupportedFeature`, "upgrade fqxv"), before a single

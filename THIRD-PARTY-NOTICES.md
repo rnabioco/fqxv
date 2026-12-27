@@ -33,6 +33,12 @@ and CLAUDE.md's Architecture section, the `fqxv-crypt` bullet).
 See `docs/design/encryption.md` for the on-disk scheme these crates
 implement.
 
+## MD5 of source files
+
+- **MD5** (RFC 1321) — via the RustCrypto **`md-5`** crate
+  (https://github.com/RustCrypto/hashes, MIT OR Apache-2.0). Used by the CLI to
+  record and compare checksums of source files, not for security.
+
 ## CRAM 3.1 codecs (rANS Nx16, fqzcomp quality model, name tokenizer)
 
 - Specification: CRAM codecs specification, `samtools/hts-specs`

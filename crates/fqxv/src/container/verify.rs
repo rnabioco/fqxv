@@ -43,6 +43,7 @@ pub fn verify<R: Read + Seek>(reader: R, opts: impl Into<DecodeOptions>) -> Resu
                 what: "quality table".to_string(),
             });
         }
+        read_metadata_body(&mut r, &header)?;
         r.seek(SeekFrom::Start(header.header_len))?;
         let qtable = read_quality_table(&mut r, &header, None)?;
         decode_reordered_whole(
@@ -134,8 +135,8 @@ pub fn verify_roundtrip<R: Read + Seek>(
 /// completeness check.)
 ///
 /// Returns `Ok(None)` for the globally-clustered reorder layout, which carries no
-/// footer but is already truncation-safe: its trailing whole-output digest frame is
-/// the last thing in the file, so a lost tail fails that digest on decode.
+/// footer but is already truncation-safe: only the metadata section, if any, follows its
+/// whole-output digest frame, so a tail that lost reads fails that digest on decode.
 pub fn expected_reads<R: Read + Seek>(reader: R) -> Result<Option<u64>> {
     let mut r = BufReader::new(reader);
     let header = read_header(&mut r)?;
@@ -229,6 +230,7 @@ pub fn verify_quick(file: &File, threads: usize) -> Result<()> {
             what: "quality table".to_string(),
         });
     }
+    read_metadata_body(&mut r, &header)?;
     quick_check_blocks(file, &footer, threads)
 }
 
@@ -447,6 +449,15 @@ pub fn verify_report(
             report.push("quality table", n == TABLE_COPIES, detail);
         }
         Err(e) => report.push("quality table", false, e.to_string()),
+    }
+
+    match read_metadata_body(&mut r, &header) {
+        Ok(None) => {}
+        Ok(Some(_)) => report.push("source metadata", true, ""),
+        Err(e) => {
+            let detail = format!("{e}; the reads do not depend on it");
+            report.push("source metadata", false, detail);
+        }
     }
 
     if header.encryption.is_some() {

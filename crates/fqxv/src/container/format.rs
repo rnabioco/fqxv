@@ -418,7 +418,7 @@ pub(crate) fn write_header<W: Write>(
     // encrypted): any per-block codec choice (e.g. the long-read overlap codec) is
     // recorded by the sequence stream's method byte and rejected per block on
     // decode, not gated here.
-    let mut ext = encode_member_labels(&params.member_labels, group_size);
+    let mut ext = params.descriptive_ext(group_size);
     let mut required_features = quality_feature(quality_ctxmix) | params.names_feature();
     if let Some(enc) = encryption {
         required_features |= crate::feature::ENCRYPTED;
@@ -548,19 +548,25 @@ impl FooterIndex {
 /// passphrase detect a tail-truncation attack that drops only the trailing
 /// blocks behind a forged terminator+footer (position-bound block AAD alone
 /// catches only *interior* reordering/truncation; see `docs/design/encryption.md`).
+/// `metadata`, if any, goes between the terminator and the footer.
 /// `footer_crc` covers the tag too, so the tag's own bytes stay bit-rot-protected
 /// exactly like the rest of the body.
 pub(crate) fn write_footer<W: Write>(
     w: &mut CrcWriter<W>,
     index: &FooterIndex,
     total_reads: u64,
+    metadata: Option<&MetadataSource>,
     cipher: Option<&fqxv_crypt::ArchiveCipher>,
 ) -> Result<u64> {
     // Zero-length terminator block — a full frame (marker + `len == 0`) so the
     // scan-based recovery treats it like any other boundary. Fed through the tee.
     w.write_all(&BLOCK_MAGIC)?;
     w.write_all(&0u64.to_le_bytes())?;
-    let footer_offset = index.offset + BLOCK_MAGIC.len() as u64 + 8;
+    // Past the terminator, where only a reader that looks for it will see it.
+    let metadata = metadata_section(metadata, cipher)?;
+    w.write_all(&metadata)?;
+    let before_footer = (BLOCK_MAGIC.len() + 8 + metadata.len()) as u64;
+    let footer_offset = index.offset + before_footer;
 
     let mut body = Vec::with_capacity(
         4 + index.entries.len() * FOOTER_GROUP_BYTES + 8 + footer_crc_tail(cipher.is_some()),
@@ -609,8 +615,8 @@ pub(crate) fn write_footer<W: Write>(
 
     w.write_all(&footer_offset.to_le_bytes())?;
     w.write_all(&FOOTER_MAGIC)?;
-    // body = n_groups..whole_file_crc[..tag]; +CRC_LEN footer_crc, + marker+len terminator.
-    Ok((BLOCK_MAGIC.len() + 8) as u64 + body.len() as u64 + CRC_LEN as u64 + TRAILER_LEN as u64)
+    // body = n_groups..whole_file_crc[..tag]; +CRC_LEN footer_crc.
+    Ok(before_footer + body.len() as u64 + CRC_LEN as u64 + TRAILER_LEN as u64)
 }
 
 /// The part of the footer that only the grouped layout, the shared-reference layout
@@ -755,6 +761,8 @@ pub(crate) struct Header {
     /// record, present iff [`crate::feature::STATIC_QUALITY`] is set (`read_header`
     /// refuses any archive where the two disagree). Its two frames follow the header.
     pub(crate) quality_table: Option<QualityTableHeader>,
+    /// Whether there is a metadata section ([`EXT_TAG_METADATA`]) at the end.
+    pub(crate) has_metadata: bool,
 }
 
 impl Header {
@@ -933,6 +941,7 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         member_labels: extensions.member_labels,
         encryption: extensions.encryption,
         quality_table: extensions.quality_table,
+        has_metadata: extensions.has_metadata,
     })
 }
 
@@ -975,6 +984,7 @@ pub(crate) struct HeaderExtensions {
     pub(crate) member_labels: Vec<String>,
     pub(crate) encryption: Option<EncryptionHeader>,
     pub(crate) quality_table: Option<QualityTableHeader>,
+    pub(crate) has_metadata: bool,
 }
 
 /// Walk the header extension region's `[1 tag][2 len][len bytes]` records,
@@ -985,6 +995,7 @@ fn check_header_extensions(mut ext: &[u8], group_size: u8) -> Result<HeaderExten
     let mut member_labels = Vec::new();
     let mut encryption = None;
     let mut quality_table = None;
+    let mut has_metadata = false;
     while !ext.is_empty() {
         if ext.len() < 3 {
             return Err(Error::Malformed("truncated header extension record"));
@@ -1001,6 +1012,8 @@ fn check_header_extensions(mut ext: &[u8], group_size: u8) -> Result<HeaderExten
             encryption = Some(decode_encryption_ext(&ext[3..end])?);
         } else if tag == EXT_TAG_QUALITY_TABLE {
             quality_table = Some(decode_quality_table_ext(&ext[3..end])?);
+        } else if tag == EXT_TAG_METADATA {
+            has_metadata = true;
         } else if tag & EXT_CRITICAL_BIT != 0 {
             return Err(Error::UnsupportedExtension(tag));
         }
@@ -1010,6 +1023,7 @@ fn check_header_extensions(mut ext: &[u8], group_size: u8) -> Result<HeaderExten
         member_labels,
         encryption,
         quality_table,
+        has_metadata,
     })
 }
 
@@ -1044,6 +1058,8 @@ pub(crate) struct Footer {
     pub(crate) total_reads: u64,
     /// CRC-32C of the archive from byte 0 through the `total_reads` field.
     pub(crate) whole_file_crc: u32,
+    /// Where the footer starts, just past the metadata section if there is one.
+    pub(crate) start: u64,
     /// Number of leading bytes that `whole_file_crc` covers (the offset of the
     /// `whole_file_crc` field itself), so a verifier can re-hash exactly that
     /// prefix.
@@ -1333,6 +1349,7 @@ pub(crate) fn parse_footer_body(
         order,
         frames,
         quality_table,
+        start: footer_offset,
         total_reads,
         whole_file_crc,
         covered_len,

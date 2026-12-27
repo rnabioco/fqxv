@@ -593,7 +593,7 @@ fn write_grouped<W: Write>(
         Some(spec) => Some(setup_encryption(&spec.passphrase, spec.kdf)?),
         None => None,
     };
-    let mut ext = encode_member_labels(&params.member_labels, 1);
+    let mut ext = params.descriptive_ext(1);
     let mut required_features = quality_feature(ctxmix) | params.names_feature();
     let cipher = setup.map(|(cipher, header)| {
         required_features |= crate::feature::ENCRYPTED;
@@ -685,7 +685,13 @@ fn write_grouped<W: Write>(
             )
         },
     )?;
-    let footer_bytes = write_footer(&mut w, &index, stats.reads, cipher)?;
+    let footer_bytes = write_footer(
+        &mut w,
+        &index,
+        stats.reads,
+        params.metadata.as_ref(),
+        cipher,
+    )?;
     w.flush()?;
     stats.out_bytes += footer_bytes;
     let seq_bytes = index.streams.iter().map(|s| u64::from(s[1].len)).sum();

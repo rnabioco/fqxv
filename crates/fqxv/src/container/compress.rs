@@ -246,6 +246,12 @@ pub struct Params {
     /// what the machine and its control groups leave the process, read once at the
     /// start (Linux only; no limit elsewhere). It does not change the archive.
     pub memory: Option<u64>,
+    /// What to record about the origin of the input: names and checksums of the source
+    /// files, and metadata of the user's own. Asked for when all of the input has been
+    /// read. Stored compressed at the end of the archive, and encrypted with the rest;
+    /// [`read_metadata`] gives it back. Readers that do not know of it decode the archive
+    /// all the same. `None`, the default, stores nothing.
+    pub metadata: Option<MetadataSource>,
 }
 
 /// [`Params::encrypt`]'s payload: the passphrase (raw bytes — the caller decides
@@ -299,6 +305,7 @@ impl Default for Params {
             static_quality: false,
             compact_names: None,
             memory: None,
+            metadata: None,
         }
     }
 }
@@ -1231,7 +1238,13 @@ pub(crate) fn write_plain_layout<W: Write>(
         write_blocks(&mut w, &blocks, compressed, &mut stats, &mut index, cipher)?;
     }
     log_quality_coders();
-    let footer_bytes = write_footer(&mut w, &index, stats.reads, cipher)?;
+    let footer_bytes = write_footer(
+        &mut w,
+        &index,
+        stats.reads,
+        params.metadata.as_ref(),
+        cipher,
+    )?;
     w.flush()?;
     stats.out_bytes += header_len + footer_bytes;
     Ok(stats)
@@ -1658,7 +1671,7 @@ fn compress_longread_shared_ref<W: Write>(
     let flags = FLAG_PLUS_NORMALIZED | FLAG_GLOBAL_REFERENCE;
     let mut required_features =
         crate::feature::GLOBAL_REFERENCE | quality_feature(ctxmix) | params.names_feature();
-    let mut ext = encode_member_labels(&params.member_labels, group_size);
+    let mut ext = params.descriptive_ext(group_size);
     if let Some(enc) = enc_header {
         required_features |= crate::feature::ENCRYPTED;
         ext.extend_from_slice(&encode_encryption_ext(enc));
@@ -1708,7 +1721,13 @@ fn compress_longread_shared_ref<W: Write>(
         });
         write_blocks(&mut w, &blocks, compressed, &mut stats, &mut index, cipher)?;
     }
-    let footer_bytes = write_footer(&mut w, &index, stats.reads, cipher)?;
+    let footer_bytes = write_footer(
+        &mut w,
+        &index,
+        stats.reads,
+        params.metadata.as_ref(),
+        cipher,
+    )?;
     w.flush()?;
     stats.out_bytes += header_len + ref_frame_bytes + footer_bytes;
     Ok(Some(stats))
@@ -2072,7 +2091,13 @@ where
     })?;
 
     log_quality_coders();
-    let footer_bytes = write_footer(&mut w, &index, stats.reads, cipher)?;
+    let footer_bytes = write_footer(
+        &mut w,
+        &index,
+        stats.reads,
+        params.metadata.as_ref(),
+        cipher,
+    )?;
     w.flush()?;
     stats.out_bytes += header_len + footer_bytes;
     Ok(stats)

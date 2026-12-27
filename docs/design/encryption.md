@@ -292,6 +292,7 @@ archive's `nonce_id` and a position index — callers never construct one:
   | --- | --- |
   | `0 … 2^63 - 1` | blocks (a higher one is refused by an assertion) |
   | `2^63 … 2^63 + 2^32 - 1` | short-read reference frames |
+  | `2^64 - 5` | the source metadata |
   | `2^64 - 4` | the quality table |
   | `2^64 - 3` | the read-order frame |
   | `2^64 - 2` | the long-read reference frame |
@@ -299,7 +300,7 @@ archive's `nonce_id` and a position index — callers never construct one:
 
 - `aad(domain, idx) = domain ‖ nonce_id ‖ LE64(idx)`, with distinct 8-byte
   domain tags for blocks, blocks of a grouped archive, the footer, the read-order frame,
-  the quality table and each kind of reference frame. This binds
+  the quality table, the source metadata and each kind of reference frame. This binds
   three things: domain separation (a block ciphertext can't be replayed as a
   footer tag or reference frame even though all three share one key), archive
   identity (`nonce_id`), and — for blocks — *position*.

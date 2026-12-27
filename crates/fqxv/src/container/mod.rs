@@ -37,6 +37,8 @@
 //!     descriptive only -- `decompress_split` uses them to restore the original
 //!     per-slot file names instead of numbering positionally -- so a reader that
 //!     predates the tag skips it and decodes identically. Covered by the header CRC.
+//!     Tag 0x02 (non-critical, no payload) says that the archive has a source metadata
+//!     section, described below.
 //! [4] header_crc (LE) -- CRC-32C over every header byte above (prefix + extension
 //!     region), verified on read so a flipped version/features/flags/binning-tag/
 //!     group-size/platform byte is caught rather than silently changing decode.
@@ -100,6 +102,9 @@
 //!   [ ] block payload
 //! [4] BLOCK_MAGIC  [8] 0  (zero-length terminator frame: a streaming, non-seekable
 //!         decoder stops here; seekable readers jump to the footer via the trailer)
+//! source metadata section (present iff the header has tag 0x02; not needed to decode):
+//!   what the archive was made from and the user's JSON. The bytes are described in
+//!   `metadata.rs`. In the reorder layout it follows the `output_digest` frame.
 //! footer (row-group index — lets `inspect`/random access seek, not scan):
 //!   [4] n_row_groups (LE)
 //!   per row group: [8] byte_offset (LE, points at the group's frame marker)
@@ -205,6 +210,7 @@ mod grouped;
 mod input;
 mod inspect;
 mod memory;
+mod metadata;
 mod packed_bases;
 mod parity;
 mod parse;
@@ -233,6 +239,7 @@ pub(crate) use grouped::*;
 pub(crate) use input::*;
 pub(crate) use inspect::*;
 pub(crate) use memory::*;
+pub(crate) use metadata::{EXT_TAG_METADATA, metadata_section, read_metadata_body};
 pub(crate) use packed_bases::*;
 pub(crate) use parity::*;
 pub(crate) use parse::*;
@@ -264,6 +271,7 @@ pub(crate) use decompress::{cipher_for_header, decode_grouped};
 pub use estimate::{Estimate, estimate};
 pub use grouped::decode_read_order;
 pub use inspect::{ContentStats, Info, Platform, QUAL_MAX, inspect, peek};
+pub use metadata::{Checksum, Metadata, MetadataSource, SourceFile, read_metadata};
 pub use random_access::{
     BlockContents, GroupLoc, Index, Stream, SuffixParse, decode_block_contents,
     decode_block_contents_with_table, decode_names, decode_quality, decode_quality_with_seq,
