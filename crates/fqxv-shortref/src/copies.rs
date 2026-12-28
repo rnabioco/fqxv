@@ -311,11 +311,11 @@ fn encode_segments(
         }
         if uncopied.len() >= PART * PARTS_AT_ONCE {
             let whole = uncopied.len() / PART * PART;
-            encode_parts(&uncopied[..whole], &mut parts)?;
+            encode_parts(&uncopied[..whole], total as usize, &mut parts)?;
             uncopied.drain(..whole);
         }
     }
-    encode_parts(&uncopied, &mut parts)?;
+    encode_parts(&uncopied, total as usize, &mut parts)?;
     let tokens = e.finish();
     write_varint(out, tokens.len() as u64);
     out.extend_from_slice(&tokens);
