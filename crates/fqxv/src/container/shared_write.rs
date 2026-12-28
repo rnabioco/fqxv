@@ -48,10 +48,14 @@ pub struct SharedReference {
     /// Use one k-mer in `1 << sample_bits` to place and assemble reads. `None` decides
     /// by read length.
     pub sample_bits: Option<u32>,
-    /// Blocks to cut the first chunk into if spots are sorted and the input's own blocks
-    /// are fewer, as long as each holds [`Self::split_bases`]. A block's qualities
-    /// decode on one thread, so a file of two blocks keeps only two busy. Each block more
-    /// costs up to a tenth of a percent. 1 keeps the input's blocks.
+    /// Blocks for a file to have, as long as each holds [`Self::split_bases`]. A block's
+    /// qualities decode on one thread, so a file of two blocks keeps only two busy. Each
+    /// block more costs up to a tenth of a percent.
+    ///
+    /// If spots are sorted, the first chunk is cut into this many, or keeps the input's
+    /// blocks if those are more. 1 always keeps them. Otherwise, a block is closed when it
+    /// holds this fraction of the bases before it, so that blocks grow with the file.
+    /// That is for [`Params::block_seq_bytes`] at 0; any other value is followed as it is.
     pub min_blocks: usize,
     /// Fewest bases in a block, on average, that [`Self::min_blocks`] leads to.
     pub split_bases: u64,

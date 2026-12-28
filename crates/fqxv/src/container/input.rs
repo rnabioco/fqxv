@@ -272,6 +272,11 @@ impl TextBlock {
         is_long_read(&self.lens)
     }
 
+    /// Bases in it.
+    pub(crate) fn bases(&self) -> u64 {
+        self.bases as u64
+    }
+
     /// Mean length of the first reads.
     pub(crate) fn mean_len(&self) -> u64 {
         mean_read_len(&self.lens)

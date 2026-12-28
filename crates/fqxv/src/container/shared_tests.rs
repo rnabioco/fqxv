@@ -775,6 +775,42 @@ fn the_archive_does_not_depend_on_what_runs_beside_what() {
     }
 }
 
+/// Blocks grow with the file, so that a small one has several, unless a size is asked for.
+#[test]
+fn blocks_grow_with_the_file() {
+    for g in 1..=3 {
+        let input = files(g, 6000 / g, 80 + g as u64);
+        let with = |split_bases, block_seq_bytes, threads| {
+            let mut p = Params {
+                block_reads: 1 << 20,
+                block_seq_bytes,
+                threads,
+                ..params()
+            };
+            let s = p.shared_reference.as_mut().unwrap();
+            (s.min_blocks, s.split_bases) = (4, split_bases);
+            pack(&input, p)
+        };
+        let archive = with(20_000, 0, 2);
+        assert!(is_shared(&archive));
+        let blocks = footer_of(&archive).groups;
+        let reads: Vec<u64> = blocks.iter().map(|b| u64::from(b.1)).collect();
+        // The first ones hold 20,000 bases, and those after 80,000 bases a quarter of
+        // what is before them.
+        assert!((8..=14).contains(&reads.len()), "{reads:?}");
+        assert!(
+            reads[0] < 260 && reads[reads.len() - 2] > 2 * reads[0],
+            "{reads:?}"
+        );
+        assert!(reads.iter().all(|n| n % g as u64 == 0));
+        assert!(with(20_000, 0, 1) == archive && with(20_000, 0, 16) == archive);
+        assert!(unpack(&archive).unwrap() == interleaved(&input));
+
+        assert_eq!(footer_of(&with(1 << 26, 0, 2)).groups.len(), 1);
+        assert_eq!(footer_of(&with(20_000, usize::MAX, 2)).groups.len(), 1);
+    }
+}
+
 /// Coding a block without the reference is given up once it is past what matters. The
 /// layout is still the one with the smaller sequence, and the blocks of the plain one
 /// are whole.
