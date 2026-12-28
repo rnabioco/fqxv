@@ -1,5 +1,7 @@
 //! The per-file table: fitting it, and storing it.
 
+use std::ops::Range;
+
 use rayon::prelude::*;
 
 use crate::coder::{Lane, bucket, mate_bucket, rows};
@@ -7,6 +9,8 @@ use crate::{Error, LEVELS, OFFSETS, ROWS, Reads, Result, SIG, SIZES, starts};
 
 /// Spots the fit looks at, evenly spaced through the block it is given.
 const SAMPLE_SPOTS: usize = 80_000;
+/// Spots of them that one task looks at.
+const SPOTS_AT_ONCE: usize = 1 << 11;
 /// Passes over the six tables.
 const SWEEPS: usize = 3;
 /// Logits while fitting are Q16; probabilities and their sums are Q30.
@@ -143,43 +147,58 @@ impl Table {
         // The sample: every position of the chosen spots, with its rows and its role.
         let (g, nspots) = (reads.group, reads.lens.len() / reads.group);
         let take = SAMPLE_SPOTS.min(nspots);
-        let mut ctx: Vec<[u32; 6]> = Vec::new();
-        let mut role: Vec<u8> = Vec::new();
-        for i in 0..take {
-            // In 128 bits: the product passes 2^32 once a block has 53,688 spots, and a
-            // 32-bit `usize` would then sample other spots than a 64-bit one (or overflow).
-            let spot = (i as u128 * nspots as u128 / take as u128) as usize;
-            let mut mate_nt = 0usize;
-            let mut first: Vec<u8> = Vec::new();
-            for mate in 0..g {
-                let ri = spot * g + mate;
-                let q: Vec<u8> = reads.quals[st[ri]..st[ri + 1]]
-                    .iter()
-                    .map(|&v| table.role(v))
-                    .collect::<Result<_>>()?;
-                let lane = Lane {
-                    q: &q,
-                    mate_q: (mate == 1).then_some(first.as_slice()),
-                    bases: &reads.bases[st[ri]..st[ri + 1]],
-                    mate_bucket: if mate == 1 { mate_bucket(mate_nt) } else { 0 },
-                };
-                let mut known = 0usize;
-                for (lv, &(start, stride)) in LEVELS.iter().enumerate() {
-                    let mut bk = bucket(known);
-                    let mut new_nt = 0usize;
-                    for p in (start..q.len()).step_by(stride) {
-                        ctx.push(rows(&lane, lv, p, bk).map(|r| r as u32));
-                        role.push(q[p]);
-                        new_nt += usize::from(q[p] != 0);
-                        if lv == 0 {
-                            bk = bucket(new_nt);
+        let sample = |spots: Range<usize>| -> Result<(Vec<[u32; 6]>, Vec<u8>)> {
+            let mut ctx: Vec<[u32; 6]> = Vec::new();
+            let mut role: Vec<u8> = Vec::new();
+            for i in spots {
+                // In 128 bits: the product passes 2^32 once a block has 53,688 spots, and a
+                // 32-bit `usize` would then sample other spots than a 64-bit one (or overflow).
+                let spot = (i as u128 * nspots as u128 / take as u128) as usize;
+                let mut mate_nt = 0usize;
+                let mut first: Vec<u8> = Vec::new();
+                for mate in 0..g {
+                    let ri = spot * g + mate;
+                    let q: Vec<u8> = reads.quals[st[ri]..st[ri + 1]]
+                        .iter()
+                        .map(|&v| table.role(v))
+                        .collect::<Result<_>>()?;
+                    let lane = Lane {
+                        q: &q,
+                        mate_q: (mate == 1).then_some(first.as_slice()),
+                        bases: &reads.bases[st[ri]..st[ri + 1]],
+                        mate_bucket: if mate == 1 { mate_bucket(mate_nt) } else { 0 },
+                    };
+                    let mut known = 0usize;
+                    for (lv, &(start, stride)) in LEVELS.iter().enumerate() {
+                        let mut bk = bucket(known);
+                        let mut new_nt = 0usize;
+                        for p in (start..q.len()).step_by(stride) {
+                            ctx.push(rows(&lane, lv, p, bk).map(|r| r as u32));
+                            role.push(q[p]);
+                            new_nt += usize::from(q[p] != 0);
+                            if lv == 0 {
+                                bk = bucket(new_nt);
+                            }
                         }
+                        known += new_nt;
                     }
-                    known += new_nt;
+                    mate_nt = known;
+                    first = q;
                 }
-                mate_nt = known;
-                first = q;
             }
+            Ok((ctx, role))
+        };
+        let starts: Vec<usize> = (0..take).step_by(SPOTS_AT_ONCE).collect();
+        let pieces: Vec<_> = starts
+            .into_par_iter()
+            .map(|a| sample(a..(a + SPOTS_AT_ONCE).min(take)))
+            .collect::<Result<_>>()?;
+        let n = pieces.iter().map(|p| p.1.len()).sum();
+        let mut ctx: Vec<[u32; 6]> = Vec::with_capacity(n);
+        let mut role: Vec<u8> = Vec::with_capacity(n);
+        for (c, r) in pieces {
+            ctx.extend_from_slice(&c);
+            role.extend_from_slice(&r);
         }
 
         let mut w = vec![[0i32; 3]; ROWS]; // Q16 logits

@@ -131,6 +131,17 @@ pub(super) struct Part {
     trial: Option<Trial>,
 }
 
+/// What [`Part::code`] does with a block's sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sequence {
+    /// Code it without the reference.
+    Alone,
+    /// Keep it, packed, for the encoder.
+    Hold,
+    /// Nothing, because it is coded elsewhere.
+    Skip,
+}
+
 /// A block's sequence being coded in the background.
 struct Trial {
     /// Set by whoever codes it: the background, or [`Part::finish_trial`].
@@ -147,13 +158,12 @@ impl Part {
         }
     }
 
-    /// `table` is the quality table and the reads in a spot.
     pub(super) fn code(
         b: RawBlock,
         params: &Params,
         platform: Platform,
-        plain: bool,
-        (table, group): (Option<&QualityTable>, usize),
+        sequence: Sequence,
+        quality: &EitherWay<'_>,
     ) -> Result<Self> {
         let headers = b.header_refs();
         // In turn, not joined: a worker waiting in a join takes up other work, a
@@ -162,7 +172,7 @@ impl Part {
         let names = params.code_names(&headers);
         // From the table, by sequence too. A reader of quality then needs the reference,
         // but quality is most of the archive.
-        let qual = code_either(table, &b, group, params.quality_binning, || {
+        let qual = code_either(&b, quality, params.quality_binning, || {
             fqxv_fqzcomp::encode(&b.lens, &b.qual, params.quality_binning)
         });
         let mut rest = &b.qual[..];
@@ -171,7 +181,10 @@ impl Part {
             rest = r;
             fqxv_shortref::expected_errors(q)
         });
-        let errors = errors.collect();
+        let errors = match sequence {
+            Sequence::Skip => Vec::new(),
+            _ => errors.collect(),
+        };
         let digests = content_digests(&b, params);
         let mut part = Part {
             digests,
@@ -183,10 +196,10 @@ impl Part {
             coded: None,
             trial: None,
         };
-        if plain {
-            part.coded = Some(alone(&part.lens, &b.seq, params, platform)?);
-        } else {
-            part.seq = Arc::new(PackedBases::new(b.seq));
+        match sequence {
+            Sequence::Alone => part.coded = Some(alone(&part.lens, &b.seq, params, platform)?),
+            Sequence::Hold => part.seq = Arc::new(PackedBases::new(b.seq)),
+            Sequence::Skip => {}
         }
         Ok(part)
     }
@@ -376,8 +389,16 @@ where
                     let from = fitted
                         .as_ref()
                         .filter(|_| !matches!(table.get(), Some(None)));
-                    let plain = plain.load(Ordering::Relaxed);
-                    Part::code(b.parse(), params, platform, plain, (from, group))
+                    let sequence = match plain.load(Ordering::Relaxed) {
+                        true => Sequence::Alone,
+                        false => Sequence::Hold,
+                    };
+                    let quality = EitherWay {
+                        table: from,
+                        group,
+                        at_once: false,
+                    };
+                    Part::code(b.parse(), params, platform, sequence, &quality)
                 },
                 |mut part| {
                     gate.pass(&mut part.qual);
@@ -780,21 +801,21 @@ impl Pending {
             coded,
             spots,
         } = self;
-        let coded = coded.finish()?;
         for p in parts.iter_mut() {
             p.finish_trial()?;
         }
 
         // Bytes each block takes against the reference, literals at two bits each.
-        let taken = |i: usize| -> u64 {
-            let slices: usize = coded.blocks[i].iter().map(|s| s.len() + 8).sum();
-            slices as u64 + coded.literals.of_block(i) as u64 / 4
-        };
+        let taken = (0..parts.len()).map(|i| {
+            let slices: usize = coded.slices(i).iter().map(|s| s.len() + 8).sum();
+            slices as u64 + coded.literals(i) as u64 / 4
+        });
+        let taken: Vec<u64> = taken.collect();
         // Which blocks cannot be stored that way.
         let mut literals = 0u64;
         let barred: Vec<bool> = (0..parts.len())
             .map(|i| {
-                let more = literals + coded.literals.of_block(i) as u64;
+                let more = literals + coded.literals(i) as u64;
                 let barred = !parts[i].may_share() || more > MAX_CHUNK_LITERALS;
                 if !barred {
                     literals = more;
@@ -811,12 +832,12 @@ impl Pending {
             .enumerate()
             .map(|(i, p)| {
                 let bases: u64 = p.lens.iter().map(|&l| u64::from(l)).sum();
-                if both || barred[i] || taken(i) * 80 > bases * TRY_ALONE_ABOVE {
+                if both || barred[i] || taken[i] * 80 > bases * TRY_ALONE_ABOVE {
                     if let Some(coded) = p.coded.take() {
                         return Ok(Some(coded));
                     }
                     let spots = starts[i]..starts[i + 1];
-                    let seq = match &coded.order {
+                    let seq = match coded.order() {
                         Some(order) => reads.gather(&order[spots]).0,
                         None => reads.original(spots),
                     };
@@ -825,13 +846,15 @@ impl Pending {
                 Ok(None)
             })
             .collect::<Result<_>>()?;
+        // Only now what is left, which takes a while and memory of its own.
         drop(reads);
+        let coded = coded.finish()?;
         let omit: Vec<bool> = alone
             .iter()
             .enumerate()
             .map(|(i, a)| {
                 a.as_ref()
-                    .is_some_and(|a| barred[i] || (a.len() as u64) < taken(i))
+                    .is_some_and(|a| barred[i] || (a.len() as u64) < taken[i])
             })
             .collect();
         let literals = coded.literals.encode(|i| omit[i])?;

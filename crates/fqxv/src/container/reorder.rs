@@ -203,34 +203,33 @@ pub(crate) fn encode_reordered<W: Write>(
     // winner codes quality — once, in the order it emits. This drops the whole-file
     // quality re-encode the loser used to pay: the bulk of the gate's cost, since
     // it coded every stream of both layouts and threw one away.
-    // Reorder candidate: cluster + code sequence/names/permutation, quality
-    // deferred. Owns the buffered reads and the thread pool both candidates share.
-    let prepared = prepare_reordered_clustered(all, params.clone(), group_size)?;
+    //
+    // The two need nothing of each other, so they are coded side by side, on one pool.
+    // Long stretches of the reorder candidate keep only a thread or two busy.
+    let pool = &build_pool(params.threads)?;
+    check_lens(&all)?;
+    let all = &all;
+    let offs = &offsets(&all.lens);
 
-    // Plain candidate: order-k sequence + names per block, quality deferred — coded
-    // in the reorder candidate's pool so the two never hold two pools at once. This
+    // Plain candidate: order-k sequence + names per block, quality deferred. This
     // reproduces exactly what `compress_buffered(&serialized, plain_params, ..)`
     // would code for names/sequence (short-read → `compress_buffered_plain`), so
     // the layout written below is byte-identical to that plain pass.
-    let mut plain_params = params;
+    let mut plain_params = params.clone();
     plain_params.reorder = false;
     let g = group_size.max(1) as usize;
     let block_reads = (plain_params.block_reads.max(1) / g).max(1) * g;
-    // Blocks are cut straight from the buffered reads (`prepared.all`, indexed by
-    // `prepared.offs`) rather than re-serializing the whole input to FASTQ text
+    // Blocks are cut straight from the buffered reads (`all`, indexed by `offs`) rather than re-serializing the whole input to FASTQ text
     // only to parse it back: same reads, same lengths, same ranges.
-    let source = BlockSource::Buffered {
-        all: &prepared.all,
-        offs: &prepared.offs,
-    };
-    let plain_platform = resolve_platform_block(plain_params.platform, &prepared.all);
+    let source = BlockSource::Buffered { all, offs };
+    let plain_platform = resolve_platform_block(plain_params.platform, all);
     let ranges = block_ranges_from_lens(
-        prepared.all.lens.iter().copied(),
+        all.lens.iter().copied(),
         block_reads,
         MAX_BLOCK_SEQ_BYTES,
         g,
     );
-    let plain_ns: Vec<(Vec<u8>, Vec<u8>)> = prepared.pool.install(|| {
+    let code_plain = || -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         ranges
             .par_iter()
             .map(|&(gs, ge)| -> Result<(Vec<u8>, Vec<u8>)> {
@@ -245,7 +244,16 @@ pub(crate) fn encode_reordered<W: Write>(
                 )?;
                 Ok((names_c, seq_c))
             })
-            .collect::<Result<_>>()
+            .collect()
+    };
+    let (prepared, plain_ns) = std::thread::scope(|threads| {
+        let plain = threads.spawn(|| pool.install(code_plain));
+        // Reorder candidate: cluster + code sequence/names/permutation, quality deferred.
+        let prepared = prepare_reordered_clustered(all, offs, params, group_size, pool);
+        let plain = plain
+            .join()
+            .unwrap_or(Err(Error::Malformed("block worker terminated")));
+        Ok::<_, Error>((prepared?, plain?))
     })?;
     let plain_bytes: usize = plain_ns.iter().map(|(nm, sq)| nm.len() + sq.len()).sum();
 
@@ -268,7 +276,7 @@ pub(crate) fn encode_reordered<W: Write>(
             &plain_params,
             group_size,
             plain_platform,
-            &prepared.pool,
+            pool,
             PlainStreams::NamesSequence(&plain_ns),
         );
     }
@@ -314,8 +322,48 @@ fn encode_reordered_clustered<W: Write>(
     group_size: u8,
 ) -> Result<Stats> {
     params.settle_names_of(&all)?;
-    let prepared = prepare_reordered_clustered(all, params, group_size)?;
+    check_lens(&all)?;
+    let pool = build_pool(params.threads)?;
+    let offs = offsets(&all.lens);
+    let prepared = prepare_reordered_clustered(&all, &offs, params, group_size, &pool)?;
     finish_reordered_clustered(prepared, writer)
+}
+
+/// Where each read starts in the concatenated sequence and quality, and the end.
+fn offsets(lens: &[u32]) -> Vec<usize> {
+    let mut offs = Vec::with_capacity(lens.len() + 1);
+    let mut acc = 0usize;
+    for &l in lens {
+        offs.push(acc);
+        acc += l as usize;
+    }
+    offs.push(acc);
+    offs
+}
+
+/// Fail unless the read lengths of `all` add up to its bases and to its qualities.
+///
+/// Everything after this slices both by offsets derived from the lengths alone, so if
+/// they disagree every one of those slices is out of bounds and the process ABORTS (the
+/// release profile is `panic = "abort"`). A truncated FASTQ does exactly that: it is the
+/// most ordinary corruption there is, and `--order any` core-dumped on it while `--order
+/// preserve` rejected it cleanly, because preserve hands the whole buffer to a codec that
+/// checks. Check here, once, before the first slice.
+///
+/// Raised as the codecs' own errors rather than a new one, so both `--order` modes fail
+/// with the identical message for the identical input — the two modes disagreeing about
+/// whether a file is valid is the actual bug.
+fn check_lens(all: &RawBlock) -> Result<()> {
+    let lens = all.lens.iter().map(|&l| l as usize).sum();
+    if lens != all.seq.len() {
+        let seq = all.seq.len();
+        return Err(fqxv_seq::Error::LengthMismatch { lens, seq }.into());
+    }
+    if lens != all.qual.len() {
+        let quals = all.qual.len();
+        return Err(fqxv_fqzcomp::Error::LengthMismatch { lens, quals }.into());
+    }
+    Ok(())
 }
 
 /// The clustered reorder state after everything except quality has been coded:
@@ -324,9 +372,9 @@ fn encode_reordered_clustered<W: Write>(
 /// `gate_bytes` is the total coded non-quality content (sequence blocks, name
 /// blocks, permutation, flip bitmap, name template, shared reference) — the size
 /// the never-worse gate compares against the plain candidate's names+sequence.
-struct ReorderPrepared {
-    all: RawBlock,
-    offs: Vec<usize>,
+struct ReorderPrepared<'a> {
+    all: &'a RawBlock,
+    offs: &'a [usize],
     plan: fqxv_reorder::Plan,
     ranges: Vec<(usize, usize)>,
     keep_order: bool,
@@ -341,8 +389,10 @@ struct ReorderPrepared {
     g: u8,
     platform: Platform,
     params: Params,
-    pool: rayon::ThreadPool,
+    pool: &'a rayon::ThreadPool,
     gate_bytes: usize,
+    /// Digest of what the archive decodes to, if that is settled already.
+    output_digest: Option<u64>,
 }
 
 /// Cluster the buffered reads and code every stream except quality — the sequence
@@ -350,49 +400,17 @@ struct ReorderPrepared {
 /// and the permutation. Returns the state [`finish_reordered_clustered`] needs to
 /// write the archive, plus `gate_bytes` for the never-worse gate. See
 /// [`encode_reordered_clustered`] for the mode/`keep_order` semantics.
-fn prepare_reordered_clustered(
-    all: RawBlock,
+///
+/// `offs` are the [`offsets`] of `all`, whose lengths have passed [`check_lens`].
+fn prepare_reordered_clustered<'a>(
+    all: &'a RawBlock,
+    offs: &'a [usize],
     params: Params,
     group_size: u8,
-) -> Result<ReorderPrepared> {
+    pool: &'a rayon::ThreadPool,
+) -> Result<ReorderPrepared<'a>> {
     let g = group_size.max(1);
-    let pool = build_pool(params.threads)?;
     let n = all.n_reads();
-
-    // Cumulative byte offsets into the concatenated seq/qual.
-    let mut offs = Vec::with_capacity(n + 1);
-    let mut acc = 0usize;
-    for &l in &all.lens {
-        offs.push(acc);
-        acc += l as usize;
-    }
-    offs.push(acc);
-
-    // `offs` is derived from `lens` alone, and everything below indexes `seq` and
-    // `qual` with it — so if the lengths disagree with the buffers, every one of
-    // those slices is out of bounds and the process ABORTS (the release profile is
-    // `panic = "abort"`). A truncated FASTQ does exactly that: it is the most
-    // ordinary corruption there is, and `--order any` core-dumped on it while
-    // `--order preserve` rejected it cleanly, because preserve hands the whole
-    // buffer to a codec that checks. Check here, once, before the first slice.
-    //
-    // Raised as the codecs' own errors rather than a new one, so both `--order`
-    // modes fail with the identical message for the identical input — the two
-    // modes disagreeing about whether a file is valid is the actual bug.
-    if acc != all.seq.len() {
-        return Err(fqxv_seq::Error::LengthMismatch {
-            lens: acc,
-            seq: all.seq.len(),
-        }
-        .into());
-    }
-    if acc != all.qual.len() {
-        return Err(fqxv_fqzcomp::Error::LengthMismatch {
-            lens: acc,
-            quals: all.qual.len(),
-        }
-        .into());
-    }
 
     // 2. One global clustering pass over every read.
     let plan = pool.install(|| fqxv_reorder::plan(&all.lens, &all.seq, REORDER_K));
@@ -411,7 +429,11 @@ fn prepare_reordered_clustered(
         cl_acc += all.lens[oi as usize] as usize;
     }
     cl_offs.push(cl_acc);
-    debug_assert_eq!(cl_acc, acc, "clustering is a permutation: same total bases");
+    debug_assert_eq!(
+        cl_acc,
+        all.seq.len(),
+        "clustering is a permutation: same total bases"
+    );
 
     let mut cl_seq = vec![0u8; cl_acc];
     {
@@ -514,6 +536,27 @@ fn prepare_reordered_clustered(
         None
     };
 
+    // Discard-order (opt-in, single-end): if the names are purely positional (a
+    // counter), regenerate them from a tiny template instead of coding them — no
+    // name stream, no permutation. Reorder-lossy (reads are renumbered), gated on
+    // `params.regenerate_names`. When the names ARE a regenerable counter we
+    // reproduce them exactly; otherwise (Illumina tile/x/y, spliced counters that
+    // reset, …) we still renumber — with a fresh synthetic 1..n counter — rather
+    // than falling back to storing a full permutation. This is SPRING's behavior:
+    // discarding read identity is exactly what the caller opted into, and it drops
+    // the ~read-count-sized permutation that otherwise dominates a reordered
+    // archive. Only whole-file order-preserving inputs (`keep_order`, grouped)
+    // keep the permutation.
+    let template = if params.regenerate_names && !(params.keep_order || g > 1) {
+        let orig_names: Vec<&[u8]> = (0..n).map(|i| all.header(i)).collect();
+        Some(
+            fqxv_tokenizer::detect_template(&orig_names)
+                .unwrap_or_else(fqxv_tokenizer::NameTemplate::renumber),
+        )
+    } else {
+        None
+    };
+
     // Pass 2: per block, the block-local best (v2/v3) and — when a reference
     // exists — the reference-inclusive best (v2/v3/v4). Both are kept until the
     // whole-file decision below picks one layout for the archive.
@@ -522,14 +565,21 @@ fn prepare_reordered_clustered(
         with_ref: Vec<u8>,
     }
     #[allow(clippy::type_complexity)]
-    let (choices, template, keep_order, name_blocks, perm_c, ref_payload_bg) =
+    let (choices, keep_order, name_blocks, perm_c, ref_payload_bg, output_digest) =
         std::thread::scope(|sc| -> Result<_> {
             // The reference frame's winning coding is a single-window LZMA: one thread, ~5 s on a 3 GB
             // input. Nothing below needs its bytes until the whole-file decision, so code it in the
             // background while the blocks and names are coded. Output is unchanged.
             let ref_job = global.as_ref().map(|(reference, _)| {
-                let pool = &pool;
                 sc.spawn(move || pool.install(|| encode_reference_frame(reference, order)))
+            });
+            // So is the digest of the output, if its order and names are settled: one thread
+            // again, reading all over the input.
+            let digest_job = template.as_ref().map(|t| {
+                let (plan, binning) = (&plan, params.quality_binning);
+                sc.spawn(move || {
+                    pool.install(|| digest_output(all, offs, plan, Some(t), false, binning))
+                })
             });
             let choices: Vec<BlockChoice> = pool.install(|| {
                 ranges
@@ -627,27 +677,6 @@ fn prepare_reordered_clustered(
                 Ok(if o0.len() <= o1.len() { o0 } else { o1 })
             };
 
-            // Discard-order (opt-in, single-end): if the names are purely positional (a
-            // counter), regenerate them from a tiny template instead of coding them — no
-            // name stream, no permutation. Reorder-lossy (reads are renumbered), gated on
-            // `params.regenerate_names`. When the names ARE a regenerable counter we
-            // reproduce them exactly; otherwise (Illumina tile/x/y, spliced counters that
-            // reset, …) we still renumber — with a fresh synthetic 1..n counter — rather
-            // than falling back to storing a full permutation. This is SPRING's behavior:
-            // discarding read identity is exactly what the caller opted into, and it drops
-            // the ~read-count-sized permutation that otherwise dominates a reordered
-            // archive. Only whole-file order-preserving inputs (`keep_order`, grouped)
-            // keep the permutation.
-            let template = if params.regenerate_names && !(params.keep_order || g > 1) {
-                let orig_names: Vec<&[u8]> = (0..n).map(|i| all.header(i)).collect();
-                Some(
-                    fqxv_tokenizer::detect_template(&orig_names)
-                        .unwrap_or_else(fqxv_tokenizer::NameTemplate::renumber),
-                )
-            } else {
-                None
-            };
-
             let (keep_order, name_blocks, perm_c) = if template.is_some() {
                 // Clustered layout, no permutation, empty (regenerated) name blocks.
                 (false, vec![Vec::new(); ranges.len()], Vec::new())
@@ -673,13 +702,14 @@ fn prepare_reordered_clustered(
                 Some(h) => Some(h.join().expect("reference-frame thread panicked")?),
                 None => None,
             };
+            let output_digest = digest_job.map(|h| h.join().expect("digest thread panicked"));
             Ok((
                 choices,
-                template,
                 keep_order,
                 name_blocks,
                 perm_c,
                 ref_payload_bg,
+                output_digest,
             ))
         })?;
     // Whole-file decision: adopt the reference layout only if it is strictly
@@ -708,7 +738,7 @@ fn prepare_reordered_clustered(
     // Everything except quality is now coded. Total the coded non-quality content
     // (sequence + names + the fixed costs reorder alone pays) for the never-worse
     // gate, and hand the state to `finish_reordered_clustered`.
-    let platform = resolve_platform_block(params.platform, &all);
+    let platform = resolve_platform_block(params.platform, all);
     let tmpl_len = template
         .as_ref()
         .map(|t| t.to_bytes().len())
@@ -738,6 +768,7 @@ fn prepare_reordered_clustered(
         params,
         pool,
         gate_bytes,
+        output_digest,
     })
 }
 
@@ -745,7 +776,7 @@ fn prepare_reordered_clustered(
 /// the [`ReorderPrepared`] state. This is the second half of
 /// [`encode_reordered_clustered`]; the never-worse gate calls it only for the
 /// candidate it keeps, so quality is coded exactly once.
-fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) -> Result<Stats> {
+fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W) -> Result<Stats> {
     let ReorderPrepared {
         all,
         offs,
@@ -765,6 +796,7 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
         params,
         pool,
         gate_bytes: _,
+        output_digest,
     } = prepared;
 
     // Quality in the chosen order: original for keep_order; otherwise clustered,
@@ -777,15 +809,23 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
     // table is written only if the blocks together save more than it costs.
     let group = usize::from(g.max(1));
     let table = if static_wanted(&params, group) {
-        pool.install(|| fit_all(&all, &offs, group, params.quality_binning))?
+        pool.install(|| fit_all(all, offs, group, params.quality_binning))?
     } else {
         None
     };
     let table_ref = table.as_ref();
-    let coded: Vec<(Vec<u8>, Option<Vec<u8>>)> = pool.install(|| {
+    let digest = || {
+        output_digest.unwrap_or_else(|| {
+            let names = template.as_ref();
+            digest_output(all, offs, &plan, names, keep_order, params.quality_binning)
+        })
+    };
+    /// Quality as today's coder has it, and from the table where that is smaller.
+    type Coded = (Vec<u8>, Option<Vec<u8>>);
+    let code = || -> Result<Vec<Coded>> {
         ranges
             .par_iter()
-            .map(|&(s, e)| -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+            .map(|&(s, e)| -> Result<Coded> {
                 let from_table = match table_ref {
                     Some(t) if keep_order => t.encode(
                         &all.lens[s..e],
@@ -830,8 +870,10 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
                 let from_table = from_table.filter(|t| t.len() < fqz.len());
                 Ok((fqz, from_table))
             })
-            .collect::<Result<_>>()
-    })?;
+            .collect()
+    };
+    let (coded, output_digest) = pool.install(|| rayon::join(code, digest));
+    let coded = coded?;
     let saved: usize = coded
         .iter()
         .map(|(fqz, t)| t.as_ref().map_or(0, |t| fqz.len() - t.len()))
@@ -914,39 +956,6 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared, writer: W) ->
         write_framed(&mut w, qual)?;
     }
 
-    // Trailing whole-output content digest: fold the reads exactly as decode will
-    // emit them (see [`OutputDigest`]). keep-order emits original order/content;
-    // otherwise clustered order, original orientation, template-regenerated names.
-    // Quality is folded *post-binning* — the values actually stored and
-    // reconstructed — so a lossy-quality archive doesn't trip its own check.
-    let mut od = OutputDigest::new();
-    let binning = params.quality_binning;
-    let read_slice = |a: usize| {
-        (
-            &all.seq[offs[a]..offs[a + 1]],
-            &all.qual[offs[a]..offs[a + 1]],
-        )
-    };
-    if keep_order {
-        for i in 0..n {
-            let (seq, qual) = read_slice(i);
-            od.push(all.header(i), seq, &apply_binning(qual, binning));
-        }
-    } else {
-        for j in 0..n {
-            let oi = plan.order[j] as usize;
-            let (seq, qual) = read_slice(oi);
-            let regen;
-            let name: &[u8] = if let Some(t) = &template {
-                regen = t.regenerate(j);
-                &regen
-            } else {
-                all.header(oi)
-            };
-            od.push(name, seq, &apply_binning(qual, binning));
-        }
-    }
-    let output_digest = od.finish();
     write_framed(&mut w, &output_digest.to_le_bytes())?;
     let metadata = metadata_section(params.metadata.as_ref(), None)?;
     w.write_all(&metadata)?;
@@ -1015,6 +1024,49 @@ const REF_METHOD_PACK: u8 = 4; // SPRING-style 2-bit-pack + clean-room LZMA on p
 /// per-block context reset is a small ratio cost amortized over ~1M+ bases each
 /// on real references.
 const REF_SEQ_BLOCKS: usize = 64;
+
+/// The whole-output content digest that ends the archive: the reads folded exactly as
+/// decode will emit them (see [`OutputDigest`]). `keep_order` emits original
+/// order/content; otherwise clustered order, original orientation, and names from
+/// `template` if there is one. Quality is folded *post-binning* — the values actually
+/// stored and reconstructed — so a lossy-quality archive doesn't trip its own check.
+fn digest_output(
+    all: &RawBlock,
+    offs: &[usize],
+    plan: &fqxv_reorder::Plan,
+    template: Option<&fqxv_tokenizer::NameTemplate>,
+    keep_order: bool,
+    binning: QualityBinning,
+) -> u64 {
+    let n = all.n_reads();
+    let mut od = OutputDigest::new();
+    let read_slice = |a: usize| {
+        (
+            &all.seq[offs[a]..offs[a + 1]],
+            &all.qual[offs[a]..offs[a + 1]],
+        )
+    };
+    if keep_order {
+        for i in 0..n {
+            let (seq, qual) = read_slice(i);
+            od.push(all.header(i), seq, &apply_binning(qual, binning));
+        }
+    } else {
+        for j in 0..n {
+            let oi = plan.order[j] as usize;
+            let (seq, qual) = read_slice(oi);
+            let regen;
+            let name: &[u8] = if let Some(t) = template {
+                regen = t.regenerate(j);
+                &regen
+            } else {
+                all.header(oi)
+            };
+            od.push(name, seq, &apply_binning(qual, binning));
+        }
+    }
+    od.finish()
+}
 
 /// Encode the global reference frame, tagged with a leading method byte, picking
 /// the smaller of two clean-room codings (never-worse):

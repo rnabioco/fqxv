@@ -514,6 +514,9 @@ pub fn detect_template(names: &[&[u8]]) -> Option<NameTemplate> {
             }
             if c.is_num && (c.nat_ok || c.fixed_ok) {
                 if c.first_val.checked_add(row as i64) != Some(t.value) {
+                    if !c.const_ok {
+                        return None;
+                    }
                     c.nat_ok = false;
                     c.fixed_ok = false;
                     continue;
@@ -531,6 +534,10 @@ pub fn detect_template(names: &[&[u8]]) -> Option<NameTemplate> {
                         c.fixed_ok = false;
                     }
                 }
+            }
+            // It carries more than position. Most names show that within a few reads.
+            if !(c.const_ok || c.nat_ok || c.fixed_ok) {
+                return None;
             }
         }
     }

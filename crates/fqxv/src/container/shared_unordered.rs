@@ -16,19 +16,29 @@ use fqxv_tokenizer::{NameTemplate, detect_template};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Arc, OnceLock};
 use tracing::info;
 
 /// Blocks of the first chunk coded without the reference too, to see which is smaller.
 const TRIALS: usize = 4;
+
+/// With this many threads, a trial runs beside the encoder, and qualities are coded before
+/// it is known that the reference pays.
+const THREADS_TO_SPARE: usize = 8;
 
 /// Most blocks of a chunk unpacked at once, each about half a gigabyte.
 const MAX_UNPACKED: usize = 16;
 
 /// Most blocks being read once the first chunk is in. They wait, packed, for the encoder.
 const MAX_READING: usize = 8;
+
+/// Reads of a block taken in by one task, whose names are coded together.
+const READS_AT_ONCE: usize = 1 << 16;
+
+/// Spots of a block put together by one task.
+const SPOTS_AT_ONCE: usize = 1 << 13;
 
 /// Whether `params` asks for the order of the spots to be dropped.
 pub(crate) fn drops_order(params: &Params) -> bool {
@@ -81,39 +91,28 @@ impl Naming {
 
 /// A block as it was read, packed, and what was learned from it on the way in.
 struct Taken {
-    /// The names, coded, and nothing once those are known to be replaced.
-    names: Vec<u8>,
+    /// The names, coded [`READS_AT_ONCE`] at a time, and nothing once those are known to be replaced.
+    names: Vec<Vec<u8>>,
     lens: Vec<u32>,
-    seq: PackedBases,
+    /// Shared with the block's trial, while one runs.
+    seq: Arc<PackedBases>,
     qual: HeldQuality,
     errors: Vec<u32>,
     naming: Naming,
-    /// Size of the sequence coded without the reference, if that was tried.
-    alone: Option<u64>,
 }
 
 impl Taken {
+    /// What a trial needs, without a copy.
+    fn shared(&self) -> (Vec<u32>, Arc<PackedBases>) {
+        (self.lens.clone(), Arc::clone(&self.seq))
+    }
+
     fn piece(&self) -> Piece<'_> {
         Piece {
             lens: &self.lens,
             errors: &self.errors,
             seq: &self.seq,
         }
-    }
-
-    /// The block as it was.
-    fn into_raw(self) -> Result<RawBlock> {
-        let mut raw = RawBlock {
-            lens: self.lens,
-            seq: self.seq.to_vec(),
-            qual: self.qual.into_vec()?,
-            ..RawBlock::default()
-        };
-        for name in fqxv_tokenizer::decode(&self.names)? {
-            raw.header_buf.extend_from_slice(&name);
-            raw.header_ends.push(raw.header_buf.len() as u32);
-        }
-        Ok(raw)
     }
 
     /// Drop what is of no use once the encoder has learned from the block, and it is known
@@ -136,6 +135,8 @@ struct Taking {
     naming: Naming,
     /// Spots in the chunks before.
     from: usize,
+    /// Whether the input is known to end here.
+    last: bool,
 }
 
 /// Blocks on the way to be a chunk.
@@ -169,8 +170,10 @@ struct Source {
     lens: Vec<u32>,
     /// Where each spot starts, and where the last one ends.
     starts: Vec<usize>,
-    seq: PackedBases,
+    seq: Arc<PackedBases>,
     qual: PackedQuality,
+    /// The names, as [`Taken::names`].
+    names: Vec<Vec<u8>>,
 }
 
 impl Source {
@@ -185,8 +188,185 @@ impl Source {
             lens: b.lens,
             seq: b.seq,
             qual: b.qual.open()?,
+            names: b.names,
         })
     }
+
+    /// The block as it was.
+    fn into_raw(self) -> Result<RawBlock> {
+        let mut raw = RawBlock {
+            seq: self.seq.to_vec(),
+            qual: self.qual.to_vec(),
+            lens: self.lens,
+            ..RawBlock::default()
+        };
+        for names in &self.names {
+            for name in fqxv_tokenizer::decode(names)? {
+                raw.header_buf.extend_from_slice(&name);
+                raw.header_ends.push(raw.header_buf.len() as u32);
+            }
+        }
+        Ok(raw)
+    }
+}
+
+/// Blocks to be coded without the reference, to see how large that gets.
+struct Trials<'a> {
+    blocks: Vec<(&'a [u32], &'a PackedBases)>,
+    /// Bases in these blocks, and in the chunk they stand for.
+    bases: u64,
+    of: u64,
+}
+
+/// What a trial found of the size of the blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Size {
+    Exactly(u64),
+    AtLeast(u64),
+}
+
+impl<'a> Trials<'a> {
+    /// Of `blocks`, the first of a chunk of `of` bases.
+    fn new(blocks: &'a [(Vec<u32>, Arc<PackedBases>)], of: u64) -> Self {
+        let blocks: Vec<_> = blocks.iter().map(|b| (&b.0[..], &*b.1)).collect();
+        let bases = blocks.iter().map(|b| b.1.len() as u64).sum();
+        Trials { blocks, bases, of }
+    }
+
+    /// Whether a chunk of `with` bytes with the reference is smaller than one without it,
+    /// if the blocks take `size` bytes.
+    fn beaten_by(&self, with: u64, size: u64) -> bool {
+        u128::from(with) < u128::from(size) * u128::from(self.of) / u128::from(self.bases.max(1))
+    }
+
+    /// The least size of the blocks that is [beaten](Self::beaten_by) by `with`.
+    fn enough(&self, with: u64) -> u64 {
+        let enough = (u128::from(with) + 1) * u128::from(self.bases);
+        u64::try_from(enough.div_ceil(u128::from(self.of.max(1)))).unwrap_or(u64::MAX)
+    }
+
+    /// Code the blocks, on the current pool, until they are sure to take `enough` bytes.
+    /// `first` is what is known of the first of them.
+    fn run(
+        &self,
+        enough: u64,
+        first: Option<Size>,
+        params: &Params,
+        platform: Platform,
+    ) -> Result<Size> {
+        // The first by itself, which mostly settles it. More at once would take as much
+        // memory as all else.
+        let Some((&(lens, seq), rest)) = self.blocks.split_first() else {
+            return Ok(Size::Exactly(0));
+        };
+        let first = match first {
+            Some(Size::AtLeast(n)) if n < enough => None,
+            known => known,
+        };
+        let code = |lens, seq, enough| trial(lens, seq, &limit_of(enough), params, platform);
+        let mut size = match first.map_or_else(|| code(lens, seq, enough), Ok)? {
+            Size::Exactly(n) => n,
+            more => return Ok(more),
+        };
+        let (left, bases) = (enough.saturating_sub(size), self.bases - seq.len() as u64);
+        let sizes = rest.par_iter().map(|&(lens, seq)| {
+            // Each block its share.
+            let share = u128::from(left) * seq.len() as u128;
+            code(lens, seq, share.div_ceil(u128::from(bases.max(1))) as u64)
+        });
+        let mut exact = true;
+        for s in sizes.collect::<Result<Vec<_>>>()? {
+            let (Size::Exactly(n) | Size::AtLeast(n)) = s;
+            exact &= s == Size::Exactly(n);
+            size += n;
+        }
+        Ok(match exact {
+            true => Size::Exactly(size),
+            false => Size::AtLeast(size),
+        })
+    }
+
+    /// Whether the chunk is smaller with the reference, `with` bytes. `first` is what is
+    /// known of the first block. The answer is the one that coding the blocks to the end
+    /// gives, which is what happens if it is close.
+    fn decide(
+        &self,
+        with: u64,
+        first: Option<Size>,
+        params: &Params,
+        platform: Platform,
+    ) -> Result<bool> {
+        for enough in [self.enough(with), u64::MAX] {
+            match self.run(enough, first, params, platform)? {
+                Size::Exactly(n) => return Ok(self.beaten_by(with, n)),
+                Size::AtLeast(n) if self.beaten_by(with, n) => return Ok(true),
+                Size::AtLeast(_) => {}
+            }
+        }
+        Err(Error::Malformed("no size without the reference"))
+    }
+}
+
+/// The first block's trial, under way while the chunk is placed on the reference.
+struct Ahead {
+    limit: Arc<AtomicUsize>,
+    result: Receiver<Result<Size>>,
+}
+
+impl Ahead {
+    fn start(pool: &rayon::ThreadPool, b: &Taken, params: &Params, platform: Platform) -> Self {
+        let (tx, result) = sync_channel(1);
+        let limit = Arc::new(limit_of(u64::MAX));
+        let (lens, seq) = (b.lens.clone(), Arc::clone(&b.seq));
+        let (params, own) = (params.clone(), Arc::clone(&limit));
+        pool.spawn(move || {
+            // Nothing waits for it if compression has stopped.
+            let _ = tx.send(trial(&lens, &seq, &own, &params, platform));
+        });
+        Ahead { limit, result }
+    }
+
+    /// Stop once the block takes `enough` bytes.
+    fn stop_at(&self, enough: u64) {
+        let limit = limit_of(enough).into_inner();
+        self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Wait for the end.
+    fn finish(self) -> Result<Size> {
+        let stopped = |_| Error::Malformed("block worker terminated");
+        self.result.recv().map_err(stopped)?
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.stop_at(0);
+    }
+}
+
+fn limit_of(bytes: u64) -> AtomicUsize {
+    AtomicUsize::new(usize::try_from(bytes).unwrap_or(usize::MAX))
+}
+
+/// Code a block without the reference until it takes more than `limit` bytes.
+fn trial(
+    lens: &[u32],
+    seq: &PackedBases,
+    limit: &AtomicUsize,
+    params: &Params,
+    platform: Platform,
+) -> Result<Size> {
+    let seq = seq.to_vec();
+    if is_long_read(lens) {
+        let coded = alone(lens, &seq, params, platform)?;
+        return Ok(Size::Exactly(coded.len() as u64));
+    }
+    let coded = OrderK::encode_at_once(lens, &seq, params, limit)?;
+    Ok(match coded.stream {
+        Some(coded) => Size::Exactly(coded.len() as u64),
+        None => Size::AtLeast(limit.load(Ordering::Relaxed) as u64),
+    })
 }
 
 /// Joins the chunks that come to larger ones.
@@ -221,6 +401,7 @@ impl Joining {
             blocks,
             naming: self.naming.clone(),
             from: self.from - spots,
+            last: false,
         })
     }
 }
@@ -287,16 +468,61 @@ impl Sorted {
         Ok(())
     }
 
-    /// The spots at places `at` of the new order.
+    /// The spots at places `at` of the new order, put together by many threads.
     fn block(&self, at: Range<usize>) -> RawBlock {
+        let starts = at.clone().step_by(SPOTS_AT_ONCE);
+        let pieces: Vec<_> = starts.map(|a| a..(a + SPOTS_AT_ONCE).min(at.end)).collect();
+        let bases = |at: &Range<usize>| -> usize {
+            let bases = self.order[at.clone()].iter().map(|&spot| {
+                let (source, spot) = self.source_of(spot);
+                source.starts[spot + 1] - source.starts[spot]
+            });
+            bases.sum()
+        };
+        let sizes: Vec<usize> = pieces.par_iter().map(bases).collect();
+        let n = sizes.iter().sum();
+        let mut b = RawBlock {
+            seq: vec![0; n],
+            qual: vec![0; n],
+            ..RawBlock::default()
+        };
+        let (mut seq, mut qual) = (&mut b.seq[..], &mut b.qual[..]);
+        let mut to = Vec::with_capacity(pieces.len());
+        for (piece, n) in pieces.into_iter().zip(sizes) {
+            let (s, q);
+            (s, seq) = seq.split_at_mut(n);
+            (q, qual) = qual.split_at_mut(n);
+            to.push((piece, s, q));
+        }
+        let fill = |(at, seq, qual): (Range<usize>, &mut [u8], &mut [u8])| {
+            let mut piece = self.piece(at);
+            seq.copy_from_slice(&std::mem::take(&mut piece.seq));
+            qual.copy_from_slice(&std::mem::take(&mut piece.qual));
+            piece
+        };
+        let rest: Vec<RawBlock> = to.into_par_iter().map(fill).collect();
+        for r in rest {
+            b.lens.extend_from_slice(&r.lens);
+            let from = b.header_buf.len() as u32;
+            b.header_buf.extend_from_slice(&r.header_buf);
+            b.header_ends.extend(r.header_ends.iter().map(|e| from + e));
+        }
+        b
+    }
+
+    /// The block a spot came in, and its number there.
+    fn source_of(&self, spot: u32) -> (&Source, usize) {
+        let spot = spot as usize;
+        let i = self.came.partition_point(|b| b.end <= spot);
+        (&self.sources[i], spot - self.came[i].start)
+    }
+
+    /// As [`Sorted::block`], on this thread.
+    fn piece(&self, at: Range<usize>) -> RawBlock {
         let g = self.group;
         let mut b = RawBlock::default();
         for (&spot, place) in self.order[at.clone()].iter().zip(at) {
-            let spot = spot as usize;
-            // The block it came in, and its number there.
-            let i = self.came.partition_point(|b| b.end <= spot);
-            let source = &self.sources[i];
-            let spot = spot - self.came[i].start;
+            let (source, spot) = self.source_of(spot);
             let bases = source.starts[spot]..source.starts[spot + 1];
             b.lens.extend_from_slice(&source.lens[spot * g..][..g]);
             source.seq.extend_into(bases.clone(), &mut b.seq);
@@ -370,20 +596,20 @@ impl Setup<'_> {
         let mut gate = decided
             .is_none()
             .then(|| TableGate::new(fitted.as_ref(), params.encrypt.is_some()));
+        let quality = EitherWay {
+            table: fitted.as_ref(),
+            group,
+            at_once: sorted.blocks.len() * 2 <= pool.current_num_threads(),
+        };
         let mut parts = Vec::with_capacity(sorted.blocks.len());
         let mut blocks = sorted.blocks.iter();
         map_ordered(
             pool,
             || pool.current_num_threads().min(MAX_UNPACKED),
-            || Ok(blocks.next()),
-            |at| {
-                let from = (fitted.as_ref(), group);
-                let block = sorted.block(at.clone());
-                let mut p = Part::code(block, params, self.platform, false, from)?;
-                // Coded elsewhere.
-                p.forget_reads();
-                Ok(p)
-            },
+            // Put together here, from outside the pool: a worker that waited for its block
+            // would take up another, and code all of that before it came back to its own.
+            || Ok((blocks.next()).map(|at| pool.install(|| sorted.block(at.clone())))),
+            |block| Part::code(block, params, self.platform, Sequence::Skip, &quality),
             |mut p| {
                 if let Some(gate) = &mut gate {
                     gate.pass(&mut p.qual);
@@ -399,6 +625,25 @@ impl Setup<'_> {
         }
         Ok(parts)
     }
+}
+
+/// The expected errors of each read, by many threads.
+fn errors_of(b: &RawBlock) -> Vec<u32> {
+    let mut rest = &b.qual[..];
+    let reads = b.lens.chunks(READS_AT_ONCE).map(|lens| {
+        let (own, r) = rest.split_at(lens.iter().map(|&l| l as usize).sum());
+        rest = r;
+        (lens, own)
+    });
+    let reads: Vec<(&[u32], &[u8])> = reads.collect();
+    let errors = reads.into_par_iter().flat_map_iter(|(lens, mut rest)| {
+        lens.iter().map(move |&l| {
+            let (q, r) = rest.split_at(l as usize);
+            rest = r;
+            fqxv_shortref::expected_errors(q)
+        })
+    });
+    errors.collect()
 }
 
 /// Compress short reads against a reference built from them, dropping the order of the
@@ -445,7 +690,7 @@ where
         let later = settings.chunk_spots;
         let taker = threads.spawn(move || -> Result<()> {
             let mut filling = Filling::default();
-            let (mut from, mut taken) = (0usize, 0usize);
+            let mut from = 0usize;
             let mut naming: Option<Naming> = None;
             map_ordered(
                 pool,
@@ -453,32 +698,27 @@ where
                     true => pool.current_num_threads().min(MAX_READING),
                     false => pool.current_num_threads(),
                 },
-                || {
-                    taken += 1;
-                    Ok(raw_rx.recv().ok().map(|b| (taken <= TRIALS, b)))
-                },
-                |(trial, text)| {
+                || Ok(raw_rx.recv().ok()),
+                |text| {
                     let raw = text.parse();
-                    let mut rest = &raw.qual[..];
-                    let errors = raw.lens.iter().map(|&l| {
-                        let (q, r) = rest.split_at(l as usize);
-                        rest = r;
-                        fqxv_shortref::expected_errors(q)
-                    });
-                    let errors = errors.collect();
-                    let coded = trial.then(|| alone(&raw.lens, &raw.seq, params, platform));
-                    let naming = Naming::of(&raw, group);
-                    let names = match renamed.load(Ordering::Relaxed) {
-                        true => Vec::new(),
-                        false => fqxv_tokenizer::encode(&raw.header_refs())?,
+                    let names = || match renamed.load(Ordering::Relaxed) {
+                        true => Ok(Vec::new()),
+                        false => {
+                            let headers = raw.header_refs();
+                            let some = headers.par_chunks(READS_AT_ONCE);
+                            some.map(fqxv_tokenizer::encode).collect()
+                        }
                     };
+                    let (naming, (names, errors, qual)) = rayon::join(
+                        || Naming::of(&raw, group),
+                        || (names(), errors_of(&raw), HeldQuality::new(&raw.qual)),
+                    );
                     Ok(Taken {
                         naming,
-                        names,
+                        names: names?,
                         errors,
-                        alone: coded.transpose()?.map(|c| c.len() as u64),
-                        qual: HeldQuality::new(&raw.qual)?,
-                        seq: PackedBases::new(raw.seq),
+                        qual: qual?,
+                        seq: Arc::new(PackedBases::new_parallel(raw.seq)),
                         lens: raw.lens,
                     })
                 },
@@ -491,6 +731,7 @@ where
                             blocks,
                             naming: naming.clone(),
                             from,
+                            last: false,
                         };
                         from += spots;
                         target = later;
@@ -506,6 +747,7 @@ where
                     blocks,
                     naming,
                     from,
+                    last: true,
                 };
                 chunk_tx.send(chunk).map_err(|_| stopped())?;
             }
@@ -548,14 +790,6 @@ fn write_unordered<W: Write>(
         sort_spots: true,
         ..settings.codec(bases / reads.max(1))
     })?;
-    // Without the reference, going by the blocks tried.
-    let tried = first.blocks.iter().filter_map(|t| {
-        let bases = t.seq.len() as u64;
-        t.alone.map(|a| (a, bases))
-    });
-    let (size, of) = tried.fold((0, 0), |a: (u64, u64), b| (a.0 + b.0, a.1 + b.1));
-    let without = u128::from(size) * u128::from(bases) / u128::from(of.max(1));
-
     let table = &OnceLock::new();
     let setup = Setup {
         params,
@@ -567,15 +801,46 @@ fn write_unordered<W: Write>(
     // its threads. With more to come there are enough.
     let room = usize::try_from(bases / settings.split_bases.max(1)).unwrap_or(usize::MAX);
     let least = settings.min_blocks.min(room);
+    let ahead = (first.blocks.first())
+        .filter(|_| pool.current_num_threads() >= THREADS_TO_SPARE)
+        .map(|b| Ahead::start(pool, b, params, platform));
     let (pending, mut sorted) = Sorted::new(pool, &mut encoder, &first, group, least)?;
-    let mut coded = pool.install(|| setup.sequence(pending, &sorted))?;
-    let with = coded.size();
-    let shared = u128::from(with) < without;
-    info!(with, without, shared, "tried a shared reference");
-    if !shared {
-        drop((encoder, coded, sorted));
-        return without_reference(writer, as_asked, group_size, platform, first, chunks);
+    // Without the reference, going by the first few blocks.
+    let tried: Vec<_> = first
+        .blocks
+        .iter()
+        .take(TRIALS)
+        .map(Taken::shared)
+        .collect();
+    let trials = Trials::new(&tried, bases);
+    if let Some(ahead) = &ahead {
+        // Most of the size is known by now, and the rest nearly.
+        let guess = pending.coded.size_hint() as u64;
+        ahead.stop_at(trials.enough(guess + guess / 8));
     }
+    // The chunk's qualities too, if it is all there is. They are for nothing if the
+    // reference does not pay, but it nearly always does.
+    let mut blocks = first.blocks;
+    let (mut coded, early) = if first.last && ahead.is_some() {
+        sorted.take(pool, std::mem::take(&mut blocks))?;
+        let (coded, parts) = setup.both(pool, pending, &sorted)?;
+        (coded, Some(parts))
+    } else {
+        (pool.install(|| setup.sequence(pending, &sorted))?, None)
+    };
+    let with = coded.size();
+    let ahead = ahead.map(Ahead::finish).transpose()?;
+    let shared = pool.install(|| trials.decide(with, ahead, params, platform))?;
+    drop(tried);
+    info!(with, shared, "tried a shared reference");
+    if !shared {
+        drop((encoder, coded, early));
+        let sources = std::mem::take(&mut sorted.sources).into_iter().map(Ok);
+        let blocks = blocks.into_iter().map(|b| Source::new(b, group));
+        let raw = sources.chain(blocks).map(|s| s?.into_raw());
+        return without_reference(writer, as_asked, group_size, platform, raw, chunks);
+    }
+    let first = Taking { blocks, ..first };
     renamed.store(true, Ordering::Relaxed);
     let next = match settings.build_first_spots {
         0 => None,
@@ -586,7 +851,7 @@ fn write_unordered<W: Write>(
     let mut later = Joining {
         waiting: VecDeque::new(),
         naming: Naming::default(),
-        from: first.blocks.iter().map(|b| b.lens.len() / group).sum(),
+        from: sorted.order.len(),
         group,
         target: settings.chunk_spots,
         chunks,
@@ -615,8 +880,12 @@ fn write_unordered<W: Write>(
         let parts;
         (coded, parts) = setup.both(pool, pending, &sorted)?;
         parts
+    } else if let Some(parts) = early {
+        parts
     } else {
-        sorted.take(pool, first.blocks)?;
+        if sorted.sources.is_empty() {
+            sorted.take(pool, first.blocks)?;
+        }
         setup.rest(pool, &sorted)?
     };
     drop(sorted);
@@ -728,24 +997,30 @@ fn build_first(
             blocks,
             naming: naming.clone(),
             from: from - n,
+            last: false,
         }
     });
     Ok(chunks.collect())
 }
 
-/// Compress the input some other way, given what was read of it.
+/// Compress the input some other way, given what was read of it: the blocks of the first
+/// chunk as they came, and the chunks after.
 fn without_reference<W: Write>(
     writer: W,
     params: &Params,
     group_size: u8,
     platform: Platform,
-    first: Taking,
+    mut first: impl Iterator<Item = Result<RawBlock>> + Send,
     chunks: Receiver<Taking>,
 ) -> Result<Stats> {
-    let mut blocks: VecDeque<Taken> = first.blocks.into();
+    let group = usize::from(group_size.max(1));
+    let mut blocks: VecDeque<Taken> = VecDeque::new();
     let mut next = move || loop {
+        if let Some(b) = first.next() {
+            return b.map(Some);
+        }
         if let Some(b) = blocks.pop_front() {
-            return b.into_raw().map(Some);
+            return Source::new(b, group)?.into_raw().map(Some);
         }
         match chunks.recv() {
             Ok(chunk) => blocks = chunk.blocks.into(),
@@ -764,4 +1039,57 @@ fn without_reference<W: Write>(
         all.append(b);
     }
     encode_reordered(all, writer, params.clone(), group_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trial_cut_short_decides_as_a_whole_one_does() {
+        let mut x = 7u64;
+        let mut block = |reads: usize, period: usize| {
+            let mut seq: Vec<u8> = (0..period)
+                .map(|_| {
+                    x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    b"ACGT"[(x >> 62) as usize]
+                })
+                .collect();
+            seq = seq.repeat(reads * 100 / period + 1);
+            seq.truncate(reads * 100);
+            (vec![100; reads], Arc::new(PackedBases::new(seq)))
+        };
+        // The later blocks take less than their share, and more.
+        let easy_later = [block(400, 40_000), block(400, 500), block(200, 20_000)];
+        let hard_later = [block(400, 500), block(400, 40_000)];
+        let params = Params {
+            seq_hash_order: 13,
+            seq_hash_bits: 12,
+            ..Params::default()
+        };
+        let platform = Platform::Unknown;
+        for blocks in [&easy_later[..], &hard_later, &easy_later[..1]] {
+            let bases: usize = blocks.iter().map(|b| b.1.len()).sum();
+            for of in [bases as u64, 3 * bases as u64 + 1] {
+                let trials = Trials::new(blocks, of);
+                let whole = trials.run(u64::MAX, None, &params, platform).unwrap();
+                let Size::Exactly(size) = whole else {
+                    panic!("coded to the end")
+                };
+                let first = Trials::new(&blocks[..1], of);
+                let first = first.run(u64::MAX, None, &params, platform).unwrap();
+                let even = size * of / bases as u64;
+                for with in [0, 1, even / 2, even - 1, even, even + 1, even * 2] {
+                    let answer = trials.beaten_by(with, size);
+                    let enough = trials.enough(with);
+                    assert!(trials.beaten_by(with, enough));
+                    assert!(enough == 0 || !trials.beaten_by(with, enough - 1));
+                    for known in [None, Some(first), Some(Size::AtLeast(1))] {
+                        let decided = trials.decide(with, known, &params, platform).unwrap();
+                        assert_eq!(decided, answer, "{with} of {even}, {known:?}");
+                    }
+                }
+            }
+        }
+    }
 }

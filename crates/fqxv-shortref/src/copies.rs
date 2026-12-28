@@ -258,6 +258,12 @@ pub(crate) fn parse_all(
 }
 
 impl Parsed {
+    /// Roughly how many bytes [`Parsed::encode`] will make of this, rather more than less.
+    pub(crate) fn size_hint(&self) -> usize {
+        let bytes = |s: &Segment| s.tokens.len() * 6 + s.uncopied.len() / 4;
+        self.segments.iter().map(bytes).sum()
+    }
+
     /// Code them: the bytes [`encode`] would have written.
     pub(crate) fn encode(self, out: &mut Vec<u8>) -> Result<()> {
         encode_segments(self.limit, std::iter::once(self.segments), out)

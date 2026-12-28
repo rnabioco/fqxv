@@ -2,7 +2,11 @@
 
 use fqxv_dna::is_acgt;
 use fqxv_shortref::PackedSeq;
+use rayon::prelude::*;
 use std::ops::Range;
+
+/// Bases one task looks at.
+const PIECE: usize = 1 << 20;
 
 /// Bases of any kind, packed if nearly all of them are A/C/G/T.
 #[derive(Debug)]
@@ -41,6 +45,33 @@ impl PackedBases {
         }
         Self::Packed {
             seq: PackedSeq::from_bases(&seq),
+            other,
+        }
+    }
+
+    /// [`PackedBases::new`], by many threads.
+    pub(crate) fn new_parallel(seq: Vec<u8>) -> Self {
+        let most = seq.len() / 4 / size_of::<(u32, u32, u8)>();
+        if u32::try_from(seq.len()).is_err() {
+            return Self::Raw(seq);
+        }
+        let runs = |(k, piece): (usize, &[u8])| {
+            let mut runs: Vec<(u32, u32, u8)> = Vec::new();
+            for (i, &b) in piece.iter().enumerate().filter(|b| !is_acgt(*b.1)) {
+                push_run(&mut runs, ((k * PIECE + i) as u32, 1, b));
+            }
+            runs
+        };
+        let pieces: Vec<_> = seq.par_chunks(PIECE).enumerate().map(runs).collect();
+        let mut other = Vec::new();
+        for run in pieces.into_iter().flatten() {
+            push_run(&mut other, run);
+            if other.len() > most {
+                return Self::Raw(seq);
+            }
+        }
+        Self::Packed {
+            seq: PackedSeq::from_bases_parallel(&seq),
             other,
         }
     }
@@ -105,6 +136,14 @@ impl PackedBases {
     }
 }
 
+/// Append a run, joining it to the last if they touch and hold the same byte.
+fn push_run(runs: &mut Vec<(u32, u32, u8)>, (start, n, b): (u32, u32, u8)) {
+    match runs.last_mut() {
+        Some(r) if r.0 + r.1 == start && r.2 == b => r.1 += n,
+        _ => runs.push((start, n, b)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +163,7 @@ mod tests {
             prop_assert_eq!(packed.len(), seq.len());
             prop_assert!(packed.size() <= seq.len());
             prop_assert_eq!(&packed.to_vec(), &seq);
+            prop_assert_eq!(&PackedBases::new_parallel(seq.clone()).to_vec(), &seq);
             let mut ends = ends.map(|e| e.index(seq.len() + 1));
             ends.sort_unstable();
             let mut part = b"before".to_vec();
@@ -131,6 +171,29 @@ mod tests {
             prop_assert_eq!(&part[..6], b"before");
             prop_assert_eq!(&part[6..], &seq[ends[0]..ends[1]]);
         }
+    }
+
+    #[test]
+    fn many_threads_pack_as_one_does() {
+        // Runs of other bytes across the ends of the pieces, and too many of them.
+        let mut seq = b"ACGTTGCAGGTCA".repeat(3 * PIECE / 13 + 1);
+        for at in [0, PIECE - 5, 2 * PIECE] {
+            seq[at..at + 20].fill(b'N');
+        }
+        seq[PIECE + 40] = b'R';
+        let same = |seq: &[u8]| match (
+            PackedBases::new(seq.to_vec()),
+            PackedBases::new_parallel(seq.to_vec()),
+        ) {
+            (PackedBases::Packed { other: a, .. }, PackedBases::Packed { other: b, .. }) => a == b,
+            (PackedBases::Raw(_), PackedBases::Raw(_)) => true,
+            _ => false,
+        };
+        assert!(same(&seq));
+        assert_eq!(PackedBases::new_parallel(seq.clone()).to_vec(), seq);
+        seq.iter_mut().step_by(3).for_each(|b| *b = b'N');
+        assert!(same(&seq));
+        assert_eq!(PackedBases::new_parallel(seq.clone()).to_vec(), seq);
     }
 
     #[test]
