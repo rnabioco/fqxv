@@ -240,6 +240,56 @@ fn a_reference_built_first_is_stored_once() {
     }
 }
 
+/// How many parts the bases of an extend frame are coded in. Its body is
+/// `[patches][varint new bases][tokens][varint bases not copied][parts][histogram]`.
+fn parts_of(frame: &Frame) -> usize {
+    let mut r = Cursor::new(frame.body());
+    r.take_stream().unwrap();
+    r.varint().unwrap();
+    r.take_stream().unwrap();
+    let mut left = r.varint().unwrap() as usize;
+    let mut parts = 0;
+    while left > 0 {
+        left -= fqxv_seq::stated_bases(r.take_stream().unwrap()).unwrap();
+        parts += 1;
+    }
+    parts
+}
+
+/// A part holds at least 2^24 bases, more than any other test or fixture stores, so all of
+/// those have one. This genome is just large enough to need two.
+#[test]
+fn a_reference_in_several_parts_decodes() {
+    let genome = Rng(77).bases((1 << 24) + 400_000);
+    let mut input = Vec::new();
+    for (i, s) in genome.windows(150).step_by(100).enumerate() {
+        input.extend_from_slice(format!("@r:{i}\n").as_bytes());
+        input.extend_from_slice(s);
+        input.extend_from_slice(b"\n+\n");
+        input.resize(input.len() + s.len(), b'I');
+        input.push(b'\n');
+    }
+    let input = [input];
+    let archive = pack(
+        &input,
+        Params {
+            threads: 4,
+            shared_reference: Some(SharedReference {
+                build_first_spots: u64::MAX,
+                ..SharedReference::default()
+            }),
+            ..Params::default()
+        },
+    );
+    assert!(is_shared(&archive));
+    let mid = pieces(&archive).1;
+    let frames = mid.iter().filter(|p| is_frame(p));
+    let frames = frames.map(|p| Frame::parse(p[payload_of(p)].to_vec()).unwrap());
+    let extends = frames.filter(|f| f.kind == FrameKind::Extend);
+    assert_eq!(extends.map(|f| parts_of(&f)).max(), Some(2));
+    assert!(unpack(&archive).unwrap() == input[0]);
+}
+
 #[test]
 fn one_chunk_is_not_coded_again() {
     let input = files(2, 1500, 40);

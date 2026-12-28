@@ -1,7 +1,10 @@
 # Golden archive fixtures
 
-Small `.fqxv` archives written by an earlier release, kept so later releases can
-prove they still decode them. `manifest.tsv` records what each one is expected to
+Small `.fqxv` archives written by earlier builds, kept so later releases can
+prove they still decode them. Those in `releases/` were written by release binaries
+([below](#written-by-releases)). Those beside this file were written by
+`make_fixtures`, built from the source tree of the commit that added them. Such a
+development build may write bytes that no release does. `manifest.tsv` records what each one is expected to
 decode to (byte length and CRC-32C of the decoded stream); the archives
 themselves are the fixture, the expected plaintext is not checked in.
 
@@ -56,6 +59,7 @@ back to another codec and pins nothing new.
 | `shared_static` | a quality table beside the frames of a short-read reference; feature bits 0x28 |
 | `names_compact` | compact names (`required_features` bit 0x40): a coordinate pair and a string list, and one block in the older form; `G=2` |
 | `shared_unordered` | the reads of `shared_static` with their spots sorted and numbered; feature bits 0xA8 |
+| `metadata` | header extension tag `0x02` and the section it announces: source files and the user's JSON (`support::metadata()`) |
 | `encrypted`, `encrypted_longread` | encryption envelope; sealed reference frame |
 | `encrypted_grouped` | sealed read order, and blocks sealed as those of a grouped archive; feature bits 0x16 |
 | `encrypted_shared` | sealed frames of a short-read reference; feature bits 0xA |
@@ -65,6 +69,29 @@ The passphrase of the encrypted fixtures is `support::PASSPHRASE` in
 `../support/mod.rs`. That file also lists the on-disk bytes each fixture must
 show; `golden.rs` asserts them, so a fixture cannot be dropped or quietly stop
 exercising its path.
+
+### Written by releases
+
+`releases/` holds archives written by the `x86_64-unknown-linux-musl` binaries attached
+to the GitHub releases. A name starts with the version that wrote it, and the note in
+`releases/manifest.tsv` gives the options. The expected length and CRC-32C are those of
+what the same binary decoded.
+
+| fixture | what it pins |
+| --- | --- |
+| `v0.5.0-blocks`, `-hashed`, `-bin8` | plain layout: exceptions and several blocks, hashed tier, lossy quality |
+| `v0.5.0-paired` | `G=2` from before slot labels |
+| `v0.5.0-any`, `-shuffle`, `-norescue` | reorder layout: with a permutation (`G=2`), without one, single-contig blocks |
+| `v0.5.0-ont_max`, `-hifi`, `-hifi_ref`, `-hifi_lzma` | sequence methods 4, 1, 2 and 3; quality modes 3 and 4 |
+| `v0.6.0-paired` | slot labels, the first header extension |
+| `v0.6.1-cell` | `G=4`, found in one interleaved input |
+| `v0.7.0-ont_chunked`, `-hifi_chunked` | quality modes 5 and 6 |
+| `v0.8.0-encrypted`, `v0.8.1-encrypted_ref` | encryption envelope: `G=2` in several blocks; sealed long-read reference |
+
+Each path is there once, from one of the releases from v0.5.0 on that write it; the
+older format-1.0 releases, v0.3.0 and v0.4.0, are not covered. v0.5.1, v0.5.2 and
+v0.6.2 have none: for the 22 combinations of input and options tried, each wrote the
+same bytes as the release before it. So did v0.8.0 and v0.8.1 without encryption.
 
 Not covered: forms that decode but that no 1.x release wrote (quality mode 1,
 the warm-frozen chunk variant, reorder reference method 0).
@@ -87,6 +114,7 @@ been made deliberately and gated per the evolution policy in
 `docs/design/container.md` — and then keep the old fixtures as well, since the
 whole point is that they must still decode.
 
-Adding a fixture for a newly added layout or codec is encouraged. Adding one for
-a *release* is not necessary: these pin on-disk bytes, and the bytes only change
-when a codec or the container does.
+Adding a fixture for a newly added layout or codec is encouraged. After a release that
+writes something new, add an archive written by its binary to `releases/`, with a row in
+the manifest there and in `support::REQUIRED`. `make_fixtures` does not touch that
+directory. A release that writes the same bytes as the one before needs none.

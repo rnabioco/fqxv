@@ -34,7 +34,8 @@ round-trips perfectly, passes the whole suite, and leaves every existing `.fqxv`
 either rejected or silently misdecoded. Two mechanisms close that hole.
 
 - ✅ **Golden archive fixtures.** `crates/fqxv/tests/fixtures/` holds small
-  `.fqxv` files written by an earlier release, with `manifest.tsv` recording what
+  `.fqxv` files written by earlier builds (those in its `releases/` by the binaries of
+  v0.5.0 to v0.8.1), with `manifest.tsv` recording what
   each must decode to (byte length + CRC-32C of the decoded stream; the expected
   plaintext is *not* checked in). `crates/fqxv/tests/golden.rs` decodes every one
   and compares, and separately re-runs `inspect` on each — the header/footer

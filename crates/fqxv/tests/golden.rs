@@ -1,6 +1,10 @@
 //! Golden-archive compatibility: every checked-in fixture must still decode to
 //! the bytes it decoded to when it was written.
 //!
+//! The archives in `fixtures/releases/` were written by release binaries. The others
+//! were written by the source tree at the commit that added them, most of them between
+//! releases.
+//!
 //! This is the only test in the workspace that compares this build against a
 //! *previous* one. Every other test — the round-trips, the proptests, the fuzz
 //! targets, the thread-determinism byte-comparisons, the accession corpus —
@@ -10,7 +14,7 @@
 //! central promise is asserted and never checked.
 //!
 //! A failure here is not a flaky test. It means this build cannot correctly read
-//! an archive an earlier release wrote. Regenerating the fixtures makes the red go
+//! an archive an earlier build wrote. Regenerating the fixtures makes the red go
 //! away and ships the regression; see `examples/make_fixtures.rs`.
 
 use std::fs;
@@ -42,8 +46,15 @@ struct Fixture {
     note: String,
 }
 
+/// Every fixture. The name of one that a release wrote starts with `releases/`.
 fn manifest() -> Vec<Fixture> {
-    let path = fixture_dir().join("manifest.tsv");
+    let mut all = rows("");
+    all.extend(rows("releases/"));
+    all
+}
+
+fn rows(dir: &str) -> Vec<Fixture> {
+    let path = fixture_dir().join(dir).join("manifest.tsv");
     let raw =
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     raw.lines()
@@ -52,7 +63,7 @@ fn manifest() -> Vec<Fixture> {
             let f: Vec<&str> = l.split('\t').collect();
             assert_eq!(f.len(), 4, "malformed manifest row: {l:?}");
             Fixture {
-                name: f[0].to_string(),
+                name: format!("{dir}{}", f[0]),
                 expected_len: f[1].parse().expect("expected_len"),
                 expected_crc: f[2].parse().expect("expected_crc32c"),
                 note: f[3].to_string(),
@@ -69,7 +80,7 @@ fn golden_archives_still_decode() {
         "no golden fixtures found — the compatibility guarantee would be untested"
     );
 
-    // One thread a fixture: three of them decode to 34 MB.
+    // One thread a fixture: five of them decode to 34 MB.
     std::thread::scope(|s| {
         for f in &fixtures {
             s.spawn(move || check(f));
@@ -90,7 +101,7 @@ fn check(f: &Fixture) {
     fqxv::decompress(&archive[..], &mut got, opts).unwrap_or_else(|e| {
         panic!(
             "BACKWARD COMPATIBILITY BROKEN: fixture `{}` ({}) no longer decodes: {e}\n\
-                 This archive was written by an earlier release and must stay readable.",
+                 This archive was written by an earlier build and must stay readable.",
             f.name, f.note
         )
     });
@@ -149,6 +160,17 @@ fn golden_encrypted_archives_need_the_passphrase() {
             f.name
         );
     }
+}
+
+#[test]
+fn golden_metadata_reads_back() {
+    let read = |name: &str| {
+        let archive = fs::read(fixture_dir().join(name)).expect("read fixture");
+        fqxv::read_metadata(std::io::Cursor::new(archive), 1).expect(name)
+    };
+    assert_eq!(read("metadata.fqxv"), Some(support::metadata()));
+    // The same layout from before there was such a record.
+    assert_eq!(read("releases/v0.6.0-paired.fqxv"), None);
 }
 
 /// `inspect` reads the header and footer without decoding any block, so it has its

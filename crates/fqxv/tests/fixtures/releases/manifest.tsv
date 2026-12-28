@@ -1,0 +1,18 @@
+# name	expected_len	expected_crc32c	note
+v0.5.0-blocks	68562	3320353905	`compress --block-reads 100`: several blocks; N, lowercase, varying lengths
+v0.5.0-hashed	68562	3320353905	`compress -l 9`: hashed high-order sequence tier
+v0.5.0-bin8	68562	1073500027	`compress --quality-bin bin8`: lossy quality
+v0.5.0-paired	100000	599172455	`compress R1 R2`: G=2, before slot labels were recorded
+v0.5.0-any	2802666	2558539319	`compress R1 R2 --order any`: G=2 reorder layout: permutation, global reference
+v0.5.0-shuffle	1858893	3161742805	`compress --order shuffle`: reorder layout: no permutation, regenerated names
+v0.5.0-norescue	2025333	1679838135	`compress --order any --no-rescue`: reorder layout: single-contig blocks, no global reference
+v0.5.0-ont_max	222517	2252605310	`compress --max`: Nanopore: tiled sequence, best of 4 references
+v0.5.0-hifi	806871	1496121025	`compress`: PacBio: overlap consensus
+v0.5.0-hifi_ref	806871	1496121025	`compress --block-reads 25`: PacBio: whole-file reference frame
+v0.5.0-hifi_lzma	635121	4007721726	`compress`: PacBio: raw-sequence LZMA
+v0.6.0-paired	100000	599172455	`compress R1 R2`: G=2 with slot labels, the first header extension
+v0.6.1-cell	55536	3450827827	`compress`: G=4 found in one interleaved input
+v0.7.0-ont_chunked	34071400	127754976	`compress`: Nanopore: chunked quality, context mode 5
+v0.7.0-hifi_chunked	34059656	1166113869	`compress`: PacBio: chunked quality, context mode 6
+v0.8.0-encrypted	100000	599172455	`compress R1 R2 --encrypt --block-reads 100`: encrypted, G=2, several blocks
+v0.8.1-encrypted_ref	806871	1496121025	`compress --encrypt --block-reads 25`: encrypted, PacBio: sealed whole-file reference frame
