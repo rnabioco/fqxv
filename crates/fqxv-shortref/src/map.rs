@@ -384,13 +384,22 @@ impl Mapper {
     }
 
     /// Map one spot.
-    fn spot(&mut self, rf: &Reference, ix: &Index, reads: &[&[u8]], out: &mut [Alignment]) {
+    /// Reads whose bit is set in `tags` are not looked for, and are no one's mate.
+    fn spot(
+        &mut self,
+        rf: &Reference,
+        ix: &Index,
+        reads: &[&[u8]],
+        tags: u8,
+        out: &mut [Alignment],
+    ) {
+        let is_tag = |j: usize| tags >> j & 1 != 0;
         let mut lens = [0; MAX_GROUP];
         for (j, r) in reads.iter().enumerate() {
             lens[j] = r.len();
             self.seeds[j].clear();
             self.cands[j].clear();
-            if (K..=MAX_PLACED).contains(&r.len()) {
+            if (K..=MAX_PLACED).contains(&r.len()) && !is_tag(j) {
                 sampled_kmers(r, ix.sample_bits(), |i, h, rev| {
                     self.seeds[j].push((i, h, rev));
                 });
@@ -400,7 +409,7 @@ impl Mapper {
                 self.packed[j].set(r);
             }
         }
-        let pair = mates(&lens[..reads.len()]);
+        let pair = mates(&lens[..reads.len()]).filter(|&(a, b)| !is_tag(a) && !is_tag(b));
         for j in 0..reads.len() {
             self.find(rf, ix, j, QUICK_SEEDS);
         }
@@ -519,7 +528,7 @@ pub(crate) fn remap(
                 for (j, r) in spot[..g].iter_mut().enumerate() {
                     *r = reads.read(i * g + j);
                 }
-                m.spot(rf, ix, &spot[..g], out);
+                m.spot(rf, ix, &spot[..g], reads.tags(), out);
             }
         });
 }

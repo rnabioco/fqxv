@@ -2,8 +2,8 @@
 
 use fqxv_dna::revcomp;
 use fqxv_shortref::{
-    Alignment, Histogram, Index, Literals, MAX_GROUP, PackedSeq, Reads, Reference, decode_slice,
-    encode_slice, literal_bases, map_reads,
+    Alignment, Encoder, Histogram, Index, Literals, MAX_GROUP, PackedSeq, Params, Reads, Reference,
+    decode_slice, encode_slice, literal_bases, map_reads,
 };
 use proptest::prelude::*;
 
@@ -295,4 +295,47 @@ fn refuses_more_bases_than_allowed() {
     let c = encode(rf, 1, &seq, &[100; 90], usize::MAX);
     assert!(c.decode(1, seq.len()).is_ok());
     assert!(c.decode(1, seq.len() - 1).is_err());
+}
+
+/// The first chunk of an [`Encoder`] over `spots`: the length of the reference it
+/// built, and its literal bases.
+fn first_chunk(group: usize, spots: &[Vec<Vec<u8>>]) -> (usize, usize) {
+    let reads: Vec<Vec<u8>> = spots.concat();
+    let lens = lengths(&reads);
+    let reads = Reads::new(reads.concat(), &lens, group).unwrap();
+    let params = Params {
+        index_sample_bits: 2,
+        assembly_sample_bits: 2,
+        ..Params::default()
+    };
+    let mut encoder = Encoder::new(params).unwrap();
+    let chunk = encoder.begin_chunk(&reads, &[], &[reads.spots()]).unwrap();
+    (encoder.reference().len(), chunk.literals(0))
+}
+
+/// In pairs like those of 10x, the barcode read is stored as it is and adds nothing to
+/// the reference. Where both reads are as short, both are still placed.
+#[test]
+fn only_short_members_beside_long_ones_stay_out() {
+    let g = genome();
+    let at = |i: usize, n: usize| g[i..i + n].to_vec();
+    let spots = 2000;
+    // The barcode reads come from the genome too, so they would be placed if asked.
+    let cdna: Vec<Vec<Vec<u8>>> = (0..spots).map(|i| vec![at(i * 13 % 4000, 90)]).collect();
+    let pairs: Vec<Vec<Vec<u8>>> = (0..spots)
+        .map(|i| vec![at(10_000 + i * 17 % 4000, 28), cdna[i][0].clone()])
+        .collect();
+    let (alone, alone_literals) = first_chunk(1, &cdna);
+    let (paired, paired_literals) = first_chunk(2, &pairs);
+    assert_eq!(paired, alone);
+    assert_eq!(paired_literals, alone_literals + 28 * spots);
+
+    // As 2x28: both are placed, and the reference holds both regions.
+    let short: Vec<Vec<Vec<u8>>> = (0..spots)
+        .map(|i| vec![at(i * 13 % 4000, 28), at(10_000 + i * 17 % 4000, 28)])
+        .collect();
+    let (len, literals) = first_chunk(2, &short);
+    assert!(len > 6000, "{len} bases of reference");
+    // Most of them: a fifth or so hold no sampled k-mer.
+    assert!(literals < 28 * spots, "{literals} literal bases");
 }

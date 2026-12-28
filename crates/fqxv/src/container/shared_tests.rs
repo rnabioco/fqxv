@@ -958,3 +958,32 @@ fn a_frame_head_with_an_impossible_length_is_not_a_frame() {
         );
     }
 }
+
+#[test]
+fn barcode_reads_beside_cdna_round_trip() {
+    let mut input = files(2, 4000, 21);
+    // Cut the first member to the 28 bases of a 10x barcode and UMI read.
+    let text = String::from_utf8(input[0].clone()).unwrap();
+    let cut = text.lines().enumerate().map(|(i, l)| match i % 4 {
+        1 | 3 => &l[..l.len().min(28)],
+        _ => l,
+    });
+    input[0] = cut.flat_map(|l| l.bytes().chain(*b"\n")).collect();
+    let expected = interleaved(&input);
+    // Coded as the chunks come, and against a reference built first.
+    for p in [params(), building_first(u64::MAX)] {
+        let with = |threads| {
+            pack(
+                &input,
+                Params {
+                    threads,
+                    ..p.clone()
+                },
+            )
+        };
+        let archive = with(1);
+        assert!(is_shared(&archive));
+        assert!(archive == with(4));
+        assert!(unpack(&archive).unwrap() == expected);
+    }
+}

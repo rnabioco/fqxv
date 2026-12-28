@@ -10,6 +10,9 @@ use crate::{Error, MAX_GROUP, Result};
 /// Bases normalized per task.
 const PIECE: usize = 1 << 20;
 
+/// A member of the spots whose reads are shorter than this on average is short.
+const SHORT_MEMBER: u64 = 32;
+
 /// Where each read starts.
 #[derive(Debug)]
 enum Offsets {
@@ -28,6 +31,8 @@ pub struct Reads {
     offsets: Offsets,
     n: usize,
     group: usize,
+    /// Which members of a spot are tags, as a bit each. See [`tags_of`].
+    tags: u8,
     odd: Odd,
 }
 
@@ -69,12 +74,14 @@ impl Reads {
             }
             first => Offsets::Fixed(first.map_or(0, |&l| l as usize)),
         };
+        let tags = tags_of(lens, group);
         let odd = normalize(&mut seq);
         Ok(Reads {
             seq,
             offsets,
             n: lens.len(),
             group,
+            tags,
             odd,
         })
     }
@@ -107,6 +114,18 @@ impl Reads {
     #[must_use]
     pub fn bases(&self) -> usize {
         self.seq.len()
+    }
+
+    /// Which members of a spot are tags, bit `j` for member `j`.
+    pub(crate) fn tags(&self) -> u8 {
+        self.tags
+    }
+
+    /// Whether read `i` belongs to a tag member: it is coded as a literal and never
+    /// enters the reference.
+    #[inline]
+    pub(crate) fn is_tag(&self, i: usize) -> bool {
+        self.tags >> (i % self.group) & 1 != 0
     }
 
     fn span(&self, reads: Range<usize>) -> Range<usize> {
@@ -258,6 +277,31 @@ pub(crate) fn apply_odd(mut src: &[u8], seq: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// The members that hold tags, such as the barcode and UMI read of a 10x pair, rather
+/// than sequence: those whose reads are short on average while another member's are
+/// not. Tags differ from spot to spot and from any genome, so placing them costs more
+/// than their bases, and adding them to the reference grows it for nothing. Where every
+/// member is short, as in a 2x25 library, none is a tag.
+///
+/// It is decided for a member over the whole batch, not for each read, so that a mate
+/// trimmed short is still placed beside its partner.
+fn tags_of(lens: &[u32], group: usize) -> u8 {
+    let mut bases = [0u64; MAX_GROUP];
+    for spot in lens.chunks_exact(group) {
+        for (sum, &l) in bases.iter_mut().zip(spot) {
+            *sum += u64::from(l);
+        }
+    }
+    let limit = SHORT_MEMBER * (lens.len() / group) as u64;
+    let short = (0..group).filter(|&j| bases[j] < limit);
+    let short = short.fold(0u8, |mask, j| mask | 1 << j);
+    if short.count_ones() as usize == group {
+        0
+    } else {
+        short
+    }
+}
+
 /// Uppercase `seq` and replace anything but A/C/G/T/N by N, returning what is
 /// needed to undo it.
 fn normalize(seq: &mut [u8]) -> Odd {
@@ -340,6 +384,21 @@ mod tests {
         fn hostile_lists_never_panic(src: Vec<u8>, n in 0usize..200) {
             let _ = apply_odd(&src, &mut vec![b'A'; n]);
         }
+    }
+
+    #[test]
+    fn short_members_beside_long_ones_are_tags() {
+        let tags = |spot: &[u32]| tags_of(&spot.repeat(10), spot.len());
+        assert_eq!(tags(&[26, 90]), 0b01);
+        assert_eq!(tags(&[90, 28]), 0b10);
+        assert_eq!(tags(&[8, 28, 90, 8]), 0b1011);
+        assert_eq!(tags(&[25, 25]), 0);
+        assert_eq!(tags(&[31, 31, 8]), 0);
+        assert_eq!(tags(&[32, 90]), 0);
+        assert_eq!(tags(&[26]), 0);
+        assert_eq!(tags_of(&[], 2), 0);
+        // A few mates trimmed short do not make their member one.
+        assert_eq!(tags_of(&[150, 150, 150, 20, 20, 150], 2), 0);
     }
 
     #[test]

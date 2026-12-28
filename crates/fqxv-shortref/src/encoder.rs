@@ -491,7 +491,8 @@ impl Encoder {
                 let mut novel: Vec<usize> = (from..reads.len())
                     .into_par_iter()
                     .filter(|&i| {
-                        kind.applies(&alignments[i], reads.read(i).len())
+                        !reads.is_tag(i)
+                            && kind.applies(&alignments[i], reads.read(i).len())
                             && error(i) < kind.max_errors
                     })
                     .collect();
@@ -515,9 +516,9 @@ impl Encoder {
                 self.index.add(&self.rf, old_end);
                 let g = reads.group();
                 remap(&self.rf, &self.index, reads, alignments, |spot, al| {
-                    al.iter()
-                        .enumerate()
-                        .any(|(j, a)| kind.applies(a, reads.read(spot * g + j).len()))
+                    al.iter().enumerate().any(|(j, a)| {
+                        !reads.is_tag(j) && kind.applies(a, reads.read(spot * g + j).len())
+                    })
                 });
             }
         }
