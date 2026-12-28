@@ -239,8 +239,16 @@ pub struct Params {
     /// ([`crate::feature::COMPACT_NAMES`]) in every block that comes out smaller that
     /// way. Releases up to 0.8 cannot read such an archive, so `None`, the default,
     /// allows it only if it saves enough on the first names of the input. `Some` settles
-    /// it: with `Some(false)`, names stay readable by every release.
+    /// it: with `Some(false)`, names stay readable by every release, unless
+    /// [`Params::name_units`] is `Some(true)`.
     pub compact_names: Option<bool>,
+    /// Code the UUIDs and number lists in read names apart from the rest
+    /// ([`crate::feature::NAME_UNITS`]) in every block that comes out smaller that way.
+    /// Releases up to 0.9 cannot read such an archive, so `None`, the default, allows it
+    /// only if it saves enough on the first names of the input, and not beside a
+    /// [`Params::compact_names`] of `Some(false)`. `Some` settles it. Where it is allowed,
+    /// so is the compact form.
+    pub name_units: Option<bool>,
     /// Memory, in bytes, that blocks of long reads may take together: fewer are coded
     /// at once if they would need more, but always one. `None` allows three quarters of
     /// what the machine and its control groups leave the process, read once at the
@@ -304,34 +312,54 @@ impl Default for Params {
             shared_reference: None,
             static_quality: false,
             compact_names: None,
+            name_units: None,
             memory: None,
             metadata: None,
         }
     }
 }
 
-/// Names on which [`Params::settle_names`] tries the compact form.
+/// Names on which [`Params::settle_names`] tries the newer forms.
 pub(crate) const NAMES_SAMPLE: usize = 1 << 16;
-/// How many bytes that has to save, half a bit a name for a full sample. It is not worth an
+/// How many bytes of them are tried with UUIDs and lists apart. Names that have those can be
+/// kilobytes long, and it shows in a few thousand of them.
+const UNITS_SAMPLE_BYTES: usize = 4 << 20;
+/// How many bytes each form has to save, half a bit a name for a full sample. It is not worth an
 /// archive that earlier releases cannot read for less: names that are only counters save
 /// a frequency table or two, whatever their number.
 const NAMES_MIN_SAVING: usize = 1 << 12;
 
 impl Params {
-    /// Decide [`Params::compact_names`] on the reads `first` returns, unless it is
-    /// settled already. Has to happen before a name is coded or the header written.
+    /// Decide [`Params::compact_names`] and [`Params::name_units`] on the reads `first`
+    /// returns, unless they are settled already. Has to happen before a name is coded or the
+    /// header written.
     pub(crate) fn settle_names(&mut self, first: impl FnOnce() -> RawBlock) -> Result<()> {
-        match self.compact_names {
-            Some(_) => Ok(()),
-            None => self.settle_names_of(&first()),
+        if self.names_settled() {
+            return Ok(());
         }
+        self.settle_names_of(&first())
+    }
+
+    fn names_settled(&mut self) -> bool {
+        if self.name_units.is_none() && self.compact_names == Some(false) {
+            self.name_units = Some(false);
+        }
+        if self.name_units == Some(true) {
+            self.compact_names = Some(true);
+        }
+        self.compact_names.is_some() && self.name_units.is_some()
     }
 
     /// [`Params::settle_names`] on a block that is at hand.
     pub(crate) fn settle_names_of(&mut self, first: &RawBlock) -> Result<()> {
-        if self.compact_names.is_none() {
+        if !self.names_settled() {
             let n = first.n_reads().min(NAMES_SAMPLE);
             let names: Vec<&[u8]> = (0..n).map(|i| first.header(i)).collect();
+            self.settle_units_of(&names)?;
+            // With them the archive needs a new reader as it is.
+            if self.names_settled() {
+                return Ok(());
+            }
             let old = fqxv_tokenizer::encode(&names)?.len();
             let saving = old - fqxv_tokenizer::encode_compact(&names)?.len();
             let compact = saving >= NAMES_MIN_SAVING;
@@ -341,20 +369,38 @@ impl Params {
         Ok(())
     }
 
+    /// Decide only [`Params::name_units`], and [`Params::compact_names`] if that follows, on
+    /// the first `names`.
+    pub(crate) fn settle_units_of(&mut self, names: &[&[u8]]) -> Result<()> {
+        if !self.names_settled() && self.name_units.is_none() {
+            let mut left = UNITS_SAMPLE_BYTES;
+            let few = names.iter().take(NAMES_SAMPLE).take_while(|name| {
+                left = left.saturating_sub(name.len());
+                left > 0
+            });
+            let few = few.count();
+            let saving = fqxv_tokenizer::units_saving(&names[..few])?;
+            let units = saving >= NAMES_MIN_SAVING;
+            debug!(few, saving, units, "name units settled");
+            self.name_units = Some(units);
+        }
+        Ok(())
+    }
+
     /// Code a block's names in the form that was settled on.
     pub(crate) fn code_names(&self, names: &[&[u8]]) -> fqxv_tokenizer::Result<Vec<u8>> {
-        match self.compact_names {
-            Some(true) => fqxv_tokenizer::encode_compact(names),
+        match (self.name_units, self.compact_names) {
+            (Some(true), _) => fqxv_tokenizer::encode_units(names),
+            (_, Some(true)) => fqxv_tokenizer::encode_compact(names),
             _ => fqxv_tokenizer::encode(names),
         }
     }
 
-    /// The [`crate::feature::COMPACT_NAMES`] bit, if a block's names may need it.
+    /// The bits of the forms that a block's names may take.
     pub(crate) fn names_feature(&self) -> u64 {
-        match self.compact_names {
-            Some(true) => crate::feature::COMPACT_NAMES,
-            _ => 0,
-        }
+        let bit = |form, bit| if form == Some(true) { bit } else { 0 };
+        bit(self.compact_names, crate::feature::COMPACT_NAMES)
+            | bit(self.name_units, crate::feature::NAME_UNITS)
     }
 }
 

@@ -405,6 +405,18 @@ impl SpooledInput {
         Ok((input, sketch))
     }
 
+    /// The names of the first `n` reads.
+    fn first_names(&self, n: usize) -> Result<Vec<Vec<u8>>> {
+        let name = |rec: &RecordAt| {
+            let mut text = Vec::new();
+            self.text
+                .read_into(rec.off, rec.name as usize + 1, &mut text)?;
+            text.remove(0);
+            Ok(text)
+        };
+        self.records.iter().take(n).map(name).collect()
+    }
+
     fn block(&self, reads: &[u32]) -> Result<RawBlock> {
         let mut b = RawBlock::default();
         let mut text = Vec::new();
@@ -442,7 +454,7 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
     params: Params,
     platform: Platform,
 ) -> Result<Stats> {
-    let params = Params {
+    let mut params = Params {
         reorder: false,
         group_reads: false,
         platform: Some(platform),
@@ -463,6 +475,10 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
             .ok_or(Error::Malformed("no archive written"));
     };
 
+    // Both archives take what the first reads of the input settle.
+    let names = input.first_names(NAMES_SAMPLE)?;
+    params.settle_units_of(&names.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+    drop(names);
     let mut grouped = SpoolWriter::new(&params.spool);
     let (stats, seq_bytes) = write_grouped(
         &mut grouped,

@@ -224,7 +224,7 @@ checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "fqxv"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "fqxv-bytes",
  "fqxv-crypt",
@@ -249,15 +249,15 @@ dependencies = [
 
 [[package]]
 name = "fqxv-align"
-version = "0.8.1"
+version = "0.9.0"
 
 [[package]]
 name = "fqxv-bytes"
-version = "0.8.1"
+version = "0.9.0"
 
 [[package]]
 name = "fqxv-crypt"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -268,11 +268,11 @@ dependencies = [
 
 [[package]]
 name = "fqxv-dna"
-version = "0.8.1"
+version = "0.9.0"
 
 [[package]]
 name = "fqxv-fqzcomp"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "fqxv-bytes",
  "fqxv-range",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "fqxv-lroverlap"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "fqxv-align",
  "fqxv-bytes",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "fqxv-qtable"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "rayon",
  "thiserror",
@@ -319,21 +319,21 @@ dependencies = [
 
 [[package]]
 name = "fqxv-range"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "fqxv-rans"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "fqxv-reorder"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "fqxv-bytes",
  "fqxv-dna",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "fqxv-seq"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "fqxv-bytes",
  "fqxv-dna",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "fqxv-shortref"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "fqxv-bytes",
  "fqxv-dna",
@@ -368,11 +368,12 @@ dependencies = [
 
 [[package]]
 name = "fqxv-tokenizer"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "fqxv-bytes",
  "fqxv-range",
  "fqxv-rans",
+ "rayon",
  "thiserror",
 ]
 

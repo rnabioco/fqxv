@@ -170,6 +170,22 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
             "multiblock",
         ],
     ),
+    // UUIDs and number lists in names, in both forms of a list, with a block of other
+    // names among them.
+    (
+        "names_units",
+        &[
+            "names_feature",
+            "units_feature",
+            "names:3",
+            "uuids",
+            "seen_uuids",
+            "lists:0",
+            "lists:1",
+            "repeated_lists",
+            "multiblock",
+        ],
+    ),
     // Encryption.
     ("encrypted", &["encrypted", "ext:0x81"]),
     (
@@ -314,6 +330,62 @@ fn quality_traits(q: &[u8], out: &mut BTreeSet<String>) {
     };
 }
 
+/// Name stream of version 3: `[3][flags][varint length][names]`, the UUIDs, the numbers of
+/// those that recur, and the lists. The parts have no lengths of their own, so only
+/// decoding tells how many UUIDs there are.
+fn units_traits(names: &[u8], out: &mut BTreeSet<String>) {
+    let mut c = Cur(names, 2);
+    let varint = |c: &mut Cur| {
+        let (mut v, mut shift) = (0, 0);
+        loop {
+            let b = usize::from(c.u8());
+            v |= (b & 127) << shift;
+            shift += 7;
+            if b < 128 {
+                return v;
+            }
+        }
+    };
+    let planes = |c: &mut Cur| {
+        let width = varint(c);
+        for _ in 0..width {
+            let len = varint(c);
+            c.take(len);
+        }
+        width
+    };
+    let len = varint(&mut c);
+    let inner = fqxv_tokenizer::decode(c.take(len)).expect("names without units");
+    let new = inner.iter().flatten().filter(|&&b| b == 1).count();
+    if inner.iter().flatten().any(|&b| b == 6) {
+        out.insert("repeated_lists".to_string());
+    }
+    let coded = c.u16().count_ones() as usize;
+    for _ in 0..coded {
+        let len = varint(&mut c);
+        c.take(len);
+    }
+    c.take((16 - coded) * new);
+    if new > 0 {
+        out.insert("uuids".to_string());
+    }
+    if planes(&mut c) > 0 {
+        out.insert("seen_uuids".to_string());
+    }
+    for _ in 0..c.u8() {
+        let form = c.u8();
+        out.insert(format!("lists:{form}"));
+        varint(&mut c); // lists
+        planes(&mut c); // their lengths
+        planes(&mut c); // numbers, or the first ones
+        if form == 1 {
+            let len = varint(&mut c);
+            c.take(len);
+        }
+    }
+    assert_eq!(c.1, names.len());
+}
+
 /// The on-disk paths `a` exercises. The blocks of an encrypted archive are
 /// sealed, so only its header traits are visible.
 pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
@@ -366,6 +438,9 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
     }
     if features & 64 != 0 {
         out.insert("names_feature".to_string());
+    }
+    if features & 256 != 0 {
+        out.insert("units_feature".to_string());
     }
     if features & 8 != 0 {
         out.insert("shared_reference".to_string());
@@ -449,6 +524,9 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
                     out.insert(name.to_string());
                 }
             }
+        }
+        if names[0] == 3 {
+            units_traits(names, &mut out);
         }
         let seq_len = p.u32();
         let seq = p.take(seq_len);

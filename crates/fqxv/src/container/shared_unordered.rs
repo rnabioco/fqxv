@@ -669,8 +669,9 @@ where
     // The rest of the pipeline is that of blocks which stay in order.
     let params = &Params {
         reorder: false,
-        // Names only count here, for which the compact form does nothing.
+        // Names only count here, for which the newer forms do nothing.
         compact_names: Some(false),
+        name_units: Some(false),
         ..params
     };
     let group = usize::from(group_size.max(1));

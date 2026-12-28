@@ -40,5 +40,6 @@ encrypted_shared_static	4512666	3458240590	the same reads encrypted: sealed refe
 shared_unordered	3777786	2660431452	the same reads with their spots sorted by position and numbered
 static_reorder	3006666	227576823	G=2 reorder layout with qualities coded from a quality table
 names_compact	2136002	255169157	G=2 names with flowcell coordinates on a grid; the middle block has other names
+names_units	748783	3574477375	names with UUIDs and number lists; the middle block has other names
 encrypted_grouped	964872	4094830037	the reads of `grouped` encrypted: sealed read order
 encrypted_longread	1613576	1668252839	encrypted archive with a sealed long-read reference frame

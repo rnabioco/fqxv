@@ -908,11 +908,13 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W
         0
     };
     // Every block's names are at hand here, so the bit says what they are.
-    if nq_blocks
-        .iter()
-        .any(|(names, _)| fqxv_tokenizer::is_compact(names))
-    {
-        required_features |= crate::feature::COMPACT_NAMES;
+    for (names, _) in &nq_blocks {
+        if fqxv_tokenizer::is_compact(names) {
+            required_features |= crate::feature::COMPACT_NAMES;
+        }
+        if fqxv_tokenizer::has_units(names) {
+            required_features |= crate::feature::NAME_UNITS;
+        }
     }
     let mut ext = params.descriptive_ext(g);
     if let Some(t) = &table {

@@ -154,6 +154,10 @@ pub mod feature {
     /// order is not stored, and the names are not the original ones. A reader without
     /// this could not decode the positions.
     pub const UNORDERED: u64 = 1 << 7;
+    /// Name streams may have their UUIDs and number lists coded apart from the rest of the
+    /// names, which themselves are in either of the older forms. The bit is there for the
+    /// same reason as [`COMPACT_NAMES`].
+    pub const NAME_UNITS: u64 = 1 << 8;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
@@ -166,7 +170,8 @@ pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE
     | feature::QUALITY_CTXMIX
     | feature::STATIC_QUALITY
     | feature::COMPACT_NAMES
-    | feature::UNORDERED;
+    | feature::UNORDERED
+    | feature::NAME_UNITS;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]

@@ -869,8 +869,8 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
 
     // Grouping is defined only for the plain single-end layout, encrypted or not. A
     // writer that combines it with anything else is newer than this build.
-    let beside_grouping =
-        crate::feature::QUALITY_CTXMIX | crate::feature::ENCRYPTED | crate::feature::COMPACT_NAMES;
+    let any_names = crate::feature::COMPACT_NAMES | crate::feature::NAME_UNITS;
+    let beside_grouping = crate::feature::QUALITY_CTXMIX | crate::feature::ENCRYPTED | any_names;
     if required_features & crate::feature::GROUPED != 0
         && (required_features & !beside_grouping != crate::feature::GROUPED
             || prefix[16] != FLAG_PLUS_NORMALIZED
@@ -879,11 +879,11 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         return Err(Error::UnsupportedFeature(required_features));
     }
     // Likewise a shared reference, for spots of up to four reads, encrypted or not, with
-    // or without a quality table, with names in either form, and with its spots in their
+    // or without a quality table, with names in any form, and with its spots in their
     // order or not.
     let beside_shared = crate::feature::ENCRYPTED
         | crate::feature::STATIC_QUALITY
-        | crate::feature::COMPACT_NAMES
+        | any_names
         | crate::feature::UNORDERED;
     if required_features & crate::feature::SHARED_REFERENCE != 0
         && (required_features & !beside_shared != crate::feature::SHARED_REFERENCE
@@ -910,10 +910,9 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     // long-read reference. The clustered layout may have its own reference beside it,
     // and the plain one encryption, and either the short-read shared reference or
     // blocks of long reads in quality mode 7. A writer that combines the table with
-    // anything else is newer than this build. Names may be in either form.
+    // anything else is newer than this build. Names may be in any form.
     if has_table {
-        let others =
-            required_features & !(crate::feature::STATIC_QUALITY | crate::feature::COMPACT_NAMES);
+        let others = required_features & !(crate::feature::STATIC_QUALITY | any_names);
         let layout_ok = if prefix[16] & FLAG_GLOBAL_REORDER != 0 {
             others & !crate::feature::GLOBAL_REFERENCE == 0
         } else {
