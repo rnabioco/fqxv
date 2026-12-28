@@ -209,8 +209,10 @@ enum Command {
         /// `--verify`.
         ///
         /// Goes further than `--verify`: decodes the archive and compares it with the
-        /// inputs, read again, byte for byte. Only then, with the archive flushed to
-        /// disk, are they deleted. After any error or interruption they are all still
+        /// inputs, read again, byte for byte, except for what archives do not keep:
+        /// text after the `+` of a separator line (some SRA tools repeat the read
+        /// name there) and whether an input ends in a newline. Only then, with the
+        /// archive flushed to disk, are they deleted. After any error or interruption they are all still
         /// there. Refused for stdin, symbolic links, an input that is also the output,
         /// and options that do not keep everything (`--max-lossy`, `--quality-bin`,
         /// `--order shuffle`, and `--order any` without `--keep-order`).
