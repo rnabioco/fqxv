@@ -20,6 +20,7 @@ Cargo.lock.orig
 # still decodes what an earlier one wrote. The blanket rule above silently
 # skipped them on `git add -A` until the golden test failed in CI.
 !crates/fqxv/tests/fixtures/*.fqxv
+!crates/fqxv/tests/fixtures/releases/*.fqxv
 # Slurm job logs. submit_parallel.sh routes these to the results dir, but a
 # directly-submitted sbatch still writes to the submission dir — keep them out
 # of git status either way.

@@ -11,6 +11,26 @@ use std::collections::BTreeSet;
 /// Passphrase of every encrypted fixture. Test material only.
 pub(crate) const PASSPHRASE: &[u8] = b"fqxv-golden-fixture-passphrase";
 
+/// What fixture `metadata` records about its origin.
+pub(crate) fn metadata() -> fqxv::Metadata {
+    let source = |name: &str, tag: u8| fqxv::SourceFile {
+        name: Some(name.into()),
+        file: Some(fqxv::Checksum {
+            bytes: 7_000 + u64::from(tag),
+            hash: [tag; 16],
+        }),
+        text: Some(fqxv::Checksum {
+            bytes: 25_000,
+            hash: std::array::from_fn(|i| tag + i as u8),
+        }),
+        exact: tag == 1,
+    };
+    fqxv::Metadata {
+        sources: vec![source("a_R1.fastq.gz", 1), source("a_R2.fastq.gz", 2)],
+        user: Some(r#"{"tissue": "liver", "note": "µ"}"#.into()),
+    }
+}
+
 /// Every fixture that must be present, with the traits (see [`traits`]) it has to
 /// show. Adding a fixture means adding a row here.
 pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
@@ -164,6 +184,50 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
         "encrypted_shared",
         &["encrypted", "ext:0x81", "ext:0x01", "shared_reference"],
     ),
+    // The section that records where the reads came from.
+    ("metadata", &["group:2", "ext:0x01", "ext:0x02"]),
+    // Written by release binaries.
+    (
+        "releases/v0.5.0-blocks",
+        &["seq:0", "qual:0", "multiblock", "platform:1"],
+    ),
+    ("releases/v0.5.0-hashed", &["seq_hashed"]),
+    ("releases/v0.5.0-bin8", &["qbin:1"]),
+    ("releases/v0.5.0-paired", &["group:2", "seq:0"]),
+    (
+        "releases/v0.5.0-any",
+        &["group:2", "permutation", "reorder_ref:4", "reorder_seq:4"],
+    ),
+    (
+        "releases/v0.5.0-shuffle",
+        &["reorder", "regen_names", "reorder_ref:4"],
+    ),
+    (
+        "releases/v0.5.0-norescue",
+        &["permutation", "reorder_seq:2"],
+    ),
+    (
+        "releases/v0.5.0-ont_max",
+        &["platform:2", "seq:4", "qual:3"],
+    ),
+    ("releases/v0.5.0-hifi", &["platform:3", "seq:1", "qual:4"]),
+    (
+        "releases/v0.5.0-hifi_ref",
+        &["seq:2", "longread_ref", "multiblock"],
+    ),
+    ("releases/v0.5.0-hifi_lzma", &["seq:3", "qual:3"]),
+    ("releases/v0.6.0-paired", &["group:2", "ext:0x01"]),
+    ("releases/v0.6.1-cell", &["group:4"]),
+    ("releases/v0.7.0-ont_chunked", &["qual:5", "chunk:1"]),
+    ("releases/v0.7.0-hifi_chunked", &["qual:6", "chunk:1"]),
+    (
+        "releases/v0.8.0-encrypted",
+        &["encrypted", "ext:0x81", "ext:0x01", "group:2"],
+    ),
+    (
+        "releases/v0.8.1-encrypted_ref",
+        &["encrypted", "ext:0x81", "global_reference"],
+    ),
 ];
 
 /// Traits a fixture must *not* show, where the absence is the path.
@@ -174,6 +238,7 @@ pub(crate) const ABSENT: &[(&str, &[&str])] = &[
     ),
     ("shared_paired", &["parity"]),
     ("shared_single", &["parity"]),
+    ("releases/v0.5.0-paired", &["ext:0x01"]),
 ];
 
 /// Panic unless the archive of fixture `name` exercises what it is listed for.

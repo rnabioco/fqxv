@@ -23,7 +23,8 @@
 //! carry (`tests/support/mod.rs`) before it is written.
 //!
 //! A fixture that already exists is never rewritten; only missing ones are
-//! generated.
+//! generated. Those in `fixtures/releases/` were written by release binaries and are no
+//! concern of this program.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -1029,6 +1030,29 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
                     ..Params::default()
                 },
             )
+        },
+    );
+    f.emit(
+        "metadata",
+        Expect::Exact,
+        "G=2 plain layout with a record of its source files and the user's JSON",
+        || {
+            let mut r = rng(34);
+            let reference = genome(&mut r, 5_000);
+            let r1 = illumina(&mut r, 100, 100, &reference, Some(1));
+            let r2 = illumina(&mut r, 100, 100, &reference, Some(2));
+            let mut out = Vec::new();
+            compress_multi(
+                vec![Box::new(&r1[..]), Box::new(&r2[..])],
+                &mut out,
+                Params {
+                    member_labels: vec!["R1".into(), "R2".into()],
+                    metadata: Some(support::metadata().into()),
+                    ..Params::default()
+                },
+            )
+            .expect("metadata");
+            (out, interleave(&r1, &r2))
         },
     );
     f.emit(
