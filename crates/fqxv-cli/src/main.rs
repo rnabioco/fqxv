@@ -323,10 +323,10 @@ enum Command {
         metadata: Option<PathBuf>,
         /// What to record about the input files.
         ///
-        /// `all` keeps each file's name (without its folder), size and MD5, and the MD5
-        /// of the FASTQ in it if it is gzipped. `checksums` leaves out the names. `fqxv
-        /// info` shows what was recorded, and `fqxv verify --source` checks the archive
-        /// against it.
+        /// `all` keeps each file's name (without its folder), the size and XXH3 hash of
+        /// its FASTQ, and, if it is gzipped, the size and MD5 of the file itself.
+        /// `checksums` leaves out the names. `fqxv info` shows what was recorded, and
+        /// `fqxv verify --source` checks the archive against it.
         #[arg(long, value_enum, default_value_t = SourceInfo::All, value_name = "WHAT", help_heading = "Advanced")]
         source_info: SourceInfo,
         /// Directory for temporary files (default: `$TMPDIR`, or the system's).
@@ -519,7 +519,7 @@ enum Command {
         quick: bool,
         /// Also check that the archive decodes to the FASTQ it was made from.
         ///
-        /// Decodes the whole archive and compares it with the MD5 of each source file,
+        /// Decodes the whole archive and compares it with the hash of each file's FASTQ,
         /// recorded when it was compressed. Skipped, and reported so, if the archive
         /// has no such record, or if the FASTQ held something archives do not keep:
         /// text after the `+`, Windows line endings, or whatever a lossy option drops.
@@ -550,9 +550,9 @@ enum Command {
 /// What `--source-info` records about the input files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum SourceInfo {
-    /// Names, sizes and MD5s (default).
+    /// Names, sizes and checksums (default).
     All,
-    /// Sizes and MD5s only.
+    /// Sizes and checksums only.
     Checksums,
     /// Nothing.
     None,
@@ -2297,7 +2297,7 @@ fn print_verify(
                 if source && report.passed() {
                     let found = origin::check_sources(&mut f, opts);
                     report.checks.push(fqxv::VerifyCheck {
-                        name: "source md5".to_string(),
+                        name: "source fastq".to_string(),
                         ok: found.is_ok(),
                         detail: found.unwrap_or_else(|e| format!("{e:#}")),
                     });

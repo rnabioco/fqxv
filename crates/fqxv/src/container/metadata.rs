@@ -54,22 +54,23 @@ const TAG_USER: u8 = 2;
 /// Fields of a source file.
 const FIELD_NAME: u8 = 1;
 const FIELD_FILE: u8 = 2;
-const FIELD_TEXT: u8 = 3;
 const FIELD_EXACT: u8 = 4;
+const FIELD_TEXT: u8 = 5;
+// 3 was an MD5 of the text, in builds between releases. It is skipped.
 
-/// Size and MD5 of a file or stream.
+/// Size and 128-bit hash of a file or stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checksum {
     /// Number of bytes.
     pub bytes: u64,
-    /// Their MD5.
-    pub md5: [u8; 16],
+    /// Their hash, in the order its hex digits are written.
+    pub hash: [u8; 16],
 }
 
 impl Checksum {
-    /// The MD5 as `md5sum` prints it.
-    pub fn md5_hex(&self) -> String {
-        self.md5.iter().map(|b| format!("{b:02x}")).collect()
+    /// The hash as `md5sum` or `xxh128sum` prints it.
+    pub fn hex(&self) -> String {
+        self.hash.iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -79,9 +80,9 @@ impl Checksum {
 pub struct SourceFile {
     /// Its name, without the directory.
     pub name: Option<String>,
-    /// The file as it was given, gzipped or not.
+    /// The compressed file as it was given, with its MD5. `None` if it was plain FASTQ.
     pub file: Option<Checksum>,
-    /// The FASTQ in it. The same as `file` if it was not compressed.
+    /// The FASTQ in it, with its XXH3-128.
     pub text: Option<Checksum>,
     /// Whether that FASTQ is written just as fqxv writes it: Unix line ends, one at the
     /// end of the file, and nothing after the `+`. Only then can decompressing give back
@@ -173,7 +174,7 @@ fn each_record(bytes: &[u8], mut f: impl FnMut(u8, &[u8]) -> Result<()>) -> Resu
 fn checksum_bytes(c: &Checksum) -> [u8; 24] {
     let mut b = [0; 24];
     b[..8].copy_from_slice(&c.bytes.to_le_bytes());
-    b[8..].copy_from_slice(&c.md5);
+    b[8..].copy_from_slice(&c.hash);
     b
 }
 
@@ -183,7 +184,7 @@ fn read_checksum(b: &[u8]) -> Result<Checksum> {
         .map_err(|_| Error::Malformed("metadata checksum has the wrong length"))?;
     Ok(Checksum {
         bytes: u64::from_le_bytes(b[..8].try_into().expect("8 bytes")),
-        md5: b[8..].try_into().expect("16 bytes"),
+        hash: b[8..].try_into().expect("16 bytes"),
     })
 }
 
@@ -362,11 +363,11 @@ mod tests {
                     name: Some("a_R1.fastq.gz".into()),
                     file: Some(Checksum {
                         bytes: 5,
-                        md5: [7; 16],
+                        hash: [7; 16],
                     }),
                     text: Some(Checksum {
                         bytes: u64::MAX,
-                        md5: *b"0123456789abcdef",
+                        hash: *b"0123456789abcdef",
                     }),
                     exact: true,
                 },
@@ -394,7 +395,7 @@ mod tests {
         assert!(section.len() < 500, "{}", section.len());
         assert_eq!(decode_body(body_of(&section)).unwrap(), long);
         assert_eq!(
-            sample().sources[0].text.unwrap().md5_hex(),
+            sample().sources[0].text.unwrap().hex(),
             "30313233343536373839616263646566"
         );
     }
@@ -403,6 +404,7 @@ mod tests {
     fn unknown_records_and_fields_are_skipped() {
         let mut fields = Vec::new();
         push_record(&mut fields, 200, b"later").unwrap();
+        push_record(&mut fields, 3, &[0; 24]).unwrap();
         push_record(&mut fields, FIELD_NAME, b"x").unwrap();
         let mut records = Vec::new();
         push_record(&mut records, 77, b"later").unwrap();

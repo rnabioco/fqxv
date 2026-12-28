@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use md5::{Digest, Md5};
 use serde_json::{Value, json};
 
 fn dir(name: &str) -> PathBuf {
@@ -38,15 +39,15 @@ fn source_check(dir: &Path, archive: &str) -> (bool, String) {
     let out = fqxv(dir, &["verify", "--source", "--json", archive]);
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     let checks = report["checks"].as_array().unwrap();
-    let check = checks.iter().find(|c| c["name"] == "source md5").unwrap();
+    let check = checks.iter().find(|c| c["name"] == "source fastq").unwrap();
     assert_eq!(out.status.success(), report["passed"] == true);
     let detail = check["detail"].as_str().unwrap().to_string();
     (check["ok"] == true, detail)
 }
 
-/// Its MD5 is that of `md5sum`.
+/// Its hash is that of `xxh128sum`.
 const READS: &str = "@a 1\nACGT\n+\nIIII\n@b 1\nGG\n+\nI#\n";
-const READS_MD5: &str = "b5098311aaa78953b05b58cc9cff51e2";
+const READS_XXH: &str = "1270a8661f61fc9f1ae98f8d1b2be89e";
 
 fn gzip(text: &str) -> Vec<u8> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -62,14 +63,18 @@ fn names_and_checksums_are_recorded_by_default() {
     let (one, two) = READS.split_at(READS.len() / 2);
     let gz = [gzip(one), gzip(two)].concat();
     fs::write(d.join("x.fastq.gz"), &gz).unwrap();
+    let gz_md5: String = Md5::digest(&gz)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
 
     ok(&d, &["compress", "x.fastq", "-o", "plain.fqxv"]);
     let i = info(&d, &["plain.fqxv"]);
     assert_eq!(
         i["sources"],
         json!([{
-            "name": "x.fastq", "bytes": READS.len(), "md5": READS_MD5,
-            "fastq_bytes": READS.len(), "fastq_md5": READS_MD5, "fastq_restored": true,
+            "name": "x.fastq", "fastq_bytes": READS.len(), "fastq_xxh128": READS_XXH,
+            "fastq_restored": true,
         }])
     );
     assert!(i.get("metadata").is_none());
@@ -82,13 +87,13 @@ fn names_and_checksums_are_recorded_by_default() {
         let s = &i["sources"][0];
         assert_eq!(s["name"], "x.fastq.gz", "{how:?}");
         assert_eq!(s["bytes"], gz.len(), "{how:?}");
-        assert_ne!(s["md5"], READS_MD5, "{how:?}");
-        assert_eq!(s["fastq_md5"], READS_MD5, "{how:?}");
+        assert_eq!(s["md5"], gz_md5, "{how:?}");
+        assert_eq!(s["fastq_xxh128"], READS_XXH, "{how:?}");
         assert_eq!(s["fastq_restored"], how != ["--max-lossy"], "{how:?}");
     }
     let said = ok(&d, &["info", "plain.fqxv"]);
     assert!(
-        said.contains("x.fastq") && said.contains(READS_MD5),
+        said.contains("x.fastq") && said.contains(READS_XXH),
         "{said}"
     );
 }
@@ -111,7 +116,7 @@ fn less_is_recorded_on_request() {
     ok(&d, &args("checksums"));
     let i = info(&d, &["x.fqxv"]);
     assert!(i["sources"][0].get("name").is_none());
-    assert_eq!(i["sources"][0]["md5"], READS_MD5);
+    assert_eq!(i["sources"][0]["fastq_xxh128"], READS_XXH);
     let bytes = fs::read(d.join("x.fqxv")).unwrap();
     assert!(!bytes.windows(7).any(|w| w == b"x.fastq"));
     ok(&d, &args("none"));
@@ -137,7 +142,7 @@ fn a_stream_has_checksums_and_no_name() {
         let i = info(&d, &["x.fqxv"]);
         assert_eq!(i["sources"].as_array().unwrap().len(), 1, "{how:?}");
         assert!(i["sources"][0].get("name").is_none());
-        assert_eq!(i["sources"][0]["fastq_md5"], READS_MD5, "{how:?}");
+        assert_eq!(i["sources"][0]["fastq_xxh128"], READS_XXH, "{how:?}");
     }
 }
 

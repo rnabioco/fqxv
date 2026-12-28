@@ -37,7 +37,7 @@ implement.
 
 - **MD5** (RFC 1321) — via the RustCrypto **`md-5`** crate
   (https://github.com/RustCrypto/hashes, MIT OR Apache-2.0). Used by the CLI to
-  record and compare checksums of source files, not for security.
+  record the checksum of gzipped source files, not for security.
 
 ## CRAM 3.1 codecs (rANS Nx16, fqzcomp quality model, name tokenizer)
 
