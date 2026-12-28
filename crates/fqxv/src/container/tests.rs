@@ -1815,6 +1815,102 @@ fn a_cap_that_falls_holds_back_later_items() {
 }
 
 #[test]
+fn items_coded_beside_other_work_never_interrupt_it() {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    thread_local!(static IN_STEP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    let nap = |us| std::thread::sleep(std::time::Duration::from_micros(us));
+    for threads in [1, 2, 4] {
+        let pool = build_pool(threads).unwrap();
+        let (buried, both) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (stop, stepping) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut out = Vec::new();
+        std::thread::scope(|s| {
+            // Steps begin once the first item is through, as the encoder's do.
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let (pool, stop, stepping) = (&pool, &stop, &stepping);
+            s.spawn(move || {
+                rx.recv().unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    stepping.store(true, Ordering::Relaxed);
+                    pool.install(|| {
+                        (0..16u32).into_par_iter().with_max_len(1).for_each(|i| {
+                            IN_STEP.set(IN_STEP.get() + 1);
+                            // Waits for its other half, with uneven work.
+                            rayon::join(|| nap(10), || nap(50 * u64::from(i % 4)));
+                            IN_STEP.set(IN_STEP.get() - 1);
+                        });
+                    });
+                    stepping.store(false, Ordering::Relaxed);
+                }
+            });
+            let mut items = 0..200usize;
+            map_ordered_beside(
+                pool,
+                || threads,
+                || Ok(items.next()),
+                |i| {
+                    buried.fetch_add(IN_STEP.get(), Ordering::Relaxed);
+                    both.fetch_add(stepping.load(Ordering::Relaxed).into(), Ordering::Relaxed);
+                    nap(200);
+                    Ok(i)
+                },
+                |i| {
+                    out.push(i);
+                    let _ = tx.send(());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(out, (0..200).collect::<Vec<_>>());
+        assert_eq!(buried.into_inner(), 0, "{threads} threads");
+        assert!(threads == 1 || both.into_inner() > 0, "nothing ran beside");
+    }
+}
+
+#[test]
+fn errors_beside_other_work_come_in_order() {
+    let pool = build_pool(4).unwrap();
+    let run = |bad_input: usize, bad_item: usize, bad_sink: usize| {
+        let (mut items, mut out) = (0..1000usize, Vec::new());
+        let fail = |i, bad, what| match i == bad {
+            true => Err(Error::Malformed(what)),
+            false => Ok(i),
+        };
+        let done = map_ordered_beside(
+            &pool,
+            || 4,
+            || {
+                items
+                    .next()
+                    .map(|i| fail(i, bad_input, "input"))
+                    .transpose()
+            },
+            |i| fail(i, bad_item, "item"),
+            |i| {
+                out.push(i);
+                fail(i, bad_sink, "sink").map(drop)
+            },
+        );
+        (done.map_err(|e| e.to_string()), out)
+    };
+    let all = |n| (0..n).collect::<Vec<_>>();
+    let (done, out) = run(9999, 9999, 9999);
+    assert!(done.is_ok() && out == all(1000));
+    for ((input, item, sink), what, n) in [
+        ((9, 10, 11), "input", 9),
+        ((10, 9, 11), "item", 9),
+        ((11, 10, 9), "sink", 10),
+    ] {
+        let (done, out) = run(input, item, sink);
+        assert!(done.unwrap_err().contains(what), "{what}");
+        assert_eq!(out, all(n), "{what}");
+    }
+}
+
+#[test]
 fn order_k_is_dropped_only_when_it_cannot_be_kept() {
     // #305. What a limit drops must be what the comparison would have dropped.
     let (lens, seq) = deep_longread_seq(200, 1200, 30, 3000, 100);
