@@ -1310,6 +1310,47 @@ mod tests {
         assert!(matches!(decode(&src), Err(Error::Corrupt)));
     }
 
+    /// A read of two bases, coded as a deletion of `skip` reference bases and a match of
+    /// two, over a reference of eight. As a self-contained block and as one coded against
+    /// the reference, decoded.
+    fn decode_match_after(skip: u64) -> [Result<Vec<u8>, Error>; 2] {
+        let reference = Reference {
+            consensi: vec![b"ACGTACGT".to_vec()],
+        };
+        let mut all = Streams {
+            ops: vec![3, 0],
+            flips: vec![0],
+            kinds: vec![0],
+            ..Streams::default()
+        };
+        write_varint(&mut all.read_ids, 0);
+        write_varint(&mut all.placements, 0);
+        write_varint(&mut all.indel_lens, skip);
+        write_varint(&mut all.runs, 2);
+        let coded = Coded {
+            counts: vec![1, 0],
+            all,
+            exc_pos: Vec::new(),
+            exc_bytes: Vec::new(),
+        };
+        let own = serialize(VERSION, Some(&reference.consensi), &[2], 2, &coded).unwrap();
+        let shared = serialize(VERSION_SHARED, None, &[2], 2, &coded).unwrap();
+        [decode(&own), decode_against(&reference, &shared)].map(|r| r.map(|(_, seq)| seq))
+    }
+
+    #[test]
+    fn a_match_past_the_end_of_the_reference_is_refused() {
+        for r in decode_match_after(6) {
+            assert_eq!(r.unwrap(), b"GT");
+        }
+        // Across the end, from the end, and from beyond it.
+        for skip in [7, 8, 9, 1000, u64::from(u32::MAX)] {
+            for r in decode_match_after(skip) {
+                assert!(matches!(r, Err(Error::Corrupt)), "skip {skip}: {r:?}");
+            }
+        }
+    }
+
     #[test]
     fn empty_and_singletons() {
         let opts = EncodeOpts {
