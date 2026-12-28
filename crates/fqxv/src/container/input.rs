@@ -349,6 +349,14 @@ impl From<RawBlock> for Cut {
 }
 
 impl Cut {
+    /// Reads and bases.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        match self {
+            Cut::Text(b) => (b.reads, b.bases),
+            Cut::Parsed(b) => (b.lens.len(), b.seq.len()),
+        }
+    }
+
     pub(crate) fn parse(self) -> RawBlock {
         match self {
             Cut::Text(b) => b.parse(),
