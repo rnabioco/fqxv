@@ -527,7 +527,7 @@ where
                 chunk.iter_mut().for_each(|p| gate.settle(&mut p.qual));
                 let _ = table.set(fitted.clone().filter(|_| kept));
             };
-            map_ordered(
+            map_ordered_beside(
                 pool,
                 || pool.current_num_threads() - trials.as_ref().map_or(0, Trials::busy),
                 || {

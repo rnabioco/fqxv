@@ -1,8 +1,9 @@
 //! Per-block coding: `RawBlock`, block compress/decode, and stream framing.
 
 use super::*;
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicUsize;
-use std::sync::mpsc;
+use std::sync::{Condvar, Mutex, mpsc};
 use tracing::{trace, warn};
 
 /// One block of parsed FASTQ records. Header text is packed into a single arena
@@ -1548,6 +1549,115 @@ where
     )
 }
 
+/// [`map_ordered`] for a pool that codes something else at the same time, in small steps.
+///
+/// There, `work` as a job of the pool ends up on top of such steps: a worker waiting for
+/// the other half of one takes up any job it finds, and the step then waits for a whole
+/// block, with all that waits for the step. Here the items are not jobs of the pool. Each
+/// of its workers takes them from a queue, and only when it is in the middle of nothing.
+/// It sees to the pool's jobs first, and while the queue is empty.
+///
+/// The pool must be idle when this is called.
+pub(crate) fn map_ordered_beside<P, T, N, W, S>(
+    pool: &rayon::ThreadPool,
+    cap: impl Fn() -> usize,
+    mut next: N,
+    work: W,
+    sink: S,
+) -> Result<()>
+where
+    P: Send,
+    T: Send,
+    N: FnMut() -> Result<Option<P>>,
+    W: Fn(P) -> Result<T> + Sync,
+    S: FnMut(T) -> Result<()>,
+{
+    // Its thread only ever sleeps, waiting for items on behalf of the workers. A worker
+    // waiting for another pool goes on with the jobs of its own.
+    let waiting = build_pool(1)?;
+    let queue = WorkQueue::<(P, mpsc::SyncSender<Result<T>>)>::default();
+    let started = std::sync::Barrier::new(pool.current_num_threads() + 1);
+    pool.in_place_scope(|scope| {
+        scope.spawn_broadcast(|_, _| {
+            started.wait();
+            loop {
+                while let Some(rayon::Yield::Executed) = rayon::yield_now() {}
+                if let Some((item, tx)) = queue.pop() {
+                    // Received unless the rest failed.
+                    let _ = tx.send(work(item));
+                } else if !waiting.install(|| queue.wait()) {
+                    break;
+                }
+            }
+        });
+        // A worker that met its broadcast inside some later job would never leave that.
+        started.wait();
+        let _close = CloseOnDrop(&queue);
+        in_order(
+            pool,
+            cap,
+            |_| {
+                let Some(p) = next()? else {
+                    return Ok(None);
+                };
+                let (tx, rx) = mpsc::sync_channel(1);
+                queue.push((p, tx));
+                Ok(Some(rx))
+            },
+            sink,
+        )
+    })
+}
+
+/// Items waiting for a thread to take them.
+struct WorkQueue<P> {
+    /// The items, and whether no more will come.
+    state: Mutex<(VecDeque<P>, bool)>,
+    changed: Condvar,
+}
+
+impl<P> Default for WorkQueue<P> {
+    fn default() -> Self {
+        WorkQueue {
+            state: Mutex::new((VecDeque::new(), false)),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+impl<P> WorkQueue<P> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (VecDeque<P>, bool)> {
+        self.state.lock().expect("no panic while held")
+    }
+
+    fn push(&self, item: P) {
+        self.lock().0.push_back(item);
+        self.changed.notify_all();
+    }
+
+    fn pop(&self) -> Option<P> {
+        self.lock().0.pop_front()
+    }
+
+    /// Wait until there is an item, which someone else may take first. `false` if there
+    /// will be none.
+    fn wait(&self) -> bool {
+        let idle = |s: &mut (VecDeque<P>, bool)| s.0.is_empty() && !s.1;
+        let state = self.changed.wait_while(self.lock(), idle);
+        !state.expect("no panic while held").1
+    }
+}
+
+/// Ends the queue, dropping what is left in it.
+struct CloseOnDrop<'a, P>(&'a WorkQueue<P>);
+
+impl<P> Drop for CloseOnDrop<'_, P> {
+    fn drop(&mut self) {
+        *self.0.lock() = (VecDeque::new(), true);
+        self.0.changed.notify_all();
+    }
+}
+
 /// The ordering half of [`map_ordered`]: `start` begins the next item and returns where
 /// its result will arrive, or `None` after the last.
 pub(crate) fn in_order<'s, T, N, S>(
@@ -1560,7 +1670,6 @@ where
     N: FnMut(&rayon::Scope<'s>) -> Result<Option<mpsc::Receiver<Result<T>>>>,
     S: FnMut(T) -> Result<()>,
 {
-    use std::collections::VecDeque;
     pool.in_place_scope(|scope| {
         let mut inflight: VecDeque<mpsc::Receiver<Result<T>>> = VecDeque::new();
         let mut next_err: Option<Error> = None;
