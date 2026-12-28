@@ -13,8 +13,8 @@ input's name with the FASTQ/gzip extension replaced by `.fqxv`:
 fqxv compress reads.fastq.gz            # writes reads.fqxv
 ```
 
-This writes the smallest lossless archive, which takes time and memory: about 42 GB
-for a 30x human genome, against 8 GB with `--fast`, whose archive is 2.8 times the size.
+This writes the smallest lossless archive, which takes time and memory: about 43 GB
+for a 30x human genome, against 9.5 GB with `--fast`, whose archive is 3.1 times the size.
 Use `--fast` on smaller machines. Set
 threads with `--threads` (default: all available cores):
 

@@ -72,8 +72,8 @@ preserved for the split.
 **The default** writes the smallest archive that gives everything back. It codes
 short reads against a [reference assembled from them](../design/shared-reference.md)
 and [groups long reads that overlap](#grouping-long-reads), and keeps either only if
-it is smaller. A 30x human genome comes to 11.3 GB against 31.8 GB with `--fast`, but
-needed 42 GB of memory and about 20 minutes on 32 threads, where `--fast` needed 8 GB and
+it is smaller. A 30x human genome comes to 10.1 GB against 31.6 GB with `--fast`, but
+needed 43 GB of memory and about 17 minutes on 32 threads, where `--fast` needed 9.5 GB and
 about 5 minutes ([Benchmarks](../benchmarks.md#what-the-default-costs)). Spots of more than four
 reads are [reordered](../design/reordering.md) instead, which holds the whole input
 in memory; their order is restored.
@@ -91,7 +91,7 @@ which is slower but gives the same archive. To use less than what is available, 
 **Nanopore is an exception to "smallest".** By default its archives are laid out as
 `--fast` lays them out, in 64 MiB blocks whose qualities are coded in eight segments,
 so that they decode on many threads. On a 0.6 GB run the default's archive was 1.4%
-larger than that of `--level 9`, and decoded in 22 s on 16 threads against 120 s
+larger than that of `--level 9`, and decoded in 19 s on 16 threads against 111 s
 ([Decode scaling](../decode-scaling.md)). The default still searches harder for overlaps
 than `--fast` and groups reads. `--level 9` writes the larger blocks and unsegmented
 qualities, but does not group reads.
@@ -385,8 +385,8 @@ without reordering.
 
 ## Discarding order and names
 
-`--order shuffle` makes archives of short reads smaller than the default: by 20 to 40% for
-single-end reads and 10 to 25% for pairs, on inputs of up to 22 million spots. It warns about what it gives up:
+`--order shuffle` makes archives of short reads smaller than the default: by up to 40% for
+single-end reads (2 to 32% on the five [benchmark sets](../benchmarks.md)) and 10 to 25% for pairs, on inputs of up to 22 million spots. It warns about what it gives up:
 
 | | with `--order shuffle` |
 | --- | --- |
@@ -403,9 +403,9 @@ Neither order nor names can be recovered. It keeps both, however,
   reference to pay. The warning appears all the same, as this shows only during
   compression; `fqxv info` on the archive says whether order was kept.
 
-Compression took up to 75% longer than the default. A 30x human genome came to 8.90 GB
-against 10.20 GB, in 21 minutes against 17 on 32 threads, and needed as much memory,
-42 GB. On inputs of more than about 25 million spots reads are held back until the shared
+Compression took 0.7 to 1.0 times as long as the default on four of those sets, and 3 times on
+22-base miRNA. A 30x human genome came to 8.82 GB against 10.13 GB, in 20 minutes against 17 on
+32 threads, and needed 38 GB of memory against 43. On inputs of more than about 25 million spots reads are held back until the shared
 reference is built, as by default, so nothing is written before that. The whole input is held only for
 single-end reads that average less than 32 bases or do not overlap, which are clustered.
 

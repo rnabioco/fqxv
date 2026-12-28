@@ -97,13 +97,13 @@ high-Q, low error):
 | tool | total | seq | qual | seq bits/base |
 | --- | --- | --- | --- | --- |
 | fqxv (default) | **611.0M** | 10.2M | **600.5M** | 0.053 |
-| fqxv `--fast` (shared ref) | 614.8M | 12.3M | 601.0M | 0.064 |
+| fqxv `--fast` (shared ref) | 614.6M | 12.2M | 601.0M | 0.064 |
 | CoLoRd `-p ratio` | 658.3M | **9.0M** | 649.0M | 0.046 |
 | CoLoRd (default) | 661.3M | 9.7M | 651.2M | 0.050 |
 
 The two Revio sets are in [Benchmarks](../benchmarks.md#long-reads-ont-pacbio).
 
-Measured 2026-12-26 at `9fdda26`. `--fast`, and the default on Nanopore, code quality in
+Measured 2026-12-28 at `31aa27f` (CoLoRd's streams 2026-12-26). `--fast`, and the default on Nanopore, code quality in
 chunks that decode in parallel (`docs/design/parallel-decode.md`); the other rows are serial.
 
 Where that leaves the two streams:
@@ -148,7 +148,7 @@ Measured vs `colord-lossy` (CoLoRd's default lossy quality for the platform:
 | --- | --- | --- | --- | --- | --- | --- |
 | ONT | colord-lossy | **76.8M** | 7.87 | 31.4M | 45.3M | 2.64 |
 | ONT | fqxv-binont | 82.3M | 7.33 | 38.6M (47%) | 43.7M (53%) | 3.35 |
-| HiFi | fqxv-binhifi | **107.3M** | 28.9 | 12.3M (11%) | 93.4M (87%) | 14.33 |
+| HiFi | fqxv-binhifi | **107.1M** | 28.9 | 12.2M (11%) | 93.4M (87%) | 14.33 |
 | HiFi | colord-lossy | 132.1M | 23.5 | 9.7M (7%) | 122.1M (92%) | 6.27 |
 
 On ONT binning removes the stream fqxv is competitive on (quality) and leaves
@@ -411,6 +411,9 @@ included (16 threads, Xeon Gold 6240R, one run each):
 | `hifi_revio_wgs` | 311 | 240 | 715 | 412 |
 | `ecoli_ont` | 49 | 48 | 234 | 226 |
 
+Overlap search (#380) and alignment (#381) have become faster since. At `31aa27f` the same
+runs took 97, 57, 74 and 21 s with `--fast` and 160, 131, 148 and 64 s by default.
+
 **The layout is thinned by depth.** A layout needs about 40× of each locus and starves
 far above that, so the reference is built from every n-th read. The depth is how often
 minimizers occur: the value that half of all occurrences reach. It used to be
@@ -516,7 +519,7 @@ default and `-p ratio`) plus gzip/zstd/xz:
   Q≈11.5 — ragged, noisy older-basecaller ONT, ~65× E. coli).
 - **`ecoli_hifi`** — the narrow-Q / low-error regime where the DNA lever matters
   most, subsampled from SRR11434954 (E. coli E2348/69 HiFi) to ~120k reads /
-  ~1.5 Gbp (~300×) by `bench/slurm/prep.sbatch`.
+  ~1.5 Gbp (~300×) by `bench/scripts/fetch.sh`.
 
 The lossy binning tables are matrix points too, compared against `colord-lossy`.
 Submit the matrix with `bench/scripts/submit_parallel.sh`. The `fqxv-lroverlap`
