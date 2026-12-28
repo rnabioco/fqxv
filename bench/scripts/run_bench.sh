@@ -55,11 +55,15 @@ export PATH="$TOOLS_DIR/bin:$PATH"
 export LD_LIBRARY_PATH="$TOOLS_DIR/lib:${LD_LIBRARY_PATH:-}"
 
 # Rust content-digest tool (single O(n) streaming pass, bounded memory, no sort) —
-# the record-multiset round-trip check. Built on demand from bench/fqdigest.rs.
+# the record-multiset round-trip check. Built on demand from bench/tools/fqdigest.rs.
+# One named by the caller is used as it is: in a parallel run (submit_parallel.sh)
+# build.sh has just built it, and jobs that rebuild it at once break each other's link.
+# Its age cannot tell them so, as file times on a shared filesystem can lag by minutes.
+FQDIGEST_GIVEN="${FQDIGEST:-}"
 FQDIGEST="${FQDIGEST:-$TOOLS_DIR/bin/fqdigest}"
 FQDIGEST_SRC="$HERE/../tools/fqdigest.rs"
 ensure_fqdigest() {
-  if [[ ! -x "$FQDIGEST" || "$FQDIGEST_SRC" -nt "$FQDIGEST" ]]; then
+  if [[ ! -x "$FQDIGEST" || ( -z "$FQDIGEST_GIVEN" && "$FQDIGEST_SRC" -nt "$FQDIGEST" ) ]]; then
     mkdir -p "$(dirname "$FQDIGEST")"
     rustc -O --edition 2024 "$FQDIGEST_SRC" -o "$FQDIGEST"
   fi
