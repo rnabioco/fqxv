@@ -14,7 +14,8 @@
 //!     The exception is bit4 (QUALITY_CTXMIX): set iff a block's quality is in
 //!     mode byte 7, because releases before 0.7 call an unknown quality mode
 //!     malformed rather than new. Bit6 (COMPACT_NAMES) likewise covers names in
-//!     the tokenizer's compact form. Bit5 (STATIC_QUALITY) is set iff the quality
+//!     the tokenizer's compact form, and bit8 (NAME_UNITS) names with their UUIDs and
+//!     number lists coded apart. Bit5 (STATIC_QUALITY) is set iff the quality
 //!     table frames below are there. Bit7 (UNORDERED) comes only with bit3: the spots
 //!     of each chunk are sorted by position, and their names are not the original ones.
 //! [1] sequence context order (k)

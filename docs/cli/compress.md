@@ -135,6 +135,10 @@ No option of `compress` keeps to what 0.8 can read, and `info` does not show it.
 cannot upgrade, try it with their version: `fqxv verify` reports `upgrade fqxv` at once. In the Rust library,
 `Params::compact_names = Some(false)` keeps names in the old form.
 
+fqxv 0.9 reads what 0.8 does and more, but refuses archives of reads with UUIDs or long lists of
+numbers in their names, as most Nanopore reads have. `Params::name_units = Some(false)`
+keeps to what it can read.
+
 ## Source files and metadata
 
 Every archive records, for each input file:

@@ -58,6 +58,7 @@ back to another codec and pins nothing new.
 | `static_reorder` | the same table in the reorder layout, `G=2` |
 | `shared_static` | a quality table beside the frames of a short-read reference; feature bits 0x28 |
 | `names_compact` | compact names (`required_features` bit 0x40): a coordinate pair and a string list, and one block in the older form; `G=2` |
+| `names_units` | UUIDs and number lists apart from the names (`required_features` bit 0x100): new, repeated and recurring UUIDs, both forms of a list and repeated lists, and one block in an older form |
 | `shared_unordered` | the reads of `shared_static` with their spots sorted and numbered; feature bits 0xA8 |
 | `metadata` | header extension tag `0x02` and the section it announces: source files and the user's JSON (`support::metadata()`) |
 | `encrypted`, `encrypted_longread` | encryption envelope; sealed reference frame |

@@ -1025,6 +1025,7 @@ fn main() -> anyhow::Result<()> {
                 // The library uses it where it applies and pays.
                 static_quality: static_quality || shares,
                 compact_names: None,
+                name_units: None,
                 memory: None,
                 metadata: origin::metadata_source(recorder.clone(), user_metadata),
             };

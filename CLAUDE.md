@@ -85,7 +85,9 @@ ones. Build understanding bottom-up:
   per-column delta bucketing; entropy backend is rANS. `encode_compact` (`coords.rs`) also
   codes flowcell coordinates on the flowcell's grid with the range coder, and stores
   recurring strings once; the container uses it when `Params::compact_names` settles on
-  it (`feature::COMPACT_NAMES`).
+  it (`feature::COMPACT_NAMES`). `encode_units` (`units.rs`) first takes UUIDs and number
+  lists out of the names, leaving a mark byte for each (`Params::name_units`,
+  `feature::NAME_UNITS`).
 - **`fqxv-seq`** (→ dna, range) — order-k adaptive context model over 2-bit ACGT
   symbols (range-coded, variable read lengths); non-ACGT bytes go to an
   exception list. Not a raw 2-bit *packing* path — every base is context-coded.

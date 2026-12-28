@@ -21,6 +21,8 @@
 //!
 //! [`encode_compact`] goes further where it pays: flowcell coordinates are coded as
 //! steps on the flowcell's grid of wells, and strings that recur are stored once.
+//! [`encode_units`] also takes UUIDs and lists of numbers out of the names, which is most
+//! of what Nanopore names consist of.
 //!
 //! ```
 //! use fqxv_tokenizer::{encode, decode};
@@ -37,6 +39,7 @@
 #![deny(clippy::float_arithmetic)]
 
 mod coords;
+mod units;
 
 use std::collections::HashMap;
 
@@ -44,6 +47,7 @@ use coords::{Column, Y_OFFSET};
 use fqxv_bytes::{ReaderError, unzigzag, write_varint, zigzag};
 use fqxv_rans::Order;
 use thiserror::Error;
+use units::Units;
 
 /// Errors returned by the tokenizer codec.
 #[derive(Debug, Error)]
@@ -69,6 +73,9 @@ const COMPACT_VERSION: u8 = 2;
 const WITH_LIST: u8 = 1;
 /// The columns of `x` and `y` have no delta planes, and the pair follows (see [`coords`]).
 const WITH_COORDS: u8 = 2;
+/// The stream of [`encode_units`], whose layout is in [`units`]: names of version 1 or 2, and
+/// what was taken out of them.
+const UNITS_VERSION: u8 = 3;
 /// Most distinct strings a [`WITH_LIST`] stream has.
 const MAX_LIST: usize = 1 << 16;
 // Op codes. Ops are bucketed per token column, and a per-record token count
@@ -193,16 +200,17 @@ fn read_stream(r: &mut Cursor<'_>, max_out: usize) -> Result<Vec<u8>> {
 /// each plane model its own distribution — the high planes of x/y coordinate
 /// deltas are near-zero and compress away, which coding the packed varints in
 /// one model cannot reach. `width == 0` marks an empty column.
-fn delta_planes(col: &[u64]) -> Result<Vec<u8>> {
+fn delta_planes<T: Copy + Into<u64>>(col: &[T]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let Some(maxv) = col.iter().copied().max() else {
+    let Some(maxv) = col.iter().map(|&v| v.into()).max() else {
         write_varint(&mut out, 0);
         return Ok(out);
     };
     let width = (64 - maxv.leading_zeros()).div_ceil(8).max(1) as usize;
     write_varint(&mut out, width as u64);
     for plane in 0..width {
-        let s: Vec<u8> = col.iter().map(|&v| (v >> (8 * plane)) as u8).collect();
+        let byte = |&v: &T| (v.into() >> (8 * plane)) as u8;
+        let s: Vec<u8> = col.iter().map(byte).collect();
         push_stream(&mut out, &s)?;
     }
     Ok(out)
@@ -212,37 +220,56 @@ fn delta_planes(col: &[u64]) -> Result<Vec<u8>> {
 /// the op stream: one delta per `DELTA` op in that column) gives each column's value
 /// count, so no per-column length is stored; it also bounds the per-column allocation.
 fn read_delta_planes(r: &mut Cursor<'_>, n_delta: &[usize]) -> Result<Vec<Vec<u64>>> {
-    let mut cols = Vec::with_capacity(MAX_COL + 1);
-    for &n in n_delta.iter().take(MAX_COL + 1) {
-        let width = r.varint()? as usize;
-        if width == 0 {
-            cols.push(Vec::new());
-            continue;
-        }
-        if width > 8 {
-            return Err(Error::Malformed("delta plane too wide"));
-        }
-        // `n` derives from the untrusted `n_records` header, so reserve fallibly:
-        // a corrupt count must error, not abort on a huge infallible allocation.
-        let mut vals: Vec<u64> = Vec::new();
-        vals.try_reserve_exact(n)
-            .map_err(|_| Error::Malformed("delta plane too large to allocate"))?;
-        vals.resize(n, 0);
-        for plane in 0..width {
-            let len = r.varint()? as usize;
-            // Each plane must decode to exactly `n` bytes, so bound the decode by
-            // `n` up front — a corrupt length header can't over-allocate.
-            let bytes = fqxv_rans::decode_bounded(r.take(len)?, n)?;
-            if bytes.len() != n {
-                return Err(Error::Malformed("delta plane length mismatch"));
-            }
-            for (v, &b) in vals.iter_mut().zip(bytes.iter()) {
-                *v |= u64::from(b) << (8 * plane);
-            }
-        }
-        cols.push(vals);
+    let cols = n_delta.iter().take(MAX_COL + 1);
+    cols.map(|&n| read_planes(r, n)).collect()
+}
+
+/// A number that [`read_planes`] puts together from its bytes.
+trait Plane: Copy + Default {
+    const WIDTH: usize = size_of::<Self>();
+    fn put(&mut self, byte: u8, plane: usize);
+}
+
+impl Plane for u32 {
+    fn put(&mut self, byte: u8, plane: usize) {
+        *self |= u32::from(byte) << (8 * plane);
     }
-    Ok(cols)
+}
+
+impl Plane for u64 {
+    fn put(&mut self, byte: u8, plane: usize) {
+        *self |= u64::from(byte) << (8 * plane);
+    }
+}
+
+/// One column of [`delta_planes`], of `n` values, or none if the stream says it is empty.
+fn read_planes<T: Plane>(r: &mut Cursor<'_>, n: usize) -> Result<Vec<T>> {
+    let width = r.varint()? as usize;
+    if width == 0 {
+        return Ok(Vec::new());
+    }
+    if width > T::WIDTH {
+        return Err(Error::Malformed("delta plane too wide"));
+    }
+    // `n` derives from the untrusted `n_records` header, so reserve fallibly:
+    // a corrupt count must error, not abort on a huge infallible allocation.
+    let mut vals: Vec<T> = Vec::new();
+    vals.try_reserve_exact(n)
+        .map_err(|_| Error::Malformed("delta plane too large to allocate"))?;
+    vals.resize(n, T::default());
+    for plane in 0..width {
+        let len = r.varint()? as usize;
+        // Each plane must decode to exactly `n` bytes, so bound the decode by
+        // `n` up front — a corrupt length header can't over-allocate.
+        let bytes = fqxv_rans::decode_bounded(r.take(len)?, n)?;
+        if bytes.len() != n {
+            return Err(Error::Malformed("delta plane length mismatch"));
+        }
+        for (v, &b) in vals.iter_mut().zip(bytes.iter()) {
+            v.put(b, plane);
+        }
+    }
+    Ok(vals)
 }
 
 /// RLE-encode the op columns into (per-column run counts, run symbols, run
@@ -586,6 +613,67 @@ pub fn encode_compact(names: &[&[u8]]) -> Result<Vec<u8>> {
     encode_names(names, true)
 }
 
+/// Like [`encode_compact`], but never larger, and smaller for names with UUIDs or long
+/// lists of numbers in them, such as those of Nanopore reads. Each is coded as a whole,
+/// and what follows it lines up from name to name.
+///
+/// Where that does not help the result is that of [`encode_compact`]. Otherwise
+/// [`has_units`] is true of it, and releases up to 0.9 cannot decode it.
+pub fn encode_units(names: &[&[u8]]) -> Result<Vec<u8>> {
+    let (compact, units) = rayon::join(|| encode_compact(names), || units_stream(names, true));
+    let compact = compact?;
+    Ok(shorter_units(names, units?, compact.len())?.unwrap_or(compact))
+}
+
+/// How many bytes [`encode_units`] saves on `names` over [`encode_compact`]. Works on this
+/// thread only, and takes little time if they have no UUIDs or lists.
+pub fn units_saving(names: &[&[u8]]) -> Result<usize> {
+    let Some(units) = units_stream(names, true)? else {
+        return Ok(0);
+    };
+    let compact = encode_compact(names)?.len();
+    let units = shorter_units(names, Some(units), compact)?;
+    Ok(units.map_or(0, |u| compact - u.len()))
+}
+
+/// The stream of names without their UUIDs and, `with_lists`, their lists, and whether they
+/// had lists. `None` if there is nothing to take out of them.
+fn units_stream(names: &[&[u8]], with_lists: bool) -> Result<Option<(Vec<u8>, bool)>> {
+    let Some(units) = Units::take(names, with_lists) else {
+        return Ok(None);
+    };
+    let mut out = vec![UNITS_VERSION];
+    if units.write(&encode_compact(&units.names())?, &mut out)? {
+        return Ok(Some((out, units.has_lists())));
+    }
+    if units.has_lists() {
+        return units_stream(names, false);
+    }
+    Ok(None)
+}
+
+/// The stream `units` of `names`, or the one that leaves lists in the names, if either is
+/// shorter than `limit`.
+fn shorter_units(
+    names: &[&[u8]],
+    mut units: Option<(Vec<u8>, bool)>,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    if units
+        .as_ref()
+        .is_some_and(|(s, lists)| *lists && s.len() >= limit)
+    {
+        units = units_stream(names, false)?;
+    }
+    Ok(units.map(|(s, _)| s).filter(|s| s.len() < limit))
+}
+
+/// Whether a stream is one that only [`encode_units`] makes.
+#[must_use]
+pub fn has_units(stream: &[u8]) -> bool {
+    stream.first() == Some(&UNITS_VERSION)
+}
+
 /// Whether a stream is one that only [`encode_compact`] makes.
 #[must_use]
 pub fn is_compact(stream: &[u8]) -> bool {
@@ -776,7 +864,7 @@ fn encode_names(names: &[&[u8]], compact: bool) -> Result<Vec<u8>> {
     if let Some((cx, _)) = &pair {
         flags |= WITH_COORDS;
         for c in [*cx, *cx + Y_OFFSET] {
-            planes[c] = delta_planes(&[])?;
+            planes[c] = delta_planes::<u64>(&[])?;
         }
     }
     if flags == 0 {
@@ -844,8 +932,17 @@ impl StringChoices {
     }
 }
 
-/// Decode a stream produced by [`encode`] or [`encode_compact`], returning the read names.
+/// Decode a stream produced by [`encode`], [`encode_compact`] or [`encode_units`], returning
+/// the read names.
 pub fn decode(src: &[u8]) -> Result<Vec<Vec<u8>>> {
+    match src.split_first() {
+        Some((&UNITS_VERSION, rest)) => units::decode(rest, decode_names),
+        _ => decode_names(src),
+    }
+}
+
+/// Decode a stream of version 1 or 2.
+fn decode_names(src: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut r = Cursor::new(src);
     let flags = match r.u8()? {
         FORMAT_VERSION => 0,
@@ -1659,7 +1756,7 @@ mod tests {
     fn unknown_flags_and_columns_are_refused() {
         let enc = encode_compact(&refs(&flowcell(9_000, 90, 1, |_, v| v))).unwrap();
         assert_eq!(enc[..2], [COMPACT_VERSION, WITH_LIST | WITH_COORDS]);
-        for (at, bad) in [(0, 3), (1, 7), (2, MAX_COL as u8), (2, 255), (2, 0)] {
+        for (at, bad) in [(0, 3), (0, 4), (1, 7), (2, MAX_COL as u8), (2, 255), (2, 0)] {
             let mut enc = enc.clone();
             enc[at] = bad;
             assert!(decode(&enc).is_err(), "byte {at} = {bad}");

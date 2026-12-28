@@ -189,13 +189,13 @@ impl Pred {
 /// An adaptive binary model: the probability of a 1 in units of 2^-16, which learns
 /// fast at first. It never reaches 0 or 65536: a step covers at most half the way.
 #[derive(Debug, Clone, Copy)]
-struct Bit {
+pub(crate) struct Bit {
     p: u16,
     seen: u8,
 }
 
 impl Bit {
-    const NEW: Bit = Bit {
+    pub(crate) const NEW: Bit = Bit {
         p: 1 << 15,
         seen: 0,
     };
@@ -221,7 +221,7 @@ impl Bit {
 /// The coder, in either direction: `bit` and `raw` take the value to write and
 /// return the value written, or ignore it and return the one read. The model is
 /// thereby written once for both.
-trait Coder {
+pub(crate) trait Coder {
     fn bit(&mut self, m: &mut Bit, bit: bool) -> bool;
     fn raw(&mut self, v: u64, bits: u32) -> u64;
 }

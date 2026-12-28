@@ -5831,6 +5831,193 @@ fn names_stay_readable_by_older_releases_unless_it_pays() {
     }
 }
 
+/// Reads with a UUID, a run id and a move table in their names.
+fn nanopore_reads(n: usize, mate: u8, len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    let genome: Vec<u8> = (0..4 * len + 4000)
+        .map(|_| b"ACGT"[(next() >> 60) as usize % 4])
+        .collect();
+    let mut out = Vec::new();
+    for i in 0..n {
+        let (a, b) = (next(), next());
+        let id = format!(
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            a >> 32,
+            a >> 16 & 0xffff,
+            a & 0xffff,
+            b >> 48,
+            b & 0xffff_ffff_ffff
+        );
+        let moves: String = (0..20 + b % 20)
+            .map(|k| if (a ^ b) >> k & 3 == 0 { ",1" } else { ",0" })
+            .collect();
+        let run = "ebfe2afa-b410-4c4a-a1a0-bec2df5d2c77";
+        let name = format!(
+            "@{id}/{mate}\tch:i:{}\tRG:Z:{run}\tmv:B:c,6{moves}\n",
+            i % 97
+        );
+        out.extend_from_slice(name.as_bytes());
+        let at = (next() >> 20) as usize % (genome.len() - len);
+        let seq = &genome[at..at + len];
+        out.extend_from_slice(seq);
+        out.extend_from_slice(b"\n+\n");
+        // Qualities that follow the bases pay for a quality table.
+        out.extend(seq.iter().map(|&b| {
+            let by_base = usize::from(b == b'C') + 2 * usize::from(b == b'G');
+            let odd = (next() >> 20) as usize % 48;
+            b"F:,#"[if odd < 4 { odd } else { by_base }]
+        }));
+        out.push(b'\n');
+    }
+    out
+}
+
+#[test]
+fn name_units_are_announced_in_every_layout() {
+    use super::shared_tests::{interleaved, unpack};
+    const BITS: u64 = crate::feature::COMPACT_NAMES | crate::feature::NAME_UNITS;
+    let pack = |files: &[Vec<u8>], params: Params| {
+        let mut out = Vec::new();
+        if let [file] = files {
+            compress_auto(&file[..], &mut out, params).expect("compress");
+            return out;
+        }
+        let readers = files
+            .iter()
+            .map(|f| Box::new(&f[..]) as Box<dyn Read + Send>);
+        compress_multi(readers.collect(), &mut out, params).expect("compress");
+        out
+    };
+    let short = [nanopore_reads(1500, 1, 50), nanopore_reads(1500, 2, 50)];
+    let long = [nanopore_reads(500, 1, 700)];
+    let params = || Params {
+        block_reads: 400,
+        ..Params::default()
+    };
+    let shared = Params {
+        shared_reference: Some(SharedReference::default()),
+        static_quality: true,
+        ..params()
+    };
+    let sealed = |p: Params| Params {
+        encrypt: Some(EncryptSpec {
+            passphrase: b"pw".to_vec(),
+            kdf: fqxv_crypt::KdfParams {
+                m_cost_kib: 8,
+                t_cost: 1,
+                p_cost: 1,
+            },
+        }),
+        ..p
+    };
+    let reorder = Params {
+        reorder: true,
+        keep_order: true,
+        ..params()
+    };
+    // Reads that overlap, with the names of the others.
+    let overlapping = {
+        let named = nanopore_reads(1000, 1, 50);
+        let mut names = named.split(|&b| b == b'\n').step_by(4);
+        let (reads, mut out) = (dealt_longreads(30), Vec::new());
+        for (i, line) in reads.split_inclusive(|&b| b == b'\n').enumerate() {
+            match i % 4 {
+                0 => {
+                    out.extend_from_slice(names.next().unwrap());
+                    out.push(b'\n');
+                }
+                _ => out.extend_from_slice(line),
+            }
+        }
+        [out]
+    };
+    let grouped = grouped_params(2);
+    let cases = [
+        ("plain", &short[..1], params()),
+        ("pairs", &short[..], params()),
+        ("shared", &short[..], shared.clone()),
+        ("encrypted shared", &short[..], sealed(shared)),
+        ("reorder", &short[..], reorder),
+        ("long", &long[..], params()),
+        ("grouped", &overlapping[..], grouped.clone()),
+        ("encrypted grouped", &overlapping[..], sealed(grouped)),
+    ];
+    for (what, files, params) in cases {
+        let input = interleaved(files);
+        let read = |a: &[u8]| {
+            if params.encrypt.is_none() {
+                return unpack(a).expect("decompress");
+            }
+            let mut out = Vec::new();
+            decompress(a, &mut out, decode_opts(2, b"pw")).expect("decompress");
+            out
+        };
+        let new = pack(files, params.clone());
+        let without = Params {
+            name_units: Some(false),
+            ..params.clone()
+        };
+        let old = pack(files, without);
+        assert_eq!(features_of(&old) & crate::feature::NAME_UNITS, 0, "{what}");
+        // Smaller names can make another layout of long reads the smallest.
+        let others = !(BITS | crate::feature::GROUPED | crate::feature::GLOBAL_REFERENCE);
+        assert_eq!(
+            features_of(&new) & others,
+            features_of(&old) & others,
+            "{what}"
+        );
+        assert_ne!(features_of(&new) & crate::feature::NAME_UNITS, 0, "{what}");
+        let is_grouped = features_of(&new) & crate::feature::GROUPED != 0;
+        assert_eq!(is_grouped, what.ends_with("grouped"), "{what}");
+        assert!(new.len() < old.len(), "{what}");
+        assert!(read(&new) == input, "{what}");
+        assert!(read(&old) == input, "{what}");
+        if params.encrypt.is_none() {
+            let threads = Params {
+                threads: 1,
+                ..params.clone()
+            };
+            assert!(pack(files, threads) == new, "{what}: threads");
+        }
+        // Names that every release reads.
+        let oldest = Params {
+            compact_names: Some(false),
+            ..params.clone()
+        };
+        assert_eq!(features_of(&pack(files, oldest)) & BITS, 0, "{what}");
+    }
+}
+
+#[test]
+fn name_units_are_used_only_if_they_pay() {
+    // Too few reads to matter, and names without any.
+    let few = nanopore_reads(3, 1, 50);
+    let other = flowcell_reads(20_000, 1);
+    for input in [&few[..], &other] {
+        let archive = compress_bytes(input, Params::default());
+        assert_eq!(features_of(&archive) & crate::feature::NAME_UNITS, 0);
+    }
+    // Allowed, but of no use: the names are the same bytes as without.
+    let names = |name_units| {
+        let params = Params {
+            compact_names: Some(true),
+            name_units: Some(name_units),
+            ..Params::default()
+        };
+        let archive = compress_bytes(&other, params);
+        let index = Index::read(io::Cursor::new(&archive[..])).unwrap();
+        let r = index.byte_ranges(&[0], Stream::Names).unwrap()[0].clone();
+        archive[r.start as usize..r.end as usize].to_vec()
+    };
+    assert!(names(true) == names(false));
+}
+
 /// One archive of every layout, and the options that make it.
 fn every_layout() -> Vec<(&'static str, Vec<u8>, Params)> {
     let short = synth_reads(300, 80, b'I');

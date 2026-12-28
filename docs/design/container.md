@@ -16,7 +16,8 @@ seek to any of them without scanning the file.
                                  GLOBAL_REFERENCE, bit1 ENCRYPTED,
                                  bit2 GROUPED, bit3 SHARED_REFERENCE,
                                  bit4 QUALITY_CTXMIX, bit5 STATIC_QUALITY,
-                                 bit6 COMPACT_NAMES, bit7 UNORDERED)
+                                 bit6 COMPACT_NAMES, bit7 UNORDERED,
+                                 bit8 NAME_UNITS)
 [1]  sequence context order (k)
 [1]  quality binning tag        (0 lossless, 1 bin8, 2 bin4, 3 bin2,
                                  4 ont, 5 hifi)
@@ -143,7 +144,8 @@ permitted; see [the gating rule](#versioning-and-evolution-policy).
 ### Name stream versions
 
 The first byte of a `names` stream is its version. `1` is the form every release reads.
-`2` is the compact form, `[2] [flags]` and then the streams of version 1, less what the
+`3` holds names with their [UUIDs and number lists](#uuids-and-number-lists-in-names) taken
+out, and a stream of version 1 or 2 for the rest. `2` is the compact form, `[2] [flags]` and then the streams of version 1, less what the
 flags say is coded otherwise at the end:
 
 | flag | what |
@@ -167,6 +169,62 @@ an upgrade instead of reporting a malformed stream. A reader that knows the form
 need the bit. The first 65,536 names decide whether to set it: only if they shrink by
 4 KiB, or half a bit each. In the reorder layout it is set only if a block then uses the form.
 `Params::compact_names` overrides the choice.
+
+### UUIDs and number lists in names
+
+A UUID splits into a random number of digit and letter runs, so in a stream of version 1 or
+2 every tag after it is in another column in each name. A list of numbers, such as a move
+table (`mv:B:c,6,1,0,0`), does the same by its length. Version `3` replaces each by one byte
+in the name, a mark. The names then line up again, and are coded as version 1 or 2.
+
+```text
+[1]  3
+[1]  flags                 (bit0: the UUIDs have capital letters)
+[ ]  varint length, and the marked names as a stream of version 1 or 2
+[2]  which of the 16 bytes of a UUID are entropy-coded (LE, bit i for byte i)
+[ ]  those bytes of all new UUIDs, one [varint length][rANS] stream per position
+[ ]  the other bytes as they are, position by position
+[ ]  the numbers of the UUIDs marked 4, in byte planes
+[1]  number of list streams (at most 16), then for each:
+       [1] form   [varint] number of lists   [ ] their lengths, in byte planes
+       form 0: [ ] all numbers, in byte planes
+       form 1: [ ] the first number of each list, in byte planes
+               [varint length][ ] the rest, zeros and ones, range-coded
+```
+
+Byte planes are those of the numeric deltas: `[varint width]`, then for each byte of the
+values, lowest first, `[varint length][rANS]`; width 0 if there are no values. Neither
+they nor the UUIDs store how many there are: the marks tell.
+
+| mark | stands for |
+| --- | --- |
+| `1` | the next new UUID |
+| `2` | the first UUID of this name |
+| `3` | the UUID at the same place among those of the name before |
+| `4` | a UUID the block has had, by number, counted from 0 in order of appearance |
+| `5` | the next list of its stream |
+| `6` | the last list of its stream again |
+
+A UUID here is 8-4-4-4-12 hexadecimal digits, all letters in the case that the flags give,
+and no such digit or hyphen on either side. A list is at least four numbers of at most nine
+digits, each after a comma and without leading zeros. Anything else stays in the name as it
+is. If a name already has one of the bytes 1 to 6 in it, the block is coded in an older
+form.
+
+Which stream a list is in follows from the name: the first six bytes, or as many as there
+are before the list, of the field it is in. Fields begin after a tab or space. Streams are
+numbered in order of appearance, and from the 16th on all kinds of field share the last. No tag is
+known to the format. In form 1 the model of a flag is picked by the distance from the last
+one and the two distances between ones before that.
+
+Numbers in lists, repeated ones included, and marks `1` and `4` may be at most 4,096 per
+byte of the stream together, or 2^20 if that is more. A reader refuses a stream with more
+before it makes room for them.
+
+The encoder codes a block with and without this and keeps the smaller. As for version 2, a
+stream of version 3 is only written in an archive with its feature bit, `NAME_UNITS`, which is
+set if the first 65,536 names, or 4 MiB of them, shrink by another 4 KiB. The compact form is then allowed
+too. `Params::name_units` overrides the choice.
 
 ### Sequence method bytes
 
@@ -811,7 +869,7 @@ one question: *what must an old reader do when it meets this?*
   ask for an upgrade instead of reporting a malformed stream. `STATIC_QUALITY` gates
   both: an old reader would take the [quality table](#quality-tables)'s frames for
   the first block. `COMPACT_NAMES` gates a [name stream version](#name-stream-versions),
-  for the same reason as `QUALITY_CTXMIX`. `UNORDERED` gates another coding of positions,
+  for the same reason as `QUALITY_CTXMIX`, and `NAME_UNITS` another. `UNORDERED` gates another coding of positions,
   and tells a reader that order and names are not the original ones. (An unknown *flags* bit
   is refused the same way, as `UnsupportedFlags` — every flag changes how the
   archive is read, so a bit a reader does not act on must not be ignored — but the

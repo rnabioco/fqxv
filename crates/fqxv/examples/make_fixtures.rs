@@ -1166,6 +1166,52 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
         },
     );
     f.emit(
+        "names_units",
+        Expect::Exact,
+        "names with UUIDs and number lists; the middle block has other names",
+        || {
+            let mut r = rng(41);
+            let reference = genome(&mut r, 20_000);
+            let mut hex = |n: usize| -> String {
+                let digit = |_| char::from(b"0123456789abcdef"[r.below(16)]);
+                (0..n).map(digit).collect()
+            };
+            let mut uuid = || [hex(8), hex(4), hex(4), hex(4), hex(12)].join("-");
+            let runs = [uuid(), uuid()];
+            let ids: Vec<_> = (0..3_000).map(|_| uuid()).collect();
+            let names: Vec<_> = (0..3_000)
+                .map(|i| {
+                    if (1_000..2_000).contains(&i) {
+                        return format!("@other.{i}");
+                    }
+                    let (id, run) = (&ids[i], &runs[r.below(20) / 19]);
+                    // Some reads are a part of another.
+                    let parent = if r.below(9) == 0 { &ids[i / 2] } else { id };
+                    let mut name =
+                        format!("@{id}\tch:i:{}\tRG:Z:{run}\tpi:Z:{parent}", r.below(512));
+                    name.push_str("\tsp:B:i,4,8,15,16\tmv:B:c,6");
+                    for _ in 0..r.below(60) {
+                        name.push_str([",0", ",0", ",0", ",1"][r.below(4)]);
+                    }
+                    name.push_str("\tML:B:C");
+                    for _ in 0..r.below(12) {
+                        name.push_str(&format!(",{}", r.below(256)));
+                    }
+                    name
+                })
+                .collect();
+            let reads = flat_reads(&mut r, 3_000, 40, &reference, 1, |i| names[i].clone());
+            run(
+                reads,
+                Params {
+                    block_reads: 1_000,
+                    name_units: Some(true),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+    f.emit(
         "encrypted_grouped",
         Expect::Exact,
         "the reads of `grouped` encrypted: sealed read order",
