@@ -118,6 +118,31 @@ impl PendingChunk {
         self.order.as_deref()
     }
 
+    /// The slices of block `i`.
+    ///
+    /// # Panics
+    /// If there is no such block.
+    #[must_use]
+    pub fn slices(&self, i: usize) -> &[Vec<u8>] {
+        &self.blocks[i]
+    }
+
+    /// Literal bases in block `i`.
+    ///
+    /// # Panics
+    /// If there is no such block.
+    #[must_use]
+    pub fn literals(&self, i: usize) -> usize {
+        self.literals.of_block(i)
+    }
+
+    /// Roughly how many bytes the chunk will take, rather more than less.
+    #[must_use]
+    pub fn size_hint(&self) -> usize {
+        let slices: usize = self.blocks.iter().flatten().map(Vec::len).sum();
+        slices + self.copies.size_hint() + self.histogram.len() + self.literals.seq.len() / 4
+    }
+
     /// Code what is left.
     ///
     /// # Errors

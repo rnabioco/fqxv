@@ -1,7 +1,11 @@
 //! Qualities held in little memory while they wait to be coded.
 
 use super::Result;
+use rayon::prelude::*;
 use std::ops::Range;
+
+/// Packed bytes handled by one task. Part of no format, as they are only held in memory.
+const PIECE: usize = 1 << 21;
 
 /// Bytes, stored two, four or eight to a byte if there are few enough distinct ones. Any
 /// part of them can be read.
@@ -16,11 +20,20 @@ pub(crate) struct PackedQuality {
 }
 
 impl PackedQuality {
+    /// By many threads.
     pub(crate) fn new(qual: &[u8]) -> Self {
-        let mut code = [0u8; 256];
-        for &q in qual {
-            code[usize::from(q)] = 1;
-        }
+        let seen = |piece: &[u8]| {
+            let mut seen = [0u8; 256];
+            for &q in piece {
+                seen[usize::from(q)] = 1;
+            }
+            seen
+        };
+        let either = |mut a: [u8; 256], b: [u8; 256]| {
+            a.iter_mut().zip(b).for_each(|(a, b)| *a |= b);
+            a
+        };
+        let mut code = qual.par_chunks(PIECE).map(seen).reduce(|| [0; 256], either);
         let values: Vec<u8> = (0..=255).filter(|&q| code[usize::from(q)] == 1).collect();
         for (i, &q) in values.iter().enumerate() {
             code[usize::from(q)] = i as u8;
@@ -35,12 +48,26 @@ impl PackedQuality {
             let codes = some.iter().enumerate();
             codes.fold(0, |b, (i, &q)| b | code[usize::from(q)] << (i * bits))
         };
+        let mut packed = vec![0; qual.len().div_ceil(8 / bits)];
+        let pieces = packed.par_chunks_mut(PIECE);
+        let from = qual.par_chunks(PIECE * (8 / bits));
+        pieces.zip(from).for_each(|(piece, qual)| {
+            for (b, some) in piece.iter_mut().zip(qual.chunks(8 / bits)) {
+                *b = byte(some);
+            }
+        });
         PackedQuality {
-            packed: qual.chunks(8 / bits).map(byte).collect(),
+            packed,
             values,
             bits,
             len: qual.len(),
         }
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        self.extend_into(0..self.len, &mut out);
+        out
     }
 
     /// Append those at `at` to `out`.
@@ -61,33 +88,37 @@ impl PackedQuality {
 pub(crate) struct HeldQuality {
     /// Without what is packed.
     head: PackedQuality,
-    coded: Vec<u8>,
+    /// That, coded a [`PIECE`] at a time.
+    coded: Vec<Vec<u8>>,
 }
 
 impl HeldQuality {
     pub(crate) fn new(qual: &[u8]) -> Result<Self> {
         let mut head = PackedQuality::new(qual);
-        let coded = fqxv_rans::encode(&std::mem::take(&mut head.packed), fqxv_rans::Order::Zero)?;
+        let packed = std::mem::take(&mut head.packed);
+        let code = |piece| fqxv_rans::encode(piece, fqxv_rans::Order::Zero);
+        let coded = packed.par_chunks(PIECE).map(code);
+        let coded = coded.collect::<std::result::Result<_, _>>()?;
         Ok(HeldQuality { head, coded })
     }
 
     /// About how many bytes this takes. The same qualities give the same number anywhere.
     pub(crate) fn size(&self) -> usize {
-        self.coded.len()
+        self.coded.iter().map(Vec::len).sum()
     }
 
+    /// By many threads.
     pub(crate) fn open(self) -> Result<PackedQuality> {
+        let mut packed = vec![0; self.head.len.div_ceil(8 / self.head.bits)];
+        let pieces = packed.par_chunks_mut(PIECE).zip(self.coded);
+        pieces.try_for_each(|(piece, coded)| -> Result<()> {
+            piece.copy_from_slice(&fqxv_rans::decode(&coded)?);
+            Ok(())
+        })?;
         Ok(PackedQuality {
-            packed: fqxv_rans::decode(&self.coded)?,
+            packed,
             ..self.head
         })
-    }
-
-    pub(crate) fn into_vec(self) -> Result<Vec<u8>> {
-        let open = self.open()?;
-        let mut out = Vec::with_capacity(open.len);
-        open.extend_into(0..open.len, &mut out);
-        Ok(out)
     }
 }
 
@@ -112,7 +143,7 @@ mod tests {
             packed.extend_into(ends[0]..ends[1], &mut part);
             prop_assert_eq!(&part[..6], b"before");
             prop_assert_eq!(&part[6..], &qual[ends[0]..ends[1]]);
-            prop_assert_eq!(HeldQuality::new(&qual).unwrap().into_vec().unwrap(), qual);
+            prop_assert_eq!(HeldQuality::new(&qual).unwrap().open().unwrap().to_vec(), qual);
         }
     }
 

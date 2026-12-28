@@ -1,6 +1,7 @@
 //! Per-block coding: `RawBlock`, block compress/decode, and stream framing.
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use tracing::{trace, warn};
 
@@ -675,20 +676,46 @@ impl OrderK {
     /// the work on long reads, where these streams are often several times the
     /// winner's size (#305).
     pub(crate) fn encode(lens: &[u32], seq: &[u8], params: &Params, limit: usize) -> Result<Self> {
-        let order = usize::from(params.seq_order);
-        let plain = fqxv_seq::encode_within(lens, seq, order, 0, 0, limit)?;
-        let hashed = if params.seq_hash_bits > 0 && params.seq_hash_order > params.seq_order {
-            fqxv_seq::encode_within(
-                lens,
-                seq,
-                order,
-                usize::from(params.seq_hash_order),
-                u32::from(params.seq_hash_bits),
-                limit,
-            )?
-        } else {
-            None
-        };
+        let limit = AtomicUsize::new(limit);
+        let code = |hashed| Self::one_way(lens, seq, params, hashed, &limit);
+        Self::smaller(code(false)?, code(true)?)
+    }
+
+    /// [`OrderK::encode`], with the two ways side by side and a limit that another thread
+    /// may lower meanwhile.
+    pub(crate) fn encode_at_once(
+        lens: &[u32],
+        seq: &[u8],
+        params: &Params,
+        limit: &AtomicUsize,
+    ) -> Result<Self> {
+        let code = |hashed| Self::one_way(lens, seq, params, hashed, limit);
+        let (plain, hashed) = rayon::join(|| code(false), || code(true));
+        Self::smaller(plain?, hashed?)
+    }
+
+    /// Code with or without the hashed tier. `None` past the limit, or if `params` asks
+    /// for no such tier.
+    fn one_way(
+        lens: &[u32],
+        seq: &[u8],
+        params: &Params,
+        hashed: bool,
+        limit: &AtomicUsize,
+    ) -> Result<Option<Vec<u8>>> {
+        let (mut order, mut bits) = (0, 0);
+        if hashed {
+            (order, bits) = (params.seq_hash_order, params.seq_hash_bits);
+            if bits == 0 || order <= params.seq_order {
+                return Ok(None);
+            }
+        }
+        let (k, order) = (usize::from(params.seq_order), usize::from(order));
+        let bits = u32::from(bits);
+        Ok(fqxv_seq::encode_until(lens, seq, k, order, bits, limit)?)
+    }
+
+    fn smaller(plain: Option<Vec<u8>>, hashed: Option<Vec<u8>>) -> Result<Self> {
         let (plain_len, hashed_len) = (plain.as_ref().map(Vec::len), hashed.as_ref().map(Vec::len));
         let stream = match (hashed, plain) {
             (Some(hashed), Some(plain)) => Some(keep_smaller(hashed, plain)),

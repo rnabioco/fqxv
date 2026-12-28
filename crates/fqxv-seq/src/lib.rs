@@ -33,6 +33,7 @@
 use fqxv_bytes::{ReaderError, read_lens, write_lens, write_varint};
 use fqxv_dna::{BASE_LUT, SYM2BASE};
 use fqxv_range::{Decoder, Encoder, prefetch};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use thiserror::Error;
 
 /// Errors returned by the sequence codec.
@@ -303,6 +304,20 @@ pub fn encode_within(
     hash_bits: u32,
     limit: usize,
 ) -> Result<Option<Vec<u8>>> {
+    let limit = AtomicUsize::new(limit);
+    encode_until(lens, seq, order, hash_order, hash_bits, &limit)
+}
+
+/// [`encode_within`] for a limit that another thread may lower on the way. `None` says
+/// that the stream would be longer than the limit is by then.
+pub fn encode_until(
+    lens: &[u32],
+    seq: &[u8],
+    order: usize,
+    hash_order: usize,
+    hash_bits: u32,
+    limit: &AtomicUsize,
+) -> Result<Option<Vec<u8>>> {
     let total: usize = lens.iter().map(|&l| l as usize).sum();
     if total != seq.len() {
         return Err(Error::LengthMismatch {
@@ -435,7 +450,7 @@ pub fn encode_within(
             }
             idx += 1;
         }
-        if enc.written() > limit {
+        if enc.written() > limit.load(Relaxed) {
             return Ok(None);
         }
     }
@@ -450,7 +465,7 @@ pub fn encode_within(
     write_lens(&mut out, lens);
     write_exceptions(&mut out, &exceptions);
     out.extend_from_slice(&payload);
-    Ok((out.len() <= limit).then_some(out))
+    Ok((out.len() <= limit.load(Relaxed)).then_some(out))
 }
 
 /// Decode a stream produced by [`encode`], returning `(lengths, sequence)`.
@@ -900,6 +915,13 @@ mod tests {
             for limit in [0, 1, full.len() / 2, full.len() - 1] {
                 assert_eq!(within(limit), None, "limit {limit} of {}", full.len());
             }
+            // Lowered meanwhile, it either comes in time or changes nothing.
+            let limit = AtomicUsize::new(usize::MAX);
+            std::thread::scope(|s| {
+                s.spawn(|| limit.store(0, Relaxed));
+                let coded = encode_until(&lens, &seq, 11, h, hb, &limit).unwrap();
+                assert!(coded.is_none_or(|c| c == full));
+            });
         }
     }
 

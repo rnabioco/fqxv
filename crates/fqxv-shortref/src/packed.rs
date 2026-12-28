@@ -70,6 +70,14 @@ impl PackedSeq {
         s
     }
 
+    /// [`from_bases`](Self::from_bases), by many threads.
+    #[must_use]
+    pub fn from_bases_parallel(bases: &[u8]) -> Self {
+        let mut s = Self::new();
+        s.extend_all(&[bases]);
+        s
+    }
+
     /// Number of bases.
     #[must_use]
     pub fn len(&self) -> usize {

@@ -480,25 +480,39 @@ pub(crate) struct EitherQuality {
     pub(crate) adaptive: Option<Vec<u8>>,
 }
 
-/// Code a block's quality with `fqz`, and from `table` if there is one. The smaller is
-/// the block's, and a tie keeps today's. One after the other, for callers whose blocks
-/// already keep every thread busy.
+/// How [`code_either`] codes a block.
+#[derive(Clone, Copy)]
+pub(crate) struct EitherWay<'a> {
+    pub(crate) table: Option<&'a QualityTable>,
+    /// Reads in a spot.
+    pub(crate) group: usize,
+    /// Both ways side by side. For few blocks: many keep every thread busy as it is, and
+    /// then a thread that waits for one takes up another.
+    pub(crate) at_once: bool,
+}
+
+/// Code a block's quality with `fqz`, and from the table if there is one. The smaller is
+/// the block's, and a tie keeps today's.
 pub(crate) fn code_either(
-    table: Option<&QualityTable>,
     b: &RawBlock,
-    group: usize,
+    how: &EitherWay<'_>,
     binning: QualityBinning,
-    fqz: impl FnOnce() -> std::result::Result<Vec<u8>, fqxv_fqzcomp::Error>,
+    fqz: impl FnOnce() -> std::result::Result<Vec<u8>, fqxv_fqzcomp::Error> + Send,
 ) -> Result<EitherQuality> {
-    let Some(table) = table else {
+    let Some(table) = how.table else {
         return Ok(EitherQuality {
             coded: fqz()?,
             adaptive: None,
         });
     };
     CODER_NANOS[2].fetch_add(1, Ordering::Relaxed);
-    let adaptive = timed(0, fqz)?;
-    let coded = timed(1, || code_static(table, b, group, binning))?;
+    let fqz = || timed(0, fqz);
+    let from_table = || timed(1, || code_static(table, b, how.group, binning));
+    let (adaptive, coded) = match how.at_once {
+        true => rayon::join(fqz, from_table),
+        false => (fqz(), from_table()),
+    };
+    let (adaptive, coded) = (adaptive?, coded?);
     Ok(match coded.filter(|c| c.len() < adaptive.len()) {
         Some(coded) => EitherQuality {
             coded,
