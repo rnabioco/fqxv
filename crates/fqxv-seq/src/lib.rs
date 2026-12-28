@@ -468,6 +468,24 @@ pub fn encode_until(
     Ok((out.len() <= limit.load(Relaxed)).then_some(out))
 }
 
+/// How many bases a stream of one read states it holds, without decoding them.
+///
+/// # Errors
+/// If the stream is cut short, or holds any other number of reads.
+pub fn stated_bases(src: &[u8]) -> Result<usize> {
+    let mut r = ByteReader::new(src);
+    for _ in 0..4 {
+        r.u8()?; // version, order and the two of the hashed tier
+    }
+    if ByteReader::new(r.rest()).varint()? != 1 {
+        return Err(Error::Malformed("not a stream of one read"));
+    }
+    let lens = read_lens(&mut r)?;
+    lens.first()
+        .map(|&l| l as usize)
+        .ok_or(Error::Malformed("not a stream of one read"))
+}
+
 /// Decode a stream produced by [`encode`], returning `(lengths, sequence)`.
 pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     decode_bounded(src, usize::MAX, usize::MAX)

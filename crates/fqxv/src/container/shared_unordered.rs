@@ -551,7 +551,9 @@ impl Setup<'_> {
     /// Code a chunk's sequence. The first, which might not be stored this way, is the only
     /// one for which this is called by itself.
     fn sequence(self, pending: Pending, sorted: &Sorted) -> Result<Chunk> {
-        let alone = |lens: &[u32], seq: &[u8]| alone(lens, seq, self.params, self.platform);
+        let alone = |lens: &[u32], seq: &[u8], _| {
+            alone(lens, seq, self.params, self.platform).map(Some) // no limit is set
+        };
         let lens = |at: &Range<usize>| pending.reads.lens_of(&sorted.order[at.clone()]);
         let blocks = sorted.blocks.iter();
         let mut parts: Vec<Part> = blocks.map(|at| Part::of_lens(lens(at))).collect();

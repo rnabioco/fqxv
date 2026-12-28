@@ -332,8 +332,9 @@ the report says so.
 
 The archive is a run of independently-coded **row groups** (blocks); the row
 group is the unit of parallelism, of coarse random access, and of remote column
-projection. Its size comes from `--level`, and the default uses the largest, except on Nanopore
-(below) — higher effort uses larger groups, which train the sequence model on more reads for a better ratio. Pass
+projection. Its size comes from `--level` — higher effort uses larger groups, which train the
+sequence model on more reads for a better ratio. The default uses the largest, except on Nanopore
+and in the first 1.6 Gbase of short reads (below). Pass
 `--block-reads <N>` to set it directly and decouple granularity from effort.
 
 The trade-off is real. Smaller groups mean finer random access and more
@@ -362,6 +363,13 @@ To trade further in either direction pass `--block-reads`: with it the read
 count alone governs the cut (e.g. `--block-reads 2000` on ~14 kb reads is
 ~28 MB groups — more parallelism at ~+3% size; a large N restores maximal
 blocks at any level).
+
+**By default, groups of short reads grow with the file**: each holds a sixth of the bases before
+it, and at least 67 Mbase, until they are of full size. A group's quality decodes on one thread, so
+the two or three groups that a file of 4 million reads had kept only as many threads busy. On three
+files of 400 to 600 Mbase, 44 threads now decode 1.7 to 3.4× as fast and compress 1.3 to 2.0× as
+fast, for 0.14% and 0.09% more size on two and 0.5% less on the third. `--level 9` keeps full-size
+groups, as does `--block-reads 4194304`.
 
 **`--order shuffle` cuts small files into more groups than `--level` says**: up to six, of
 at least 67 Mbase each, since a group's quality decodes on one thread. On three files of 400 to

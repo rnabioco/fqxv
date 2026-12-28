@@ -187,7 +187,8 @@ within that part are not stored.
 
 **7. Code the reference.** Find copies of at least 28 bases in the existing
 reference on either strand, continuing over single substitutions. Code what is
-left with `fqxv-seq` (order 11 plus a hashed order 16).
+left with `fqxv-seq` (order 6 plus a hashed order 14, or 11 and 16 if a small part comes out
+smaller), in up to 16 parts of at least 2^24 bases, which decode side by side.
 
 **8. Code the reads.** Each block is cut into slices of 131,072 spots. A slice is
 range coded with its own models, so slices run in parallel. Per spot:
@@ -535,8 +536,18 @@ have enough blocks. At `-l 9` with 44 threads, seconds to decode and archive siz
 | NovaSeq, DRR174812 read 1, 4M reads | 7.2 s, 53.86 MB | **5.8 s**, 53.88 MB (+0.05%) |
 | MiSeq, SRR2627175 read 1, 2.2M reads | 11.8 s, 158.23 MB | **4.5 s**, 158.86 MB (+0.40%) |
 
-Eight blocks on the first took 2.9 s and 0.19%, sixteen 2.3 s and 0.37%. The default layout
-still has the input's blocks.
+Eight blocks on the first took 2.9 s and 0.19%, sixteen 2.3 s and 0.37%.
+
+The default layout streams, so how many blocks there will be is not known when the first is cut.
+There a block is closed at a sixth of the bases before it, or 2^26 if that is more (and at the
+usual limits). So 4M reads make seven to nine blocks, and the size reaches 256 MiB after 1.6
+Gbases. With 44 threads, before and after:
+
+| | compress | decode | archive |
+| --- | --- | --- | --- |
+| GAIIx | 15.2 s, **7.7 s** | 11.9 s, **3.5 s** | 118.32 MB, 118.49 MB (+0.14%) |
+| NovaSeq | 15.6 s, **12.3 s** | 4.4 s, **2.6 s** | 62.39 MB, 62.45 MB (+0.09%) |
+| MiSeq | 13.2 s, **6.9 s** | 11.7 s, **3.5 s** | 165.79 MB, 164.94 MB (−0.51%) |
 
 Measured with 32 threads, one run each, sizes in MB and memory in million KiB. The new
 archives were decoded by the code from before this change, and every spot matched the

@@ -272,6 +272,11 @@ impl TextBlock {
         is_long_read(&self.lens)
     }
 
+    /// Bases in it.
+    pub(crate) fn bases(&self) -> u64 {
+        self.bases as u64
+    }
+
     /// Mean length of the first reads.
     pub(crate) fn mean_len(&self) -> u64 {
         mean_read_len(&self.lens)
@@ -349,6 +354,14 @@ impl From<RawBlock> for Cut {
 }
 
 impl Cut {
+    /// Reads and bases.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        match self {
+            Cut::Text(b) => (b.reads, b.bases),
+            Cut::Parsed(b) => (b.lens.len(), b.seq.len()),
+        }
+    }
+
     pub(crate) fn parse(self) -> RawBlock {
         match self {
             Cut::Text(b) => b.parse(),

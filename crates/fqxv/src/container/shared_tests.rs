@@ -775,6 +775,93 @@ fn the_archive_does_not_depend_on_what_runs_beside_what() {
     }
 }
 
+/// Blocks grow with the file, so that a small one has several, unless a size is asked for.
+#[test]
+fn blocks_grow_with_the_file() {
+    for g in 1..=3 {
+        let input = files(g, 6000 / g, 80 + g as u64);
+        let with = |split_bases, block_seq_bytes, threads| {
+            let mut p = Params {
+                block_reads: 1 << 20,
+                block_seq_bytes,
+                threads,
+                ..params()
+            };
+            let s = p.shared_reference.as_mut().unwrap();
+            (s.min_blocks, s.split_bases) = (4, split_bases);
+            pack(&input, p)
+        };
+        let archive = with(20_000, 0, 2);
+        assert!(is_shared(&archive));
+        let blocks = footer_of(&archive).groups;
+        let reads: Vec<u64> = blocks.iter().map(|b| u64::from(b.1)).collect();
+        // The first ones hold 20,000 bases, and those after 80,000 bases a quarter of
+        // what is before them.
+        assert!((8..=14).contains(&reads.len()), "{reads:?}");
+        assert!(
+            reads[0] < 260 && reads[reads.len() - 2] > 2 * reads[0],
+            "{reads:?}"
+        );
+        assert!(reads.iter().all(|n| n % g as u64 == 0));
+        assert!(with(20_000, 0, 1) == archive && with(20_000, 0, 16) == archive);
+        assert!(unpack(&archive).unwrap() == interleaved(&input));
+
+        assert_eq!(footer_of(&with(1 << 26, 0, 2)).groups.len(), 1);
+        assert_eq!(footer_of(&with(20_000, usize::MAX, 2)).groups.len(), 1);
+    }
+}
+
+/// Coding a block without the reference is given up once it is past what matters. The
+/// layout is still the one with the smaller sequence, and the blocks of the plain one
+/// are whole.
+#[test]
+fn a_trial_given_up_does_not_change_the_choice() {
+    let mut chosen = [0; 2];
+    for noisy in 0..8 {
+        // Blocks from a genome, which the reference suits, and blocks of two letters at
+        // random, which it does not.
+        let mut r = Rng(90);
+        let genome = r.bases(20_000);
+        let mut input = Vec::new();
+        for i in 0..4000 {
+            let s: Vec<u8> = if i / 500 < noisy {
+                (0..100).map(|_| b"AC"[r.below(2)]).collect()
+            } else {
+                let at = r.below(genome.len() - 100);
+                genome[at..at + 100].to_vec()
+            };
+            input.extend_from_slice(format!("@r:{i}\n").as_bytes());
+            input.extend_from_slice(&s);
+            input.extend_from_slice(b"\n+\n");
+            input.extend_from_slice(&[b'I'; 100]);
+            input.push(b'\n');
+        }
+        let input = [input];
+        // All in the first chunk.
+        let mut p = params();
+        p.shared_reference.as_mut().unwrap().first_chunk_spots = 1 << 20;
+        let archive = pack(&input, p.clone());
+        let plain = pack(
+            &input,
+            Params {
+                shared_reference: None,
+                ..p.clone()
+            },
+        );
+        assert!(archive == pack(&input, Params { threads: 9, ..p }));
+        let shared = is_shared(&archive);
+        chosen[usize::from(shared)] += 1;
+        if shared {
+            let seq = |a: &[u8]| inspect(IoCursor::new(a)).unwrap().seq_bytes;
+            assert!(seq(&archive) < seq(&plain), "{noisy}");
+        } else {
+            assert!(archive == plain, "{noisy}");
+        }
+        assert!(unpack(&archive).unwrap() == input[0], "{noisy}");
+    }
+    assert!(chosen[0] > 0 && chosen[1] > 0, "{chosen:?}");
+}
+
 /// A write error at any point of the archive ends compression with that error, with
 /// a thread encoding the next chunk and others behind it.
 #[test]

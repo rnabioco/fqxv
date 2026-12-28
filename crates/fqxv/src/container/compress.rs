@@ -976,7 +976,24 @@ fn compress_cut<R: Read + Send, W: Write>(
         drop(input);
         return compress_buffered(&text, writer, params, g);
     }
-    let next = || input.block(block_reads, seq_budget);
+    // An explicit block size is followed, and an archive that drops the order has its own
+    // way of cutting blocks.
+    let growing = params
+        .shared_reference
+        .as_ref()
+        .filter(|_| shared && params.block_seq_bytes == 0 && !drops_order(&params))
+        .filter(|_| !is_long_read(&lens))
+        .map(|s| (s.split_bases, s.min_blocks.max(1) as u64));
+    let mut before = 0u64;
+    let next = || {
+        let budget = growing.map_or(seq_budget, |(least, blocks)| {
+            let grown = least.max(before / blocks);
+            usize::try_from(grown).map_or(seq_budget, |b| b.clamp(1, seq_budget))
+        });
+        let block = input.block(block_reads, budget)?;
+        before += block.as_ref().map_or(0, TextBlock::bases);
+        Ok(block)
+    };
     let stats = if shared {
         compress_shared(writer, params, g, platform, next)?
     } else {

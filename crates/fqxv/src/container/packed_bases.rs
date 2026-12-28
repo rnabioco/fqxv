@@ -28,25 +28,34 @@ impl Default for PackedBases {
 
 impl PackedBases {
     pub(crate) fn new(seq: Vec<u8>) -> Self {
+        Self::pack(&seq).unwrap_or(Self::Raw(seq))
+    }
+
+    /// [`PackedBases::new`], for bases that something else still needs.
+    pub(crate) fn of(seq: &[u8]) -> Self {
+        Self::pack(seq).unwrap_or_else(|| Self::Raw(seq.to_vec()))
+    }
+
+    fn pack(seq: &[u8]) -> Option<Self> {
         let most = seq.len() / 4 / size_of::<(u32, u32, u8)>();
         if u32::try_from(seq.len()).is_err() {
-            return Self::Raw(seq);
+            return None;
         }
         let mut other: Vec<(u32, u32, u8)> = Vec::new();
         let mut at = 0;
         for run in seq.chunk_by(|&a, &b| a == b || (is_acgt(a) && is_acgt(b))) {
             if !is_acgt(run[0]) {
                 if other.len() == most {
-                    return Self::Raw(seq);
+                    return None;
                 }
                 other.push((at as u32, run.len() as u32, run[0]));
             }
             at += run.len();
         }
-        Self::Packed {
-            seq: PackedSeq::from_bases(&seq),
+        Some(Self::Packed {
+            seq: PackedSeq::from_bases(seq),
             other,
-        }
+        })
     }
 
     /// [`PackedBases::new`], by many threads.

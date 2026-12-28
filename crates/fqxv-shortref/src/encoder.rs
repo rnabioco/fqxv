@@ -205,7 +205,7 @@ impl ChunkBases {
         for &n in self.counts.iter().flatten() {
             write_varint(&mut out, n as u64);
         }
-        bases::encode_parts(&self.seq, &mut out)?;
+        bases::encode_parts(&self.seq, self.seq.len(), &mut out)?;
         Ok(out)
     }
 }
