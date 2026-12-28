@@ -160,6 +160,13 @@ Reads under 100 bases on average use 1 k-mer in 4 instead of 1 in 16, both in th
 and to assemble. A 36-base read holds 13 24-mers, so at 1 in 16 most have none sampled.
 See [Sampling for short reads](#sampling-for-short-reads).
 
+<a id="tag-reads"></a>**Tag reads.** A member of the spots whose reads are under 32 bases on average in
+a chunk, beside a member whose reads are not, holds tags such as the barcode and UMI
+of a 10x pair. Its reads are literals: they are not mapped, paired or added to the
+reference (#418). It is decided for the member, not read by read, so a mate trimmed
+short is still placed. Where every member is that short, as in 2x25, none is a tag.
+Single-end input that short does not take this layout at all.
+
 **3. Extend.** A read is novel if it scores above 49 + 30% of its length and its
 qualities predict fewer than 2 errors. Assemble novel reads and append contigs of
 two or more reads. During the first 80M spots, then also assemble reads that still
@@ -471,7 +478,7 @@ the user set a lower one.
 | Encryption | Each frame is sealed on its own, with a new domain tag. **All domains share one key and build the nonce from the index alone, so frames need indexes that blocks can never use**: 2^63 + ordinal. Parity covers the sealed bytes. With step 5 this would also allow `--max --encrypt` for short reads, which is refused today. |
 | Paired reads | Mates are coded together, as measured. |
 | Single-end | Measured with the earlier prototype only: 99.3 MB against 118.9 for `--max` on DRR174812 read 1. |
-| Groups of 3 or 4 (10x) | Untested. Map each member alone, and pair only members of similar length. Barcode reads will be literals or order-k. |
+| Groups of 3 or 4 (10x) | Untested. Map each member alone, and pair only members of similar length. Barcode reads are [tags](#tag-reads). |
 | Variable lengths | Supported by the design, untested. Reads over 1,023 bases are literals. |
 | Full-range quality | Not used by the decoder. The error limits in step 3 were tuned on four-value NovaSeq quality and need checking on older data. |
 | Threads | Assembly sorts by content, never by arrival, and slices are independent, so output does not depend on thread count. Hash maps must not be iterated in the encoder. |
