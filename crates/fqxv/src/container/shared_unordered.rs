@@ -231,8 +231,9 @@ struct Sorted {
     order: Vec<u32>,
     /// The places each block has.
     blocks: Vec<Range<usize>>,
-    /// The blocks as they came, which had the same places before.
+    /// The blocks as they came, and the places each had before.
     sources: Vec<Source>,
+    came: Vec<Range<usize>>,
     group: usize,
     naming: Naming,
     from: usize,
@@ -240,25 +241,39 @@ struct Sorted {
 
 impl Sorted {
     /// Place the reads of `chunk` on the reference, on `pool`, from a thread outside. Its
-    /// blocks stay there, until [`Sorted::take`].
+    /// blocks stay there, until [`Sorted::take`]. The sorted spots are cut into blocks of
+    /// the same sizes, or into `least` equal ones if that is more.
     fn new(
         pool: &rayon::ThreadPool,
         encoder: &mut Encoder,
         chunk: &Taking,
         group: usize,
+        least: usize,
     ) -> Result<(Pending, Self)> {
-        let blocks = chunk.blocks.iter();
-        let pending = Pending::begin(pool, encoder, blocks.clone().map(Taken::piece), group)?;
+        let pieces = chunk.blocks.iter().map(Taken::piece);
         let mut at = 0;
-        let places = blocks.map(|b| {
-            let n = b.lens.len() / group;
-            at += n;
-            at - n..at
-        });
+        let came: Vec<Range<usize>> = pieces
+            .clone()
+            .map(|p| {
+                let n = p.lens.len() / group;
+                at += n;
+                at - n..at
+            })
+            .collect();
+        let blocks = if least > came.len() {
+            (0..least)
+                .map(|i| at * i / least..at * (i + 1) / least)
+                .collect()
+        } else {
+            came.clone()
+        };
+        let spots = blocks.iter().map(Range::len).collect();
+        let pending = Pending::begin_as(pool, encoder, pieces, spots, group)?;
         let sorted = Sorted {
             order: pending.coded.order().unwrap_or_default().to_vec(),
-            blocks: places.collect(),
+            blocks,
             sources: Vec::new(),
+            came,
             group,
             naming: chunk.naming.clone(),
             from: chunk.from,
@@ -279,9 +294,9 @@ impl Sorted {
         for (&spot, place) in self.order[at.clone()].iter().zip(at) {
             let spot = spot as usize;
             // The block it came in, and its number there.
-            let i = self.blocks.partition_point(|b| b.end <= spot);
+            let i = self.came.partition_point(|b| b.end <= spot);
             let source = &self.sources[i];
-            let spot = spot - self.blocks[i].start;
+            let spot = spot - self.came[i].start;
             let bases = source.starts[spot]..source.starts[spot + 1];
             b.lens.extend_from_slice(&source.lens[spot * g..][..g]);
             source.seq.extend_into(bases.clone(), &mut b.seq);
@@ -548,7 +563,11 @@ fn write_unordered<W: Write>(
         group,
         table,
     };
-    let (pending, mut sorted) = Sorted::new(pool, &mut encoder, &first, group)?;
+    // If this is all there is, its few blocks are all that a reader can share out among
+    // its threads. With more to come there are enough.
+    let room = usize::try_from(bases / settings.split_bases.max(1)).unwrap_or(usize::MAX);
+    let least = settings.min_blocks.min(room);
+    let (pending, mut sorted) = Sorted::new(pool, &mut encoder, &first, group, least)?;
     let mut coded = pool.install(|| setup.sequence(pending, &sorted))?;
     let with = coded.size();
     let shared = u128::from(with) < without;
@@ -591,7 +610,7 @@ fn write_unordered<W: Write>(
             return Err(Error::Malformed("compression stopped"));
         };
         let pending;
-        (pending, sorted) = Sorted::new(pool, &mut encoder, &first, group)?;
+        (pending, sorted) = Sorted::new(pool, &mut encoder, &first, group, 1)?;
         sorted.take(pool, first.blocks)?;
         let parts;
         (coded, parts) = setup.both(pool, pending, &sorted)?;
@@ -613,7 +632,7 @@ fn write_unordered<W: Write>(
         let placing = threads.spawn(move || -> Result<()> {
             while let Some(chunk) = held.pop_front().or_else(|| later.next()) {
                 let rewrite = pool.install(|| encoder.rewrite())?;
-                let (pending, mut sorted) = Sorted::new(pool, &mut encoder, &chunk, group)?;
+                let (pending, mut sorted) = Sorted::new(pool, &mut encoder, &chunk, group, 1)?;
                 sorted.take(pool, chunk.blocks)?;
                 if tx.send((rewrite, pending, sorted)).is_err() {
                     break; // writing failed

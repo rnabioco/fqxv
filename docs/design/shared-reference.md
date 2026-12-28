@@ -522,6 +522,22 @@ differences:
 - *Later chunks have 6M spots too*. One of 2M is only two or three blocks of pairs, too few
   to keep the threads busy with quality.
 
+*Few blocks are cut into more.* Quality decodes on one thread per block, and at `-l 9` a
+block takes up to 4M reads or 256 MiB of bases. So 4M reads made two or three blocks, and decoded no
+faster than one thread gets through the largest; the clustered layout had 262,144 reads to
+a block. The sorted spots need not keep the input's blocks, so an input of one chunk is cut
+into six (`SharedReference::min_blocks`) if each then has 2^26 bases or more. Larger inputs
+have enough blocks. At `-l 9` with 44 threads, seconds to decode and archive size:
+
+| | input's blocks | **six blocks** |
+| --- | --- | --- |
+| GAIIx, SRR453566 read 1, 4M reads | 11.5 s, 98.30 MB | **3.4 s**, 98.43 MB (+0.14%) |
+| NovaSeq, DRR174812 read 1, 4M reads | 7.2 s, 53.86 MB | **5.8 s**, 53.88 MB (+0.05%) |
+| MiSeq, SRR2627175 read 1, 2.2M reads | 11.8 s, 158.23 MB | **4.5 s**, 158.86 MB (+0.40%) |
+
+Eight blocks on the first took 2.9 s and 0.19%, sixteen 2.3 s and 0.37%. The default layout
+still has the input's blocks.
+
 Measured with 32 threads, one run each, sizes in MB and memory in million KiB. The new
 archives were decoded by the code from before this change, and every spot matched the
 input. The genome's new archive was made on another node, of the same kind.
