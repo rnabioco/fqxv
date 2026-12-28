@@ -60,12 +60,12 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BAMCMP="${FQXV_BAMCMP:-${SCRATCH:-$HOME/scratch}/fqxv/tools/bin/bamcmp}"
 BINS="${FQXV_QUALITY_BINS:-bin8 bin4 bin2}"
 READS="${FQXV_READS:-4000000}"          # subsample cap; 0 = all reads
-REFDIR="$RESULTS_DIR/refs"
-WORK="$RESULTS_DIR/bam_identity"
+REFDIR="${FQXV_WORK_DIR:-$RESULTS_DIR}/refs"
+WORK="${FQXV_WORK_DIR:-$RESULTS_DIR}/bam_identity"
 OUT="$RESULTS_DIR/bam_identity.tsv"
 DATASET="${1:-${FQXV_BAM_DATASET:-ecoli_miseq}}"
 TMP="$WORK/tmp"
-mkdir -p "$REFDIR" "$WORK" "$TMP"
+mkdir -p "$RESULTS_DIR" "$REFDIR" "$WORK" "$TMP"
 
 FQDIGEST="${FQDIGEST:-${SCRATCH:-$HOME/scratch}/fqxv/tools/bin/fqdigest}"
 

@@ -28,6 +28,9 @@
 #   SRA_PANEL          panel TSV                 (default bench/sra_panel.tsv)
 #   SRA_POINTS         fqxv points               (default "max bin8 bin4 bin2")
 #   SRA_INCLUDE_LARGE  include size_class=large rows (default 0)
+#   SRA_ONLY           just this accession, into parts/sra.<accession>.tsv: one job
+#                      per run, put together by merge.sh (submit_parallel.sh)
+#   FQXV_WORK_DIR      where the archives go     (default $FQXV_RESULTS_DIR/work)
 set -euo pipefail
 
 MODE="${1:-all}"   # sizes | run | all
@@ -47,7 +50,11 @@ FQXV_BIN="${FQXV_BIN:-${CARGO_TARGET_DIR:-$(cd "$HERE/../.." && pwd)/target}/rel
 mkdir -p "$RESULTS_DIR"
 SIZES="$RESULTS_DIR/sra_sizes.tsv"       # cached .sra metadata (sizes phase)
 OUT="$RESULTS_DIR/sra_compare.tsv"       # the comparison table (run phase)
-WORK="$RESULTS_DIR/work"; mkdir -p "$WORK"
+if [[ -n "${SRA_ONLY:-}" ]]; then
+  mkdir -p "$RESULTS_DIR/parts"
+  SIZES="$RESULTS_DIR/parts/sizes.$SRA_ONLY.tsv" OUT="$RESULTS_DIR/parts/sra.$SRA_ONLY.tsv"
+fi
+WORK="${FQXV_WORK_DIR:-$RESULTS_DIR/work}"; mkdir -p "$WORK"
 
 # GNU time for wall + peak RSS; fall back to bash timing (RSS unknown = -1).
 GNU_TIME=""
@@ -69,6 +76,7 @@ measure() {  # measure CMD... -> MEAS_SECS, MEAS_RSS_KB, MEAS_RC
 # Rows of the panel, minus comments/blanks and (unless opted in) large runs.
 panel_rows() {
   grep -v '^#' "$PANEL" | awk 'NF' | while IFS=$'\t' read -r acc plat regime cls _; do
+    [[ -n "${SRA_ONLY:-}" && "$acc" != "$SRA_ONLY" ]] && continue
     [[ "$cls" == large && "$INCLUDE_LARGE" != 1 ]] && continue
     printf '%s\t%s\t%s\t%s\n' "$acc" "$plat" "$regime" "${cls:-small}"
   done

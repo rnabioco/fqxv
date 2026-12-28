@@ -46,6 +46,13 @@ case "$FQXV_CLUSTER_RESOLVED" in
 esac
 
 FQXV_PARTITION="${FQXV_PARTITION:-$_fqxv_def_partition}"
+# Nodes for the timed jobs of submit_parallel.sh: one CPU model, or times would not
+# compare. Bodhi's `rna` mixes four; these seven are Xeon Gold 6240R (2x24 cores).
+# Empty = anywhere. Jobs whose times are not used stay off these nodes.
+if [[ "$FQXV_CLUSTER_RESOLVED" == bodhi ]]; then
+  FQXV_TIMED_NODES="${FQXV_TIMED_NODES-compute[15-21]}"
+fi
+FQXV_TIMED_NODES="${FQXV_TIMED_NODES:-}"
 FQXV_QOS="${FQXV_QOS:-normal}"
 # Empty by default: on both clusters the user's default association works (this
 # is how the 2026-07-20 Bodhi run was submitted). Alpine associations are

@@ -1,112 +1,210 @@
 #!/usr/bin/env bash
-# Submit the benchmark as a parallel Slurm pipeline:
+# Submit the benchmarks as parallel Slurm jobs. Run from a login node:
 #
-#   prep (build + shared input digests)  ->  array of (dataset x tool) cells,
-#   each on its own exclusive node  ->  merge (assemble results.tsv + report).
+#   pixi run -e bench bash scripts/submit_parallel.sh                  # the matrix
+#   FQXV_SUITES="matrix docs4m decode sra bam human" pixi run ...      # everything published
 #
-# One measured tool per node keeps throughput clean while the whole matrix fans
-# out across the cluster. Run from the login node: `bash submit_parallel.sh`.
+#   build ─┬─> prep, one per dataset ──> cells, one per (dataset, tool) ──> merge
+#   fetch ─┘   (fetch: one per missing accession; a dataset waits only for its own)
+#
+# Suites:
+#   matrix   every tool of the platform on whole files, 16 CPUs (bench/RESULTS.md, README)
+#   docs4m   the first 4M reads of two Illumina runs, 44 threads (docs/benchmarks.md)
+#   decode   decode scaling to 32 threads, one job per (dataset, tool)
+#   sra      archive size against the native .sra, one job per run
+#   bam      alignment-level round trip
+#   human    the 30x human genome: 53 GB download, three modes one after another
+#
+# Where a job runs depends on whether its times are published (FQXV_TIMED_* in
+# toolsets.sh, all of docs4m, decode and human). Those get a whole node of one CPU model
+# (FQXV_TIMED_NODES in cluster.sh). The others are there for sizes and round trips,
+# which no machine changes: they share the other nodes, so that everything else can run
+# at once and the timed nodes come free sooner. The `alone`, `node` and `cpu` columns of
+# results.tsv say which was which. All work happens on the node's own disk.
+#
+# Requests are sized from the last full run (panels/last_run.tsv): cells of a dataset that
+# need about the same memory and time go in one array.
 #
 # Env knobs:
-#   FQXV_TOOLS    tool subset (default: all)
-#   FQXV_MAXPAR   optional cap on concurrent array tasks (default: none — the
-#                 scheduler decides; set only to deliberately throttle)
+#   FQXV_SUITES       what to run                   (default: matrix)
+#   FQXV_DATASETS     labels of datasets.tsv        (default: all)
+#   FQXV_ONLY         long | short: one read class
+#   FQXV_TOOLS        one tool list for every platform; FQXV_LR_TOOLS_ONT and
+#                     FQXV_LR_TOOLS_HIFI replace just that platform's
+#   FQXV_BIN          a binary to measure instead of building this checkout
+#   FQXV_ENV          prefix of the pixi `bench` environment (default: the active one),
+#                     for a worktree without its own
 #   FQXV_DATA_DIR / FQXV_RESULTS_DIR  as in run_bench.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RESULTS_DIR="${FQXV_RESULTS_DIR:-${SCRATCH:-$HOME/scratch}/fqxv/results}"
-DATA_DIR="${FQXV_DATA_DIR:-${SCRATCH:-$HOME/scratch}/fqxv/data}"
-# Tool sets are platform-aware, so short- and long-read datasets share one matrix
-# (this replaces the old standalone longread*.sbatch serial loops). Short-read
-# (Illumina) gets the full field matrix; ONT/PacBio get the long-read set with
-# CoLoRd and platform-appropriate quality bins. The sets themselves live in
-# toolsets.sh, shared with run_bench.sh so the two drivers cannot drift apart.
 # shellcheck source=./toolsets.sh
 . "$HERE/toolsets.sh"
-# Partition/QoS/account for whichever cluster this is (Bodhi `rna` by default,
-# Alpine `amilan` when detected or FQXV_CLUSTER=alpine). Passed explicitly to
-# every sbatch below so the submission does not depend on each .sbatch file's
-# own default — those had drifted and a plain run on Bodhi queued against
-# `amilan`, which does not exist there.
 # shellcheck source=./cluster.sh
 . "$HERE/cluster.sh"
-# FQXV_TOOLS overrides every platform's set with one explicit list (no platform
-# filtering) — for running a specific tool everywhere. FQXV_LR_TOOLS_ONT /
-# FQXV_LR_TOOLS_HIFI override just that platform.
-TOOLS="${FQXV_TOOLS:-}"
-LR_TOOLS_ONT="${FQXV_LR_TOOLS_ONT:-}"
-LR_TOOLS_HIFI="${FQXV_LR_TOOLS_HIFI:-}"
-MAXPAR="${FQXV_MAXPAR:-}"   # empty = no cap; the scheduler manages concurrency
 
-mkdir -p "$RESULTS_DIR"
-# Slurm writes job output relative to the submission dir, so the #SBATCH --output
-# directives would litter the repo root. Directives cannot expand variables, so
-# the submitter overrides them here and keeps every log with its results.
-LOG_DIR="$RESULTS_DIR/logs"
-mkdir -p "$LOG_DIR"
-CELLS="$RESULTS_DIR/cells.tsv"
-: > "$CELLS"
-# datasets.tsv columns: accession label platform layout quality approx_gz reference
-while read -r acc label platform layout quality approx _; do
-  [[ -z "${acc:-}" || "$acc" == \#* ]] && continue
-  # Optional read-class filter: FQXV_ONLY=long|short restricts the matrix to one
-  # class (e.g. `FQXV_ONLY=long` for a CoLoRd head-to-head without the short-read
-  # field). Empty runs everything.
-  [[ -n "${FQXV_ONLY:-}" && "$(fqxv_read_class "$platform")" != "$FQXV_ONLY" ]] && continue
-  # Tool set by platform, unless explicitly overridden.
-  if [[ -n "$TOOLS" ]]; then
-    sel="$TOOLS"
-  else
-    case "$platform" in
-      MinION|GridION|PromethION|*[Nn]anopore*|ONT)
-        sel="${LR_TOOLS_ONT:-$FQXV_TOOLSET_ONT}" ;;
-      SequelII|Sequel*|Revio|*[Hh]iFi*|PacBio*)
-        sel="${LR_TOOLS_HIFI:-$FQXV_TOOLSET_HIFI}" ;;
-      *)
-        sel="$(fqxv_toolset_for_platform "$platform")" ;;
-    esac
+BASE="${SCRATCH:-$HOME/scratch}/fqxv"
+R="${FQXV_RESULTS_DIR:-$BASE/results}"
+SUITES="${FQXV_SUITES:-matrix}"
+PANEL="$HERE/../panels/datasets.tsv"
+export FQXV_BENCH; FQXV_BENCH="$(cd "$HERE/.." && pwd)"
+export FQXV_ENV="${FQXV_ENV:-${CONDA_PREFIX:-}}"
+export FQXV_DATA_DIR="${FQXV_DATA_DIR:-$BASE/data}" FQXV_TOOLS_DIR="${FQXV_TOOLS_DIR:-$BASE/tools}"
+export FQDIGEST="$FQXV_TOOLS_DIR/bin/fqdigest" FQXV_BAMCMP="$FQXV_TOOLS_DIR/bin/bamcmp"
+[[ -x "$FQXV_ENV/bin/pigz" ]] ||
+  { echo "no bench environment: use \`pixi run -e bench\`, or set FQXV_ENV" >&2; exit 1; }
+[[ ! -e "$R/parts" ]] || { echo "$R already holds a run; set FQXV_RESULTS_DIR to a new one" >&2; exit 1; }
+mkdir -p "$R/logs" "$R/tasks" "$FQXV_DATA_DIR"
+
+# These would reach every job and override what its own command line says.
+MY_TOOLS="${FQXV_TOOLS:-}" MY_ONLY="${FQXV_ONLY:-}"
+unset FQXV_TOOLS FQXV_ONLY FQXV_RESULTS_DIR FQXV_READS FQXV_THREADS
+
+SHARED=() TIMED=(--exclusive --mem=0)
+if [[ -n "$FQXV_TIMED_NODES" ]]; then
+  SHARED=(--exclude="$FQXV_TIMED_NODES")
+  other="$(sinfo -h -N -p "$FQXV_PARTITION" -o %N | sort -u |
+    grep -vxF -f <(scontrol show hostnames "$FQXV_TIMED_NODES") | paste -sd, -)"
+  [[ -z "$other" ]] || TIMED+=(--exclude="$other")
+fi
+
+# submit NAME DEPENDENCY CPUS TIME SBATCH-OPTIONS... -- COMMAND   -> JID
+# A file in $R/tasks as COMMAND is an array: one task per line.
+submit() {
+  local name="$1" dep="$2" cpus="$3" time="$4" out="%j"; shift 4
+  local opts=(--job-name="fqxv-bench-$name" --comment="fqxv-bench-$name" --cpus-per-task="$cpus" --time="$time")
+  while [[ "$1" != -- ]]; do opts+=("$1"); shift; done
+  shift
+  if [[ "$1" == "$R/tasks/"* ]]; then
+    export FQXV_TASKS="$1"; opts+=(--array="1-$(wc -l < "$1")"); out="%A_%a"; set --
   fi
-  # Require data now, EXCEPT datasets prep stages itself (approx_gz='subsampled',
-  # e.g. HiFi) — prep runs before the array via the afterok dependency.
-  # Single-end runs land as either `${acc}.fastq` or `${acc}_0.fastq` depending
-  # on the run's member layout (sracha decides, not the --split flag), so test
-  # both — matching run_bench.sh. Missing the `_0` form silently dropped whole
-  # datasets from the matrix behind a single "[skip]" line.
-  if [[ "$approx" != "subsampled" \
-        && ! -f "$DATA_DIR/${acc}_1.fastq" && ! -f "$DATA_DIR/${acc}.fastq" \
-        && ! -f "$DATA_DIR/${acc}_0.fastq" ]]; then
-    echo "[skip] $label ($acc): no data in $DATA_DIR"
-    continue
+  [[ -z "$dep" ]] || opts+=(--dependency="$dep")
+  JID="$(sbatch --parsable "${FQXV_SBATCH_OPTS[@]}" --output="$R/logs/%x-$out.out" "${opts[@]}" \
+    "$HERE/../slurm/job.sbatch" "$@")"
+  printf '%s\t%s\t%s\n' "$JID" "$name" "$dep" | tee -a "$R/jobs.tsv"
+}
+
+# request LABEL TOOL -> CPUS_MEMORY_MINUTES of a shared cell: the last run's peak plus a
+# quarter plus 2 GB, in steps of 4 GB; three times its seconds plus 10 minutes for the
+# copy and the checks, as nodes differ. A cell that has not run before gets 32 GB, 2 h.
+request() {
+  local cpus=16
+  case "$2" in fqz_comp | fqzcomp5) cpus=4 ;; esac   # run without a thread count
+  awk -F'\t' -v d="$1" -v t="$2" -v c="$cpus" '
+    $1==d && $2==t { g = int(($4*1.25/1024 + 2 + 3.999)/4)*4; m = $3*3/60 + 10; hit=1 }
+    END { if (!hit) { g=32; m=120 }
+          printf "%d_%dG_%d\n", c, g, m<=15 ? 15 : m<=30 ? 30 : m<=60 ? 60 : m<=120 ? 120 : 240 }' \
+    "$HERE/../panels/last_run.tsv"
+}
+
+READY=""   # what every job needs first
+if [[ -z "${FQXV_BIN:-}" ]]; then
+  export FQXV_BIN="$R/bin/fqxv"
+  submit build "" 16 00:30:00 --mem=6G "${SHARED[@]}" -- scripts/build.sh
+  READY="afterok:$JID"
+fi
+export FQXV_BIN
+
+declare -A FETCHED
+need() {  # accession -> DEP: the build, and the download if the reads are not there
+  local acc="$1"
+  if ! compgen -G "$FQXV_DATA_DIR/$acc*.fastq" > /dev/null && [[ -z "${FETCHED[$acc]:-}" ]]; then
+    submit "fetch-$acc" "" 8 02:00:00 --mem=16G "${SHARED[@]}" -- "scripts/fetch.sh $acc"
+    FETCHED[$acc]="$JID"
   fi
-  for t in $sel; do
-    printf '%s\t%s\n' "$label" "$t" >> "$CELLS"
+  DEP="$READY"
+  [[ -z "${FETCHED[$acc]:-}" ]] || DEP="${DEP:+$DEP,}afterok:${FETCHED[$acc]}"
+}
+
+# matrix RESULTS CPUS READS DATASETS TOOLS TIMED-TOOLS SBATCH-OPTIONS...
+# Long reads first: they have the longest cells.
+matrix() {
+  local dir="$1" cpus="$2" reads="$3" only="$4" pinned="$5" timed="$6"; shift 6
+  local acc label platform layout class pass sel tool env ends=() t f cpus_ mem min
+  mkdir -p "$dir"
+  for pass in long short; do
+    while read -r acc label platform layout _; do
+      class="$(fqxv_read_class "$platform")"
+      [[ "$class" == "$pass" && ( -z "$MY_ONLY" || "$class" == "$MY_ONLY" ) ]] || continue
+      [[ -z "$only" || " $only " == *" $label "* ]] || continue
+      sel="$(fqxv_toolset_for_platform "$platform")"
+      case "$sel" in
+        "$FQXV_TOOLSET_ONT") sel="${FQXV_LR_TOOLS_ONT:-$sel}" ;;
+        "$FQXV_TOOLSET_HIFI") sel="${FQXV_LR_TOOLS_HIFI:-$sel}" ;;
+      esac
+      sel="${pinned:-$sel}"
+      [[ "$layout" == paired && -z "$reads" && " $sel " == *" fqxv "* ]] && sel="$sel fqxv-paired"
+      t="$timed"
+      [[ -n "$t" ]] || { [[ "$class" == long ]] && t="$FQXV_TIMED_LONG" || t="$FQXV_TIMED_SHORT"; }
+
+      env="FQXV_RESULTS_DIR=$dir FQXV_READS=$reads FQXV_ONLY_DATASET=$label"
+      f="$R/tasks/${dir##*/}.$label"
+      for tool in $sel; do
+        printf '%s\t%s\n' "$label" "$tool" >> "$dir/cells.tsv"
+        if [[ " $t " == *" $tool "* ]]; then
+          echo "$env FQXV_TOOLS=$tool FQXV_PART_TAG=$label.$tool FQXV_ALONE=yes scripts/run_bench.sh" >> "$f.timed"
+        else
+          echo "$env FQXV_TOOLS=$tool FQXV_PART_TAG=$label.$tool FQXV_ALONE=no scripts/run_bench.sh" >> "$f.shared.$(request "$label" "$tool")"
+        fi
+      done
+      need "$acc"
+      submit "prep-$label" "$DEP" 2 00:30:00 --mem=2G "${SHARED[@]}" -- "$env FQXV_PREP_ONLY=1 scripts/run_bench.sh"
+      DEP="afterok:$JID"
+      # A whole node each, so only their time needs sizing: no timed cell takes an hour.
+      if [[ -f "$f.timed" ]]; then
+        submit "$label-timed" "$DEP" "$cpus" 01:00:00 "${TIMED[@]}" "$@" -- "$f.timed"
+        ends+=("$JID")
+      fi
+      for t in "$f".shared.*; do
+        [[ -f "$t" ]] || continue
+        IFS=_ read -r cpus_ mem min <<< "${t##*.shared.}"
+        submit "$label" "$DEP" "$cpus_" "$min" --mem="$mem" "${SHARED[@]}" -- "$t"
+        ends+=("$JID")
+      done
+    done < <(grep -v '^#' "$PANEL" | awk 'NF')
   done
-done < <(grep -v '^#' "$HERE/../panels/datasets.tsv")
+  ENDS="$(IFS=:; echo "${ends[*]}")"
+}
 
-N="$(wc -l < "$CELLS")"
-[[ "$N" -gt 0 ]] || { echo "no cells generated (no datasets present?)"; exit 1; }
-echo "==> $N cells ($(wc -l < <(grep -v '^#' "$HERE/../panels/datasets.tsv" | awk 'NF')) datasets x tools) -> $CELLS"
-echo "==> cluster $FQXV_CLUSTER_RESOLVED: partition=$FQXV_PARTITION qos=$FQXV_QOS${FQXV_ACCOUNT:+ account=$FQXV_ACCOUNT}"
-
-# Fresh run: clear previous parts so the merge only sees this submission.
-rm -f "$RESULTS_DIR/parts"/results.*.tsv "$RESULTS_DIR/parts"/meta.*.tsv 2>/dev/null || true
-
-jid_prep=$(sbatch --parsable "${FQXV_SBATCH_OPTS[@]}" \
-                  --output="$LOG_DIR/%x-%j.out" "$HERE/../slurm/prep.sbatch")
-echo "prep   -> job $jid_prep"
-# Default: no concurrency cap — let the scheduler decide how many cells run at
-# once (each cell is one exclusive-ish node, so Slurm's partition limits already
-# bound it). Set FQXV_MAXPAR only to *deliberately* throttle.
-array="1-${N}"
-[[ -n "$MAXPAR" ]] && array="${array}%${MAXPAR}"
-jid_arr=$(sbatch --parsable "${FQXV_SBATCH_OPTS[@]}" --dependency=afterok:"$jid_prep" \
-                 --output="$LOG_DIR/%x-%A_%a.out" \
-                 --array="$array" "$HERE/../slurm/bench_cell.sbatch")
-echo "cells  -> job $jid_arr  (array $array)"
-jid_merge=$(sbatch --parsable "${FQXV_SBATCH_OPTS[@]}" --dependency=afterany:"$jid_arr" \
-                   --output="$LOG_DIR/%x-%j.out" "$HERE/../slurm/merge.sbatch")
-echo "merge  -> job $jid_merge"
-echo
-echo "watch:   squeue -u $USER"
-echo "results: $RESULTS_DIR/results.tsv  (rendered in fqxv-merge-${jid_merge}.out)"
+MAIN=""   # the jobs whose parts the merge of $R puts together
+for suite in $SUITES; do
+  case "$suite" in
+    human)
+      submit human "$READY" 32 04:00:00 "${TIMED[@]}" -- "FQXV_RESULTS_DIR=$R scripts/human30x.sh" ;;
+    decode)
+      f="$R/tasks/decode"
+      deps="$READY"; : > "$f"
+      for acc in DRR174812 DRR205413 SRR2627175; do
+        need "$acc"; deps="$deps,$DEP"
+        # gzip and pigz read the same file; every other tool needs its own.
+        for tools in fqxv fqxv-max "gzip pigz" zstd; do
+          echo "FQXV_RESULTS_DIR=$R FQXV_DECODE_DATASETS=$acc FQXV_DECODE_TOOLS='$tools' FQXV_PART_TAG=$acc.${tools%% *} scripts/decode_scaling.sh" >> "$f"
+        done
+      done
+      deps="$(tr , '\n' <<< "$deps" | awk 'NF && !seen[$0]++' | paste -sd, -)"
+      submit decode "$deps" 32 01:00:00 "${TIMED[@]}" -- "$f"; MAIN="$MAIN:$JID" ;;
+    sra)
+      while read -r acc _ _ size; do
+        [[ "$size" != large ]] || continue
+        need "$acc"
+        submit "sra-$acc" "$DEP" 16 00:30:00 --mem=24G "${SHARED[@]}" -- \
+          "FQXV_RESULTS_DIR=$R SRA_ONLY=$acc SRA_POINTS=max scripts/sra_compare.sh all"
+        MAIN="$MAIN:$JID"
+      done < <(grep -v '^#' "$HERE/../panels/sra_panel.tsv" | awk 'NF') ;;
+    bam)
+      need SRR2627175
+      submit bam "$DEP" 16 01:00:00 --mem=16G "${SHARED[@]}" -- "FQXV_RESULTS_DIR=$R scripts/bam_identity.sh ecoli_miseq" ;;
+    docs4m)
+      # As this table was always measured: 44 threads with the node's 96 CPUs open to them.
+      tools="fqxv fqxv-max fqxv-shuffle spring fqz_comp zstd19 xz9 gzip"
+      matrix "$R/docs4m" 44 4000000 "rnaseq_novaseq rnaseq_fullrange" "$tools" "$tools" --export=ALL,FQXV_BIND=0
+      submit merge-docs4m "afterany:$ENDS" 1 00:10:00 --mem=1G "${SHARED[@]}" -- "FQXV_RESULTS_DIR=$R/docs4m scripts/merge.sh" ;;
+    matrix)
+      matrix "$R" 16 "" "${FQXV_DATASETS:-}" "$MY_TOOLS" ""
+      MAIN="$MAIN:$ENDS" ;;
+    *) echo "unknown suite $suite" >&2; exit 1 ;;
+  esac
+done
+[[ -z "$MAIN" ]] ||
+  submit merge "afterany$MAIN" 1 00:10:00 --mem=1G "${SHARED[@]}" -- "FQXV_RESULTS_DIR=$R scripts/merge.sh"
+echo "results: $R (jobs.tsv, logs/, results.tsv)"

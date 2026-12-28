@@ -13,6 +13,10 @@
 #   FQXV_THREADS      threads for MT tools       (default: nproc)
 #   FQXV_INPUT        r1 | cat  (R1 only, or R1+R2 concatenated)  (default r1)
 #   FQXV_TOOLS        space-separated subset     (default: all)
+#   FQXV_READS        use only the first N reads (default: all)
+#   FQXV_WORK_DIR     archives and round trips   (default $RESULTS_DIR/work); an
+#                     array cell also copies its input there first, so on a node's
+#                     own disk the shared filesystem is not part of the timing
 set -euo pipefail
 
 DATA_DIR="${FQXV_DATA_DIR:-${SCRATCH:-$HOME/scratch}/fqxv/data}"
@@ -40,7 +44,7 @@ TOOLS="${FQXV_TOOLS:-}"
 # harness silently measures a stale ROOT/target/release leftover.
 FQXV_BIN="${FQXV_BIN:-${CARGO_TARGET_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/target}/release/fqxv}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORK="$RESULTS_DIR/work"
+WORK="${FQXV_WORK_DIR:-$RESULTS_DIR/work}"
 
 # From-source baselines (built by build_tools.sh) live here; fqzcomp5 needs its
 # htscodecs shared lib on LD_LIBRARY_PATH. PgRC is built but intentionally NOT
@@ -66,19 +70,22 @@ mkdir -p "$RESULTS_DIR" "$WORK"
 # Execution mode (for the parallel Slurm-array harness — see submit_parallel.sh):
 #   default        one node, all datasets x tools, sequential (clean throughput)
 #   FQXV_PREP_ONLY=1        compute per-dataset meta + input digests only, into
-#                          $RESULTS_DIR/prep/<label>.env, then exit (the shared,
-#                          expensive record-sort done once instead of per cell)
+#                          $RESULTS_DIR/prep/<label>.env, then exit (done once
+#                          instead of per cell); with FQXV_ONLY_DATASET, for that
+#                          dataset alone, so that datasets can be prepared at once
 #   FQXV_PART_TAG=<tag>     one array cell: run FQXV_ONLY_DATASET x FQXV_TOOLS,
 #                          reuse the prep digests, append rows to a private part
-#                          file $RESULTS_DIR/parts/results.<tag>.tsv (no header)
+#                          file $RESULTS_DIR/parts/results.<tag>.tsv
 PREP_ONLY="${FQXV_PREP_ONLY:-0}"
 PART_TAG="${FQXV_PART_TAG:-}"
 if [[ -n "$PART_TAG" ]]; then
   mkdir -p "$RESULTS_DIR/parts"
   RESULTS="$RESULTS_DIR/parts/results.$PART_TAG.tsv"
-  META="$RESULTS_DIR/parts/meta.$PART_TAG.tsv"
-  : > "$RESULTS"
-  : > "$META"
+  META=/dev/null
+elif [[ "$PREP_ONLY" == 1 && -n "${FQXV_ONLY_DATASET:-}" ]]; then
+  mkdir -p "$RESULTS_DIR/parts"
+  RESULTS=/dev/null
+  META="$RESULTS_DIR/parts/meta.$FQXV_ONLY_DATASET.tsv"
 else
   RESULTS="$RESULTS_DIR/results.tsv"
   META="$RESULTS_DIR/meta.tsv"
@@ -229,12 +236,11 @@ decompress() {  # tool comp out_rt
 
 # results.tsv columns: per-stream sizes are fqxv-only (-1 for other tools);
 # rt_ok is now a *content* multiset check; deterministic is a 1-thread vs
-# N-thread byte-identity check (fqxv only, else n/a). Part files carry no header
-# (the merge step adds one); prep writes meta.tsv but not results.tsv.
-if [[ -z "$PART_TAG" ]]; then
-  echo -e "dataset\torig_bytes\tn_records\tn_bases" > "$META"
-  [[ "$PREP_ONLY" == 1 ]] || echo -e "dataset\ttool\torig_bytes\tcomp_bytes\tratio\tc_secs\td_secs\tc_rss_kb\td_rss_kb\tnames_bytes\tseq_bytes\tqual_bytes\trt_ok\tdeterministic\tqual_mae\tqual_rmse\tqual_pct_changed" > "$RESULTS"
-fi
+# N-thread byte-identity check (fqxv only, else n/a). `node` and `cpu` say where the
+# times were taken, `alone` whether the cell had that node to itself.
+echo -e "dataset\torig_bytes\tn_records\tn_bases" > "$META"
+[[ "$PREP_ONLY" == 1 ]] || echo -e "dataset\ttool\torig_bytes\tcomp_bytes\tratio\tc_secs\td_secs\tc_rss_kb\td_rss_kb\tnames_bytes\tseq_bytes\tqual_bytes\trt_ok\tdeterministic\tqual_mae\tqual_rmse\tqual_pct_changed\tnode\tcpu\talone" > "$RESULTS"
+WHERE="$(hostname -s)\t$(sed -n '/^model name/{s/.*: *//p;q}' /proc/cpuinfo)\t${FQXV_ALONE:-?}"
 
 mapfile -t rows < <(grep -v '^#' "$HERE/../panels/datasets.tsv" | awk 'NF')
 for row in "${rows[@]}"; do
@@ -281,10 +287,19 @@ for row in "${rows[@]}"; do
   [[ -f "$r1" ]] || r1="$DATA_DIR/${acc}_0.fastq"
   [[ -f "$r1" ]] || { echo "[skip] $label: $DATA_DIR/${acc}[_1|_0|].fastq missing (run fetch.sh)"; continue; }
   if [[ "$INPUT_MODE" == "cat" && -f "$r2" ]]; then
-    in="$WORK/${label}.fastq"
+    in="$RESULTS_DIR/input/${label}.cat.fastq"
+    mkdir -p "$RESULTS_DIR/input"
     [[ -f "$in" ]] || cat "$r1" "$r2" > "$in"
   else
     in="$r1"
+  fi
+  if [[ -n "${FQXV_READS:-}" ]]; then
+    sub="$RESULTS_DIR/input/${label}.fastq"
+    if [[ ! -s "$sub" ]]; then
+      mkdir -p "$RESULTS_DIR/input"
+      head -n $(( FQXV_READS * 4 )) "$in" > "$sub.tmp"; mv "$sub.tmp" "$sub"
+    fi
+    in="$sub"
   fi
 
   # Meta + reference content digests. The digest is an expensive full-file
@@ -302,6 +317,8 @@ for row in "${rows[@]}"; do
     in_full="$(record_digest "$in" full)"
     in_noqual="$(record_digest "$in" noqual)"
     in_nonames="$(record_digest "$in" nonames)"
+    # What a correct round trip through each of fqxv's bin tables gives.
+    for b in bin8 bin4 bin2; do printf -v "in_$b" %s "$(record_digest_binned "$in" "$b")"; done
     if [[ "$PREP_ONLY" == 1 ]]; then
       mkdir -p "$RESULTS_DIR/prep"
       {
@@ -312,16 +329,24 @@ for row in "${rows[@]}"; do
         printf "in_full=%q\n" "$in_full"
         printf "in_noqual=%q\n" "$in_noqual"
         printf "in_nonames=%q\n" "$in_nonames"
+        for b in in_bin8 in_bin4 in_bin2; do printf "%s=%q\n" "$b" "${!b}"; done
       } > "$prep"
     fi
   fi
-  # meta.tsv is authored by the sequential run or the prep phase, never by cells.
-  [[ -z "$PART_TAG" ]] && echo -e "${label}\t${orig_bytes}\t${nrec}\t${nbases}" >> "$META"
+  # meta.tsv is authored by the sequential run or the prep phase, never by cells
+  # (theirs goes to /dev/null).
+  echo -e "${label}\t${orig_bytes}\t${nrec}\t${nbases}" >> "$META"
   echo "==> $label  ($(numfmt --to=iec "$orig_bytes"), $nrec reads, $(numfmt --to=iec "$nbases") bases)"
   # Prep phase stops here — no compression, just the shared digests + meta.
   [[ "$PREP_ONLY" == 1 ]] && continue
 
+  # Array cell: work on a copy beside the output, normally on the node's own disk.
+  if [[ -n "$PART_TAG" && -n "${FQXV_WORK_DIR:-}" && "$TOOLS" != fqxv-paired ]]; then
+    cp "$in" "$WORK/$label.fastq"; in="$WORK/$label.fastq"
+  fi
+
   for tool in $TOOLS; do
+    [[ "$tool" == fqxv-paired ]] && continue   # below: it takes both mates
     # Map tool label -> binary name to probe availability.
     case "$tool" in
       gzip) bin=pigz ;; zstd19) bin=zstd ;; xz9) bin=xz ;; pgrc) bin=PgRC ;;
@@ -346,7 +371,7 @@ for row in "${rows[@]}"; do
       echo "  [miss] $tool ($missing_reason)"
       # Same shape as a failed-compress row (0 bytes, ratio 0.000) so report.py
       # ranks it last; -1 marks "not measured" rather than "measured as zero".
-      echo -e "${label}\t${tool}\t${orig_bytes}\t0\t0.000\t-1\t-1\t-1\t-1\t-1\t-1\t-1\tmiss\tn/a\t-1\t-1\t-1" >> "$RESULTS"
+      echo -e "${label}\t${tool}\t${orig_bytes}\t0\t0.000\t-1\t-1\t-1\t-1\t-1\t-1\t-1\tmiss\tn/a\t-1\t-1\t-1\t${WHERE}" >> "$RESULTS"
       continue
     fi
     pfx="$WORK/${label}.${tool}"; rt="$WORK/${label}.${tool}.rt.fastq"
@@ -391,8 +416,9 @@ for row in "${rows[@]}"; do
     if [[ -f "$rt" ]]; then
       if is_lossy "$tool"; then
         scheme="$(bin_scheme "$tool")"
+        expect="in_$scheme"
         if [[ "$scheme" != none ]]; then
-          [[ "$(record_digest "$rt" full)" == "$(record_digest_binned "$in" "$scheme")" ]] && rt_ok="yes"
+          [[ "$(record_digest "$rt" full)" == "${!expect}" ]] && rt_ok="yes"
         else
           [[ "$(record_digest "$rt" noqual)" == "$in_noqual" ]] && rt_ok="yes"
         fi
@@ -419,14 +445,19 @@ for row in "${rows[@]}"; do
       printf '  %-13s ratio=%-6s c=%ss d=%ss rss=%sK rt=%s det=%s\n' \
         "$tool" "$ratio" "$c_secs" "$d_secs" "$c_rss" "$rt_ok" "$deterministic"
     fi
-    echo -e "${label}\t${tool}\t${orig_bytes}\t${comp_bytes}\t${ratio}\t${c_secs}\t${d_secs}\t${c_rss}\t${d_rss}\t${names_b}\t${seq_b}\t${qual_b}\t${rt_ok}\t${deterministic}\t${qmae}\t${qrmse}\t${qpct}" >> "$RESULTS"
+    echo -e "${label}\t${tool}\t${orig_bytes}\t${comp_bytes}\t${ratio}\t${c_secs}\t${d_secs}\t${c_rss}\t${d_rss}\t${names_b}\t${seq_b}\t${qual_b}\t${rt_ok}\t${deterministic}\t${qmae}\t${qrmse}\t${qpct}\t${WHERE}" >> "$RESULTS"
     rm -f "$pfx".* "$rt"
   done
 
   # --- fqxv paired self-check: exercise per-spot interleaving of R1+R2 (the
   # container feature `cat` mode bypasses). Not part of the comparison table;
   # recorded as a `fqxv-paired` row so its size/streams/losslessness are tracked.
-  if [[ -f "$r2" ]] && is_fqxv fqxv && [[ -x "$FQXV_BIN" ]] && [[ " $TOOLS " == *" fqxv "* ]]; then
+  # A sequential run does it after the tools; a parallel one gives it its own cell.
+  if [[ -f "$r2" && -x "$FQXV_BIN" && -z "${FQXV_READS:-}" ]] &&
+     [[ " $TOOLS " == *" fqxv-paired "* || ( -z "$PART_TAG" && " $TOOLS " == *" fqxv "* ) ]]; then
+    if [[ -n "${FQXV_WORK_DIR:-}" ]]; then
+      cp "$r1" "$r2" "$WORK/"; r1="$WORK/${r1##*/}"; r2="$WORK/${r2##*/}"
+    fi
     pcat="$WORK/${label}.paircat.fastq"; cat "$r1" "$r2" > "$pcat"
     p_orig="$(stat -Lc %s "$pcat")"
     p_full="$(record_digest "$pcat" full)"
@@ -457,7 +488,7 @@ for row in "${rows[@]}"; do
     fi
     ratio="$(awk -v o="$p_orig" -v c="$comp_bytes" 'BEGIN{printf "%.3f", (c>0)?o/c:0}')"
     printf '  %-13s ratio=%-6s c=%ss d=%ss rt=%s (R1+R2 interleaved)\n' "fqxv-paired" "$ratio" "$c_secs" "$d_secs" "$rt_ok"
-    echo -e "${label}-paired\tfqxv-paired\t${p_orig}\t${comp_bytes}\t${ratio}\t${c_secs}\t${d_secs}\t${c_rss}\t${d_rss}\t${names_b}\t${seq_b}\t${qual_b}\t${rt_ok}\tn/a\t-1\t-1\t-1" >> "$RESULTS"
+    echo -e "${label}-paired\tfqxv-paired\t${p_orig}\t${comp_bytes}\t${ratio}\t${c_secs}\t${d_secs}\t${c_rss}\t${d_rss}\t${names_b}\t${seq_b}\t${qual_b}\t${rt_ok}\tn/a\t-1\t-1\t-1\t${WHERE}" >> "$RESULTS"
     rm -f "$pcat" "$pfx".* "${rt}"_* "${rt}.all"
   fi
 done
