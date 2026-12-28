@@ -20,6 +20,286 @@ be announced as a breaking change; see the
 
 <!-- towncrier release notes start -->
 
+## [0.9.0] - 2026-12-28
+
+### Added
+- **`compress --rm-source`** (#201) deletes the input files once the archive is known to
+  hold them: it decodes the archive, compares it byte for byte with the inputs read again,
+  and flushes it to disk first. After any error or interruption every input is still there.
+  It is refused for stdin, symbolic links, an input that is also the output, and options
+  that do not keep the quality scores, names and order.
+- **`--encrypt` with read grouping** (#293). Encrypting long reads no longer turns grouping
+  off, so those archives are as small as unencrypted ones (up to 39% smaller on Revio than
+  before). The read order is sealed with the rest and cannot be removed or changed, and a
+  cut-off archive is noticed even when it is streamed. Reads that have to wait in a
+  temporary file are encrypted there under a key that is never stored. Released versions
+  refuse these archives and ask for an upgrade.
+- **`Reader.read_batch(n)` in Python** (#307) returns the next `n` records as a list, for
+  less overhead than iterating one at a time.
+- **`--max-lossy`** (#320) writes the smallest archive by rounding quality scores to the
+  coarsest table for the platform: 2 levels for short reads, 4 for Nanopore, 5 for
+  PacBio. Sequence, names and read order are kept exactly.
+- **A container layout for short reads coded against a shared reference** (#342). It
+  assembles a reference from the reads, stores it between the blocks, and keeps the
+  reads in file order. The new default uses it when it is smaller. Older releases refuse
+  these archives.
+- **A container layout for qualities coded from a table fitted to the file** (#349).
+  For Illumina qualities that take four values, a table is stored twice after the
+  header and each block keeps whichever quality stream is smaller, its usual one or
+  one coded from the table. The new default uses it for such files (see
+  Changed). Older releases refuse these archives.
+- **Shared-reference archives can be repaired, encrypted and read at random** (#342).
+  Each frame of the reference now carries parity, about 3% of its size, from which
+  `decompress --recover` rebuilds a short run of damage; if a frame is lost, it keeps the
+  blocks that do not need it. `--encrypt` works with these archives. `SequenceReader`, in
+  Rust and Python, reads the sequence of single row groups, as do `read_sequences`,
+  `read_block` and `fqxv.remote`.
+- **Archives record where they came from.** `compress` stores each input file's name (without
+  its folder), the size and XXH3-128 hash of its FASTQ and, if it is gzipped, the size and MD5 of the file. `--metadata FILE` adds a JSON document
+  of your own, stored compressed. `fqxv info` shows all of it, as does `fqxv.read_metadata()`
+  in Python, and `verify --source` decodes an archive and compares it with the recorded hashes. Because the
+  name is stored, the same reads from a renamed file give a slightly different archive; `--source-info
+  checksums` leaves names out, and `--source-info none` records nothing. In an encrypted archive the record is
+  encrypted. It does not keep an older release from reading an archive.
+- **Warnings about options that do nothing or give something up** (#320). `compress` warns
+  when `--keep-order`, `--no-rescue` or `--block-reads` has no effect, when `--order
+  shuffle` discards read order and names, and when reordering holds a large input in
+  memory, with the least that takes. `--quiet` silences them.
+
+### Changed
+- **`compress` warns when blocks are mostly overhead** (#133). Every block costs about 5 kB
+  whatever it holds, so a very small `--block-reads` on a large input makes a huge archive.
+  It still writes what was asked for. It also says so when grouping long reads replaced the
+  `--block-reads` given.
+- **Default Nanopore archives decode in parallel** (#273). The new default lays Nanopore
+  reads out as `--fast` does, in 64 MiB blocks with segmented qualities, instead of the
+  smallest layout, which decoded no faster on 32 threads than on two. That layout cost
+  1.6% of the archive when it was measured at level 5. PacBio and short reads are
+  unchanged, and `--level 9` still writes the larger blocks.
+- **Long reads use the memory there is** (#304). A block of long reads can take several
+  gigabytes to code, quality model copies included, and there used to be one a thread
+  whatever the machine had. Compression and decompression now keep fewer in memory if
+  more would not fit in three quarters of what the machine, or a control group such as a
+  Slurm job's, has left. Archives do not depend on it. With enough memory nothing
+  changes, and `--threads` still lowers the use further. Linux only; encrypted archives
+  are not limited when they are decoded. Library callers can set the figure with
+  `Params::memory` and `DecodeOptions::memory`.
+- **The default is now the smallest lossless archive** (#320). `fqxv compress` does what
+  `--max` did: on a 30x human genome, 10.1 GB instead of 31.6 GB. It takes more time and
+  memory, about 43 GB for that genome against 9.5 GB with `--fast`, and releases up to 0.8 cannot read most of these
+  archives. `--fast` has the settings of the old default, and `--level N` implies it. Its archives are not always
+  readable by 0.8 either: not those of long reads, nor of most Illumina runs, whose names are coded in a
+  new form. `--max` still works and is still lossless, but is deprecated and warns.
+  `--encrypt` now accepts spots of more than four reads at every setting.
+- **Smaller PacBio HiFi archives** (#336, closes #301). PacBio blocks are now also
+  coded with the multi-reference tiler, kept when it is the smallest, and the
+  consensus codecs are skipped for the rest of a file once they are hopeless on its
+  first block. A full Revio WGS run is 12.5% smaller and compresses faster; some
+  other PacBio runs take up to 2.2× as long. No format change.
+- **Smaller long-read archives** (#339). Long-read blocks are now also coded with a
+  match model that follows overlaps on either strand through sequencing errors, kept
+  when it is the smallest. A full Revio WGS run is 12.7% smaller and recent Nanopore
+  runs are 1–4% smaller. LZMA and the consensus codecs are no longer coded where they
+  cannot win, so the same runs compress up to twice as fast. Archives that use it need
+  this release to read; short-read archives are unchanged.
+- **Much smaller ordinary-coverage HiFi archives** (#340), by default. Overlapping long
+  reads are now stored in the same block wherever they are in the file, when that is
+  smaller. A full Revio WGS run goes from 22.2× to 36.3× (38.5× with the quality model of #348). The original read order is
+  recorded and restored. Compressing takes up to about three times as long, and more than 2 GiB
+  of FASTQ waits in a temporary file (`--temp-dir`) on both sides; `decompress
+  --any-order` avoids that. Older releases refuse these archives.
+- **Maximum compression codes short reads against a shared reference** (#342). What was
+  `--max`, and is now the default, assembles a reference from the reads instead of
+  reordering them, so single-end reads now come back in their original order, paired
+  archives no longer store a permutation, and it works with `--encrypt`. These archives
+  need this release or newer to read.
+  Long reads are unchanged.
+- **Smaller archives of NovaSeq reads, by default** (#369). For Illumina qualities that
+  take four values, the default mode now codes quality from a table fitted to the file,
+  together with the shared reference, wherever that is smaller. Two whole NovaSeq runs are
+  2.0% and 3.1% smaller (quality 7.2% and 5.0%) and take 26 to 36% less CPU to
+  decompress, though up to 2 s more on 32 threads. `--encrypt`
+  seals the table. Reading only the qualities of such an archive now also reads its
+  sequence. `--fast`, `--level` and `--order any` are unchanged, and so is any file whose
+  qualities take more than four values. Releases up to 0.8.1 refuse these archives and ask
+  for an upgrade; this release reads all older ones.
+- **`--order shuffle` codes short reads against the shared reference, and now discards the
+  order and names of pairs too** (#384). It sorts reads by position within each chunk of
+  the file, where it used to cluster the whole input in memory. Sequence and quality are
+  kept exactly, and mates, or the two to four reads of a 10x spot, stay together and in their
+  order. The original order and names are not kept: reads are numbered instead. Up to 0.8
+  that was so for single-end reads only, while pairs kept both; use the default to keep
+  them. Archives came out 7 to 29% smaller than before for single-end reads, and 10 to 25%
+  smaller than the default for pairs (for more than 25 million
+  spots, see #395). Order and names are still kept with `--keep-order`,
+  for more than four reads per spot, for several with `--no-rescue`, and for pairs that overlap
+  too little to gain. `--order any` now writes what the default does for short reads of 32
+  bases or more, which was smaller in every test. `--order shuffle` archives of short reads need this
+  release to read; older releases ask for an upgrade. All older archives still decode.
+- **`--threads` defaults to all available cores** (#320), as its help implied, instead of
+  16. On a machine with more than 16 cores this is faster and takes more memory; pass
+  `--threads 16` for the old behaviour. Archives do not depend on the number of threads.
+
+### Fixed
+- **`decompress --recover` with a wrong passphrase is an error** (#293). It used to report
+  every block as corrupt and write an empty file.
+- **Decoding no longer hangs on a corrupt quality stream** (#335).
+- **Published HiFi comparisons against CoLoRd were wrong** (#337). The benchmark harness
+  ran CoLoRd's Nanopore mode (`compress-ont`) on PacBio HiFi data. With `compress-pbhifi`,
+  CoLoRd is ahead of fqxv on sequence on every long-read set measured then, and much
+  smaller overall on a Revio WGS run (31.7× at `-p ratio` against 19.6× for fqxv before
+  read grouping, which reaches 36.3×; see #340). CoLoRd's `-p ratio` preset, now measured
+  too, is also ahead on the Nanopore set (3.15× against 3.06×). Claims in earlier entries
+  below that fqxv reached or passed CoLoRd rest on the old runs; see `docs/benchmarks.md`.
+- **A write error during compression is returned instead of hanging** (#357). When
+  the output could not be written, for example on a full disk, streaming compression
+  of an input with many blocks still to read could wait forever. It now stops and
+  reports the error.
+- **The `--order shuffle` warning says what is lost** (#372). It replaces all original read
+  names with numbers. The warning and help said that it did so only for
+  names that count, such as SRA's.
+- **A crafted long-read archive no longer aborts `decompress`.** A read coded against a
+  reference could copy from beyond the reference's end, which stopped the program with
+  `range start index out of range`. Such an archive is now refused as corrupt. Files damaged
+  by accident were not affected, because their checksums fail first.
+- **Names of more than 64 parts can be read back.** A name is split where digits and other
+  characters meet. If a block's names averaged more than 64 such parts, as long Nanopore
+  headers can, the archive was written but its names could not be decoded, and `decompress`
+  failed with `op run too long`. The archives themselves are intact, and this release
+  reads them.
+- A damaged footer offset near the largest 64-bit value is now refused as out of range.
+  It could overflow the bounds check, which panics in a build with overflow checks.
+- A damaged reference frame declaring a length near the largest 64-bit value is now
+  skipped. It could overflow a sum, which panics in a build with overflow checks.
+
+### Performance
+- **Long-read order-k stops early** (#305). The order-k sequence streams, one of them
+  with the hashed table of level 8 and above, are now coded after a long-read block's
+  other candidates and dropped as soon as they are longer than the best of those.
+  Archives do not change. `FQXV_DIAG_SEQ` codes both in full and reports each.
+- **Fewer allocations and copies** (#307). Compressing paired files no longer allocates
+  per record and reads its inputs in larger pieces (about 15% faster on a GAIIx run at 32
+  threads with `--fast`); read names are rebuilt without allocating per token (about 10%
+  off decompressing it); and `decompress_records`, `RecordReader` and Python's
+  `fqxv.open` hand out records without going through FASTQ text. Archives and decoded
+  output are unchanged.
+- **Faster sequence and quality coders** (#335). Archives are byte-identical. With
+  32 threads on the GAIIx test set, compression went from 12.0 to 8.6 s and
+  decompression from 11.2 to 6.3 s; `-l9` compression went from 48.1 to 18.9 s.
+- **Faster `--order any` compression of short reads** (#347), and of spots of more than
+  four reads by default. Archives are byte-identical. Paired inputs are parsed on one
+  thread per file, the reference frame is coded while the blocks are, and the reference
+  assembly and overlap-merge use flatter data structures. With 32 threads, a 3.1 GB paired
+  bacterial genome went from 33 to 22 s and a 1.5 GB RNA-seq pair from 31 to 20 s, with
+  0.7 and 2.3 GB less peak memory.
+- **Smaller long-read quality** (#348). Long-read qualities are coded with contexts
+  that see the whole homopolymer around each base, the read's mean quality and a
+  six-base window. Archives are 3.6 to 5.6% smaller on the Revio, Sequel II and ONT
+  test sets. The cost is on alphabets of more than eight qualities (Sequel II, ONT):
+  decompression takes 2 to 2.3 times as long, and the quality model takes up to
+  500 MiB per thread instead of 336 MiB. These archives need this release or newer to read;
+  releases from v0.3.0 on refuse them and ask to upgrade. When the input is coded as
+  it is read and its first block holds short reads, long reads further on are coded
+  as before. All archives since v0.3.0 still decode, and short-read archives are
+  unchanged.
+- **Faster PacBio HiFi compression** (#378). Compressing a 300x bacterial run takes 256 s
+  instead of 3,376 s, or 156 s instead of 1,010 s with `--fast`; a Revio amplicon run is about 6
+  times as fast and a full Revio WGS run 1.3 to 1.7 times. The first block, or a quarter of it,
+  now decides which of the slow sequence codecs the rest of the file is coded with, instead
+  of coding every block with all of them. Archives of the four test files are not larger, but
+  a file whose later blocks are unlike its first can be. The shared reference is built from
+  fewer reads on deep data, which changes `--fast` archives slightly. No format change.
+- **A NEON path for the static quality table** (#386). 64-bit ARM, Linux and Apple
+  silicon, no longer runs the scalar coder for four-value qualities, in either
+  direction. Archives are byte-identical on every CPU, as before.
+- **`--order shuffle` builds the shared reference before it codes large inputs** (#395), as the
+  default does. A 30x human genome came to 8.90 GB, against 9.58 GB when each chunk was coded as
+  it came and 10.20 GB for the default, with peak memory down from 69 to 41 million KiB
+  (default 39). Reads and qualities that wait are now packed, which lowers memory for smaller
+  files too. It does not
+  always pay: two files only a little over one chunk (27.6 and 30.6 million spots of ATAC-seq
+  and ChIP-seq) came out 0.4% and 0.1% larger than without it, in 27 to 37% more time. Files of one chunk (up to about 25 million
+  spots) are coded as before, and neither the format nor the default's output changes.
+- **No more stalls while compressing against a shared reference** (#406). A thread waiting in
+  the middle of a step of the sequence coder could start on a whole block's qualities, and that
+  step, then the coder and then the reader waited for it, with most threads idle for seconds at
+  a time. Threads now start on a block only between steps. Archives are byte-identical.
+- **Faster alignment of long reads.** Banded alignment now computes 64 cells at a time in
+  ordinary integer registers, on any CPU, and wavefront alignment compares eight bases at a
+  time. With 16 threads, on top of the faster overlap search, compressing an ONT run takes 55 s
+  instead of 134 s, or 19 s instead of 30 s with `--fast`; `--fast` on three PacBio HiFi runs
+  takes 11 to 56% less time. Archives are unchanged, byte for byte.
+- **Faster default compression with much less memory.** A thread waiting on one
+  block's streams could pick up a whole further block, holding finished blocks in
+  memory; a block's streams are now independent tasks. Gzip input inflates on its own
+  thread per file, BGZF input gets more inflate workers, and checksums use the CPU's
+  CRC-32C instruction. Archives are unchanged, byte for byte.
+- **Faster overlap search on long reads.** The minimizer index is looked up from a table of
+  hash prefixes, anchors are grouped without a full sort, and chaining stops as soon as no
+  earlier anchor can win. With 16 threads, `--fast` compression takes 7 to 24% less time on
+  three PacBio HiFi runs and 17% less on an ONT run. Archives are unchanged, byte for byte.
+- **Large short-read files get smaller archives.** With more than one chunk of input (about
+  25 million spots), the default now builds the shared reference from up to 112 million
+  spots before it codes any, instead of coding early reads against an unfinished reference
+  and then storing its rewrites. A 30x human genome went from 10.98 to 10.36 GB (sequence
+  12% smaller), for 7% more time and 11% more CPU. An input just over one chunk takes the
+  longest in proportion: 40 million spots took 43% more time. Reads waiting to be coded are
+  now held at two bits a base, so peak memory did not rise (39.9 million KiB, from 42.0).
+  Smaller files give the same bytes as before, and the format is unchanged. Nothing is
+  written to the output until that part of the input has been read.
+- **Less CPU time for the short-read default mode.** Rescuing and splitting reads and checking
+  overlaps now compile to vector instructions. Compressing uses 31% less CPU time on a GAIIx run
+  and 21% less on a NovaSeq run. With 4 to 8 threads the GAIIx run finishes 13 to 23% sooner;
+  the NovaSeq run takes as long as before. Archives are unchanged, byte for byte.
+- **Small short-read files compress and decode on more threads by default.** Quality decodes on one thread per block, and
+  a file of 4 million reads had two or three. Blocks now start at 67 Mbase and grow with the file. On 44 threads, 4 million
+  GAIIx reads decode in 3.5 s instead of 11.9 and compress in 7.7 s instead of 15.2, for an archive 0.14% larger; NovaSeq
+  reads take 0.09% more and MiSeq reads 0.5% less. `--level 9` and an explicit `--block-reads` keep the old sizes. The format
+  does not change.
+- **Smaller read names from Illumina flowcells.** Coordinates are coded as steps on the
+  flowcell's grid of wells, and sample indexes that recur are stored once. On NovaSeq names
+  this takes about 40% off the name stream. A block is coded this way only if that makes it
+  smaller. That goes for `--fast` and `--level` too. Archives that use it, which are those of
+  most Illumina runs, need this release or later: earlier ones refuse them and ask for an upgrade.
+  Names from the SRA or MGI stay readable. Set `Params::compact_names` to `Some(false)` to keep names in the older form.
+- **The new default overlaps more of its work on short reads.** The trial without the shared
+  reference runs in the background while the first chunk is gathered and encoded, and
+  each later chunk is finished and written while the next is encoded. Archives are
+  unchanged, byte for byte.
+- **`--order shuffle` archives of small files decode on more threads.** Since #384 a file of
+  4 million reads held only two or three blocks, and quality decodes on one thread per block. It
+  is now cut into up to six, of at least 67 Mbase each: on 44 threads, 4 million GAIIx reads
+  decode in 3.4 s instead of 11.5 and compress in 27 s instead of 36, for an archive 0.14% larger. NovaSeq
+  and MiSeq files grew by 0.05% and 0.40%. Files of six blocks or more do not change, nor does the format. An
+  explicit `--block-reads` is still followed exactly, and a large one gives the smallest archive.
+- **`--order shuffle` is much faster on short reads.** With 44 threads, 4 million NovaSeq
+  reads take 11 s instead of 30 and 4 million RNA-seq reads 8 s instead of 27; with 4 threads
+  the NovaSeq reads take 29 s instead of 42. The check that the shared reference pays stops as
+  soon as the answer is certain and runs beside the assembly, and reading, packing, sorting and
+  coding of the first chunk use more threads. Reads too short for the shared reference (miRNA)
+  take about a third less time. Archives are byte-identical to before. Peak memory
+  is up to a fifth higher on some files and lower on others, and a small file can need about
+  2 GB where it took 0.9.
+- A shared reference decodes on several threads: its new sequence is coded in up to 16 parts of 16 Mbase or more, where
+  it had one per 67 Mbase. 4 million NovaSeq RNA-seq reads decode in 4.4 s instead of 7.1 on 44 threads, for 0.05% of size.
+- Default compression of a short-read file of a few blocks takes about a third less time. The first chunk is coded with
+  and without a shared reference; the second way now starts beside the qualities instead of after them. Archives do not
+  change.
+- Default compression of short reads stops coding the first chunk without the shared reference once that is sure to take
+  more bytes, which saves some CPU time. Archives do not change.
+- Short reads with the shared reference now keep more threads busy on large files. On a human 30x set with 32 threads, compression was 14% faster and decompression 15% faster to a pipe (37% to `/dev/null`). Archives are unchanged.
+- The new sequence that short reads add to a shared reference is coded with a model of lower order, which such
+  sequence can train. It takes up to 11% fewer bytes: archives of 4 million NovaSeq RNA-seq reads are 2.7% smaller, of
+  GAIIx reads 0.2%. The format does not change.
+
+### Security
+- **Damaged or crafted input no longer drives huge allocations.** A few bytes of a
+  long-read sequence block could ask for hundreds of gigabytes, and a quality stream
+  could declare up to 16 GiB. Both are now refused against what the block can hold.
+  Quality streams whose symbol alphabet is out of order are rejected as damaged.
+- The reorder reference decoder refuses a contig-length stream longer than its contig
+  count allows, so a few damaged bytes can no longer make it unpack megabytes first.
+
 ## [0.8.1] - 2026-10-17
 
 Patch: performance and memory only. There are no format changes — the on-disk
