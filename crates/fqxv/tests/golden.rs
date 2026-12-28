@@ -69,44 +69,51 @@ fn golden_archives_still_decode() {
         "no golden fixtures found — the compatibility guarantee would be untested"
     );
 
-    for f in &fixtures {
-        let path = fixture_dir().join(format!("{}.fqxv", f.name));
-        let archive = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    // One thread a fixture: three of them decode to 34 MB.
+    std::thread::scope(|s| {
+        for f in &fixtures {
+            s.spawn(move || check(f));
+        }
+    });
+}
 
-        let opts = fqxv::DecodeOptions {
-            threads: 1,
-            password: Some(support::PASSPHRASE.to_vec()),
-            ..Default::default()
-        };
-        let mut got = Vec::new();
-        fqxv::decompress(&archive[..], &mut got, opts).unwrap_or_else(|e| {
-            panic!(
-                "BACKWARD COMPATIBILITY BROKEN: fixture `{}` ({}) no longer decodes: {e}\n\
+fn check(f: &Fixture) {
+    let path = fixture_dir().join(format!("{}.fqxv", f.name));
+    let archive = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+
+    let opts = fqxv::DecodeOptions {
+        threads: 1,
+        password: Some(support::PASSPHRASE.to_vec()),
+        ..Default::default()
+    };
+    let mut got = Vec::new();
+    fqxv::decompress(&archive[..], &mut got, opts).unwrap_or_else(|e| {
+        panic!(
+            "BACKWARD COMPATIBILITY BROKEN: fixture `{}` ({}) no longer decodes: {e}\n\
                  This archive was written by an earlier release and must stay readable.",
-                f.name, f.note
-            )
-        });
+            f.name, f.note
+        )
+    });
 
-        // Length first: it localizes a truncation or an extra/missing record far
-        // better than a checksum mismatch can.
-        assert_eq!(
-            got.len(),
-            f.expected_len,
-            "BACKWARD COMPATIBILITY BROKEN: fixture `{}` ({}) decoded to {} bytes, expected {}",
-            f.name,
-            f.note,
-            got.len(),
-            f.expected_len
-        );
-        assert_eq!(
-            crc32c(&got),
-            f.expected_crc,
-            "BACKWARD COMPATIBILITY BROKEN: fixture `{}` ({}) decoded to the right length but \
+    // Length first: it localizes a truncation or an extra/missing record far
+    // better than a checksum mismatch can.
+    assert_eq!(
+        got.len(),
+        f.expected_len,
+        "BACKWARD COMPATIBILITY BROKEN: fixture `{}` ({}) decoded to {} bytes, expected {}",
+        f.name,
+        f.note,
+        got.len(),
+        f.expected_len
+    );
+    assert_eq!(
+        crc32c(&got),
+        f.expected_crc,
+        "BACKWARD COMPATIBILITY BROKEN: fixture `{}` ({}) decoded to the right length but \
              different bytes — a codec now decodes an old archive incorrectly",
-            f.name,
-            f.note
-        );
-    }
+        f.name,
+        f.note
+    );
 }
 
 /// The fixtures are only worth their bytes if they cover distinct paths. This

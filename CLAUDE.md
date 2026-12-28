@@ -38,9 +38,10 @@ salloc --no-shell -p rna -c 32 --mem 64G -J fqxv-build   # once
 srun --overlap --jobid=<JOBID> -- cargo nextest run -p fqxv   # per command
 ```
 
-CI (`.github/workflows/ci.yml`) runs check, nextest, doctests, fmt, clippy, and
+CI (`.github/workflows/ci.yml`) runs nextest, doctests, fmt, clippy, and
 an MSRV-1.95 check — all with `RUSTFLAGS=-Dwarnings`, so warnings fail the build.
-The `check`/`clippy` jobs pass `--features fqxv-rans/bench`; match that when
+The `clippy` job passes `--all-targets --features fqxv-rans/bench` and stands in for
+`cargo check`; the test job skips the examples, which clippy compiles. Match that when
 reproducing CI locally. Each crate keeps its unit tests and `proptest!` blocks
 inline in `src/` under `#[cfg(test)]`, and ships a runnable `examples/*.rs`.
 
