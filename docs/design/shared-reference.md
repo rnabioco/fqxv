@@ -187,7 +187,8 @@ within that part are not stored.
 
 **7. Code the reference.** Find copies of at least 28 bases in the existing
 reference on either strand, continuing over single substitutions. Code what is
-left with `fqxv-seq` (order 11 plus a hashed order 16).
+left with `fqxv-seq` (order 6 plus a hashed order 14, or 11 and 16 if a small part comes out
+smaller).
 
 **8. Code the reads.** Each block is cut into slices of 131,072 spots. A slice is
 range coded with its own models, so slices run in parallel. Per spot:
