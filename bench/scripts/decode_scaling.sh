@@ -40,8 +40,11 @@
 #   FQXV_DECODE_DATASETS  accessions             (default "DRR174812 DRR205413 SRR2627175")
 #   FQXV_THREAD_STEPS     thread counts          (default "1 2 4 8 16 32", capped at nproc)
 #   FQXV_DECODE_TOOLS     subset of "fqxv fqxv-max gzip pigz zstd"
-#   FQXV_REPS             timed repetitions      (default 3; the median is reported)
+#   FQXV_REPS             timed repetitions      (default 1; the median is reported)
 #   FQXV_REPREP=1         force re-synthesis of the compressed inputs
+#   FQXV_WORK_DIR         inputs and archives    (default $FQXV_RESULTS_DIR)
+#   FQXV_PART_TAG         write parts/decode.<tag>.tsv instead: one job per dataset
+#                         and tool, put together by merge.sh (submit_parallel.sh)
 #
 # Output: $FQXV_RESULTS_DIR/decode_scaling.tsv — `# `-prefixed metadata header
 # (node, CPU, commit, tool versions), then one row per cell:
@@ -53,16 +56,17 @@ RESULTS_DIR="${FQXV_RESULTS_DIR:-${SCRATCH:-$HOME/scratch}/fqxv/results}"
 DATASETS="${FQXV_DECODE_DATASETS:-DRR174812 DRR205413 SRR2627175}"
 STEPS="${FQXV_THREAD_STEPS:-1 2 4 8 16 32}"
 TOOLS="${FQXV_DECODE_TOOLS:-fqxv fqxv-max gzip pigz zstd}"
-REPS="${FQXV_REPS:-3}"
+REPS="${FQXV_REPS:-1}"
 REPREP="${FQXV_REPREP:-0}"
 # Same binary resolution as run_bench.sh: cargo honors CARGO_TARGET_DIR, so
 # resolve the location cargo actually wrote to, not a hardcoded ROOT/target.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 FQXV_BIN="${FQXV_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/fqxv}"
 
-WORK="$RESULTS_DIR/decode_scaling"
+WORK="${FQXV_WORK_DIR:-$RESULTS_DIR}/decode_scaling"
 OUT_TSV="$RESULTS_DIR/decode_scaling.tsv"
-mkdir -p "$WORK"
+[[ -n "${FQXV_PART_TAG:-}" ]] && OUT_TSV="$RESULTS_DIR/parts/decode.$FQXV_PART_TAG.tsv"
+mkdir -p "$WORK" "$(dirname "$OUT_TSV")"
 
 [[ -x "$FQXV_BIN" ]] || {
   echo "error: fqxv binary not found at $FQXV_BIN (cargo build --release -p fqxv-cli)" >&2
@@ -85,9 +89,9 @@ RUN_STEPS="${RUN_STEPS# }"
 ver() { "$@" 2>&1 | head -n1; }  # pigz prints --version to stderr
 
 if [[ -n "$HYPERFINE" ]]; then
-  TIMER_DESC="$(ver "$HYPERFINE" --version) (median of $REPS runs, 1 warmup)"
+  TIMER_DESC="$(ver "$HYPERFINE" --version) (median of $REPS timed run(s) after an untimed one)"
 else
-  TIMER_DESC="manual wall-clock loop (median of $REPS runs, 1 warmup)"
+  TIMER_DESC="manual wall-clock loop (median of $REPS timed run(s) after an untimed one)"
 fi
 
 {
@@ -120,7 +124,7 @@ time_cell() {
   local cmd="$1"
   if [[ -n "$HYPERFINE" ]]; then
     local json; json="$(mktemp)"
-    "$HYPERFINE" --shell=bash --warmup 1 --runs "$REPS" --style none \
+    "$HYPERFINE" --shell=bash --runs "$REPS" --style none \
       --export-json "$json" "$cmd" >/dev/null
     CELL_SECS="$(python3 - "$json" <<'PY'
 import json, sys
@@ -130,7 +134,6 @@ PY
     rm -f "$json"
   else
     local r t0 t1 times=""
-    bash -c "$cmd"   # warmup
     for ((r = 0; r < REPS; r++)); do
       t0="$EPOCHREALTIME"; bash -c "$cmd"; t1="$EPOCHREALTIME"
       times="$times$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.3f", b-a}')"$'\n'
@@ -219,7 +222,7 @@ for acc in $DATASETS; do
         pigz) cmd="pigz -dc -p $n '$comp'" ;;
         zstd) cmd="zstd -dc --long=27 -T$n '$comp'" ;;
       esac
-      # Correctness pass (also the first cache warm): the piped byte count
+      # Correctness pass (also the warm-up, so the timed run needs none): the piped byte count
       # must equal the plain FASTQ size for every tool and thread count.
       bytes="$(set -o pipefail; bash -c "set -o pipefail; $cmd | wc -c")"
       if [[ "$bytes" == "$expected" ]]; then bytes_ok=yes; else

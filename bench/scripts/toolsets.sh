@@ -45,6 +45,13 @@ FQXV_TOOLSET_HIFI="fqxv fqxv9 fqxv-max \
 fqxv-bin8 fqxv-bin4 fqxv-bin2 fqxv-binhifi fqxv-binont \
 gzip zstd19 xz9 fqz_comp colord colord-ratio colord-lossy"
 
+# --- Cells whose times are published --------------------------------------
+# submit_parallel.sh gives these a node to themselves, on one CPU model, because
+# bench/RESULTS.md and docs/benchmarks.md print their seconds and memory. Every other
+# cell is there for its ratio, which no machine changes, and shares a node.
+FQXV_TIMED_SHORT="fqxv fqxv-max fqxv-shuffle spring"
+FQXV_TIMED_LONG="fqxv fqxv9 fqxv-max colord-ratio"
+
 # Echo the tool set for a datasets.tsv platform column value.
 fqxv_toolset_for_platform() {
   case "$1" in

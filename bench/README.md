@@ -7,10 +7,10 @@ live in a pixi env; data and results live on `$SCRATCH` (never in the repo).
 
 ```
 bench/
-  scripts/   the drivers        run_bench.sh, corpus.sh, edgecases.sh, sra_compare.sh,
+  scripts/   the drivers        submit_parallel.sh, run_bench.sh, corpus.sh, edgecases.sh, sra_compare.sh,
                                release_check.sh, bam_identity.sh, concordance.sh, fetch.sh, report.py, …
-  slurm/     batch job files    bench.sbatch, bench_cell.sbatch, prep.sbatch, merge.sbatch, …
-  panels/    input tables       datasets.tsv (ratio matrix), sra_panel.tsv (vs .sra)
+  slurm/     batch job files    job.sbatch (what submit_parallel.sh submits), bench.sbatch, release_check.sbatch, …
+  panels/    input tables       datasets.tsv (ratio matrix), sra_panel.tsv (vs .sra), last_run.tsv (sizes requests)
   tools/     rustc helpers      fqdigest.rs (round-trip digest), bamcmp.rs (BAM digests),
                                fqsim.rs (synthetic per-platform FASTQ)
   RESULTS.md headline numbers
@@ -32,7 +32,10 @@ work from the repo root or from `bench/`.
 pixi install -e bench   # conda-forge + bioconda: sracha, spring, fqz_comp, colord, zstd, xz, pigz, seqkit, samtools, bwa, bcftools
 ```
 
-## 1. Fetch data (login node is fine — it's I/O bound)
+## 1. Fetch data
+
+`submit_parallel.sh` (below) downloads what is missing, one job per accession. By hand, in
+an allocation:
 
 ```bash
 pixi run -e bench bash scripts/fetch.sh              # all accessions in datasets.tsv, raw .fastq to $SCRATCH/fqxv/data
@@ -67,23 +70,43 @@ claim is untested on the data the field actually produces.
 
 Check the quality alphabet of any file with `pixi run -e bench qstats <file.fastq>`.
 
-## 2. Run the benchmark (compute node via Slurm — NOT the login node)
+## 2. Run the benchmark
+
+```bash
+pixi run -e bench bash scripts/submit_parallel.sh      # the matrix, as parallel Slurm jobs
+FQXV_SUITES="human matrix docs4m decode sra bam" FQXV_RESULTS_DIR=$SCRATCH/fqxv/results-new \
+  pixi run -e bench bash scripts/submit_parallel.sh    # everything the README and the docs print
+```
+
+It builds this checkout, then runs one job per dataset and tool. Nothing waits for more
+than it needs: a dataset's cells start when its own reads are there and digested. The
+whole chain is submitted at once with dependencies, so it does not need the shell it was
+started from. `jobs.tsv` and `logs/` in the results directory say what was submitted and
+how it went; `results.tsv` appears when the last cell has ended. Leave `bench/scripts`
+alone until then, because the jobs run the scripts from this checkout.
+
+**Where a cell runs depends on whether its times are published.** Ratios and round trips
+do not depend on the machine, so most cells share nodes. The ones whose seconds and memory
+are printed somewhere (`FQXV_TIMED_*` in `toolsets.sh`, and all of `docs4m`, `decode` and
+`human`) get a whole node each, all of one CPU model (`FQXV_TIMED_NODES` in `cluster.sh`),
+and the others keep off those nodes. The columns `node`, `cpu` and `alone` of `results.tsv`
+say which was which: **quote times only from rows with `alone` = `yes`**. Every job works on
+the node's own disk and is bound to its CPUs; `docs4m` alone runs its 44 threads unbound.
+Each cell runs once.
+
+**Requests are sized from the last full run**, in `panels/last_run.tsv`: peak memory plus a
+quarter plus 2 GB, and three times the time plus 10 minutes. After a run, copy the
+`last_run.tsv` it wrote over that file.
+
+The sequential driver does the same on one node, one tool after another:
 
 ```bash
 sbatch slurm/bench.sbatch                 # one exclusive node, 64 threads
 ```
 
-Or interactively:
-
-```bash
-srun --partition=rna --qos=normal --nodes=1 --ntasks=1 --cpus-per-task=64 \
-     --exclusive --mem=0 --time=02:00:00 --pty bash
-pixi run -e bench bash scripts/run_bench.sh
-```
-
 Knobs (env vars): `FQXV_THREADS`, `FQXV_INPUT=r1|cat` (R1 only vs R1+R2
-concatenated), `FQXV_TOOLS="gzip zstd19 fqz_comp"` (subset), `FQXV_DATA_DIR`,
-`FQXV_RESULTS_DIR`.
+concatenated), `FQXV_READS` (only the first N), `FQXV_TOOLS="gzip zstd19 fqz_comp"`
+(subset), `FQXV_DATA_DIR`, `FQXV_RESULTS_DIR`. Those of `submit_parallel.sh` are at its top.
 
 ### Which cluster
 
@@ -104,8 +127,7 @@ direct `sbatch slurm/foo.sbatch`.
 Override with `FQXV_CLUSTER=bodhi|alpine`, or set `FQXV_PARTITION` / `FQXV_QOS` /
 `FQXV_ACCOUNT` individually. Sourcing `cluster.sh` also exports
 `SBATCH_PARTITION`/`SBATCH_QOS`, which Slurm honors over a script's own `#SBATCH`
-lines — so a bare `sbatch` from that shell lands correctly too. Raise the cell
-time limit for long-read-heavy matrices with `SBATCH_TIMELIMIT=08:00:00`.
+lines — so a bare `sbatch` from that shell lands correctly too.
 
 ### Which tools run
 
@@ -263,13 +285,15 @@ benchmarks: how full-decompression throughput scales with thread count — fqxv'
 independent parallel blocks vs `gzip`'s serial DEFLATE — against `gzip`, `pigz`,
 and `zstd` decoding the same FASTQ. Output goes through a pipe to `wc -c` (never
 `/dev/null`, never disk), and the byte count doubles as a correctness check
-across tools and thread counts. Compressed inputs are synthesized once per
+across tools and thread counts. Each point is timed once, after an untimed pass
+(`FQXV_REPS=3` for a median of three). Compressed inputs are synthesized once per
 dataset (idempotent; `FQXV_REPREP=1` rebuilds): `.fqxv` and `.max.fqxv` from
 the current build (the `--fast` and default operating points), `.fastq.gz` from
 `pigz -6`, `.fastq.zst` from `zstd -19 --long=27`.
 
 ```bash
-sbatch slurm/decode_scaling.sbatch      # dedicated 32-CPU allocation
+FQXV_SUITES=decode pixi run -e bench bash scripts/submit_parallel.sh   # one node per dataset and tool
+sbatch slurm/decode_scaling.sbatch      # or all in turn, in one 32-CPU allocation
 # results -> $FQXV_RESULTS_DIR/decode_scaling.tsv
 ```
 
