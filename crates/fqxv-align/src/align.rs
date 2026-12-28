@@ -317,6 +317,10 @@ fn fill(refr: &[u8], query: &[u8], band: usize) -> Traceback {
 ///
 /// The inverse of [`align_banded`], and the reason the codec can trust it: an
 /// alignment is only usable if replaying it reconstructs the query exactly.
+///
+/// A script read from a damaged stream may match past the end of `refr`. Those bases are
+/// left out, so the result is shorter than the script says; the caller must check its
+/// length.
 #[must_use]
 pub fn apply(refr: &[u8], ops: &[Op]) -> Vec<u8> {
     let mut out = Vec::with_capacity(refr.len());
@@ -325,7 +329,9 @@ pub fn apply(refr: &[u8], ops: &[Op]) -> Vec<u8> {
         match op {
             Op::Match(n) => {
                 let n = *n as usize;
-                out.extend_from_slice(&refr[i..(i + n).min(refr.len())]);
+                let end = (i + n).min(refr.len());
+                // A deletion or substitution may have passed the end already.
+                out.extend_from_slice(&refr[i.min(end)..end]);
                 i += n;
             }
             Op::Sub(b) => {
@@ -560,6 +566,16 @@ mod tests {
         assert!(query.len().abs_diff(refr.len()) + 1 > max_band_for(refr.len()));
         let al = align_banded(&refr, &query, 8);
         assert_eq!(apply(&refr, &al.ops), query, "fallback must round-trip");
+    }
+
+    #[test]
+    fn a_match_past_the_end_of_the_reference_yields_only_what_is_there() {
+        let del = |n| [Op::Del(n), Op::Match(2)];
+        assert_eq!(apply(b"ACGT", &del(2)), b"GT");
+        assert_eq!(apply(b"ACGT", &del(3)), b"T");
+        assert_eq!(apply(b"ACGT", &del(4)), b"");
+        assert_eq!(apply(b"ACGT", &del(5)), b"");
+        assert_eq!(apply(b"", &[Op::Sub(b'C'), Op::Match(1)]), b"C");
     }
 
     #[test]
