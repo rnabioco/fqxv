@@ -135,9 +135,9 @@ other, not against the lossless rows.
   the wider matrix (`bench/RESULTS.md`).
 - **Long reads** → on PacBio HiFi `fqxv` was the smallest on every set measured, by 17%
   on an ordinary-coverage Revio WGS run, 7% on a ~300× Sequel II set and 10% on a
-  Revio amplicon set. On Nanopore the two were within about 1%. `CoLoRd` compresses
-  several times faster and in less memory; `fqxv` adds the
-  format properties above. See the [benchmarks](benchmarks.md) and
+  Revio amplicon set. On Nanopore the two were within about 1%. `CoLoRd` needs less
+  memory, and its best-ratio preset compresses faster than the `fqxv` default on two of the
+  four sets but slower than `--fast` on all; `fqxv` adds the format properties above. See the [benchmarks](benchmarks.md) and
   [Long-read support](design/longread.md).
 - **Aligned reads with a reference on hand** → `CRAM` is purpose-built for that and
   reference-based; `fqxv` is for the raw, reference-free FASTQ.

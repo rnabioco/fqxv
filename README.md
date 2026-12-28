@@ -30,9 +30,9 @@ Best lossless ratio per platform, against the strongest alternative for that dat
 
 | Platform | fqxv | best alternative | gzip |
 | --- | ---: | ---: | ---: |
-| Illumina NovaSeq (binned quality) | **29.2×** | SPRING 25.3× | 5.0× |
-| Illumina GAIIx (full-range quality) | **11.6×** | SPRING 10.0× | 3.7× |
-| Illumina MiSeq (*E. coli* WGS) | **7.5×** | SPRING 7.3× | 2.9× |
+| Illumina NovaSeq (binned quality) | **34.5×** | SPRING 25.3× | 5.0× |
+| Illumina GAIIx (full-range quality) | **12.7×** | SPRING 10.0× | 3.7× |
+| Illumina MiSeq (*E. coli* WGS) | **7.9×** | SPRING 7.3× | 2.9× |
 | PacBio HiFi (*E. coli*, Sequel II, ~300×) | **5.1×** | CoLoRd 4.7× | 2.3× |
 | PacBio HiFi (Revio WGS) | **38.5×** | CoLoRd 31.7× | 9.3× |
 | Oxford Nanopore (MinION)[^ont] | **3.19×** | CoLoRd 3.15× | 1.9× |
@@ -40,11 +40,11 @@ Best lossless ratio per platform, against the strongest alternative for that dat
 [^ont]: With `--level 9`. The default gives 3.14×, just behind CoLoRd, because it keeps a
     layout that decodes on many threads.
 
-Measured on `main` after v0.8.1 (`9fdda26`); v0.8.1 gives less on all but the first two
-rows. The NovaSeq and GAIIx rows use `--order shuffle`, which discards read order and
+Measured on `main` after v0.8.1 (`31aa27f`); v0.8.1 gives less on every row. The Illumina
+rows use `--order shuffle`, which discards read order and
 replaces names by numbers (mates stay together). SPRING
-reorders too, but keeps the names. The other rows keep order and names, and so does the
-default on NovaSeq (26.3×) and GAIIx (10.5×), still ahead of SPRING. The long-read rows compare with CoLoRd's platform mode at its
+reorders too, but keeps the names. The default keeps order and names and is still ahead of
+SPRING on NovaSeq (27.5×), GAIIx (10.5×) and MiSeq (7.6×), and compresses faster. The long-read rows keep both too, and compare with CoLoRd's platform mode at its
 best-ratio preset (`-p ratio -q org`). Fully order-preserving and `--fast` numbers are in
 the [benchmarks](docs/benchmarks.md); those tables measure 4M-read subsets, so they
 report lower ratios than the whole-file runs above. The full per-dataset matrix is
@@ -54,12 +54,12 @@ where SPRING is still smaller.
 On long reads, fqxv is about level with CoLoRd on Nanopore and ahead on PacBio HiFi: its
 archive is 17% smaller on a Revio WGS run at ordinary coverage, where grouping overlapping
 reads pays most, 7% on the ~300× Sequel II *E. coli* run and 10% on a Revio amplicon run.
-CoLoRd compresses long reads several times faster and in less memory. See the
-[benchmarks](docs/benchmarks.md).
+CoLoRd needs less memory. The default compresses faster than it on two of the four sets
+and `--fast` on all four. See the [benchmarks](docs/benchmarks.md#long-read-speed).
 
 **The default's ratio costs memory and time.** On a 30x human genome, 32 threads, it made
-an 11.3 GB archive with a peak of 41.6 GB of memory in about 20 minutes; `--fast` made a
-31.8 GB one with 8.2 GB in about 5 (one run each, on a busy node). Use `--fast` on smaller
+a 10.1 GB archive with a peak of 42.8 GB of memory in about 17 minutes; `--fast` made a
+31.6 GB one with 9.5 GB in about 5 (one run each). Use `--fast` on smaller
 machines.
 
 Pure Rust, no external or C compressor.
