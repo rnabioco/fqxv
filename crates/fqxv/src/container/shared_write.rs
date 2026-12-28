@@ -48,6 +48,13 @@ pub struct SharedReference {
     /// Use one k-mer in `1 << sample_bits` to place and assemble reads. `None` decides
     /// by read length.
     pub sample_bits: Option<u32>,
+    /// Blocks to cut the first chunk into if spots are sorted and the input's own blocks
+    /// are fewer, as long as each holds [`Self::split_bases`]. A block's qualities
+    /// decode on one thread, so a file of two blocks keeps only two busy. Each block more
+    /// costs up to a tenth of a percent. 1 keeps the input's blocks.
+    pub min_blocks: usize,
+    /// Fewest bases in a block, on average, that [`Self::min_blocks`] leads to.
+    pub split_bases: u64,
 }
 
 impl Default for SharedReference {
@@ -61,6 +68,8 @@ impl Default for SharedReference {
             rewrite_after: p.rewrite_after,
             max_reference: p.max_reference,
             sample_bits: None,
+            min_blocks: 6,
+            split_bases: 1 << 26,
         }
     }
 }
@@ -737,8 +746,19 @@ impl Pending {
         pieces: impl Iterator<Item = Piece<'a>> + Clone,
         group: usize,
     ) -> Result<Self> {
-        let (reads, errors) = gather(pool, pieces.clone(), group)?;
-        let spots: Vec<usize> = pieces.map(|p| p.lens.len() / group).collect();
+        let spots = pieces.clone().map(|p| p.lens.len() / group).collect();
+        Self::begin_as(pool, encoder, pieces, spots, group)
+    }
+
+    /// As [`Pending::begin`], for blocks of other sizes than the pieces: `spots` each.
+    pub(super) fn begin_as<'a>(
+        pool: &rayon::ThreadPool,
+        encoder: &mut Encoder,
+        pieces: impl Iterator<Item = Piece<'a>> + Clone,
+        spots: Vec<usize>,
+        group: usize,
+    ) -> Result<Self> {
+        let (reads, errors) = gather(pool, pieces, group)?;
         let coded = pool.install(|| encoder.begin_chunk(&reads, &errors, &spots))?;
         Ok(Pending {
             reads: Arc::new(reads),

@@ -359,6 +359,11 @@ count alone governs the cut (e.g. `--block-reads 2000` on ~14 kb reads is
 ~28 MB groups — more parallelism at ~+3% size; a large N restores maximal
 blocks at any level).
 
+**`--order shuffle` cuts small files into more groups than `--level` says**: up to six, of
+at least 67 Mbase each, since a group's quality decodes on one thread. On three files of 400 to
+600 Mbase that made decoding 1.2 to 3.4× as fast on 44 threads, for 0.05 to 0.4% of size. An
+explicit `--block-reads` is taken as given; `--block-reads 4194304` gives the smallest archive.
+
 The per-group and per-stream byte offsets recorded in the footer are what make
 this projection possible without reading whole blocks — see
 [Container format → Column projection](../design/container.md#footer-index-info-and-random-access).

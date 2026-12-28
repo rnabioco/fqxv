@@ -1015,7 +1015,13 @@ fn main() -> anyhow::Result<()> {
                 // Empty unless every input yields a distinct slot token.
                 member_labels: member_labels_for(&inputs),
                 encrypt: encrypt_spec,
-                shared_reference: (shared_reference || shares).then(fqxv::SharedReference::default),
+                shared_reference: (shared_reference || shares).then(|| {
+                    let mut s = fqxv::SharedReference::default();
+                    if block_reads.is_some_and(|n| n > 0) {
+                        s.min_blocks = 1; // the size asked for, however few blocks that makes
+                    }
+                    s
+                }),
                 // The library uses it where it applies and pays.
                 static_quality: static_quality || shares,
                 compact_names: None,

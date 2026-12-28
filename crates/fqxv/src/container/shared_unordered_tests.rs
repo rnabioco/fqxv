@@ -464,3 +464,35 @@ fn errors_end_compression() {
         assert!(!said.contains("compression stopped"), "{said}");
     }
 }
+
+/// A file of few blocks is cut into more, for the sake of decoding, and one of many is not.
+#[test]
+fn few_large_blocks_are_split() {
+    for g in 1..=3 {
+        let input = shared::files(g, 1400, 70 + g as u64);
+        let archive = |min_blocks, split_bases, threads| {
+            let mut p = Params {
+                threads,
+                ..shuffled(shared::params())
+            };
+            let s = p.shared_reference.as_mut().unwrap();
+            (s.min_blocks, s.split_bases) = (min_blocks, split_bases);
+            pack(&input, p)
+        };
+        let as_read = archive(1, 1, 2);
+        let own = info(&as_read).blocks;
+        assert!(is_shared(&as_read) && own > 1);
+        assert!(archive(own as usize, 1, 2) == as_read);
+        // Too few bases for more blocks.
+        assert!(archive(11, 1 << 26, 2) == as_read);
+
+        let split = archive(11, 1, 2);
+        assert_eq!(info(&split).blocks, 11);
+        assert!(!info(&split).keep_order);
+        assert!(archive(11, 1, 1) == split && archive(11, 1, 16) == split);
+        assert!(spots(&unpack(&split, 3), g) == spots(&interleaved(&input), g));
+        verify_roundtrip(IoCursor::new(&split[..]), 2).unwrap();
+        // The same reads, in the same order.
+        assert!(unpack(&split, 2) == unpack(&as_read, 2));
+    }
+}
