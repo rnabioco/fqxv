@@ -724,9 +724,10 @@ fn encode_names(names: &[&[u8]], compact: bool) -> Result<Vec<u8>> {
     // Zigzag numeric deltas per column, coded later as byte planes.
     let mut delta_vals: Vec<Vec<u64>> = vec![Vec::new(); MAX_COL + 1];
     let mut prev: Vec<Tok> = Vec::new();
+    let mut toks: Vec<Tok> = Vec::with_capacity(64);
 
     for name in names {
-        let toks = tokenize(name);
+        tokenize_into(name, &mut toks);
         for (i, t) in toks.iter().enumerate() {
             // Ops go in a per-column bucket: the op at a given column is almost
             // always the same across records (col 3 is always DELTA, …), so each
@@ -751,7 +752,7 @@ fn encode_names(names: &[&[u8]], compact: bool) -> Result<Vec<u8>> {
             }
         }
         write_varint(&mut counts, toks.len() as u64);
-        prev = toks;
+        std::mem::swap(&mut prev, &mut toks);
     }
 
     let mut planes = Vec::with_capacity(delta_vals.len());
@@ -1008,7 +1009,13 @@ pub fn decode(src: &[u8]) -> Result<Vec<Vec<u8>>> {
 /// Split a name into maximal digit / non-digit runs. Tokens borrow slices of
 /// `name`, so the common encode path allocates nothing per token.
 fn tokenize(name: &[u8]) -> Vec<Tok<'_>> {
-    let mut toks = Vec::new();
+    let mut toks = Vec::with_capacity(32);
+    tokenize_into(name, &mut toks);
+    toks
+}
+
+fn tokenize_into<'a>(name: &'a [u8], toks: &mut Vec<Tok<'a>>) {
+    toks.clear();
     let mut i = 0;
     while i < name.len() {
         let is_digit = name[i].is_ascii_digit();
@@ -1033,7 +1040,6 @@ fn tokenize(name: &[u8]) -> Vec<Tok<'_>> {
             value,
         });
     }
-    toks
 }
 
 /// Shared byte cursor specialized to this crate's [`Error`].
