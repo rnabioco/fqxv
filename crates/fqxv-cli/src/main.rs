@@ -3305,8 +3305,9 @@ fn run_estimate(
 ///
 /// BGZF is selected by a `.gz` filename ([`is_gzip_path`]); stdout is always raw so
 /// a decode piped straight into an aligner isn't gzip-wrapped. The multithreaded
-/// BGZF writer compresses blocks on rayon's global pool (sized by `--threads`), so
-/// gzipping the output doesn't serialize the otherwise-parallel decode.
+/// BGZF writer compresses blocks on workers of its own, one per `--threads`, so
+/// gzipping the output doesn't serialize the otherwise-parallel decode. The bytes
+/// written do not depend on the number of workers.
 enum FastqSink {
     Raw(Box<dyn Write + Send>),
     Bgzf(noodles_bgzf::io::MultithreadedWriter<Box<dyn Write + Send>>),
@@ -3331,7 +3332,13 @@ impl FastqSink {
     /// Wrap `inner` in a BGZF encoder when `gzip`, else pass it through raw.
     fn new(inner: Box<dyn Write + Send>, gzip: bool) -> Self {
         if gzip {
-            FastqSink::Bgzf(noodles_bgzf::io::MultithreadedWriter::new(inner))
+            // `MultithreadedWriter::new` has a single worker, so ask for them. The
+            // global pool's size is what `--threads` resolved to.
+            let workers =
+                NonZeroUsize::new(rayon::current_num_threads()).unwrap_or(NonZeroUsize::MIN);
+            FastqSink::Bgzf(noodles_bgzf::io::MultithreadedWriter::with_worker_count(
+                workers, inner,
+            ))
         } else {
             FastqSink::Raw(inner)
         }
