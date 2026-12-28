@@ -16,7 +16,7 @@ block; `fqxv/src/container/tests.rs` has integration coverage (pairing,
 interleaving, single-cell, reorder modes, `+`-normalization, truncation), and
 `crates/fqxv/tests/` adds a corruption harness and the golden-archive fixtures
 below. All decoders return `Result` and guard header/length reads with
-`Malformed`. CI (`.github/workflows/ci.yml`) runs check, nextest, doctests, fmt,
+`Malformed`. CI (`.github/workflows/ci.yml`) runs nextest, doctests, fmt,
 clippy, an MSRV-1.95 check, the Python bindings, and the cross-release `compat`
 job. The gaps below are where round-trip-only testing structurally can't reach:
 malformed input, degenerate distributions, and cross-tool edge cases.

@@ -109,6 +109,10 @@ opt-level = 2
 # opt-levels; only wall-clock moves.
 [profile.dev.package.fqxv-dna]
 opt-level = 2
+[profile.dev.package.fqxv-align]
+opt-level = 2
+[profile.dev.package.fqxv-bytes]
+opt-level = 2
 [profile.dev.package.fqxv-rans]
 opt-level = 2
 [profile.dev.package.fqxv-range]

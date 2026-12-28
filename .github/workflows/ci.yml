@@ -27,19 +27,6 @@ env:
   PROPTEST_CASES: "64"
 
 jobs:
-  check:
-    name: Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      # `.cargo/config.toml` links with lld (proc-macros/build scripts link
-      # even under `cargo check`); install it.
-      - run: sudo apt-get update && sudo apt-get install -y lld
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-targets --features fqxv-rans/bench
-
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -51,7 +38,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
-      - run: cargo nextest run --workspace --profile ci
+      # No examples: building them is a fifth of the compile, and the clippy job
+      # already checks that they compile.
+      - run: cargo nextest run --workspace --lib --bins --tests --profile ci
       - name: Upload JUnit report
         if: always()
         uses: actions/upload-artifact@v7
@@ -121,6 +110,7 @@ jobs:
 
   clippy:
     name: Clippy
+    # Also stands in for `cargo check`: same targets, same features.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

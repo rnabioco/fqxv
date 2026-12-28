@@ -4334,7 +4334,12 @@ fn unknown_header_flag_bits_are_refused() {
 fn encrypt_params(passphrase: &[u8]) -> EncryptSpec {
     EncryptSpec {
         passphrase: passphrase.to_vec(),
-        kdf: fqxv_crypt::KdfParams::DEFAULT,
+        // The CLI tests derive keys at the full cost, which is 64 MiB a call.
+        kdf: fqxv_crypt::KdfParams {
+            m_cost_kib: 8,
+            t_cost: 1,
+            p_cost: 1,
+        },
     }
 }
 

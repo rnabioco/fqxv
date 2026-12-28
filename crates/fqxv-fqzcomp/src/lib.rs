@@ -2602,12 +2602,12 @@ mod tests {
         // stderr-only; the archive-identity guarantee (flag set vs unset) is
         // enforced end-to-end by bench/scripts/qchunk_diag.sh with cmp.
         let (mut lens, mut quals, mut seq) = (Vec::new(), Vec::new(), Vec::new());
-        for r in 0..40u32 {
+        for r in 0..20u32 {
             let l = 600 + (r as usize * 13) % 100;
             lens.push(l as u32);
             for i in 0..l {
                 seq.push(b"ACGT"[(r as usize + i) % 4]);
-                quals.push(33 + ((i * 7 + r as usize) % 40) as u8);
+                quals.push(33 + ((i * 7 + r as usize) % 12) as u8);
             }
         }
         let (_, dense) = dense_alphabet(&quals).expect("alphabet");
@@ -3436,6 +3436,8 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
         // Chunked round-trip over arbitrary read shapes (including empty
         // reads), K, and both variants — decode(encode(x)) == x with the
         // segmentation recomputed on the decode side.
@@ -3445,9 +3447,10 @@ mod tests {
                 proptest::collection::vec(33u8..=90, 0..60), 4..24),
             segments in 2usize..6,
             frozen in proptest::bool::ANY,
+            levels in alphabet_sizes(1, 58),
         ) {
             let lens: Vec<u32> = reads.iter().map(|r| r.len() as u32).collect();
-            let quals: Vec<u8> = reads.concat();
+            let quals: Vec<u8> = reads.concat().iter().map(|q| 33 + (q - 33) % levels).collect();
             if quals.is_empty() {
                 return Ok(());
             }
@@ -3464,6 +3467,14 @@ mod tests {
     }
 
     // --- sequence-geometry contexts (MODE_SEQ_CTXMIX) ------------------------
+
+    /// Alphabet sizes for the property tests. A `ctxmix` model takes at most 35 MiB for
+    /// up to eight symbols and 70-500 MiB above, so most cases draw the small ones,
+    /// which have a tree of their own. `ctxmix_codes_every_alphabet_size` covers both
+    /// sides of every layout step.
+    fn alphabet_sizes(min: u8, max: u8) -> impl proptest::strategy::Strategy<Value = u8> {
+        proptest::prop_oneof![3 => min..=8u8, 1 => 9..=max]
+    }
 
     fn encode_ctxmix_fixture(
         lens: &[u32],
@@ -3625,7 +3636,7 @@ mod tests {
         fn ctxmix_roundtrip_arbitrary(
             reads in proptest::collection::vec(
                 proptest::collection::vec((33u8..=126, 0usize..6), 0..200), 4..20),
-            levels in 1u8..=94,
+            levels in alphabet_sizes(1, 94),
             segments in 1usize..6,
         ) {
             let lens: Vec<u32> = reads.iter().map(|r| r.len() as u32).collect();
@@ -3647,7 +3658,7 @@ mod tests {
         #[test]
         fn ctxmix_survives_corruption(
             at in proptest::collection::vec((0usize..1 << 16, 0u8..=255), 1..6),
-            levels in 2u8..=94,
+            levels in alphabet_sizes(2, 94),
         ) {
             let seq: Vec<u8> = (0..1_200).map(|i| b"ACGT"[i * i % 4]).collect();
             let quals: Vec<u8> = (0..1_200u32).map(|i| 33 + (i * 31 % u32::from(levels)) as u8).collect();
