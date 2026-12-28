@@ -3,19 +3,28 @@
 //! Every byte read from an input passes through a [`Tap`], which hashes it on a thread
 //! of its own: MD5 is slower than reading, and than parsing on many cores. A gzipped
 //! input has two, one for the file as it is and one for the FASTQ in it.
+//!
+//! MD5 cannot be split, and at some 500 MB/s it is also slower than the pool takes in
+//! text. So compression does not wait for it: what the hashing thread has no room for it
+//! reads again from the file ([`Again`]), and it catches up while compression is busy
+//! with other things. Only a pipe, which cannot be read again, has to wait.
 
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::Context;
 use fqxv::{Checksum, Info, Metadata, MetadataSource, SourceFile};
 use md5::{Digest, Md5};
+use noodles_bgzf::io::{MultithreadedReader, Seek as _};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tracing::warn;
+use xxhash_rust::xxh3::xxh3_64;
 
 /// Bytes handed to a hashing thread at a time, and how many such pieces may wait.
 const PIECE: usize = 1 << 20;
@@ -96,13 +105,119 @@ impl Lines {
     }
 }
 
+/// An input opened a second time, for the hashing thread to read what it was too slow to
+/// be handed.
+enum Again {
+    Plain(File),
+    /// The text of a BGZF file.
+    Bgzf(Box<MultithreadedReader<File>>),
+}
+
+impl Again {
+    /// Most inflate workers. Two are faster than MD5.
+    const WORKERS: usize = 2;
+
+    /// `None` if `path` is not a file that can be read twice.
+    fn open(path: &Path, bgzf: bool) -> Option<Self> {
+        // Where opening `/dev/stdin` or `/dev/fd/3` duplicates the descriptor, the two
+        // would share their position in the file.
+        if !is_file(path) || path.starts_with("/dev") {
+            return None;
+        }
+        let file = File::open(path).ok()?;
+        Some(if bgzf {
+            let workers = rayon::current_num_threads().clamp(1, Self::WORKERS);
+            let workers = NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN);
+            Again::Bgzf(Box::new(MultithreadedReader::with_worker_count(
+                workers, file,
+            )))
+        } else {
+            Again::Plain(file)
+        })
+    }
+
+    /// Read what `gap` left out into `piece`. Fails if the file has changed since.
+    fn read(&mut self, gap: &Gap, piece: &mut Vec<u8>) -> io::Result<()> {
+        piece.resize(gap.len, 0);
+        match self {
+            Again::Plain(file) => {
+                file.seek(SeekFrom::Start(gap.at))?;
+                file.read_exact(piece)?;
+            }
+            Again::Bgzf(text) => {
+                // Seeking throws away what has been inflated ahead.
+                if u64::from(text.virtual_position()) != gap.at {
+                    text.seek_to_virtual_position(gap.at.into())?;
+                }
+                text.read_exact(piece)?;
+            }
+        }
+        if xxh3_64(piece) != gap.hash {
+            return Err(io::Error::other("the file has changed"));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `path` names a file, and not standard input or a pipe such as `/dev/fd/63`.
+fn is_file(path: &Path) -> bool {
+    path.as_os_str() != "-" && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// A piece that the hashing thread has to read for itself.
+struct Gap {
+    /// Where it starts: an offset, or a virtual position in BGZF.
+    at: u64,
+    len: usize,
+    /// To tell that the same bytes are read again.
+    hash: u64,
+}
+
+/// What a hashing thread is given, in order.
+enum Piece {
+    Bytes(Vec<u8>),
+    Gap(Gap),
+}
+
+/// The work of a hashing thread. `None` if a gap could not be filled.
+fn hash_pieces(
+    pieces: Receiver<Piece>,
+    used: &Sender<Vec<u8>>,
+    text: bool,
+    mut again: Option<Again>,
+) -> Option<Hasher> {
+    let mut hasher = Hasher::default();
+    let mut filled = Vec::new();
+    let mut take = |piece: &[u8]| {
+        hasher.take(piece);
+        if text {
+            hasher.lines.take(piece);
+        }
+    };
+    for piece in pieces {
+        match piece {
+            Piece::Bytes(mut piece) => {
+                take(&piece);
+                piece.clear();
+                // It fails only once the input has ended.
+                let _ = used.send(piece);
+            }
+            Piece::Gap(gap) => {
+                again.as_mut()?.read(&gap, &mut filled).ok()?;
+                take(&filled);
+            }
+        }
+    }
+    Some(hasher)
+}
+
 /// What becomes of the bytes passing through a [`Tap`].
 enum Tapped {
     /// The end of the input has not been reached.
     Reading,
-    Hashing(JoinHandle<Hasher>),
+    Hashing(JoinHandle<Option<Hasher>>),
     Done(Checksum, bool),
-    /// The hashing thread was lost.
+    /// The hashing thread was lost, or could not read again what it had to.
     Failed,
 }
 
@@ -112,12 +227,12 @@ struct Tally(Arc<Mutex<Tapped>>);
 
 impl Tally {
     /// Checksum, and whether fqxv writes the same text. `None` if the input was not read
-    /// to its end. Waits for the hashing thread, but never for the reader.
+    /// to its end, or changed meanwhile. Waits for the hashing thread, but never for the reader.
     fn get(&self) -> Option<(Checksum, bool)> {
         let mut state = self.0.lock().expect("no panic while held");
         if matches!(*state, Tapped::Hashing(_))
             && let Tapped::Hashing(thread) = std::mem::replace(&mut *state, Tapped::Failed)
-            && let Ok(hasher) = thread.join()
+            && let Ok(Some(hasher)) = thread.join()
         {
             let exact = hasher.lines.exact();
             *state = Tapped::Done(hasher.finish(), exact);
@@ -133,39 +248,47 @@ impl Tally {
 struct Tap<R> {
     inner: R,
     piece: Vec<u8>,
+    /// Where `piece` starts, as [`Gap::at`] has it, and what gives that for the next
+    /// byte of `inner`, of which so many have been read.
+    at: u64,
+    place: fn(&R, u64) -> u64,
+    read: u64,
+    /// Whether the hashing thread can read a [`Gap`].
+    gaps: bool,
     /// Pieces to hash, and used ones to fill again. `None` once the input has ended.
-    to: Option<SyncSender<Vec<u8>>>,
+    to: Option<Sender<Piece>>,
     back: Receiver<Vec<u8>>,
-    thread: Option<JoinHandle<Hasher>>,
+    /// Pieces handed over that have not come back.
+    waiting: usize,
+    thread: Option<JoinHandle<Option<Hasher>>>,
     tally: Tally,
 }
 
 impl<R: Read> Tap<R> {
     /// `text` says to look at the lines as well.
-    fn new(inner: R, text: bool) -> io::Result<(Self, Tally)> {
-        let (to, pieces) = sync_channel::<Vec<u8>>(PIECES);
-        // Never full: there are fewer pieces than places.
-        let (used, back) = sync_channel(PIECES + 2);
+    fn new(
+        inner: R,
+        text: bool,
+        again: Option<Again>,
+        place: fn(&R, u64) -> u64,
+    ) -> io::Result<(Self, Tally)> {
+        let (to, pieces) = channel();
+        let (used, back) = channel();
+        let gaps = again.is_some();
         let thread = std::thread::Builder::new()
             .name("md5".into())
-            .spawn(move || {
-                let mut hasher = Hasher::default();
-                for mut piece in pieces {
-                    hasher.take(&piece);
-                    if text {
-                        hasher.lines.take(&piece);
-                    }
-                    piece.clear();
-                    let _ = used.try_send(piece);
-                }
-                hasher
-            })?;
+            .spawn(move || hash_pieces(pieces, &used, text, again))?;
         let tally = Tally(Arc::new(Mutex::new(Tapped::Reading)));
         let tap = Tap {
             inner,
             piece: Vec::with_capacity(PIECE),
+            at: 0,
+            place,
+            read: 0,
+            gaps,
             to: Some(to),
             back,
+            waiting: 0,
             thread: Some(thread),
             tally: tally.clone(),
         };
@@ -173,18 +296,35 @@ impl<R: Read> Tap<R> {
     }
 
     fn hand_over(&mut self) {
-        let next = self.back.try_recv();
-        let next = next.unwrap_or_else(|_| Vec::with_capacity(PIECE));
-        let piece = std::mem::replace(&mut self.piece, next);
-        if let Some(to) = &self.to {
-            // It fails only if the thread has died, which `Tally::get` reports.
-            let _ = to.send(piece);
+        let Some(to) = self.to.as_ref().filter(|_| !self.piece.is_empty()) else {
+            return;
+        };
+        let mut next = self.back.try_recv().ok();
+        if next.is_none() && self.waiting == PIECES {
+            if self.gaps {
+                let gap = Gap {
+                    at: self.at,
+                    len: self.piece.len(),
+                    hash: xxh3_64(&self.piece),
+                };
+                let _ = to.send(Piece::Gap(gap));
+                self.piece.clear();
+                return;
+            }
+            next = self.back.recv().ok();
         }
+        self.waiting += usize::from(next.is_none());
+        let next = next.unwrap_or_else(|| Vec::with_capacity(PIECE));
+        // It fails only if the thread has stopped, which `Tally::get` reports.
+        let _ = to.send(Piece::Bytes(std::mem::replace(&mut self.piece, next)));
     }
 }
 
 impl<R: Read> Read for Tap<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.piece.is_empty() {
+            self.at = (self.place)(&self.inner, self.read);
+        }
         let n = self.inner.read(out)?;
         if self.to.is_none() || out.is_empty() {
             return Ok(n);
@@ -197,6 +337,7 @@ impl<R: Read> Read for Tap<R> {
             }
             return Ok(0);
         }
+        self.read += n as u64;
         self.piece.extend_from_slice(&out[..n]);
         if self.piece.len() >= PIECE {
             self.hand_over();
@@ -236,10 +377,9 @@ impl Recorder {
         raw: Box<dyn Read + Send>,
         compressed: bool,
     ) -> io::Result<Box<dyn Read + Send>> {
-        // A pipe such as `/dev/fd/63` has no name worth keeping.
-        let is_file = std::fs::metadata(path).is_ok_and(|m| m.is_file());
-        let name = path.file_name().filter(|_| self.names && is_file);
-        let (tap, tally) = Tap::new(raw, !compressed)?;
+        // A pipe has no name worth keeping.
+        let name = path.file_name().filter(|_| self.names && is_file(path));
+        let (tap, tally) = Tap::new(raw, !compressed, Again::open(path, false), |_, read| read)?;
         self.inputs
             .lock()
             .expect("no panic while held")
@@ -253,7 +393,28 @@ impl Recorder {
 
     /// The FASTQ in the input that was started last, which is compressed.
     pub(crate) fn text(&self, text: Box<dyn Read + Send>) -> io::Result<Box<dyn Read + Send>> {
-        let (tap, tally) = Tap::new(text, true)?;
+        // Inflating one stream is slower than MD5, so there is nothing to catch up with.
+        self.tap_text(text, None, |_, read| read)
+    }
+
+    /// [`Recorder::text`] for the BGZF file at `path`, which several threads inflate.
+    pub(crate) fn bgzf_text<R: Read + Send + 'static>(
+        &self,
+        path: &Path,
+        text: MultithreadedReader<R>,
+    ) -> io::Result<Box<dyn Read + Send>> {
+        self.tap_text(text, Again::open(path, true), |text, _| {
+            text.virtual_position().into()
+        })
+    }
+
+    fn tap_text<R: Read + Send + 'static>(
+        &self,
+        text: R,
+        again: Option<Again>,
+        place: fn(&R, u64) -> u64,
+    ) -> io::Result<Box<dyn Read + Send>> {
+        let (tap, tally) = Tap::new(text, true, again, place)?;
         if let Some(input) = self.inputs.lock().expect("no panic while held").last_mut() {
             input.text = Some(tally);
         }
@@ -269,7 +430,10 @@ impl Recorder {
                 None => file,
             };
             if file.is_none() || text.is_none() {
-                warn!("an input was not read to its end, so its checksum is not recorded");
+                warn!(
+                    "an input was not read to its end, or changed while it was read, so its \
+                     checksum is not recorded"
+                );
             }
             SourceFile {
                 name: input.name.clone(),
@@ -466,7 +630,7 @@ mod tests {
     #[test]
     fn a_tap_hashes_what_passes_and_never_waits_for_the_reader() {
         let text = b"@a\nAC\n+\nII\n".repeat(300_000);
-        let (mut tap, tally) = Tap::new(&text[..], true).unwrap();
+        let (mut tap, tally) = Tap::new(&text[..], true, None, |_, n| n).unwrap();
         let mut start = vec![0; 1000];
         tap.read_exact(&mut start).unwrap();
         assert_eq!(tally.get(), None);
@@ -479,10 +643,73 @@ mod tests {
         assert_eq!(tally.get(), expected);
         assert_eq!(tally.get(), expected);
 
-        let (mut empty, tally) = Tap::new(&b""[..], true).unwrap();
+        let (mut empty, tally) = Tap::new(&b""[..], true, None, |_, n| n).unwrap();
         assert_eq!(empty.read(&mut [0; 9]).unwrap(), 0);
         let (sum, exact) = tally.get().unwrap();
         assert_eq!(sum.md5_hex(), "d41d8cd98f00b204e9800998ecf8427e");
         assert!(exact);
+    }
+
+    /// Hash `inner`, the text of the file at `path`, with `waiting` pieces on their way
+    /// from the start.
+    fn tapped<R: Read>(
+        inner: R,
+        path: &Path,
+        bgzf: bool,
+        place: fn(&R, u64) -> u64,
+        waiting: usize,
+    ) -> Option<(Checksum, bool)> {
+        let again = Again::open(path, bgzf);
+        assert!(again.is_some());
+        let (mut tap, tally) = Tap::new(inner, true, again, place).unwrap();
+        tap.waiting = waiting;
+        io::copy(&mut tap, &mut io::sink()).unwrap();
+        tally.get()
+    }
+
+    #[test]
+    fn what_was_not_handed_over_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("fqxv-origin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = Vec::new();
+        for i in 0..400_000 {
+            writeln!(text, "@r{i}\nACGTACGTAC\n+\nIIIIIIIIII").unwrap();
+        }
+        let mut whole = Hasher::default();
+        whole.write_all(&text).unwrap();
+        let expected = Some((whole.finish(), true));
+
+        let plain = dir.join("x.fastq");
+        std::fs::write(&plain, &text).unwrap();
+        let bgzf = dir.join("x.fastq.gz");
+        let mut writer = noodles_bgzf::io::Writer::new(File::create(&bgzf).unwrap());
+        // An empty block in the middle, too.
+        let (one, two) = text.split_at(5_000_000);
+        writer.write_all(one).unwrap();
+        writer.flush().unwrap();
+        let mut file = writer.finish().unwrap();
+        file.flush().unwrap();
+        let mut writer = noodles_bgzf::io::Writer::new(file);
+        writer.write_all(two).unwrap();
+        writer.finish().unwrap();
+        let inflate = || MultithreadedReader::new(File::open(&bgzf).unwrap());
+
+        // With all places taken every piece is a gap. With some, those at the start are
+        // not, and with none it is as the threads have it.
+        for waiting in [PIECES, PIECES - 1, 0] {
+            let found = tapped(&text[..], &plain, false, |_, n| n, waiting);
+            assert_eq!(found, expected, "{waiting}");
+            let place = |text: &MultithreadedReader<File>, _| text.virtual_position().into();
+            let found = tapped(inflate(), &bgzf, true, place, waiting);
+            assert_eq!(found, expected, "{waiting}");
+        }
+
+        // A file that is no longer what was read has no checksum.
+        let mut other = text.clone();
+        other[3_000_000] ^= 1;
+        assert_eq!(tapped(&other[..], &plain, false, |_, n| n, PIECES), None);
+        std::fs::write(&plain, &text[..2_000_000]).unwrap();
+        assert_eq!(tapped(&text[..], &plain, false, |_, n| n, PIECES), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

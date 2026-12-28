@@ -33,5 +33,6 @@ owo-colors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 md-5.workspace = true
+xxhash-rust.workspace = true
 memchr.workspace = true
 rpassword.workspace = true

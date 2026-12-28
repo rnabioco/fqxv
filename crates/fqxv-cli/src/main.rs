@@ -2834,9 +2834,11 @@ fn decode_input(
         // A few workers keep ahead of the one thread that parses.
         let workers = rayon::current_num_threads().clamp(1, BGZF_WORKERS);
         let workers = NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN);
-        Box::new(noodles_bgzf::io::MultithreadedReader::with_worker_count(
-            workers, chained,
-        ))
+        let text = noodles_bgzf::io::MultithreadedReader::with_worker_count(workers, chained);
+        return Ok(match recorder {
+            Some((recorder, path)) => recorder.bgzf_text(path, text)?,
+            None => Box::new(text),
+        });
     } else if gzipped {
         Box::new(ReadAhead::new(MultiGzDecoder::new(chained))?)
     } else {
