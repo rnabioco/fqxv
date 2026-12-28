@@ -676,13 +676,22 @@ impl OrderK {
     /// the work on long reads, where these streams are often several times the
     /// winner's size (#305).
     pub(crate) fn encode(lens: &[u32], seq: &[u8], params: &Params, limit: usize) -> Result<Self> {
-        let limit = AtomicUsize::new(limit);
-        let code = |hashed| Self::one_way(lens, seq, params, hashed, &limit);
+        Self::encode_until(lens, seq, params, &AtomicUsize::new(limit))
+    }
+
+    /// [`OrderK::encode`], for a limit that another thread may lower meanwhile. A stream
+    /// within the limit as it is at the end is the one [`OrderK::encode`] gives.
+    pub(crate) fn encode_until(
+        lens: &[u32],
+        seq: &[u8],
+        params: &Params,
+        limit: &AtomicUsize,
+    ) -> Result<Self> {
+        let code = |hashed| Self::one_way(lens, seq, params, hashed, limit);
         Self::smaller(code(false)?, code(true)?)
     }
 
-    /// [`OrderK::encode`], with the two ways side by side and a limit that another thread
-    /// may lower meanwhile.
+    /// [`OrderK::encode_until`], with the two ways side by side.
     pub(crate) fn encode_at_once(
         lens: &[u32],
         seq: &[u8],

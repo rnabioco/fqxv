@@ -775,6 +775,57 @@ fn the_archive_does_not_depend_on_what_runs_beside_what() {
     }
 }
 
+/// Coding a block without the reference is given up once it is past what matters. The
+/// layout is still the one with the smaller sequence, and the blocks of the plain one
+/// are whole.
+#[test]
+fn a_trial_given_up_does_not_change_the_choice() {
+    let mut chosen = [0; 2];
+    for noisy in 0..8 {
+        // Blocks from a genome, which the reference suits, and blocks of two letters at
+        // random, which it does not.
+        let mut r = Rng(90);
+        let genome = r.bases(20_000);
+        let mut input = Vec::new();
+        for i in 0..4000 {
+            let s: Vec<u8> = if i / 500 < noisy {
+                (0..100).map(|_| b"AC"[r.below(2)]).collect()
+            } else {
+                let at = r.below(genome.len() - 100);
+                genome[at..at + 100].to_vec()
+            };
+            input.extend_from_slice(format!("@r:{i}\n").as_bytes());
+            input.extend_from_slice(&s);
+            input.extend_from_slice(b"\n+\n");
+            input.extend_from_slice(&[b'I'; 100]);
+            input.push(b'\n');
+        }
+        let input = [input];
+        // All in the first chunk.
+        let mut p = params();
+        p.shared_reference.as_mut().unwrap().first_chunk_spots = 1 << 20;
+        let archive = pack(&input, p.clone());
+        let plain = pack(
+            &input,
+            Params {
+                shared_reference: None,
+                ..p.clone()
+            },
+        );
+        assert!(archive == pack(&input, Params { threads: 9, ..p }));
+        let shared = is_shared(&archive);
+        chosen[usize::from(shared)] += 1;
+        if shared {
+            let seq = |a: &[u8]| inspect(IoCursor::new(a)).unwrap().seq_bytes;
+            assert!(seq(&archive) < seq(&plain), "{noisy}");
+        } else {
+            assert!(archive == plain, "{noisy}");
+        }
+        assert!(unpack(&archive).unwrap() == input[0], "{noisy}");
+    }
+    assert!(chosen[0] > 0 && chosen[1] > 0, "{chosen:?}");
+}
+
 /// A write error at any point of the archive ends compression with that error, with
 /// a thread encoding the next chunk and others behind it.
 #[test]
