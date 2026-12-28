@@ -25,7 +25,7 @@ a batch; the exit status is non-zero if *any* archive is corrupt.
 | Option | Description |
 | --- | --- |
 | `--quick` | Faster, weaker check: validate each block's stored CRC via the footer index (parallel positioned reads) instead of the whole-file digest. |
-| `--source` | Also decode the archive and compare the FASTQ with the MD5s recorded for the source files. Costs a full `decompress`. See [below](#checking-against-the-source). |
+| `--source` | Also decode the archive and compare the FASTQ with the hashes recorded for the source files. Costs a full `decompress`. See [below](#checking-against-the-source). |
 | `--tsv` | Emit tab-separated per-check rows instead of the table (a batch prepends a `file` column). |
 | `--json` | Emit a JSON object instead of the table (a batch emits an array of them). |
 | `--threads <N>` | Worker threads (0 = all cores) for the parallelized CRC pass. |
@@ -138,7 +138,7 @@ fqxv verify archives/ --tsv | awk -F'\t' '$3=="fail"'
 
 ## Checking against the source
 
-`compress` [records](compress.md#source-files-and-metadata) the MD5 of the FASTQ in each input file.
+`compress` [records](compress.md#source-files-and-metadata) a hash (XXH3-128) of the FASTQ in each input file.
 `verify --source` decodes the archive and compares, which shows that it still
 gives back the original data, without the original at hand:
 
@@ -146,8 +146,8 @@ gives back the original data, without the original at hand:
 fqxv verify sample.fqxv --source
 ```
 
-The result is a `source md5` row. It is `ok` with `skipped` and the reason where the archive was not meant to
-give the same text: when no MD5s were recorded, with lossy quality or discarded order, or when the
+The result is a `source fastq` row. It is `ok` with `skipped` and the reason where the archive was not meant to
+give the same text: when no hashes were recorded, with lossy quality or discarded order, or when the
 source had something fqxv does not keep, such as text after the `+`. An encrypted
 archive needs `--password-file`.
 

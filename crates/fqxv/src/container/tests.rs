@@ -5776,7 +5776,7 @@ fn some_metadata() -> Metadata {
             name: Some("secret_name.fastq.gz".into()),
             text: Some(Checksum {
                 bytes: 12,
-                md5: [3; 16],
+                hash: [3; 16],
             }),
             ..SourceFile::default()
         }],

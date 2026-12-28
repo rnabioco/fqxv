@@ -50,7 +50,7 @@ preserved for the split.
 | `--no-rescue` | With `--order any` or `shuffle`, cluster the reads and use the faster single-contig sequence codec only, without a shared reference or the adaptive assembly codecs. Holds the whole input in memory: at least twice the size of the uncompressed FASTQ, and often much more. Without reordering it does nothing, and warns. |
 | `--quality-bin <MODE>` | `lossless` (default), or a lossy table: `bin8`, `bin4`, `bin2` (Illumina), `ont`, `hifi` (long read). See [Lossy quality binning](#lossy-quality-binning). |
 | `--platform <NAME>` | Sequencing platform to record: `illumina`, `nanopore`, `pacbio`, `mgi`. Auto-detected from read names by default; pass to override. |
-| `--source-info <WHAT>` | What to record about the input files: `all` (default: names, sizes and MD5s), `checksums` (no names) or `none`. See [Source files and metadata](#source-files-and-metadata). |
+| `--source-info <WHAT>` | What to record about the input files: `all` (default: names, sizes and checksums), `checksums` (no names) or `none`. See [Source files and metadata](#source-files-and-metadata). |
 | `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system's). Used only on more than 2 GiB of long reads, and not with `--fast` or `--level`. |
 
 ### Encryption options
@@ -140,11 +140,15 @@ cannot upgrade, try it with their version: `fqxv verify` reports `upgrade fqxv` 
 Every archive records, for each input file:
 
 - its name, without the folder it was in;
-- the size and MD5 of the file as it was given, which is what `md5sum reads.fastq.gz` prints;
-- the size and MD5 of the FASTQ text inside it, which is what `md5sum` prints for the decompressed
-  file. [`verify --source`](verify.md#checking-against-the-source) decodes the archive and compares.
+- if it is gzipped, the size and MD5 of the file as it was given, which is what
+  `md5sum reads.fastq.gz` prints;
+- the size and XXH3-128 hash of the FASTQ text, which is what `xxh128sum` prints for the
+  decompressed file. [`verify --source`](verify.md#checking-against-the-source) decodes the archive and compares.
 
-Standard input has no name and is recorded without one. The MD5s are taken while the
+The text has no MD5, because MD5 is slow enough to hold up compression. To get one, run
+`fqxv decompress reads.fqxv -Z | md5sum`, or `--split` for more than one file.
+
+Standard input has no name and is recorded without one. The checksums are taken while the
 input is read, on threads of their own.
 
 `--metadata` adds a JSON document of your own:

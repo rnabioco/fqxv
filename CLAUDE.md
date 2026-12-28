@@ -171,7 +171,7 @@ comment at the top of `container/mod.rs` — read it before touching the format;
 evolution policy (what warrants a minor bump vs a feature bit vs a major bump) is in
 `docs/design/container.md`. Without `--fast`, long reads that overlap share a block
 (`container/cluster.rs`, `container/grouped.rs`, `feature::GROUPED`), so code that
-walks blocks must not assume they are in file order. Source file names, MD5s and the
+walks blocks must not assume they are in file order. Source file names, checksums and the
 user's JSON are a section after the last block (`container/metadata.rs`, no feature bit: old
 readers skip it); the CLI side is `origin.rs`. Archives therefore depend on input file names.
 

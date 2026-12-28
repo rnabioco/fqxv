@@ -152,7 +152,7 @@ check.
 ## Source files and metadata
 
 The report shows what [`compress`](compress.md#source-files-and-metadata) recorded: each input's
-name, and the MD5s of the file and of the FASTQ in it. A JSON document stored with
+name, the MD5 of the file if it was gzipped, and the XXH3-128 hash of its FASTQ. A JSON document stored with
 `compress --metadata` is printed below the tables.
 
 `--json` has them as `sources` and `metadata`. A field that was not recorded is left out, and so are both keys for an
@@ -166,7 +166,7 @@ archive without any, such as one from fqxv 0.8 or older:
       "bytes": 1893,
       "md5": "0f6b…",
       "fastq_bytes": 10240,
-      "fastq_md5": "5d41…",
+      "fastq_xxh128": "5d41…",
       "fastq_restored": true
     }
   ],
@@ -174,7 +174,7 @@ archive without any, such as one from fqxv 0.8 or older:
 }
 ```
 
-`fastq_restored` says whether `decompress` gives a FASTQ with that MD5. It does not where quality was
+`fastq_restored` says whether `decompress` gives a FASTQ with that hash. It does not where quality was
 binned, for example.
 
 If the record is damaged, or encrypted and no passphrase was given, the rest is still reported and `metadata_error`
@@ -228,5 +228,5 @@ archives/sample.fqxv	79192	800	1	2	11	0	0	7488	20669	50840	illumina	256	249666e0
 | `format` | On-disk container format version, `vMAJOR.MINOR` (currently `v1.0`). |
 | `whole-file crc` | Stored whole-file CRC-32C (hex); the value `verify` recomputes. Shown as `—` (and omitted from `--json`) for a globally reordered archive, which carries per-frame CRCs instead. |
 | `names` / `sequence` / `quality` | Compressed bytes per stream, with share of the three-stream total. Omitted for an [encrypted](#encryption) archive — see `encrypted`. |
-| `source file` / `source md5` / `fastq md5` | Name of each input file, and the MD5s of the file as given and of the FASTQ in it. See [above](#source-files-and-metadata). |
+| `source file` / `source md5` / `fastq xxh128` | Name of each input file, the MD5 of the file as given (gzipped input only), and the XXH3-128 hash of its FASTQ. See [above](#source-files-and-metadata). |
 | `encrypted` | Whether the archive is [encrypted](#encryption) — readable without a passphrase. When true, the per-stream table is replaced by the total on-disk ciphertext size. |

@@ -1065,9 +1065,9 @@ fn read_metadata<'py>(
         let d = PyDict::new(py);
         d.set_item("name", s.name.as_deref())?;
         d.set_item("bytes", s.file.map(|c| c.bytes))?;
-        d.set_item("md5", s.file.map(|c| c.md5_hex()))?;
+        d.set_item("md5", s.file.map(|c| c.hex()))?;
         d.set_item("fastq_bytes", s.text.map(|c| c.bytes))?;
-        d.set_item("fastq_md5", s.text.map(|c| c.md5_hex()))?;
+        d.set_item("fastq_xxh128", s.text.map(|c| c.hex()))?;
         Ok(d)
     });
     let user = match &m.user {

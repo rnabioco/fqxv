@@ -1,8 +1,8 @@
 //! What `compress` records about its input files, and `info` and `verify` do with it.
 //!
-//! Every byte read from an input passes through a [`Tap`], which hashes it on a thread
-//! of its own: MD5 is slower than reading, and than parsing on many cores. A gzipped
-//! input has two, one for the file as it is and one for the FASTQ in it.
+//! The FASTQ of every input passes through a [`Tap`], which hashes it with XXH3 on a
+//! thread of its own. A gzipped input has a second one, which takes the MD5 of the file as
+//! it is. MD5 is what such files are delivered with, but too slow for the FASTQ in them.
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -16,30 +16,50 @@ use md5::{Digest, Md5};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tracing::warn;
+use xxhash_rust::xxh3::Xxh3;
 
 /// Bytes handed to a hashing thread at a time, and how many such pieces may wait.
 const PIECE: usize = 1 << 20;
 const PIECES: usize = 4;
 
-/// Hashes FASTQ and tells whether it is written the way fqxv writes it.
-#[derive(Default)]
-pub(crate) struct Hasher {
-    md5: Md5,
+enum Hash {
+    /// For a compressed file.
+    Md5(Md5),
+    /// For FASTQ. 128 bits, so that it can also tell files apart in a large collection.
+    Xxh3(Box<Xxh3>),
+}
+
+/// Takes the checksum of a file or of FASTQ.
+struct Hasher {
+    hash: Hash,
     bytes: u64,
-    lines: Lines,
 }
 
 impl Hasher {
+    fn new(text: bool) -> Self {
+        let hash = match text {
+            true => Hash::Xxh3(Box::default()),
+            false => Hash::Md5(Md5::default()),
+        };
+        Hasher { hash, bytes: 0 }
+    }
+
     fn take(&mut self, piece: &[u8]) {
-        self.md5.update(piece);
+        match &mut self.hash {
+            Hash::Md5(h) => Digest::update(h, piece),
+            Hash::Xxh3(h) => h.update(piece),
+        }
         self.bytes += piece.len() as u64;
     }
 
-    /// Size and MD5 of everything written.
-    pub(crate) fn finish(self) -> Checksum {
+    /// Size and hash of everything written.
+    fn finish(self) -> Checksum {
         Checksum {
             bytes: self.bytes,
-            md5: self.md5.finalize().into(),
+            hash: match self.hash {
+                Hash::Md5(h) => h.finalize().into(),
+                Hash::Xxh3(h) => h.digest128().to_be_bytes(),
+            },
         }
     }
 }
@@ -100,7 +120,7 @@ impl Lines {
 enum Tapped {
     /// The end of the input has not been reached.
     Reading,
-    Hashing(JoinHandle<Hasher>),
+    Hashing(JoinHandle<(Checksum, bool)>),
     Done(Checksum, bool),
     /// The hashing thread was lost.
     Failed,
@@ -117,10 +137,9 @@ impl Tally {
         let mut state = self.0.lock().expect("no panic while held");
         if matches!(*state, Tapped::Hashing(_))
             && let Tapped::Hashing(thread) = std::mem::replace(&mut *state, Tapped::Failed)
-            && let Ok(hasher) = thread.join()
+            && let Ok((sum, exact)) = thread.join()
         {
-            let exact = hasher.lines.exact();
-            *state = Tapped::Done(hasher.finish(), exact);
+            *state = Tapped::Done(sum, exact);
         }
         match *state {
             Tapped::Done(sum, exact) => Some((sum, exact)),
@@ -136,29 +155,30 @@ struct Tap<R> {
     /// Pieces to hash, and used ones to fill again. `None` once the input has ended.
     to: Option<SyncSender<Vec<u8>>>,
     back: Receiver<Vec<u8>>,
-    thread: Option<JoinHandle<Hasher>>,
+    thread: Option<JoinHandle<(Checksum, bool)>>,
     tally: Tally,
 }
 
 impl<R: Read> Tap<R> {
-    /// `text` says to look at the lines as well.
+    /// `text` says that it is FASTQ and not a compressed file.
     fn new(inner: R, text: bool) -> io::Result<(Self, Tally)> {
         let (to, pieces) = sync_channel::<Vec<u8>>(PIECES);
         // Never full: there are fewer pieces than places.
         let (used, back) = sync_channel(PIECES + 2);
         let thread = std::thread::Builder::new()
-            .name("md5".into())
+            .name("checksum".into())
             .spawn(move || {
-                let mut hasher = Hasher::default();
+                let mut hasher = Hasher::new(text);
+                let mut lines = Lines::default();
                 for mut piece in pieces {
                     hasher.take(&piece);
                     if text {
-                        hasher.lines.take(&piece);
+                        lines.take(&piece);
                     }
                     piece.clear();
                     let _ = used.try_send(piece);
                 }
-                hasher
+                (hasher.finish(), lines.exact())
             })?;
         let tally = Tally(Arc::new(Mutex::new(Tapped::Reading)));
         let tap = Tap {
@@ -208,8 +228,8 @@ impl<R: Read> Read for Tap<R> {
 /// One input as it is being read.
 struct Input {
     name: Option<String>,
+    /// `None` for an input that is not compressed.
     file: Option<Tally>,
-    /// `None` for an input that is not compressed: it would be the same as `file`.
     text: Option<Tally>,
 }
 
@@ -240,13 +260,17 @@ impl Recorder {
         let is_file = std::fs::metadata(path).is_ok_and(|m| m.is_file());
         let name = path.file_name().filter(|_| self.names && is_file);
         let (tap, tally) = Tap::new(raw, !compressed)?;
+        let (file, text) = match compressed {
+            true => (Some(tally), None),
+            false => (None, Some(tally)),
+        };
         self.inputs
             .lock()
             .expect("no panic while held")
             .push(Input {
                 name: name.map(|n| n.to_string_lossy().into_owned()),
-                file: Some(tally),
-                text: None,
+                file,
+                text,
             });
         Ok(Box::new(tap))
     }
@@ -264,11 +288,8 @@ impl Recorder {
         let inputs = self.inputs.lock().expect("no panic while held");
         let source = |input: &Input| {
             let file = input.file.as_ref().and_then(Tally::get);
-            let text = match &input.text {
-                Some(t) => t.get(),
-                None => file,
-            };
-            if file.is_none() || text.is_none() {
+            let text = input.text.as_ref().and_then(Tally::get);
+            if text.is_none() || file.is_none() && input.file.is_some() {
                 warn!("an input was not read to its end, so its checksum is not recorded");
             }
             SourceFile {
@@ -322,7 +343,7 @@ fn restores(info: &Info, source: &SourceFile) -> bool {
 pub(crate) struct SourceJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    /// The file as it was given.
+    /// The file as it was given, if it was compressed.
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -331,8 +352,8 @@ pub(crate) struct SourceJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     fastq_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    fastq_md5: Option<String>,
-    /// Whether decompressing gives FASTQ with that MD5.
+    fastq_xxh128: Option<String>,
+    /// Whether decompressing gives FASTQ with that hash.
     fastq_restored: bool,
 }
 
@@ -340,9 +361,9 @@ pub(crate) fn sources_json(info: &Info, m: &Metadata) -> Vec<SourceJson> {
     let json = |s: &SourceFile| SourceJson {
         name: s.name.clone(),
         bytes: s.file.map(|c| c.bytes),
-        md5: s.file.map(|c| c.md5_hex()),
+        md5: s.file.map(|c| c.hex()),
         fastq_bytes: s.text.map(|c| c.bytes),
-        fastq_md5: s.text.map(|c| c.md5_hex()),
+        fastq_xxh128: s.text.map(|c| c.hex()),
         fastq_restored: restores(info, s),
     };
     m.sources.iter().map(json).collect()
@@ -369,14 +390,14 @@ pub(crate) fn source_rows(info: &Info, m: &Metadata) -> Vec<[String; 2]> {
             rows.push([key("source file"), shown]);
         }
         if let Some(c) = &s.file {
-            rows.push([key("source md5"), c.md5_hex()]);
+            rows.push([key("source md5"), c.hex()]);
         }
-        if let Some(c) = s.text.filter(|t| Some(*t) != s.file) {
-            rows.push([key("fastq md5"), c.md5_hex()]);
+        if let Some(c) = &s.text {
+            rows.push([key("fastq xxh128"), c.hex()]);
         }
         if s.text.is_some() && !restores(info, s) {
             let why = "decompressing gives other bytes than the source had";
-            rows.push([key("fastq md5 note"), why.to_string()]);
+            rows.push([key("fastq note"), why.to_string()]);
         }
     }
     rows
@@ -398,7 +419,7 @@ pub(crate) fn user_text(user: &str) -> String {
     user.replace("\r\n", "\n").chars().map(keep).collect()
 }
 
-/// Decode an archive and compare it with the MD5s of the FASTQ it was made from. Gives
+/// Decode an archive and compare it with the hashes of the FASTQ it was made from. Gives
 /// one line on what was found. An error means a mismatch, or a failure to decode.
 pub(crate) fn check_sources(
     archive: &mut std::fs::File,
@@ -417,7 +438,7 @@ pub(crate) fn check_sources(
     if !m.sources.iter().all(|s| restores(&info, s)) {
         return Ok("skipped (the source had text or detail that the archive does not keep)".into());
     }
-    let mut found: Vec<Hasher> = (0..n).map(|_| Hasher::default()).collect();
+    let mut found: Vec<Hasher> = (0..n).map(|_| Hasher::new(true)).collect();
     if let [one] = &mut found[..] {
         fqxv::decompress(archive, one, opts)?;
     } else {
@@ -426,7 +447,7 @@ pub(crate) fn check_sources(
     for (i, (s, hasher)) in m.sources.iter().zip(found).enumerate() {
         let found = hasher.finish();
         if s.text != Some(found) {
-            anyhow::bail!("source {} decodes to MD5 {}", i + 1, found.md5_hex());
+            anyhow::bail!("source {} decodes to XXH3-128 {}", i + 1, found.hex());
         }
     }
     Ok(format!("{n}/{n} match"))
@@ -473,7 +494,7 @@ mod tests {
         let mut rest = Vec::new();
         tap.read_to_end(&mut rest).unwrap();
         assert!([start, rest].concat() == text);
-        let mut whole = Hasher::default();
+        let mut whole = Hasher::new(true);
         whole.write_all(&text).unwrap();
         let expected = Some((whole.finish(), true));
         assert_eq!(tally.get(), expected);
@@ -482,7 +503,12 @@ mod tests {
         let (mut empty, tally) = Tap::new(&b""[..], true).unwrap();
         assert_eq!(empty.read(&mut [0; 9]).unwrap(), 0);
         let (sum, exact) = tally.get().unwrap();
-        assert_eq!(sum.md5_hex(), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(sum.hex(), "99aa06d3014798d86001c324468d497f");
         assert!(exact);
+
+        let (mut empty, tally) = Tap::new(&b""[..], false).unwrap();
+        assert_eq!(empty.read(&mut [0; 9]).unwrap(), 0);
+        let (sum, _) = tally.get().unwrap();
+        assert_eq!(sum.hex(), "d41d8cd98f00b204e9800998ecf8427e");
     }
 }

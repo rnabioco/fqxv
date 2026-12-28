@@ -702,9 +702,11 @@ reader find it from there in both cases. The whole-file CRC covers it.
 A record is `[1] tag  [4] length (LE)  [ ] bytes`:
 
 - **1, a source file**, one per input and in input order. Its bytes are fields of the same shape:
-  1 is the name without its folder; 2 the `[8] size (LE)  [16] MD5` of the file as it was given;
-  3 the same for the FASTQ text in it; and 4 whether decoding gives that text back exactly
-  (it does not where the source had text after the `+`, `\r`, or no newline at the end).
+  1 is the name without its folder; 2 the `[8] size (LE)  [16] MD5` of the file as it was given,
+  only if it was compressed; 4 whether decoding gives the FASTQ text in it back exactly
+  (it does not where the source had text after the `+`, `\r`, or no newline at the end); and
+  5 the `[8] size (LE)  [16] XXH3-128 (BE)` of that text. Field 3 is not used: builds between
+  releases wrote an MD5 of the text there.
 - **2, the user's JSON**, as it was written.
 
 Readers skip tags they do not know, at both levels. A later release can therefore add a field to a source file
