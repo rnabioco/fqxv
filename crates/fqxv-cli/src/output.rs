@@ -43,11 +43,26 @@ pub(crate) fn install_interrupt_handler() {
     // A failure here only means we lose the tidy-up-on-signal nicety; the
     // atomic rename still guarantees no corrupt archive is published, so it is
     // not worth aborting startup over.
-    let _ = ctrlc::set_handler(|| {
-        remove_all_active();
-        // 128 + SIGINT(2): the shell convention for "terminated by Ctrl-C".
-        std::process::exit(130);
-    });
+    let install = || {
+        ctrlc::set_handler(|| {
+            remove_all_active();
+            // 128 + SIGINT(2): the shell convention for "terminated by Ctrl-C". The
+            // handler is not told which signal it was, so the others give this too.
+            std::process::exit(130);
+        })
+    };
+    // `nohup` has SIGHUP ignored, which the handler must not undo.
+    #[cfg(unix)]
+    // SAFETY: sets the disposition of one signal to a constant or to what it was, before
+    // any other thread of ours deals with signals.
+    unsafe {
+        let before = libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        if install().is_err() || before == libc::SIG_IGN {
+            libc::signal(libc::SIGHUP, before);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = install();
 }
 
 fn remove_all_active() {

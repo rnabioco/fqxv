@@ -299,6 +299,21 @@ pub struct VerifyCheck {
     pub ok: bool,
     /// Human-readable context (counts, the failure reason, or empty).
     pub detail: String,
+    /// It did not pass only because the passphrase is missing, or is not the one the
+    /// archive was made with. Says nothing about the archive itself.
+    pub locked: bool,
+}
+
+/// What a [`VerifyReport`] amounts to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Every check passed.
+    Intact,
+    /// Nothing is known to be damaged, but a check needed a passphrase that was not
+    /// given or did not fit.
+    NotChecked,
+    /// A check found damage.
+    Corrupt,
 }
 
 /// Structured result of [`verify_report`]: the individual integrity checks run
@@ -323,11 +338,23 @@ impl VerifyReport {
         self.checks.iter().all(|c| c.ok)
     }
 
+    /// The overall result, which tells damage from a passphrase that does not fit.
+    pub fn verdict(&self) -> Verdict {
+        if self.passed() {
+            Verdict::Intact
+        } else if self.checks.iter().all(|c| c.ok || c.locked) {
+            Verdict::NotChecked
+        } else {
+            Verdict::Corrupt
+        }
+    }
+
     fn push(&mut self, name: &str, ok: bool, detail: impl Into<String>) {
         self.checks.push(VerifyCheck {
             name: name.to_string(),
             ok,
             detail: detail.into(),
+            locked: false,
         });
     }
 }
@@ -351,7 +378,9 @@ impl VerifyReport {
 ///
 /// `opts.password`, for an encrypted archive, additionally runs a `"footer auth
 /// tag"` check (see [`verify`]) — proving both the passphrase and that no block
-/// was dropped from the tail. Without it that check is reported as explicitly
+/// was dropped from the tail. A passphrase that does not fit fails that check, but the
+/// [`verdict`](VerifyReport::verdict) is then [`Verdict::NotChecked`], unless something
+/// else is damaged. Without it that check is reported as explicitly
 /// skipped (not silently omitted) rather than failed.
 pub fn verify_report(
     file: &File,
@@ -452,13 +481,30 @@ pub fn verify_report(
     if header.encryption.is_some() {
         match &opts.password {
             Some(_) => {
-                let outcome = cipher_for_header(&header, &opts)
-                    .and_then(|c| c.map_or(Ok(()), |c| verify_footer_tag(&c, &footer)));
+                let mut locked = false;
+                let outcome = cipher_for_header(&header, &opts).and_then(|c| {
+                    let Some(c) = c else { return Ok(()) };
+                    let outcome = verify_footer_tag(&c, &footer);
+                    locked = matches!(outcome, Err(Error::Crypt(fqxv_crypt::Error::Open)))
+                        && !opens_first_block(&mut r, &footer, &c);
+                    outcome
+                });
                 match outcome {
                     Ok(()) => report.push(
                         "footer auth tag",
                         true,
                         "passphrase correct; no blocks missing from the tail",
+                    ),
+                    Err(_) if locked => {
+                        report.push("footer auth tag", false, "wrong passphrase");
+                        if let Some(check) = report.checks.last_mut() {
+                            check.locked = true;
+                        }
+                    }
+                    Err(Error::Crypt(fqxv_crypt::Error::Open)) => report.push(
+                        "footer auth tag",
+                        false,
+                        "passphrase correct, but the footer was tampered with",
                     ),
                     Err(e) => report.push("footer auth tag", false, e.to_string()),
                 }
@@ -516,6 +562,22 @@ pub fn verify_report(
     }
 
     Ok(report)
+}
+
+/// Whether the first block opens with `cipher`, which proves the passphrase right even
+/// where the footer does not authenticate.
+fn opens_first_block<R: Read + Seek>(
+    r: &mut R,
+    footer: &Footer,
+    cipher: &fqxv_crypt::ArchiveCipher,
+) -> bool {
+    footer.groups.first().is_some_and(|&(off, _)| {
+        r.seek(SeekFrom::Start(off)).is_ok()
+            && read_block(r, 0)
+                .ok()
+                .flatten()
+                .is_some_and(|payload| cipher.open_block(0, &payload).is_ok())
+    })
 }
 
 /// Scan every block's stored CRC and return the indices that fail, in ascending

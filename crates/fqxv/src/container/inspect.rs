@@ -426,6 +426,11 @@ pub struct Info {
     /// Blocks whose quality is coded from the table; the others use the adaptive
     /// coder. 0 from [`peek`].
     pub static_quality_blocks: u64,
+    /// The end of the archive is missing or damaged, so the counts and sizes are those of
+    /// the blocks that were found and may fall short. Not known to [`peek`], which reads
+    /// only the header. An archive without this may still be damaged: see
+    /// [`verify`](crate::verify).
+    pub incomplete: bool,
 }
 
 /// Highest Phred quality value tracked in [`ContentStats::qual_hist`]. Raw
@@ -631,6 +636,9 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
             }
             info.qual_bytes += len;
         }
+        // The digest of the output ends this layout. Seeking past the end of a file does
+        // not fail, so without this a cut in the last blocks would go unnoticed.
+        info.incomplete = read_framed(&mut r, "reorder output digest").is_err();
         return Ok(info);
     }
 
@@ -680,6 +688,7 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
             }
         }
         Err(_) => {
+            info.incomplete = true;
             // The blocks start past the quality table's frames and the whole-file
             // frame, if there are any.
             r.seek(SeekFrom::Start(header.frames_end()))?;
