@@ -10,37 +10,16 @@ reordered archive exercises the whole-file layout's selection paths.
 Run after ``maturin develop``:  pytest crates/fqxv-python/tests/test_select.py
 """
 import itertools
-import os
 import pathlib
 import random
-import shutil
 import subprocess
 
 import pytest
 
 import fqxv
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
-
-def _fqxv_cli():
-    env = os.environ.get("FQXV_BIN")
-    if env:
-        return env
-    found = shutil.which("fqxv")
-    if found:
-        return found
-    for profile in ("release", "debug"):
-        cand = REPO_ROOT / "target" / profile / "fqxv"
-        if cand.exists():
-            return str(cand)
-    return None
-
-
-def _compress(fastq, archive, *args):
-    cli = _fqxv_cli()
-    if cli is None:
-        pytest.skip("fqxv CLI not found (set FQXV_BIN or build the workspace)")
+def _compress(cli, fastq, archive, *args):
     subprocess.run(
         [cli, "--quiet", "compress", *args, str(fastq), "-o", str(archive)],
         check=True,
@@ -50,7 +29,7 @@ def _compress(fastq, archive, *args):
 
 
 @pytest.fixture(scope="session")
-def archive(tmp_path_factory):
+def archive(tmp_path_factory, fqxv_cli):
     """A small plain-layout archive spanning several blocks, with per-read
     distinct names, varied lengths, and non-constant quality — so a stream
     swapped or dropped by selection cannot silently equal another read's."""
@@ -62,7 +41,7 @@ def archive(tmp_path_factory):
             seq = "".join(rng.choices("ACGT", k=20 + i % 21))
             qual = "".join(chr(33 + ((j * 3 + i) % 40)) for j in range(len(seq)))
             fh.write(f"@sel{i} x={i}\n{seq}\n+\n{qual}\n")
-    return _compress(fastq, d / "reads.fqxv", "--block-reads", "16")
+    return _compress(fqxv_cli, fastq, d / "reads.fqxv", "--block-reads", "16")
 
 
 @pytest.fixture(scope="session")
@@ -158,16 +137,13 @@ def test_fasta_bytes_matches_full_decode(archive, full):
     assert fqxv.decompress_to_bytes(archive, fasta=True) == _fasta_of(full)
 
 
-def test_fasta_path_matches_cli(archive, full, tmp_path):
-    cli = _fqxv_cli()
-    if cli is None:
-        pytest.skip("fqxv CLI not found (set FQXV_BIN or build the workspace)")
+def test_fasta_path_matches_cli(archive, full, tmp_path, fqxv_cli):
     py_out = tmp_path / "py.fasta"
     n = fqxv.decompress_to_path(archive, py_out, fasta=True)
     assert n == len(full)
     cli_out = tmp_path / "cli.fasta"
     subprocess.run(
-        [cli, "--quiet", "decompress", "--fasta", archive, "-o", str(cli_out)],
+        [fqxv_cli, "--quiet", "decompress", "--fasta", archive, "-o", str(cli_out)],
         check=True,
         capture_output=True,
     )
@@ -183,7 +159,7 @@ _QMAP = {"A": "I", "C": "F", "G": ";", "T": "5"}
 
 
 @pytest.fixture(scope="session")
-def longread_archive(tmp_path_factory):
+def longread_archive(tmp_path_factory, fqxv_cli):
     d = tmp_path_factory.mktemp("fqxv_select_lr")
     fastq = d / "lr.fastq"
     rng = random.Random(7)
@@ -193,7 +169,7 @@ def longread_archive(tmp_path_factory):
             qual = "".join(_QMAP[b] for b in seq)
             fh.write(f"@ln{i:08x}-1111-2222 ch={i}\n{seq}\n+\n{qual}\n")
     return _compress(
-        fastq, d / "lr.fqxv", "--platform", "nanopore", "--block-reads", "100"
+        fqxv_cli, fastq, d / "lr.fqxv", "--platform", "nanopore", "--block-reads", "100"
     )
 
 
@@ -223,7 +199,7 @@ def test_longread_quality_selection_decodes_sequence_internally(longread_archive
 # selection paths (independent per-stream frames + flip bitmap).
 # --------------------------------------------------------------------------- #
 @pytest.fixture(scope="session")
-def shuffle_archive(tmp_path_factory):
+def shuffle_archive(tmp_path_factory, fqxv_cli):
     """Overlapping reads sampled from one reference, half reverse-complemented,
     so the reorder layout genuinely wins the size contest and is kept."""
     d = tmp_path_factory.mktemp("fqxv_select_shuffle")
@@ -239,7 +215,8 @@ def shuffle_archive(tmp_path_factory):
                 seq = seq.translate(comp)[::-1]
             qual = "".join(chr(35 + ((j + i) % 30)) for j in range(len(seq)))
             fh.write(f"@ov{i}\n{seq}\n+\n{qual}\n")
-    return _compress(fastq, d / "overlap.fqxv", "--order", "shuffle", "--no-rescue")
+    args = ["--order", "shuffle", "--no-rescue"]
+    return _compress(fqxv_cli, fastq, d / "overlap.fqxv", *args)
 
 
 def test_shuffle_selection_matches_full_decode(shuffle_archive):

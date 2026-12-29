@@ -208,35 +208,14 @@ impl Drop for RecordReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::tests::{compress_bytes, parse_fastq};
     use proptest::prelude::*;
-
-    /// Build a `.fqxv` archive from raw FASTQ bytes under the given params.
-    fn compress_bytes(input: &[u8], params: Params) -> Vec<u8> {
-        let mut out = Vec::new();
-        compress(input, &mut out, params).expect("compress");
-        out
-    }
 
     /// Reference records: what `decompress` emits, parsed back into `(name, seq, qual)`.
     fn expected_records(archive: &[u8]) -> Vec<Record> {
         let mut fastq = Vec::new();
         decompress(archive, &mut fastq, 1).expect("decompress");
-        let mut recs = Vec::new();
-        let mut lines = fastq.split(|&b| b == b'\n');
-        while let Some(name) = lines.next() {
-            if name.is_empty() {
-                break; // trailing newline
-            }
-            let seq = lines.next().unwrap();
-            let _plus = lines.next().unwrap();
-            let qual = lines.next().unwrap();
-            recs.push(Record {
-                name: name[1..].to_vec(), // strip '@'
-                seq: seq.to_vec(),
-                qual: qual.to_vec(),
-            });
-        }
-        recs
+        parse_fastq(&fastq)
     }
 
     const SAMPLE: &[u8] = b"\

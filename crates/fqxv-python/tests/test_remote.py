@@ -16,7 +16,6 @@ Run after ``maturin develop``:  pytest crates/fqxv-python/tests/test_remote.py
 """
 import os
 import pathlib
-import shutil
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,36 +25,17 @@ import pytest
 import fqxv
 import fqxv.remote as remote
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-
 
 # --------------------------------------------------------------------------- #
 # Fixture: a multi-row-group archive built with the CLI
 # --------------------------------------------------------------------------- #
-def _fqxv_cli():
-    env = os.environ.get("FQXV_BIN")
-    if env:
-        return env
-    found = shutil.which("fqxv")
-    if found:
-        return found
-    for profile in ("release", "debug"):
-        cand = REPO_ROOT / "target" / profile / "fqxv"
-        if cand.exists():
-            return str(cand)
-    return None
-
-
 @pytest.fixture(scope="session")
-def archive(tmp_path_factory):
+def archive(tmp_path_factory, fqxv_cli):
     """~50k reads of pseudo-random sequence at a small block size: an archive of a
     few MB spanning several row groups, so the 64 KiB index tail is negligible and
     a names-only projection is a small fraction of the file."""
     import random
 
-    cli = _fqxv_cli()
-    if cli is None:
-        pytest.skip("fqxv CLI not found (set FQXV_BIN or build the workspace)")
     d = tmp_path_factory.mktemp("fqxv_remote")
     fastq = d / "reads.fastq"
     rng = random.Random(1234)
@@ -68,7 +48,8 @@ def archive(tmp_path_factory):
     # a group subset each fetch a genuine fraction of the file (the object-storage
     # use case that flag exists for).
     subprocess.run(
-        [cli, "--quiet", "compress", "--block-reads", "4000", str(fastq), "-o", str(archive)],
+        [fqxv_cli, "--quiet", "compress", "--block-reads", "4000"]
+        + [str(fastq), "-o", str(archive)],
         check=True,
         capture_output=True,
     )
@@ -246,13 +227,10 @@ def test_download_fasta(server, archive, tmp_path):
 
 
 @pytest.fixture(scope="session")
-def longread_archive(tmp_path_factory):
+def longread_archive(tmp_path_factory, fqxv_cli):
     """A Nanopore archive whose quality is coded against the sequence, so a remote
     quality projection must refetch each group's sequence column too (remote.py's
     seq-refetch branch, untested by the short-read fixture)."""
-    cli = _fqxv_cli()
-    if cli is None:
-        pytest.skip("fqxv CLI not found (set FQXV_BIN or build the workspace)")
     import random
 
     d = tmp_path_factory.mktemp("fqxv_lr_remote")
@@ -267,7 +245,7 @@ def longread_archive(tmp_path_factory):
     archive = d / "lr.fqxv"
     subprocess.run(
         [
-            cli, "--quiet", "compress", "--platform", "nanopore",
+            fqxv_cli, "--quiet", "compress", "--platform", "nanopore",
             "--block-reads", "100", str(fastq), "-o", str(archive),
         ],
         check=True,

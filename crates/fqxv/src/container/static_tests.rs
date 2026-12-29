@@ -1,23 +1,9 @@
 //! Tests of static-table quality in the container.
 
+use super::shared_tests::{Rng, interleaved, pack, unpack};
 use super::*;
 use proptest::prelude::*;
 use std::io::Cursor as IoCursor;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
 
 fn params() -> Params {
     Params {
@@ -107,40 +93,12 @@ fn files(shape: Shape) -> Vec<Vec<u8>> {
     out
 }
 
-fn interleaved(files: &[Vec<u8>]) -> Vec<u8> {
-    let records: Vec<Vec<&[u8]>> = files
-        .iter()
-        .map(|f| f.split_inclusive(|&b| b == b'\n').collect())
-        .collect();
-    (0..records[0].len() / 4)
-        .flat_map(|i| records.iter().flat_map(move |f| &f[4 * i..4 * i + 4]))
-        .flat_map(|l| l.iter().copied())
-        .collect()
-}
-
-/// Compress one file per read of the spot: the streaming path.
-fn pack(files: &[Vec<u8>], params: Params) -> Vec<u8> {
-    let mut out = Vec::new();
-    let readers = files
-        .iter()
-        .map(|f| Box::new(&f[..]) as Box<dyn Read + Send>)
-        .collect();
-    compress_multi(readers, &mut out, params).expect("compress");
-    out
-}
-
 /// Compress interleaved reads from one stream: the buffered path, for `g > 1`.
 fn pack_interleaved(files: &[Vec<u8>], params: Params) -> Vec<u8> {
     let mut out = Vec::new();
     compress_interleaved(&interleaved(files)[..], &mut out, params, files.len() as u8)
         .expect("compress");
     out
-}
-
-fn unpack(archive: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    decompress(archive, &mut out, 2)?;
-    Ok(out)
 }
 
 fn info(archive: &[u8]) -> Info {

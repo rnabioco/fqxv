@@ -700,13 +700,8 @@ fn decode_reordered_select<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::tests::{compress_bytes, parse_fastq};
     use proptest::prelude::*;
-
-    fn compress_bytes(input: &[u8], params: Params) -> Vec<u8> {
-        let mut out = Vec::new();
-        compress(input, &mut out, params).expect("compress");
-        out
-    }
 
     /// Reference records from the canonical full decode.
     fn full_records(archive: &[u8]) -> Vec<Record> {
@@ -885,7 +880,7 @@ mod tests {
         let r2: &[u8] = b"@spot1/2\nCCCCGGGG\n+\nJJJJKKKK\n@spot2/2\nAATTCCGG\n+\nFFFFIIII\n";
         let mut interleaved = Vec::new();
         // Interleave the two mates spot by spot, as compress_multi would.
-        let (m1, m2) = (full_records_of(r1), full_records_of(r2));
+        let (m1, m2) = (parse_fastq(r1), parse_fastq(r2));
         for (a, b) in m1.iter().zip(&m2) {
             write_record(&mut interleaved, &a.name, &a.seq, &a.qual);
             write_record(&mut interleaved, &b.name, &b.seq, &b.qual);
@@ -902,26 +897,6 @@ mod tests {
         )
         .unwrap();
         assert_selections_agree(&archive, "reorder grouped");
-    }
-
-    /// Parse raw FASTQ text into records (test-local helper).
-    fn full_records_of(fastq: &[u8]) -> Vec<Record> {
-        let mut recs = Vec::new();
-        let mut lines = fastq.split(|&b| b == b'\n');
-        while let Some(name) = lines.next() {
-            if name.is_empty() {
-                break;
-            }
-            let seq = lines.next().unwrap();
-            let _plus = lines.next().unwrap();
-            let qual = lines.next().unwrap();
-            recs.push(Record {
-                name: name[1..].to_vec(),
-                seq: seq.to_vec(),
-                qual: qual.to_vec(),
-            });
-        }
-        recs
     }
 
     #[test]
