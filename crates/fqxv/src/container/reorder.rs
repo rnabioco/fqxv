@@ -887,7 +887,8 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W
     let nq_blocks: Vec<(Vec<u8>, Vec<u8>)> = name_blocks.into_iter().zip(qual_blocks).collect();
 
     // 7. Write: header, then n / flip / perm / seq blocks / name+qual blocks.
-    let mut w = BufWriter::new(writer);
+    // For its count of bytes; this layout stores no checksum of the whole.
+    let mut w = CrcWriter::new(BufWriter::new(writer));
     let mut flags = FLAG_PLUS_NORMALIZED | FLAG_REORDERED | FLAG_GLOBAL_REORDER;
     if keep_order {
         flags |= FLAG_KEEP_ORDER;
@@ -921,7 +922,7 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W
         required_features |= crate::feature::STATIC_QUALITY;
         ext.extend_from_slice(&encode_quality_table_ext(t));
     }
-    let mut header_len = write_header_prefix(
+    write_header_prefix(
         &mut w,
         &HeaderPrefix {
             seq_order: params.seq_order,
@@ -936,7 +937,6 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W
     // The table's frames follow the header in this layout as in the plain one.
     if let Some(t) = &table {
         t.write_frames(&mut w)?;
-        header_len += t.frames_len() as u64;
     }
     w.write_all(&(n as u64).to_le_bytes())?;
     write_framed(&mut w, &flip_bits)?;
@@ -959,35 +959,13 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W
     }
 
     write_framed(&mut w, &output_digest.to_le_bytes())?;
-    let metadata = metadata_section(params.metadata.as_ref(), None)?;
-    w.write_all(&metadata)?;
+    w.write_all(&metadata_section(params.metadata.as_ref(), None)?)?;
     w.flush()?;
 
-    // Each framed slice is [4 len][4 crc][bytes]; n_blocks is a bare [4].
-    let frame = |len: usize| 4 + CRC_LEN + len;
-    let ref_frame = if use_reference {
-        frame(ref_payload.len())
-    } else {
-        0
-    };
-    let out_bytes = header_len
-        + (8usize
-            + frame(flip_bits.len())
-            + frame(perm_c.len())
-            + frame(tmpl_bytes.len())
-            + ref_frame
-            + 4
-            + seq_blocks.iter().map(|p| frame(p.len())).sum::<usize>()
-            + nq_blocks
-                .iter()
-                .map(|(nm, q)| frame(nm.len()) + frame(q.len()))
-                .sum::<usize>()
-            + frame(DIGEST_LEN)
-            + metadata.len()) as u64;
     Ok(Stats {
         reads: n as u64,
         blocks: ranges.len() as u64,
-        out_bytes,
+        out_bytes: w.written(),
         group_size: g,
     })
 }
