@@ -27,6 +27,8 @@ use tabled::settings::{Alignment, Modify, Style};
 use tracing::warn;
 use tracing_subscriber::{EnvFilter, fmt};
 
+use report::format_size;
+
 /// Terminal color scheme for `--help` (shared with the rnabioco tooling look):
 /// yellow-bold headings, green-bold literals, cyan value placeholders.
 const STYLES: Styles = Styles::styled()
@@ -932,11 +934,6 @@ fn main() -> anyhow::Result<()> {
                 warn_held_in_memory(&inputs);
             }
             let output = output.expect("named unless estimating");
-            let in_size: u64 = inputs
-                .iter()
-                .filter_map(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len())
-                .sum();
             // Write to a sibling temp file and rename into place only once the
             // whole archive is on disk. An interrupted or failed run then never
             // leaves a footer-less, corrupt `.fqxv` at the destination path.
@@ -960,7 +957,7 @@ fn main() -> anyhow::Result<()> {
             };
 
             let t0 = Instant::now();
-            let stats = if inputs.len() == 1 {
+            let (stats, in_size) = if inputs.len() == 1 {
                 // Create the byte counter before opening the reader so the
                 // gzip-sniffing read — which blocks on a not-yet-ready stdin — is
                 // already counted and the indicator is live while we wait on the
@@ -978,14 +975,14 @@ fn main() -> anyhow::Result<()> {
                         (reader, counter)
                     }
                 };
-                let bar = progress::Bar::start(spin_msg, cli.quiet, counter, total);
+                let bar = progress::Bar::start(spin_msg, cli.quiet, Arc::clone(&counter), total);
                 let stats = match interleaved {
                     None => fqxv::compress_auto(reader, out, params)?,
                     Some(g) if g > 1 => fqxv::compress_interleaved(reader, out, params, g)?,
                     Some(_) => fqxv::compress(reader, out, params)?,
                 };
                 bar.abandon();
-                stats
+                (stats, counter.load(Ordering::Relaxed))
             } else {
                 // Interleaving reads every input in lockstep, so one shared counter
                 // over all of them against their summed length is the same measure
@@ -1000,7 +997,7 @@ fn main() -> anyhow::Result<()> {
                 let bar = progress::Bar::start(spin_msg, cli.quiet, Arc::clone(&counter), total);
                 let stats = fqxv::compress_multi(readers, out, params)?;
                 bar.abandon();
-                stats
+                (stats, counter.load(Ordering::Relaxed))
             };
             let secs = t0.elapsed().as_secs_f64();
 
@@ -1065,9 +1062,20 @@ fn main() -> anyhow::Result<()> {
             // line below is diagnostics only (visible at `-v`).
             if !cli.quiet {
                 let names: Vec<String> = inputs.iter().map(|p| p.display().to_string()).collect();
+                // From the archive itself: what was asked for is not always what it uses.
+                let info = File::open(&output).ok().and_then(|f| fqxv::inspect(f).ok());
                 eprintln!(
                     "{}",
-                    report::compress_summary(&names, &output, in_size, &stats, secs)
+                    report::compress_summary(&report::CompressRun {
+                        inputs: &names,
+                        output: &output,
+                        in_size,
+                        stats: &stats,
+                        secs,
+                        info: info.as_ref(),
+                        platform_set: platform.is_some(),
+                        details: (cli.verbose > 0).then(|| resolve_threads(cli.threads)),
+                    })
                 );
                 if verify {
                     let how = if sources.is_some() {
@@ -1119,30 +1127,54 @@ fn main() -> anyhow::Result<()> {
             // pre-check and the `--split` header peek); stdin can only be consumed
             // once, so those paths are gated off below.
             let stdin_input = is_stdin(&input);
-            let open_in = || -> anyhow::Result<Box<dyn Read + Send>> {
+            if stdin_input && recover {
+                // Recovery rescans for block-sync markers, which needs to seek —
+                // stdin can't be rewound.
+                anyhow::bail!(
+                    "--recover needs a seekable file; stdin can't be rewound to rescan \
+                     for block boundaries — write the stream to a file first"
+                );
+            }
+            if stdin_input && split.is_some() {
+                // The group size is needed to open the output files, and the header read
+                // again after that.
+                anyhow::bail!(
+                    "--split can't read from stdin (it needs a second pass for the header); \
+                     write the stream to a file first, or decode interleaved with -Z"
+                );
+            }
+            // What the header says, known without a password. stdin gives it once, so
+            // those bytes are put back in front of the rest.
+            let mut piped: Option<Box<dyn Read + Send>> = None;
+            let header = if stdin_input {
+                let mut head = HeadCopy {
+                    inner: io::stdin(),
+                    copy: Vec::new(),
+                };
+                let header = fqxv::peek(&mut head)?;
+                let HeadCopy { inner, copy } = head;
+                piped = Some(Box::new(io::Cursor::new(copy).chain(inner)));
+                header
+            } else {
+                fqxv::peek(
+                    File::open(&input)
+                        .with_context(|| format!("opening input {}", input.display()))?,
+                )?
+            };
+            let note = report::departure_note(&header, !fasta, any_order).filter(|_| !cli.quiet);
+            let mut open_in = || -> anyhow::Result<Box<dyn Read + Send>> {
                 if stdin_input {
-                    Ok(Box::new(io::stdin()))
+                    piped.take().context("stdin can only be read once")
                 } else {
                     Ok(Box::new(File::open(&input).with_context(|| {
                         format!("opening input {}", input.display())
                     })?))
                 }
             };
-            // Whether the archive is encrypted, known without a password (a header
-            // peek) — used only to decide whether an interactive prompt is worth
-            // attempting; stdin can't be peeked (no second pass), so it never
-            // prompts and instead relies on --password-file/$FQXV_PASSWORD or the
-            // library's own clear PasswordRequired error.
-            let encrypted = if stdin_input {
-                false
-            } else {
-                fqxv::peek(
-                    File::open(&input)
-                        .with_context(|| format!("opening input {}", input.display()))?,
-                )?
-                .encrypted
-            };
-            let prompt_ok = encrypted && !stdin_input && io::stdin().is_terminal();
+            // An archive on stdin leaves no terminal to prompt on: it relies on
+            // --password-file/$FQXV_PASSWORD or the library's own clear
+            // PasswordRequired error.
+            let prompt_ok = header.encrypted && !stdin_input && io::stdin().is_terminal();
             let password =
                 password::resolve_passphrase_for_decode(password_file.as_deref(), prompt_ok)
                     .context("resolving passphrase")?;
@@ -1166,15 +1198,6 @@ fn main() -> anyhow::Result<()> {
             };
             let t0 = Instant::now();
             if recover {
-                // Recovery rescans for block-sync markers, which needs to seek —
-                // stdin can't be rewound. Write the stream to a file first if you
-                // need `--recover`.
-                if stdin_input {
-                    anyhow::bail!(
-                        "--recover needs a seekable file; stdin can't be rewound to rescan \
-                         for block boundaries — write the stream to a file first"
-                    );
-                }
                 // Recovery deliberately tolerates missing/corrupt blocks, so the
                 // completeness check below does not apply here.
                 let sp = progress::Spinner::start("recovering…", cli.quiet);
@@ -1224,6 +1247,9 @@ fn main() -> anyhow::Result<()> {
                         report::decompress_summary(&input, &dest, &rec.stats, secs)
                     );
                 }
+                if let Some(note) = note {
+                    eprintln!("{note}");
+                }
                 tracing::debug!(
                     reads = rec.stats.reads,
                     blocks = rec.blocks_recovered,
@@ -1233,17 +1259,6 @@ fn main() -> anyhow::Result<()> {
                     "recovered"
                 );
             } else {
-                // A `--split` decode needs the group size before decoding (to open
-                // the output files), which means a header peek and then a second
-                // read from the start — impossible on a single-pass stream. Write
-                // the stream to a file, or decode interleaved (`-Z`) and split
-                // downstream.
-                if stdin_input && split.is_some() {
-                    anyhow::bail!(
-                        "--split can't read from stdin (it needs a second pass for the header); \
-                         write the stream to a file first, or decode interleaved with -Z"
-                    );
-                }
                 // Read the footer's authoritative read count first. For a truncated
                 // archive (which also lost its footer) this errors before any output
                 // is written; otherwise we compare it against what we actually
@@ -1278,9 +1293,8 @@ fn main() -> anyhow::Result<()> {
                 // Commits are deferred until after the completeness check below, so
                 // a truncated archive leaves nothing at the destination names.
                 let (stats, pending) = if let Some(prefix) = split {
-                    let peeked = fqxv::peek(open_in()?)?;
-                    let g = peeked.group_size as usize;
-                    let labels = peeked.member_labels;
+                    let g = header.group_size as usize;
+                    let labels = &header.member_labels;
                     let (pending, sinks): (Vec<_>, Vec<FastqSink>) = (1..=g)
                         .map(|i| {
                             let stored = labels.get(i - 1).map(String::as_str);
@@ -1339,6 +1353,9 @@ fn main() -> anyhow::Result<()> {
                         "{}",
                         report::decompress_summary(&input, &dest, &stats, secs)
                     );
+                }
+                if let Some(note) = note {
+                    eprintln!("{note}");
                 }
                 tracing::debug!(
                     reads = stats.reads,
@@ -1780,7 +1797,7 @@ fn info_json_report(fi: &FileInfo) -> InfoReport {
     InfoReport {
         file: fi.path.display().to_string(),
         file_size: fi.file_size,
-        file_size_human: human_bytes(fi.file_size),
+        file_size_human: format_size(fi.file_size),
         platform: info.platform.token().to_string(),
         reads: info.reads,
         spots,
@@ -1898,12 +1915,12 @@ fn print_info_human(fi: &FileInfo) {
         meta_row("read order", read_order.to_string());
     }
     if info.shared_reference {
-        let size = human_bytes(info.reference_bytes);
+        let size = format_size(info.reference_bytes);
         let of = bool_word(info.encrypted, "encrypted data", "sequence");
         meta_row("shared reference", format!("{size}, part of the {of}"));
     }
     if info.static_quality {
-        let size = human_bytes(info.quality_table_bytes);
+        let size = format_size(info.quality_table_bytes);
         let used = if info.encrypted {
             "part of the encrypted data".to_string()
         } else {
@@ -1942,7 +1959,7 @@ fn print_info_human(fi: &FileInfo) {
     meta_row(
         "encrypted",
         if info.encrypted {
-            format!("yes ({} ciphertext)", human_bytes(info.encrypted_bytes))
+            format!("yes ({} ciphertext)", format_size(info.encrypted_bytes))
         } else {
             "no".to_string()
         },
@@ -2296,22 +2313,6 @@ fn bool_word(flag: bool, yes: &str, no: &str) -> String {
     if flag { yes } else { no }.to_string()
 }
 
-/// Format a byte count with a binary-scaled unit (KB/MB/GB/TB/PB, 1024-based like
-/// `du -h`). Bytes stay integral; larger units show two decimals.
-fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 6] = ["bytes", "KB", "MB", "GB", "TB", "PB"];
-    if n < 1024 {
-        return format!("{n} bytes");
-    }
-    let mut value = n as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.2} {}", UNITS[unit])
-}
-
 /// Format an integer with `,` thousands separators (e.g. `1234567` -> `1,234,567`)
 /// so large byte and read counts stay legible in the human report.
 fn group_digits(n: u64) -> String {
@@ -2579,7 +2580,7 @@ fn warn_held_in_memory(inputs: &[PathBuf]) {
         return;
     }
     let least = match plain {
-        Some(n) => format!("at least {}", report::format_size(n.saturating_mul(2))),
+        Some(n) => format!("at least {}", format_size(n.saturating_mul(2))),
         None => "at least twice the size of the uncompressed FASTQ".to_string(),
     };
     warn!("reordering reads holds the whole input in memory: {least}, and often much more");
@@ -2835,6 +2836,21 @@ impl Write for CountingSink {
     }
 }
 
+/// A pass-through reader that keeps a copy of what it yields, for reading the start of a
+/// stream twice.
+struct HeadCopy<R> {
+    inner: R,
+    copy: Vec<u8>,
+}
+
+impl<R: Read> Read for HeadCopy<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.copy.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
 /// A pass-through reader that adds every byte it yields to a shared counter.
 struct CountingReader<R> {
     inner: R,
@@ -3036,13 +3052,13 @@ fn run_estimate(
     if projectable && proj_archive > 0.0 && disk_in > 0 {
         let ratio_disk = disk_in as f64 / proj_archive;
         let pct = (1.0 - proj_archive / disk_in as f64) * 100.0;
-        let archive = human_bytes(proj_archive as u64);
+        let archive = format_size(proj_archive as u64);
         if inputs.len() == 1 {
             let _ = writeln!(
                 out,
                 "{} ({})  \u{2192}  estimated fqxv ~{}  ({:.0}% smaller, ~{:.2}x)",
                 name_of(&inputs[0]),
-                human_bytes(disk_in),
+                format_size(disk_in),
                 archive,
                 pct,
                 ratio_disk,
@@ -3052,14 +3068,14 @@ fn run_estimate(
                 out,
                 "{} FASTQ files ({} total)  \u{2192}  estimated fqxv ~{}  ({:.0}% smaller, ~{:.2}x)",
                 inputs.len(),
-                human_bytes(disk_in),
+                format_size(disk_in),
                 archive,
                 pct,
                 ratio_disk,
             );
             for (path, part) in inputs.iter().zip(&parts) {
                 let d = part.disk.unwrap_or(part.consumed);
-                let _ = writeln!(out, "    {:<28} {:>11}", name_of(path), human_bytes(d));
+                let _ = writeln!(out, "    {:<28} {:>11}", name_of(path), format_size(d));
             }
         }
     } else {
@@ -3078,8 +3094,8 @@ fn run_estimate(
         let _ = writeln!(
             out,
             "sample: {} uncompressed FASTQ  \u{2192}  ~{} fqxv  ({:.0}% smaller, ~{:.2}x)",
-            human_bytes(sample_raw),
-            human_bytes(sample_archive),
+            format_size(sample_raw),
+            format_size(sample_archive),
             pct,
             sample_ratio,
         );
@@ -3117,27 +3133,27 @@ fn run_estimate(
         out,
         "\nEstimated from a {}-read sample ({} uncompressed FASTQ):",
         group_digits(reads),
-        human_bytes(sample_raw),
+        format_size(sample_raw),
     );
     let _ = writeln!(out, "  stream      compressed     share   rate");
     let _ = writeln!(
         out,
         "  names     {:>11}   {:>5.1}%   {:.2} bits/read",
-        human_bytes(names),
+        format_size(names),
         share(names),
         per_read(names),
     );
     let _ = writeln!(
         out,
         "  sequence  {:>11}   {:>5.1}%   {:.3} bits/base",
-        human_bytes(seq),
+        format_size(seq),
         share(seq),
         per_base(seq),
     );
     let _ = writeln!(
         out,
         "  quality   {:>11}   {:>5.1}%   {:.3} bits/base",
-        human_bytes(qual),
+        format_size(qual),
         share(qual),
         per_base(qual),
     );
@@ -3148,7 +3164,7 @@ fn run_estimate(
         let _ = writeln!(
             out,
             "  vs uncompressed FASTQ (~{}):  ~{:.2}x",
-            human_bytes(proj_raw as u64),
+            format_size(proj_raw as u64),
             proj_raw / proj_archive,
         );
     }
