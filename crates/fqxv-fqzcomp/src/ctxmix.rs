@@ -580,13 +580,14 @@ pub(crate) fn encode(
     lens: &[u32],
     quals: &[u8],
     seq: &[u8],
+    between_reads: &dyn Fn(),
 ) -> Vec<u8> {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 was just detected.
-        return unsafe { encode_avx2(model, alphabet, lens, quals, seq) };
+        return unsafe { encode_avx2(model, alphabet, lens, quals, seq, between_reads) };
     }
-    encode_reads(model, alphabet, lens, quals, seq)
+    encode_reads(model, alphabet, lens, quals, seq, between_reads)
 }
 
 /// [`encode_reads`] compiled for AVX2.
@@ -598,8 +599,9 @@ fn encode_avx2(
     lens: &[u32],
     quals: &[u8],
     seq: &[u8],
+    between_reads: &dyn Fn(),
 ) -> Vec<u8> {
-    encode_reads(model, alphabet, lens, quals, seq)
+    encode_reads(model, alphabet, lens, quals, seq, between_reads)
 }
 
 #[inline(always)]
@@ -609,6 +611,7 @@ fn encode_reads(
     lens: &[u32],
     mut quals: &[u8],
     mut seq: &[u8],
+    between_reads: &dyn Fn(),
 ) -> Vec<u8> {
     let mut dense = [0u8; 256];
     for (i, &s) in alphabet.symbols.iter().enumerate() {
@@ -617,6 +620,7 @@ fn encode_reads(
     let buckets = alphabet.mean_buckets();
     let mut enc = Encoder::new();
     for &l in lens {
+        between_reads();
         let (q, s);
         (q, quals) = quals.split_at(l as usize);
         (s, seq) = seq.split_at(l as usize);
@@ -650,13 +654,14 @@ pub(crate) fn decode(
     payload: &[u8],
     seq: &[u8],
     out: &mut [u8],
+    between_reads: &dyn Fn(),
 ) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 was just detected.
-        return unsafe { decode_avx2(model, alphabet, lens, payload, seq, out) };
+        return unsafe { decode_avx2(model, alphabet, lens, payload, seq, out, between_reads) };
     }
-    decode_reads(model, alphabet, lens, payload, seq, out)
+    decode_reads(model, alphabet, lens, payload, seq, out, between_reads)
 }
 
 /// [`decode_reads`] compiled for AVX2.
@@ -669,8 +674,9 @@ fn decode_avx2(
     payload: &[u8],
     seq: &[u8],
     out: &mut [u8],
+    between_reads: &dyn Fn(),
 ) -> Result<()> {
-    decode_reads(model, alphabet, lens, payload, seq, out)
+    decode_reads(model, alphabet, lens, payload, seq, out, between_reads)
 }
 
 #[inline(always)]
@@ -681,10 +687,12 @@ fn decode_reads(
     payload: &[u8],
     mut seq: &[u8],
     mut out: &mut [u8],
+    between_reads: &dyn Fn(),
 ) -> Result<()> {
     let buckets = alphabet.mean_buckets();
     let mut dec = Decoder::new(payload);
     for &l in lens {
+        between_reads();
         let l = l as usize;
         if seq.len() < l || out.len() < l {
             return Err(Error::Malformed("sequence shorter than quality lengths"));
@@ -789,16 +797,50 @@ mod tests {
             let quals: Vec<u8> = (0..n)
                 .map(|_| symbols[(next() % k as u32).min(next() % k as u32) as usize])
                 .collect();
-            let want = encode_reads(&mut alphabet.model(), &alphabet, &lens, &quals, &seq);
+            let want = encode_reads(
+                &mut alphabet.model(),
+                &alphabet,
+                &lens,
+                &quals,
+                &seq,
+                &|| (),
+            );
             // SAFETY: AVX2 was detected above.
-            let got = unsafe { encode_avx2(&mut alphabet.model(), &alphabet, &lens, &quals, &seq) };
+            let got = unsafe {
+                encode_avx2(
+                    &mut alphabet.model(),
+                    &alphabet,
+                    &lens,
+                    &quals,
+                    &seq,
+                    &|| (),
+                )
+            };
             assert!(got == want, "k={k}: encoders disagree");
             let (mut a, mut b) = (vec![0u8; n], vec![0u8; n]);
-            decode_reads(&mut alphabet.model(), &alphabet, &lens, &want, &seq, &mut a)
-                .expect("scalar decode");
+            decode_reads(
+                &mut alphabet.model(),
+                &alphabet,
+                &lens,
+                &want,
+                &seq,
+                &mut a,
+                &|| (),
+            )
+            .expect("scalar decode");
             // SAFETY: AVX2 was detected above.
-            unsafe { decode_avx2(&mut alphabet.model(), &alphabet, &lens, &want, &seq, &mut b) }
-                .expect("avx2 decode");
+            unsafe {
+                decode_avx2(
+                    &mut alphabet.model(),
+                    &alphabet,
+                    &lens,
+                    &want,
+                    &seq,
+                    &mut b,
+                    &|| (),
+                )
+            }
+            .expect("avx2 decode");
             assert!(a == quals && b == quals, "k={k}: decoders disagree");
         }
     }

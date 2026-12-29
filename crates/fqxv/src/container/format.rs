@@ -1379,8 +1379,17 @@ pub(crate) fn resolve_threads(threads: usize) -> usize {
 }
 
 pub(crate) fn build_pool(threads: usize) -> Result<rayon::ThreadPool> {
+    build_pool_within(threads, None)
+}
+
+/// [`build_pool`] for a caller that may have been given a memory budget
+/// ([`Params::memory`], [`DecodeOptions::memory`]). The threads of the pool share the
+/// memory there is for copies of quality models ([`Budget::copy_room`]).
+pub(crate) fn build_pool_within(threads: usize, memory: Option<u64>) -> Result<rayon::ThreadPool> {
+    let room = fqxv_fqzcomp::CopyRoom::new(Budget::new(memory).copy_room());
     rayon::ThreadPoolBuilder::new()
         .num_threads(resolve_threads(threads))
+        .start_handler(move |_| std::sync::Arc::clone(&room).install())
         .build()
         .map_err(|e| Error::Io(io::Error::other(e.to_string())))
 }

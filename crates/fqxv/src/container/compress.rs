@@ -253,6 +253,9 @@ pub struct Params {
     /// at once if they would need more, but always one. `None` allows three quarters of
     /// what the machine and its control groups leave the process, read once at the
     /// start (Linux only; no limit elsewhere). It does not change the archive.
+    ///
+    /// Of the budget, a quarter may go to copies of the quality model, and no more
+    /// than 8 GiB if none is given here.
     pub memory: Option<u64>,
     /// What to record about the origin of the input: names and checksums of the source
     /// files, and metadata of the user's own. Asked for when all of the input has been
@@ -1080,7 +1083,7 @@ pub(crate) fn compress_buffered<W: Write>(
     params: Params,
     group_size: u8,
 ) -> Result<Stats> {
-    let pool = build_pool(params.threads)?;
+    let pool = build_pool_within(params.threads, params.memory)?;
     compress_buffered_on(&pool, buf, writer, params, group_size, None)?
         .ok_or(Error::Malformed("no archive written"))
 }
@@ -1140,7 +1143,7 @@ pub(crate) fn compress_buffered_within<W: Write>(
     group_size: u8,
     seq_limit: Option<u64>,
 ) -> Result<Option<Stats>> {
-    let pool = build_pool(params.threads)?;
+    let pool = build_pool_within(params.threads, params.memory)?;
     let seq_limit = seq_limit.map(SeqLimit::new);
     compress_buffered_on(&pool, buf, writer, params, group_size, seq_limit.as_ref())
 }
@@ -1193,7 +1196,7 @@ pub(crate) fn compress_buffered_plain<W: Write>(
     params: Params,
     group_size: u8,
 ) -> Result<Stats> {
-    let pool = build_pool(params.threads)?;
+    let pool = build_pool_within(params.threads, params.memory)?;
     compress_plain_on(&pool, buf, writer, params, group_size)
 }
 
@@ -2045,7 +2048,7 @@ where
     // Determinism is unaffected: blocks are coded independently and the writer
     // reorders by index, so the output is byte-identical however the tasks
     // interleave.
-    let pool = build_pool(params.threads)?;
+    let pool = build_pool_within(params.threads, params.memory)?;
     // Blocks dispatched and not yet written: one a thread, and some to take up
     // the slack while the writer waits for a slow one. With the one queued and the
     // one being parsed, this is what bounds the blocks held in memory.

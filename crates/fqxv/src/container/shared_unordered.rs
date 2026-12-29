@@ -676,7 +676,7 @@ where
     W: Write,
     F: FnMut() -> Result<Option<TextBlock>> + Send,
 {
-    let pool = &build_pool(params.threads)?;
+    let pool = &build_pool_within(params.threads, params.memory)?;
     let as_asked = params.clone();
     // The rest of the pipeline is that of blocks which stay in order.
     let params = &Params {

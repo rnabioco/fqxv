@@ -307,7 +307,7 @@ where
     M: FnMut(S, S) -> S,
 {
     let opts = opts.into();
-    let pool = build_pool(opts.threads)?;
+    let pool = build_pool_within(opts.threads, opts.memory)?;
     let mut r = BufReader::new(reader);
     let header = read_header(&mut r)?;
     let states = StatePool::new(&init);

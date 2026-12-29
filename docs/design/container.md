@@ -498,9 +498,10 @@ checked against every block and its place is recorded in the footer.
 have written without grouping, and keeps the smaller. The second is given up if it
 outgrows the first, or if its sequence alone is larger than the first one's by more than
 the read order and 0.1% of everything else. With more than one thread, and enough memory
-for both (`--memory`, or else what the machine has available), the two are coded at the
-same time on the same threads, and the second stops early only once the first is done.
-Otherwise it is coded after the first and stops before it codes any quality that cannot
+for both (what the machine has available, or the library's `Params::memory`), the two are
+coded at the same time on the same threads, and the second stops early only once the first
+is done. PacBio reads with many distinct quality values are the exception. Otherwise it is
+coded after the first and stops before it codes any quality that cannot
 matter. The archive is the same either way. What each of
 the two is coded with is [decided on its first block](longread.md#wiring-and-the-per-block-coverage-cap),
 so this compares the two archives and not every way to code them. Above 8 GiB of FASTQ the second does not try the whole-file

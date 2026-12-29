@@ -330,6 +330,11 @@ impl SpoolReader {
 /// bases and an index of them.
 const REFERENCE_BYTES_PER_BASE: u64 = 8;
 
+/// The largest quality model, in bytes, with which the two archives of PacBio reads are
+/// still coded at once: that of about 16 distinct quality values. Binned qualities are
+/// far below it, and the full range several times above.
+const LARGE_QUALITY_MODEL: u64 = 64 << 20;
+
 /// Input text above which the ungrouped archive is written without trying a
 /// whole-file reference, which would need several times this much memory.
 const SHARED_REFERENCE_MAX_TEXT: u64 = 8 << 30;
@@ -452,7 +457,8 @@ impl SpooledInput {
 /// without a whole-file reference, and that shortcut is not taken.
 ///
 /// The two are coded at the same time when the pool has more than one thread and both
-/// fit in [`Params::memory`] ([`memory_shares`]), and one after the other when not. The
+/// fit in [`Params::memory`], unless they are PacBio reads with a large quality model
+/// ([`memory_shares`]), and one after the other otherwise. The
 /// choice between them is the same either way: what the second has to stay within is
 /// only known once the first is written, so it is checked then, and sooner only to stop
 /// early.
@@ -472,7 +478,7 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
         platform: Some(platform),
         ..params
     };
-    let pool = build_pool(params.threads)?;
+    let pool = build_pool_within(params.threads, params.memory)?;
     let (input, sketch) =
         SpooledInput::read(reader, &params.spool, params.encrypt.is_some(), &pool)?;
     let lens: Vec<u32> = input.records.iter().map(|r| r.seq).collect();
@@ -640,7 +646,14 @@ fn memory_shares(
         return None;
     }
     let cost = BlockCost::to_encode(first, params, platform)?;
-    let grouped = cost.total(blocks.min(threads), threads);
+    // Coding the qualities of PacBio reads with many distinct values is bound by memory
+    // bandwidth: two archives at once then take longer than one after the other, and
+    // half as much memory again (#304).
+    if platform == Platform::PacBio && cost.model() > LARGE_QUALITY_MODEL {
+        return None;
+    }
+    let room = Budget::new(params.memory).copy_room();
+    let grouped = cost.total(blocks.min(threads), threads, room);
     let mut ungrouped = grouped;
     if input.text_len <= SHARED_REFERENCE_MAX_TEXT {
         if !matches!(input.text, Spool::Memory(_)) {

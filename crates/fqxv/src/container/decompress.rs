@@ -34,6 +34,9 @@ pub struct DecodeOptions {
     /// what the machine and its control groups leave the process, read once at the
     /// start (Linux only; no limit elsewhere). Blocks of an
     /// encrypted archive are not limited.
+    ///
+    /// Of the budget, a quarter may go to copies of the quality model, and no more
+    /// than 8 GiB if none is given here. That part holds for encrypted archives too.
     pub memory: Option<u64>,
 }
 
@@ -170,7 +173,7 @@ fn decompress_blocks<R: Read, W: Write>(
     opts: DecodeOptions,
     fold: Option<BlockFold<'_>>,
 ) -> Result<Stats> {
-    let pool = build_pool(opts.threads)?;
+    let pool = build_pool_within(opts.threads, opts.memory)?;
     let batch = pool.current_num_threads().max(1);
     let mut r = BufReader::new(reader);
     let header = read_header(&mut r)?;
@@ -471,7 +474,7 @@ pub fn decompress_split<R: Read, W: Write>(
 ) -> Result<Stats> {
     let opts = opts.into();
     tracing::Span::current().record("threads", opts.threads);
-    let pool = build_pool(opts.threads)?;
+    let pool = build_pool_within(opts.threads, opts.memory)?;
     let batch = pool.current_num_threads().max(1);
     let mut r = BufReader::new(reader);
     let header = read_header(&mut r)?;
@@ -639,7 +642,7 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     opts: impl Into<DecodeOptions>,
 ) -> Result<Recovery> {
     let opts = opts.into();
-    let pool = build_pool(opts.threads)?;
+    let pool = build_pool_within(opts.threads, opts.memory)?;
     let mut r = BufReader::new(reader);
     let header = read_header(&mut r)?;
     if header.flags & FLAG_GLOBAL_REORDER != 0 {

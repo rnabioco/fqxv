@@ -196,7 +196,7 @@ pub(crate) fn decompress_select<R: Read>(
     mut emit: impl FnMut(Record) -> io::Result<()>,
 ) -> Result<Stats> {
     let opts = opts.into();
-    let pool = build_pool(opts.threads)?;
+    let pool = build_pool_within(opts.threads, opts.memory)?;
     let mut r = BufReader::new(reader);
     let header = read_header(&mut r)?;
 
