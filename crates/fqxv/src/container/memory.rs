@@ -68,12 +68,15 @@ impl BlockCost {
         })
     }
 
+    /// What `n` such blocks take at once on `threads` threads.
+    pub(crate) fn total(&self, n: usize, threads: usize) -> u64 {
+        let copies = (n as u64 * self.copies).min(threads as u64);
+        n as u64 * self.block + copies * self.copy
+    }
+
     /// The most blocks, from 1 to `max`, that stay within `budget` on `threads` threads.
     fn blocks_within(&self, budget: u64, max: usize, threads: usize) -> usize {
-        let fits = |n: usize| {
-            let copies = (n as u64 * self.copies).min(threads as u64);
-            n as u64 * self.block + copies * self.copy <= budget
-        };
+        let fits = |n: usize| self.total(n, threads) <= budget;
         (1..=max).rev().find(|&n| fits(n)).unwrap_or(1)
     }
 }
@@ -89,6 +92,17 @@ impl Budget {
     /// for what is not counted per block, and for costs above the estimate.
     pub(crate) fn new(asked: Option<u64>) -> Self {
         Budget(asked.or_else(|| Some(available(Path::new("/"))? / 4 * 3)))
+    }
+
+    /// Divide the budget between two jobs that would take `first` and `second` bytes at
+    /// their widest, or `None` if they do not both fit and have to run one after the
+    /// other. What is left over goes to the second.
+    ///
+    /// `None` too where there is no limit, which means that what is available is not
+    /// known.
+    pub(crate) fn share(self, first: u64, second: u64) -> Option<(u64, u64)> {
+        let budget = self.0?;
+        (first.checked_add(second)? <= budget).then(|| (first, budget - first))
     }
 
     /// Set `bytes` aside for something else.
@@ -176,6 +190,16 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_budget_is_shared_only_when_both_jobs_fit() {
+        assert_eq!(Budget(Some(10)).share(4, 6), Some((4, 6)));
+        assert_eq!(Budget(Some(20)).share(4, 6), Some((4, 16)));
+        assert_eq!(Budget(Some(9)).share(4, 6), None);
+        assert_eq!(Budget(Some(9)).share(u64::MAX, 6), None);
+        // Nothing is known about the memory.
+        assert_eq!(Budget::UNLIMITED.share(4, 6), None);
+    }
 
     #[test]
     fn budget_bounds_blocks_and_their_copies() {

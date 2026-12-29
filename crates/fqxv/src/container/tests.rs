@@ -5118,6 +5118,50 @@ fn grouping_is_dropped_when_it_does_not_pay() {
     assert!(run(true) == run(false));
 }
 
+/// With ample memory the grouped and ungrouped archives are coded at the same time,
+/// with none one after the other. Which one is kept, and its bytes, must not differ.
+#[test]
+fn coding_both_layouts_at_once_does_not_change_the_archive() {
+    // Grouping pays on the first and not on the second.
+    let dealt = dealt_longreads(30);
+    let in_order = both_strands(&deep_longread_fastq(300, 2000, 60, 40_000, 200));
+    let mut grouped = Vec::new();
+    for input in [&dealt, &in_order] {
+        for platform in [Platform::PacBio, Platform::Nanopore] {
+            let run = |threads, memory, spool: SpoolOptions| {
+                let params = Params {
+                    platform: Some(platform),
+                    memory: Some(memory),
+                    spool,
+                    ..grouped_params(threads)
+                };
+                let mut a = Vec::new();
+                let stats = compress_auto(&input[..], &mut a, params).unwrap();
+                assert_eq!(stats.out_bytes, a.len() as u64);
+                a
+            };
+            let want = run(1, 0, SpoolOptions::default());
+            let mut out = Vec::new();
+            decompress(&want[..], &mut out, 2).unwrap();
+            assert!(out == *input);
+            grouped.push(read_header(&mut &want[..]).unwrap().is_grouped());
+            for threads in [2, 8] {
+                for memory in [0, 1 << 40] {
+                    // The input in memory, and in a file.
+                    for spool in [SpoolOptions::default(), on_disk()] {
+                        assert!(
+                            run(threads, memory, spool) == want,
+                            "{platform:?}, {threads} threads, {memory} bytes of memory"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Both outcomes of the comparison were covered.
+    assert!(grouped.contains(&true) && grouped.contains(&false));
+}
+
 /// The passphrase of the encrypted grouped archives below.
 const SEALED: &[u8] = b"overlapping reads";
 
