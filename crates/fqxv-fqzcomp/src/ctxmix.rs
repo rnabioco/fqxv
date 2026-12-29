@@ -649,16 +649,17 @@ pub(crate) fn decode(
     between_reads: &dyn Fn(),
 ) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 was just detected.
+    if crate::has_decode_features() {
+        // SAFETY: every feature `decode_avx2` enables was just detected.
         return unsafe { decode_avx2(model, alphabet, lens, payload, seq, out, between_reads) };
     }
     decode_reads(model, alphabet, lens, payload, seq, out, between_reads)
 }
 
-/// [`decode_reads`] compiled for AVX2.
+/// [`decode_reads`] compiled for AVX2 and the features of
+/// [`has_decode_features`](crate::has_decode_features).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
 fn decode_avx2(
     model: &mut Model,
     alphabet: &Alphabet<'_>,
@@ -763,7 +764,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx2_matches_scalar() {
-        if !std::is_x86_feature_detected!("avx2") {
+        if !crate::has_decode_features() {
             return;
         }
         let mut x = 0x9E37_79B9u32;
@@ -820,7 +821,7 @@ mod tests {
                 &|| (),
             )
             .expect("scalar decode");
-            // SAFETY: AVX2 was detected above.
+            // SAFETY: the features were detected above.
             unsafe {
                 decode_avx2(
                     &mut alphabet.model(),
