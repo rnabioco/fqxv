@@ -7,13 +7,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-const FQXV: &str = env!("CARGO_BIN_EXE_fqxv");
-
-fn tmp(name: &str) -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    p.push(name);
-    p
-}
+mod common;
+use common::{FQXV, tmp};
 
 fn write_fastq(path: &PathBuf) {
     let mut state: u64 = 0x1234_5678_9abc_def0;

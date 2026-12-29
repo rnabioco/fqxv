@@ -1,48 +1,20 @@
 //! End-to-end tests of the default, `--fast`, `--max-lossy` and the deprecated `--max`.
 
 use std::fs;
-use std::path::PathBuf;
 use std::process::{Command, Output};
 
-const FQXV: &str = env!("CARGO_BIN_EXE_fqxv");
-
-fn tmp(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
-}
+mod common;
+use common::{FQXV, covering_reads, succeed, tmp};
 
 fn run(args: &[&str]) -> Output {
     let mut cmd = Command::new(FQXV);
     cmd.args(args).args(["--threads", "2"]);
-    cmd.env("FQXV_PASSWORD", "a passphrase");
-    let out = cmd.output().expect("spawn fqxv");
-    assert!(
-        out.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
+    succeed(cmd.env("FQXV_PASSWORD", "a passphrase"))
 }
 
 /// `spots` reads of one mate, covering a small genome many times.
 fn reads(mate: u64, spots: usize) -> Vec<u8> {
-    let mut state = 1u64;
-    let mut below = |n: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % n as u64) as usize
-    };
-    let genome: Vec<u8> = (0..20_000).map(|_| b"ACGT"[below(4)]).collect();
-    let mut out = Vec::new();
-    for i in 0..spots {
-        let at = (below(genome.len() - 100) + mate as usize * 37) % (genome.len() - 100);
-        out.extend_from_slice(format!("@r:{i} {mate}:N:0\n").as_bytes());
-        out.extend_from_slice(&genome[at..at + 100]);
-        out.extend_from_slice(b"\n+\n");
-        out.extend_from_slice(&[b'I'; 100]);
-        out.push(b'\n');
-    }
-    out
+    covering_reads(spots, mate as usize * 37, |i| format!("r:{i} {mate}:N:0"))
 }
 
 /// The required-feature byte of an archive's header.

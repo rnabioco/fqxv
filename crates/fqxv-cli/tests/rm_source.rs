@@ -2,20 +2,15 @@
 //! known to hold them (#201).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-/// An empty directory of the test's own.
-fn dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rm-source-{name}"));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
+mod common;
+use common::{FQXV, dir};
 
 /// Run `fqxv` in `dir`.
 fn fqxv(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fqxv"))
+    Command::new(FQXV)
         .current_dir(dir)
         .args(args)
         .env("FQXV_PASSWORD", "a passphrase")
@@ -199,7 +194,7 @@ fn an_interrupted_run_keeps_the_inputs() {
     let d = dir("signal");
     let text = reads(60_000, 100, 1);
     fs::write(d.join("a.fq"), &text).unwrap();
-    let mut run = Command::new(env!("CARGO_BIN_EXE_fqxv"))
+    let mut run = Command::new(FQXV)
         .current_dir(&d)
         .args(["compress", "a.fq", "--rm-source", "-q"])
         .spawn()
