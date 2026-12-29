@@ -293,12 +293,7 @@ impl Assembler {
     /// indexing the newly-appended columns.
     pub(crate) fn commit(&mut self, ci: usize, cur: &[u8], off: usize, overlap: usize) {
         let old_len = self.contigs[ci].len();
-        for (j, &b) in cur.iter().enumerate().take(overlap) {
-            cast_vote(&mut self.contigs[ci][off + j], b);
-        }
-        for &b in &cur[overlap..] {
-            self.contigs[ci].push(seed_column(b));
-        }
+        fold_read(&mut self.contigs[ci], cur, off, overlap);
         let new_len = self.contigs[ci].len();
         if new_len > old_len {
             let from = old_len.saturating_sub(RESCUE_K - 1);
@@ -309,8 +304,7 @@ impl Assembler {
     /// Seed a fresh contig from a literal read and index all its k-mers.
     pub(crate) fn seed(&mut self, cur: &[u8], anchor: u32) {
         let ci = self.contigs.len();
-        self.contigs
-            .push(cur.iter().map(|&b| seed_column(b)).collect());
+        self.contigs.push(seed_contig(cur));
         self.ref_anchors.push(anchor);
         self.index_range(ci, 0, cur.len());
     }
@@ -324,9 +318,7 @@ pub fn encode_clustered_rescue(
     anchors: &[u32],
     seq_order: usize,
 ) -> Result<Vec<u8>> {
-    let mut ops = Vec::with_capacity(reads.len());
-    let (mut cref, mut offdelta, mut slen) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut nmis, mut pos, mut subs) = (Vec::new(), Vec::new(), Vec::new());
+    let mut block = BlockWriter::default();
     let (mut novel, mut lit_seq, mut lit_lens): (Vec<u8>, Vec<u8>, Vec<u32>) =
         (Vec::new(), Vec::new(), Vec::new());
 
@@ -336,30 +328,21 @@ pub fn encode_clustered_rescue(
 
     for (i, &cur) in reads.iter().enumerate() {
         if i > 0 && cur == reads[i - 1] {
-            ops.push(OP_MATCH);
+            block.ops.push(OP_MATCH);
             continue;
         }
         match asm.place(cur, anchors[i]) {
             Some(p) => {
-                ops.push(OP_CONTIG);
                 // Back-reference: contigs ago (0 = most recent). Small under
                 // clustered order, so it entropy-codes cheaply.
-                write_varint(&mut cref, (asm.contigs.len() - 1 - p.ci) as u64);
-                write_varint(&mut offdelta, zigzag(p.off as i64 - last_off[p.ci] as i64));
-                write_varint(&mut slen, cur.len() as u64);
-                write_varint(&mut nmis, p.mism.len() as u64);
-                let mut last = 0usize;
-                for &m in &p.mism {
-                    write_varint(&mut pos, (m - last) as u64);
-                    last = m;
-                    subs.push(cur[m]);
-                }
+                write_varint(&mut block.contigs, (asm.contigs.len() - 1 - p.ci) as u64);
+                block.placed(p.off as i64 - last_off[p.ci] as i64, cur, &p.mism);
                 novel.extend_from_slice(&cur[p.overlap..]);
                 last_off[p.ci] = p.off;
                 asm.commit(p.ci, cur, p.off, p.overlap);
             }
             None => {
-                ops.push(OP_LITERAL);
+                block.ops.push(OP_LITERAL);
                 lit_seq.extend_from_slice(cur);
                 lit_lens.push(cur.len() as u32);
                 asm.seed(cur, anchors[i]);
@@ -368,159 +351,50 @@ pub fn encode_clustered_rescue(
         }
     }
 
-    let ops_c = fqxv_rans::encode(&ops, fqxv_rans::Order::One)?;
-    let cref_c = fqxv_rans::encode(&cref, fqxv_rans::Order::Zero)?;
-    let offdelta_c = fqxv_rans::encode(&offdelta, fqxv_rans::Order::Zero)?;
-    let slen_c = fqxv_rans::encode(&slen, fqxv_rans::Order::Zero)?;
-    let nmis_c = fqxv_rans::encode(&nmis, fqxv_rans::Order::Zero)?;
-    let pos_c = fqxv_rans::encode(&pos, fqxv_rans::Order::Zero)?;
-    let subs_c = fqxv_rans::encode(&subs, fqxv_rans::Order::One)?;
-    let novel_c = fqxv_seq::encode(&[novel.len() as u32], &novel, seq_order)?;
-    let lit_c = fqxv_seq::encode(&lit_lens, &lit_seq, seq_order)?;
-
-    let mut out = Vec::new();
-    out.push(3u8); // version 3: literal-rescue contig-assembly layout
-    write_varint(&mut out, reads.len() as u64);
-    for s in [
-        &ops_c,
-        &cref_c,
-        &offdelta_c,
-        &slen_c,
-        &nmis_c,
-        &pos_c,
-        &subs_c,
-        &novel_c,
-        &lit_c,
-    ] {
-        write_varint(&mut out, s.len() as u64);
-        out.extend_from_slice(s);
-    }
-    Ok(out)
+    let rest = [
+        fqxv_seq::encode(&[novel.len() as u32], &novel, seq_order)?,
+        fqxv_seq::encode(&lit_lens, &lit_seq, seq_order)?,
+    ];
+    block.finish(V3, reads.len(), &rest)
 }
 
 /// Decode a stream from [`encode_clustered_rescue`], returning the reads in
 /// clustered order. Maintains the same set of contigs the encoder built (no
 /// k-mer index needed — each read carries its contig back-reference and offset).
 pub fn decode_clustered_rescue(src: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut r = Cursor::new(src);
-    if r.u8()? != 3 {
-        return Err(Error::Malformed("unsupported version"));
-    }
-    let n = check_n(r.varint()? as usize)?;
-    let s_ops = r.take_stream()?;
-    let s_cref = r.take_stream()?;
-    let s_offdelta = r.take_stream()?;
-    let s_slen = r.take_stream()?;
-    let s_nmis = r.take_stream()?;
-    let s_pos = r.take_stream()?;
-    let s_subs = r.take_stream()?;
-    let s_novel = r.take_stream()?;
-    let s_lit = r.take_stream()?;
-
-    let ops = fqxv_rans::decode_bounded(s_ops, n)?;
-    let cref = fqxv_rans::decode_bounded(s_cref, per_read_varints(n))?;
-    let offdelta = fqxv_rans::decode_bounded(s_offdelta, per_read_varints(n))?;
-    let slen = fqxv_rans::decode_bounded(s_slen, per_read_varints(n))?;
-    let nmis = fqxv_rans::decode_bounded(s_nmis, per_read_varints(n))?;
-    let subs = fqxv_rans::decode_bounded(s_subs, MAX_DECODED_BASES)?;
-    let pos = fqxv_rans::decode_bounded(s_pos, subs.len().saturating_mul(10))?;
-    let (_, novel) = fqxv_seq::decode(s_novel)?;
-    let (lit_lens, lit_seq) = fqxv_seq::decode(s_lit)?;
-
-    let mut c_cref = Cursor::new(&cref);
-    let mut c_offdelta = Cursor::new(&offdelta);
-    let mut c_slen = Cursor::new(&slen);
-    let mut c_nmis = Cursor::new(&nmis);
-    let mut c_pos = Cursor::new(&pos);
-    let (mut subs_pos, mut lit_pos, mut lit_idx, mut novel_pos) = (0usize, 0usize, 0usize, 0usize);
-    let mut reads: Vec<Vec<u8>> = Vec::with_capacity(n.min(1 << 22));
+    let (mut block, [s_novel, s_lit]) = BlockReader::new(src, V3)?;
+    let mut novel = Bases::new(fqxv_seq::decode(s_novel)?.1, "novel underrun");
+    let mut literals = Literals::decode(s_lit)?;
 
     let mut contigs: Vec<Vec<Column>> = Vec::new();
     let mut last_off: Vec<usize> = Vec::new();
-    // Running total of reconstructed bases, bounded below (see the accumulation).
-    let mut out_bases = 0usize;
 
-    for i in 0..n {
-        let op = *ops.get(i).ok_or(Error::Malformed("op underrun"))?;
-        match op {
-            OP_MATCH => {
-                let read = reads
-                    .last()
-                    .ok_or(Error::Malformed("MATCH with no previous"))?
-                    .clone();
-                reads.push(read);
-            }
+    for i in 0..block.n {
+        match block.op(i)? {
+            OP_MATCH => block.repeat()?,
             OP_LITERAL => {
-                let l = *lit_lens
-                    .get(lit_idx)
-                    .ok_or(Error::Malformed("lit len underrun"))? as usize;
-                lit_idx += 1;
-                let bytes = lit_seq
-                    .get(lit_pos..lit_pos + l)
-                    .ok_or(Error::Malformed("lit data underrun"))?
-                    .to_vec();
-                lit_pos += l;
-                contigs.push(bytes.iter().map(|&b| seed_column(b)).collect());
+                let read = literals.next()?;
+                contigs.push(seed_contig(&read));
                 last_off.push(0);
-                reads.push(bytes);
+                block.push(read)?;
             }
             OP_CONTIG => {
-                let back = c_cref.varint()? as usize;
+                let back = block.contigs.next()? as usize;
                 let ci = contigs
                     .len()
                     .checked_sub(1 + back)
                     .ok_or(Error::Malformed("contig back-reference out of range"))?;
-                let off = usize::try_from(last_off[ci] as i64 + unzigzag(c_offdelta.varint()?))
-                    .map_err(|_| Error::Malformed("bad contig offset"))?;
-                if off > contigs[ci].len() {
-                    return Err(Error::Malformed("contig offset past reference"));
-                }
-                let cur_len = c_slen.varint()? as usize;
-                let overlap = cur_len.min(contigs[ci].len() - off);
-                let mut read = alloc_read(cur_len)?;
-                for (j, slot) in read.iter_mut().enumerate().take(overlap) {
-                    *slot = contigs[ci][off + j].base;
-                }
-                let m = c_nmis.varint()? as usize;
-                let mut p = 0usize;
-                for _ in 0..m {
-                    p += c_pos.varint()? as usize;
-                    let b = *subs
-                        .get(subs_pos)
-                        .ok_or(Error::Malformed("subs underrun"))?;
-                    subs_pos += 1;
-                    *read
-                        .get_mut(p)
-                        .ok_or(Error::Malformed("mismatch position out of range"))? = b;
-                }
-                for slot in read.iter_mut().skip(overlap) {
-                    *slot = *novel
-                        .get(novel_pos)
-                        .ok_or(Error::Malformed("novel underrun"))?;
-                    novel_pos += 1;
-                }
-                for (j, &b) in read.iter().enumerate().take(overlap) {
-                    cast_vote(&mut contigs[ci][off + j], b);
-                }
-                for &b in &read[overlap..] {
-                    contigs[ci].push(seed_column(b));
-                }
+                let contig = &mut contigs[ci];
+                let off = block.offset(last_off[ci])?;
+                let (read, overlap) = block.placed(contig, |c| c.base, off, &mut novel)?;
+                fold_read(contig, &read, off, overlap);
                 last_off[ci] = off;
-                reads.push(read);
+                block.push(read)?;
             }
             _ => return Err(Error::Malformed("unknown op")),
         }
-        // Bound aggregate reconstructed output against the per-block ceiling: MATCH
-        // clones and CONTIG copies can otherwise expand a few KB of coded streams
-        // into unbounded output. See `decode_clustered` for the full rationale.
-        out_bases = out_bases
-            .checked_add(reads.last().map_or(0, Vec::len))
-            .filter(|&t| t <= MAX_DECODED_BASES)
-            .ok_or(Error::Malformed(
-                "reconstructed output exceeds decode limit",
-            ))?;
     }
-    Ok(reads)
+    Ok(block.reads)
 }
 
 /// Decode a clustered sequence block written by [`encode_clustered`] (version 2),
@@ -534,9 +408,9 @@ pub fn decode_clustered_any(
     reference: Option<&GlobalReference>,
 ) -> Result<Vec<Vec<u8>>> {
     match src.first() {
-        Some(2) => decode_clustered(src),
-        Some(3) => decode_clustered_rescue(src),
-        Some(4) => {
+        Some(&V2) => decode_clustered(src),
+        Some(&V3) => decode_clustered_rescue(src),
+        Some(&V4) => {
             let r = reference.ok_or(Error::Malformed("version-4 block without reference"))?;
             decode_global_block(src, r)
         }

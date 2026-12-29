@@ -49,9 +49,7 @@ impl GlobalReference {
     /// high-order tier (`hash_order`/`hash_bits`, as in [`fqxv_seq::encode_hashed`]);
     /// pass `hash_order == 0` for the plain dense order-`seq_order` model.
     pub fn encode(&self, seq_order: usize, hash_order: usize, hash_bits: u32) -> Result<Vec<u8>> {
-        let lens: Vec<u32> = (0..self.n_contigs())
-            .map(|c| (self.offs[c + 1] - self.offs[c]) as u32)
-            .collect();
+        let lens = self.contig_lens();
         let coded = fqxv_seq::encode_hashed(&lens, &self.seq, seq_order, hash_order, hash_bits)?;
         let mut out = Vec::new();
         write_varint(&mut out, self.n_contigs() as u64);
@@ -98,17 +96,7 @@ impl GlobalReference {
         if lens.len() != n {
             return Err(Error::Malformed("reference contig count mismatch"));
         }
-        let mut offs = Vec::with_capacity(n + 1);
-        let mut acc = 0usize;
-        offs.push(0);
-        for l in &lens {
-            acc += *l as usize;
-            offs.push(acc);
-        }
-        if acc != seq.len() {
-            return Err(Error::Malformed("reference length disagreement"));
-        }
-        Ok(GlobalReference { seq, offs })
+        Self::from_lens_seq(&lens, seq)
     }
 
     /// Block-parallel variant of [`encode`](GlobalReference::encode): split the
@@ -619,9 +607,8 @@ pub fn encode_global_block(
     places: &[Place4],
     reference: &GlobalReference,
 ) -> Result<Vec<u8>> {
-    let mut ops = Vec::with_capacity(reads.len());
-    let (mut cid, mut offdelta, mut slen) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut nmis, mut pos, mut subs, mut tail) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut block = BlockWriter::default();
+    let mut tail = Vec::new();
 
     let mut prev_cid: i64 = 0;
     // Per-contig previous offset (delta-coded within a contig). Bounded by the
@@ -630,169 +617,66 @@ pub fn encode_global_block(
 
     for (i, &cur) in reads.iter().enumerate() {
         if i > 0 && cur == reads[i - 1] {
-            ops.push(OP_MATCH);
+            block.ops.push(OP_MATCH);
             continue;
         }
-        ops.push(OP_CONTIG);
         let p = places[i];
         let ci = p.ci as i64;
-        write_varint(&mut cid, zigzag(ci - prev_cid));
+        write_varint(&mut block.contigs, zigzag(ci - prev_cid));
         prev_cid = ci;
         let off = p.off as usize;
         let lo = last_off.entry(p.ci).or_insert(0);
-        write_varint(&mut offdelta, zigzag(off as i64 - *lo));
+        let off_delta = off as i64 - *lo;
         *lo = off as i64;
-        write_varint(&mut slen, cur.len() as u64);
 
         let contig = reference.contig(p.ci as usize);
         let overlap = cur.len().min(contig.len().saturating_sub(off));
         let mism: Vec<usize> = (0..overlap)
             .filter(|&j| cur[j] != contig[off + j])
             .collect();
-        write_varint(&mut nmis, mism.len() as u64);
-        let mut last = 0usize;
-        for &m in &mism {
-            write_varint(&mut pos, (m - last) as u64);
-            last = m;
-            subs.push(cur[m]);
-        }
+        block.placed(off_delta, cur, &mism);
         // On real short-read data every placed read fits within its frozen
         // contig, so `tail` stays empty; keep it as a safety valve for edge
         // cases (short reference slices) so the codec never loses bytes.
         tail.extend_from_slice(&cur[overlap..]);
     }
 
-    let ops_c = fqxv_rans::encode(&ops, fqxv_rans::Order::One)?;
-    let cid_c = fqxv_rans::encode(&cid, fqxv_rans::Order::Zero)?;
-    let offdelta_c = fqxv_rans::encode(&offdelta, fqxv_rans::Order::Zero)?;
-    let slen_c = fqxv_rans::encode(&slen, fqxv_rans::Order::Zero)?;
-    let nmis_c = fqxv_rans::encode(&nmis, fqxv_rans::Order::Zero)?;
-    let pos_c = fqxv_rans::encode(&pos, fqxv_rans::Order::Zero)?;
-    let subs_c = fqxv_rans::encode(&subs, fqxv_rans::Order::One)?;
-    let tail_c = fqxv_rans::encode(&tail, fqxv_rans::Order::One)?;
-
-    let mut out = Vec::new();
-    out.push(4u8); // version 4: global-reference layout
-    write_varint(&mut out, reads.len() as u64);
-    for s in [
-        &ops_c,
-        &cid_c,
-        &offdelta_c,
-        &slen_c,
-        &nmis_c,
-        &pos_c,
-        &subs_c,
-        &tail_c,
-    ] {
-        write_varint(&mut out, s.len() as u64);
-        out.extend_from_slice(s);
-    }
-    Ok(out)
+    let rest = [fqxv_rans::encode(&tail, fqxv_rans::Order::One)?];
+    block.finish(V4, reads.len(), &rest)
 }
 
 /// Decode a block written by [`encode_global_block`] against the same frozen
 /// `reference`, returning the reads in clustered order. No consensus is rebuilt:
 /// each read is a slice of the reference with its substitutions patched in.
 pub fn decode_global_block(src: &[u8], reference: &GlobalReference) -> Result<Vec<Vec<u8>>> {
-    let mut r = Cursor::new(src);
-    if r.u8()? != 4 {
-        return Err(Error::Malformed("unsupported version"));
-    }
-    let n = check_n(r.varint()? as usize)?;
-    let s_ops = r.take_stream()?;
-    let s_cid = r.take_stream()?;
-    let s_offdelta = r.take_stream()?;
-    let s_slen = r.take_stream()?;
-    let s_nmis = r.take_stream()?;
-    let s_pos = r.take_stream()?;
-    let s_subs = r.take_stream()?;
-    let s_tail = r.take_stream()?;
-
-    let ops = fqxv_rans::decode_bounded(s_ops, n)?;
-    let cid = fqxv_rans::decode_bounded(s_cid, per_read_varints(n))?;
-    let offdelta = fqxv_rans::decode_bounded(s_offdelta, per_read_varints(n))?;
-    let slen = fqxv_rans::decode_bounded(s_slen, per_read_varints(n))?;
-    let nmis = fqxv_rans::decode_bounded(s_nmis, per_read_varints(n))?;
-    let subs = fqxv_rans::decode_bounded(s_subs, MAX_DECODED_BASES)?;
-    let pos = fqxv_rans::decode_bounded(s_pos, subs.len().saturating_mul(10))?;
+    let (mut block, [s_tail]) = BlockReader::new(src, V4)?;
     // Novel tail bases: one byte each, so the block's sequence budget bounds it.
     let tail = fqxv_rans::decode_bounded(s_tail, MAX_DECODED_BASES)?;
-
-    let mut c_cid = Cursor::new(&cid);
-    let mut c_offdelta = Cursor::new(&offdelta);
-    let mut c_slen = Cursor::new(&slen);
-    let mut c_nmis = Cursor::new(&nmis);
-    let mut c_pos = Cursor::new(&pos);
-    let (mut subs_pos, mut tail_pos) = (0usize, 0usize);
-    let mut reads: Vec<Vec<u8>> = Vec::with_capacity(n.min(1 << 22));
+    let mut tail = Bases::new(tail, "tail underrun");
 
     let mut prev_cid: i64 = 0;
-    let mut last_off: IntMap<u32, i64> = IntMap::default();
-    // Running total of reconstructed bases, bounded below (see the accumulation).
-    let mut out_bases = 0usize;
+    let mut last_off: IntMap<u32, usize> = IntMap::default();
 
-    for i in 0..n {
-        let op = *ops.get(i).ok_or(Error::Malformed("op underrun"))?;
-        match op {
-            OP_MATCH => {
-                let read = reads
-                    .last()
-                    .ok_or(Error::Malformed("MATCH with no previous"))?
-                    .clone();
-                reads.push(read);
-            }
+    for i in 0..block.n {
+        match block.op(i)? {
+            OP_MATCH => block.repeat()?,
             OP_CONTIG => {
-                let ci_i = prev_cid + unzigzag(c_cid.varint()?);
-                prev_cid = ci_i;
-                let ci = u32::try_from(ci_i).map_err(|_| Error::Malformed("bad contig id"))?;
+                prev_cid += unzigzag(block.contigs.next()?);
+                let ci = u32::try_from(prev_cid).map_err(|_| Error::Malformed("bad contig id"))?;
                 if ci as usize >= reference.n_contigs() {
                     return Err(Error::Malformed("contig id out of range"));
                 }
-                let lo = last_off.entry(ci).or_insert(0);
-                let off = usize::try_from(*lo + unzigzag(c_offdelta.varint()?))
-                    .map_err(|_| Error::Malformed("bad contig offset"))?;
-                *lo = off as i64;
-                let cur_len = c_slen.varint()? as usize;
+                let last = last_off.entry(ci).or_insert(0);
+                let off = block.offset(*last)?;
+                *last = off;
                 let contig = reference.contig(ci as usize);
-                if off > contig.len() {
-                    return Err(Error::Malformed("contig offset past reference"));
-                }
-                let overlap = cur_len.min(contig.len() - off);
-                let mut read = alloc_read(cur_len)?;
-                read[..overlap].copy_from_slice(&contig[off..off + overlap]);
-                let m = c_nmis.varint()? as usize;
-                let mut p = 0usize;
-                for _ in 0..m {
-                    p += c_pos.varint()? as usize;
-                    let b = *subs
-                        .get(subs_pos)
-                        .ok_or(Error::Malformed("subs underrun"))?;
-                    subs_pos += 1;
-                    *read
-                        .get_mut(p)
-                        .ok_or(Error::Malformed("mismatch position out of range"))? = b;
-                }
-                for slot in read.iter_mut().skip(overlap) {
-                    *slot = *tail
-                        .get(tail_pos)
-                        .ok_or(Error::Malformed("tail underrun"))?;
-                    tail_pos += 1;
-                }
-                reads.push(read);
+                let (read, _) = block.placed(contig, |&b| b, off, &mut tail)?;
+                block.push(read)?;
             }
             _ => return Err(Error::Malformed("unknown op")),
         }
-        // Bound aggregate reconstructed output against the per-block ceiling: MATCH
-        // clones and CONTIG copies can otherwise expand a few KB of coded streams
-        // into unbounded output. See `decode_clustered` for the full rationale.
-        out_bases = out_bases
-            .checked_add(reads.last().map_or(0, Vec::len))
-            .filter(|&t| t <= MAX_DECODED_BASES)
-            .ok_or(Error::Malformed(
-                "reconstructed output exceeds decode limit",
-            ))?;
     }
-    Ok(reads)
+    Ok(block.reads)
 }
 
 // --- overlap-merge assembler refinement (prototype) --------------------------
