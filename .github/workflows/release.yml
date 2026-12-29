@@ -67,10 +67,12 @@ jobs:
     # fqxv-rans' runtime `is_x86_feature_detected!` dispatch pick AVX2/AVX-512
     # at load time. We deliberately do NOT bake in `-C target-cpu=x86-64-v3`
     # (the pin in `.cargo/config.toml` is scoped to `x86_64-unknown-linux-gnu`,
-    # which none of these targets use, so it never applies) — a baked-in v3
-    # would crash the CLI on pre-AVX2 CPUs for zero benefit over the runtime
-    # dispatch. Setting RUSTFLAGS empty here keeps that guarantee even if a
-    # target is ever switched to a `-gnu` triple.
+    # which none of these targets use, so it never applies): a baked-in v3
+    # would crash the CLI on pre-AVX2 CPUs. Dispatch gives up a little speed,
+    # since code outside the dispatched kernels is built for baseline x86-64: in
+    # glibc builds on one Xeon at 16 threads, v3 took up to 2% less wall time to
+    # decompress. Setting RUSTFLAGS empty here keeps the binaries portable even
+    # if a target is ever switched to a `-gnu` triple.
     env:
       RUSTFLAGS: ""
 
