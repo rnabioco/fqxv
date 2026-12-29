@@ -166,6 +166,18 @@ pub fn align_banded(refr: &[u8], query: &[u8], band: usize) -> Alignment {
     Alignment { ops, dist }
 }
 
+/// Append `op` to a script, joining it to the last op if both are matches, both
+/// deletions or both insertions. A run of `Match(15)` costs far more to code than one
+/// `Match(150)`, so scripts built from pieces are joined this way.
+pub fn push_op(ops: &mut Vec<Op>, op: Op) {
+    match (ops.last_mut(), op) {
+        (Some(Op::Match(a)), Op::Match(b)) => *a += b,
+        (Some(Op::Del(a)), Op::Del(b)) => *a += b,
+        (Some(Op::Ins(a)), Op::Ins(b)) => a.extend(b),
+        (_, op) => ops.push(op),
+    }
+}
+
 /// Add `n` deleted bases to a script being built backwards.
 fn push_del(ops: &mut Vec<Op>, n: u32) {
     match ops.last_mut() {

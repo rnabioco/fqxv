@@ -58,6 +58,7 @@ mod anchorgap;
 mod chain;
 mod codec;
 mod consensus;
+mod edits;
 mod index;
 mod layout;
 mod minimizer;

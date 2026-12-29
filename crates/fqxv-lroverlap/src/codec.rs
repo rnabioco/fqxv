@@ -34,16 +34,18 @@
 //! against a frozen frame, so a read codes identically regardless of which block
 //! it lands in — no block-boundary penalty.
 
+use std::ops::Range;
+
 use rayon::prelude::*;
 
 use fqxv_bytes::{read_varint, write_varint};
-use fqxv_dna::{base_of_sym, is_acgt, revcomp_acgt};
+use fqxv_dna::revcomp_acgt;
 
-use crate::anchorgap::{anchor_chain, anchorgap_build, gap_chainer};
+use crate::anchorgap::{coding_script, gap_chainer};
+use crate::edits::{EditReader, EditStreams, read_header, write_header};
 use crate::{
     Alignment, Anchored, ChainOpts, ConsensusOpts, Error, Index, LayoutOpts, MAX_BASES_PER_BYTE,
-    Op, Repeat, Sketch, align_banded, apply, consensus, find_overlaps, layout, place_all,
-    wfa_align_opt,
+    Op, Repeat, Sketch, align_banded, consensus, find_overlaps, layout, place_all, wfa_align_opt,
 };
 
 /// Above this drift-derived band the banded DP is the faster aligner; at or below
@@ -221,15 +223,7 @@ impl Reference {
         let mut out = Vec::new();
         out.extend_from_slice(&REF_MAGIC);
         out.push(REF_VERSION);
-        write_varint(&mut out, self.consensi.len() as u64);
-        let mut ref_lens_raw = Vec::new();
-        let mut ref_bytes = Vec::new();
-        for cs in &self.consensi {
-            write_varint(&mut ref_lens_raw, cs.len() as u64);
-            ref_bytes.extend_from_slice(cs);
-        }
-        put_stream(&mut out, &ref_lens_raw)?;
-        put_stream(&mut out, &ref_bytes)?;
+        put_contigs(&mut out, &self.consensi)?;
         Ok(out)
     }
 
@@ -245,31 +239,53 @@ impl Reference {
         if version != REF_VERSION {
             return Err(Error::Corrupt);
         }
-        let n_contigs = read_varint(src, &mut pos).ok_or(Error::Corrupt)? as usize;
         // No read counts here to bound by; the floor spares a small frame of very
         // repetitive contigs.
         let max = src.len().saturating_mul(MAX_BASES_PER_BYTE).max(1 << 26);
-        let ref_lens_raw = get_stream(src, &mut pos, max)?;
-        let ref_bytes = get_stream(src, &mut pos, max)?;
-        // `n_contigs` is untrusted, so do NOT pre-reserve it (a crafted count is an
-        // allocation bomb); each contig length costs at least one varint byte, so
-        // the loop errors out of `ref_lens_raw` long before an absurd count is
-        // reached. See the reorder decode path's `reserve_checked` for the same
-        // rule.
-        let mut consensi: Vec<Vec<u8>> = Vec::new();
-        let mut rlp = 0usize;
-        let mut roff = 0usize;
-        for _ in 0..n_contigs {
-            let rl = read_varint(&ref_lens_raw, &mut rlp).ok_or(Error::Corrupt)? as usize;
-            let end = roff.checked_add(rl).ok_or(Error::Corrupt)?;
-            consensi.push(ref_bytes.get(roff..end).ok_or(Error::Corrupt)?.to_vec());
-            roff = end;
-        }
-        if roff != ref_bytes.len() {
+        let (bytes, contigs) = get_contigs(src, &mut pos, max)?;
+        if contigs.last().map_or(0, |c| c.end) != bytes.len() {
             return Err(Error::Corrupt);
         }
+        let consensi = contigs.into_iter().map(|c| bytes[c].to_vec()).collect();
         Ok(Reference { consensi })
     }
+}
+
+/// Append a contig count, the contig lengths and their concatenated bases.
+fn put_contigs(out: &mut Vec<u8>, contigs: &[Vec<u8>]) -> Result<(), Error> {
+    write_varint(out, contigs.len() as u64);
+    let mut lens_raw = Vec::new();
+    for c in contigs {
+        write_varint(&mut lens_raw, c.len() as u64);
+    }
+    put_stream(out, &lens_raw)?;
+    put_stream(out, &contigs.concat())
+}
+
+/// Read what [`put_contigs`] wrote: the bases, and the range of each contig in them.
+fn get_contigs(
+    src: &[u8],
+    pos: &mut usize,
+    max: usize,
+) -> Result<(Vec<u8>, Vec<Range<usize>>), Error> {
+    let n_contigs = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
+    let lens_raw = get_stream(src, pos, max)?;
+    let bytes = get_stream(src, pos, max)?;
+    // `n_contigs` is untrusted, so do NOT pre-reserve it (a crafted count is an
+    // allocation bomb); each contig length costs at least one varint byte, so the loop
+    // errors out of `lens_raw` long before an absurd count is reached.
+    let mut contigs = Vec::new();
+    let (mut at, mut start) = (0usize, 0usize);
+    for _ in 0..n_contigs {
+        let len = read_varint(&lens_raw, &mut at).ok_or(Error::Corrupt)? as usize;
+        let end = start.checked_add(len).ok_or(Error::Corrupt)?;
+        if end > bytes.len() {
+            return Err(Error::Corrupt);
+        }
+        contigs.push(start..end);
+        start = end;
+    }
+    Ok((bytes, contigs))
 }
 
 /// The most bytes any one stream of a block of `n` reads and `total_bases` bases
@@ -311,47 +327,6 @@ pub(crate) fn put_stream(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Substitution alphabet: ACGT (codes 0-3) plus a non-ACGT placeholder (4).
-pub(crate) const SUB_SYMS: usize = 5;
-
-/// Range-code the substituted bases conditioned on the reference base each replaced.
-/// ONT substitutions are strongly reference-base-dependent, so a per-ref-base
-/// adaptive model beats the flat order-0/1 rANS (CoLoRd conditions substitutions on
-/// the reference base similarly). The models start uniform and adapt in stream order;
-/// [`decode`] rebuilds the same models with the same contexts (the consensus base at
-/// each position), so it round-trips exactly.
-pub(crate) fn encode_subs(subs: &[u8], sub_ctx: &[u8]) -> Vec<u8> {
-    let mut enc = fqxv_range::Encoder::new();
-    let mut models: [fqxv_range::SimpleModel<SUB_SYMS>; SUB_SYMS] =
-        std::array::from_fn(|_| fqxv_range::SimpleModel::new());
-    for (&v, &c) in subs.iter().zip(sub_ctx) {
-        let ctx = (c as usize).min(SUB_SYMS - 1);
-        models[ctx].encode(&mut enc, (v as usize).min(SUB_SYMS - 1));
-    }
-    enc.finish()
-}
-
-/// Number of order-3 op-history contexts (last 3 ops × 2 bits).
-pub(crate) const OP_CTXS: usize = 64;
-
-/// Range-code the op-type stream (Match/Sub/Ins/Del = 0..3) with an order-3 context
-/// over the three preceding op types. Op sequences are strongly self-correlated
-/// (Match follows Match; homopolymer indels cluster), so this beats the flat rANS.
-/// The rolling context is derived from the ops themselves, so decode rebuilds it
-/// identically as it decodes each op during reconstruction.
-pub(crate) fn encode_ops(ops: &[u8]) -> Vec<u8> {
-    let mut enc = fqxv_range::Encoder::new();
-    let mut models: [fqxv_range::SimpleModel<4>; OP_CTXS] =
-        std::array::from_fn(|_| fqxv_range::SimpleModel::new());
-    let mut ctx = 0usize;
-    for &o in ops {
-        let sym = (o as usize).min(3);
-        models[ctx].encode(&mut enc, sym);
-        ctx = ((ctx << 2) | sym) & (OP_CTXS - 1);
-    }
-    enc.finish()
-}
-
 pub(crate) fn get_stream(src: &[u8], pos: &mut usize, max: usize) -> Result<Vec<u8>, Error> {
     let raw_len = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
     // The declared length sizes the output, and a few coded bytes can declare any.
@@ -372,24 +347,12 @@ pub(crate) fn get_stream(src: &[u8], pos: &mut usize, max: usize) -> Result<Vec<
     Ok(out)
 }
 
-/// A single read's contribution to the seven edit streams, plus its literal
-/// bases when it lands on no reference.
+/// One group's reads: their edit streams, plus the manifest and placements.
 #[derive(Default)]
 struct Streams {
-    ops: Vec<u8>,
-    runs: Vec<u8>,
-    subs: Vec<u8>,
-    /// Parallel to `subs`: the reference (consensus) base code at each substitution,
-    /// used as the entropy-coding context (ONT substitutions are ref-base-dependent).
-    sub_ctx: Vec<u8>,
-    ins_bases: Vec<u8>,
-    /// Parallel to `ins_bases`: the preceding read base at each inserted base, the
-    /// entropy context (ONT insertions are mostly homopolymer extensions).
-    ins_ctx: Vec<u8>,
-    indel_lens: Vec<u8>,
+    edits: EditStreams,
     placements: Vec<u8>,
     flips: Vec<u8>,
-    literals: Vec<u8>,
     /// Manifest, encode order: original read id of every read in this group.
     read_ids: Vec<u8>,
     /// Manifest, encode order: `0` = edit-script coded, `1` = literal.
@@ -398,32 +361,29 @@ struct Streams {
 
 impl Streams {
     fn merge(&mut self, o: &Streams) {
-        self.ops.extend_from_slice(&o.ops);
-        self.runs.extend_from_slice(&o.runs);
-        self.subs.extend_from_slice(&o.subs);
-        self.sub_ctx.extend_from_slice(&o.sub_ctx);
-        self.ins_bases.extend_from_slice(&o.ins_bases);
-        self.ins_ctx.extend_from_slice(&o.ins_ctx);
-        self.indel_lens.extend_from_slice(&o.indel_lens);
+        self.edits.merge(&o.edits);
         self.placements.extend_from_slice(&o.placements);
         self.flips.extend_from_slice(&o.flips);
-        self.literals.extend_from_slice(&o.literals);
         self.read_ids.extend_from_slice(&o.read_ids);
         self.kinds.extend_from_slice(&o.kinds);
+    }
+
+    /// Add read `r` as literal bases.
+    fn push_literal(&mut self, r: usize, bases: &[u8]) {
+        write_varint(&mut self.read_ids, r as u64);
+        self.kinds.push(1);
+        self.edits.push_literal(bases);
     }
 }
 
 /// Everything [`serialize`] needs beyond the reference and read lengths: the
-/// per-read edit streams grouped by contig (plus the trailing orphan group), the
-/// group counts, and the non-ACGT exception list. Produced by [`code_against`].
+/// per-read edit streams grouped by contig (plus the trailing orphan group) and the
+/// group counts. Produced by [`code_against`].
 struct Coded {
     /// One count per contig (reads placed on it), then the orphan group count.
     counts: Vec<u64>,
     /// All edit streams, concatenated in group order.
     all: Streams,
-    /// Non-ACGT exception positions (delta-coded) and their bytes.
-    exc_pos: Vec<u8>,
-    exc_bytes: Vec<u8>,
 }
 
 /// The layout stride that thins `reads` to about [`TARGET_LAYOUT_COVERAGE`], from how
@@ -498,13 +458,7 @@ pub fn build_reference(lens: &[u32], seq: &[u8], opts: &EncodeOpts) -> Result<Re
     for &r in &sub {
         sub_seq.extend_from_slice(read_at(r as usize));
     }
-    let mut sub_offs = Vec::with_capacity(sub.len() + 1);
-    let mut acc = 0usize;
-    for &l in &sub_lens {
-        sub_offs.push(acc);
-        acc += l as usize;
-    }
-    sub_offs.push(acc);
+    let sub_offs = compute_offs(&sub_lens, sub_seq.len())?;
     let sub_read_at = |i: usize| &sub_seq[sub_offs[i]..sub_offs[i + 1]];
 
     // ---- overlaps → layout → consensus over the subsample --------------
@@ -612,24 +566,7 @@ fn code_against(
                     }
                     let band = (a.drift as usize + opts.band_margin).min(opts.band_cap);
                     let refwin = &cs[start..end];
-                    // Emit the read's shared exact-k-mer anchors against its
-                    // consensus as free copy-runs and align only the inter-anchor
-                    // gaps + flanks, instead of a whole-window banded DP. On HiFi
-                    // the read shares nearly all of its k-mers with a good
-                    // consensus, so the DP area collapses from O(read_len * band)
-                    // to the sum of the (tiny) gaps. `anchor_chain` returns `None`
-                    // for a read that shares too few k-mers to chain, and the DP
-                    // then codes it whole. Encoder-only — the decoder replays
-                    // whichever `Op` stream this produced.
-                    let ops = match anchorgap
-                        .then(|| anchor_chain(refwin, &read, sketch, &chainer))
-                        .flatten()
-                    {
-                        Some(chain) => {
-                            anchorgap_build(refwin, &read, band, &chain, sketch.k as u32)
-                        }
-                        None => align_for_coding(refwin, &read, band).ops,
-                    };
+                    let ops = coding_script(refwin, &read, band, sketch, &chainer, anchorgap);
                     Some((start, ops))
                 })
                 .collect();
@@ -638,67 +575,17 @@ fn code_against(
             let mut prev_start: i64 = 0;
             for (idx, slot) in aligned.into_iter().enumerate() {
                 let r = by_ref[ci][idx].1 as usize;
-                write_varint(&mut s.read_ids, r as u64);
-                let Some((start, mut ops)) = slot else {
-                    s.kinds.push(1);
-                    s.literals.extend(read_at(r).iter().map(|&b| base_code(b)));
+                let Some((start, ops)) = slot else {
+                    s.push_literal(r, read_at(r));
                     continue;
                 };
-                // Trailing deletions consume only reference (the `REF_TAIL`
-                // slack), never query, so they carry no information the decoder
-                // needs — and it terminates a read's ops when the produced length
-                // reaches `lens[r]`, so a trailing Del would desync the stream.
-                while matches!(ops.last(), Some(Op::Del(_))) {
-                    ops.pop();
-                }
+                write_varint(&mut s.read_ids, r as u64);
                 s.kinds.push(0);
                 s.flips.push(u8::from(best[r].expect("assigned").1.flip));
                 let d = start as i64 - prev_start;
                 prev_start = start as i64;
                 write_varint(&mut s.placements, fqxv_bytes::zigzag(d));
-                // Track the reference position (for the substitution's ref base) and
-                // the preceding read base (for the insertion's homopolymer context).
-                let mut ref_pos = 0usize;
-                let mut last: u8 = 4; // 4 = no preceding base (read start)
-                for op in &ops {
-                    match op {
-                        Op::Match(m) => {
-                            s.ops.push(0);
-                            write_varint(&mut s.runs, u64::from(*m));
-                            let mm = *m as usize;
-                            if mm > 0 {
-                                last = cs
-                                    .get(start + ref_pos + mm - 1)
-                                    .map_or(4, |&x| base_code(x));
-                            }
-                            ref_pos += mm;
-                        }
-                        Op::Sub(b) => {
-                            s.ops.push(1);
-                            let bc = base_code(*b);
-                            s.subs.push(bc);
-                            s.sub_ctx
-                                .push(cs.get(start + ref_pos).map_or(4, |&x| base_code(x)));
-                            last = bc;
-                            ref_pos += 1;
-                        }
-                        Op::Ins(bs) => {
-                            s.ops.push(2);
-                            write_varint(&mut s.indel_lens, bs.len() as u64);
-                            for &b in bs {
-                                let bc = base_code(b);
-                                s.ins_ctx.push(last);
-                                s.ins_bases.push(bc);
-                                last = bc;
-                            }
-                        }
-                        Op::Del(m) => {
-                            s.ops.push(3);
-                            write_varint(&mut s.indel_lens, u64::from(*m));
-                            ref_pos += *m as usize;
-                        }
-                    }
-                }
+                s.edits.push_script(&cs[start..], &ops);
             }
             s
         })
@@ -709,11 +596,7 @@ fn code_against(
     let mut orphan_count = 0u64;
     for (r, b) in best.iter().enumerate() {
         if b.is_none() {
-            write_varint(&mut orphans.read_ids, r as u64);
-            orphans.kinds.push(1);
-            orphans
-                .literals
-                .extend(read_at(r).iter().map(|&x| base_code(x)));
+            orphans.push_literal(r, read_at(r));
             orphan_count += 1;
         }
     }
@@ -728,25 +611,7 @@ fn code_against(
     }
     all.merge(&orphans);
 
-    // Non-ACGT exceptions, in original order: overwrite the placeholder after
-    // reconstruction, so correctness never depends on how a base was coded.
-    let mut exc_pos: Vec<u8> = Vec::new();
-    let mut exc_bytes: Vec<u8> = Vec::new();
-    let mut prev_pos: u64 = 0;
-    for (i, &b) in seq.iter().enumerate() {
-        if !is_acgt(b) {
-            write_varint(&mut exc_pos, i as u64 - prev_pos);
-            prev_pos = i as u64;
-            exc_bytes.push(b);
-        }
-    }
-
-    Ok(Coded {
-        counts,
-        all,
-        exc_pos,
-        exc_bytes,
-    })
+    Ok(Coded { counts, all })
 }
 
 /// Serialise a coded block. `store_ref` is `Some(consensi)` for a self-contained
@@ -757,32 +622,12 @@ fn serialize(
     version: u8,
     store_ref: Option<&[Vec<u8>]>,
     lens: &[u32],
-    total_bases: u64,
+    seq: &[u8],
     coded: &Coded,
 ) -> Result<Vec<u8>, Error> {
-    let n = lens.len();
-    let mut out = Vec::new();
-    out.extend_from_slice(&MAGIC);
-    out.push(version);
-    write_varint(&mut out, n as u64);
-    write_varint(&mut out, total_bases);
-
-    let mut lens_raw = Vec::new();
-    for &l in lens {
-        write_varint(&mut lens_raw, u64::from(l));
-    }
-    put_stream(&mut out, &lens_raw)?;
-
+    let mut out = write_header(MAGIC, version, lens)?;
     if let Some(consensi) = store_ref {
-        write_varint(&mut out, consensi.len() as u64);
-        let mut ref_lens_raw = Vec::new();
-        let mut ref_bytes = Vec::new();
-        for cs in consensi {
-            write_varint(&mut ref_lens_raw, cs.len() as u64);
-            ref_bytes.extend_from_slice(cs);
-        }
-        put_stream(&mut out, &ref_lens_raw)?;
-        put_stream(&mut out, &ref_bytes)?;
+        put_contigs(&mut out, consensi)?;
     }
 
     let mut counts_raw = Vec::new();
@@ -795,34 +640,7 @@ fn serialize(
     put_stream(&mut out, &coded.all.kinds)?;
     put_stream(&mut out, &coded.all.flips)?;
     put_stream(&mut out, &coded.all.placements)?;
-    // ops: range-coded with an order-3 op-history context (see `encode_ops`).
-    {
-        let blob = encode_ops(&coded.all.ops);
-        write_varint(&mut out, coded.all.ops.len() as u64);
-        write_varint(&mut out, blob.len() as u64);
-        out.extend_from_slice(&blob);
-    }
-    put_stream(&mut out, &coded.all.runs)?;
-    // subs: range-coded conditioned on the reference base (see `encode_subs`).
-    {
-        let blob = encode_subs(&coded.all.subs, &coded.all.sub_ctx);
-        write_varint(&mut out, coded.all.subs.len() as u64);
-        write_varint(&mut out, blob.len() as u64);
-        out.extend_from_slice(&blob);
-    }
-    // ins_bases: range-coded conditioned on the preceding read base (homopolymer
-    // context). Same 5-context base coder as subs, keyed on `ins_ctx`.
-    {
-        let blob = encode_subs(&coded.all.ins_bases, &coded.all.ins_ctx);
-        write_varint(&mut out, coded.all.ins_bases.len() as u64);
-        write_varint(&mut out, blob.len() as u64);
-        out.extend_from_slice(&blob);
-    }
-    put_stream(&mut out, &coded.all.indel_lens)?;
-    put_stream(&mut out, &coded.all.literals)?;
-    put_stream(&mut out, &coded.exc_pos)?;
-    put_stream(&mut out, &coded.exc_bytes)?;
-
+    coded.all.edits.write(&mut out, seq)?;
     Ok(out)
 }
 
@@ -833,10 +651,9 @@ fn serialize(
 /// [`build_reference`] + [`encode_against`].
 pub fn encode(lens: &[u32], seq: &[u8], opts: &EncodeOpts) -> Result<Vec<u8>, Error> {
     let offs = compute_offs(lens, seq.len())?;
-    let total_bases: u64 = lens.iter().map(|&l| u64::from(l)).sum();
     let refr = build_reference(lens, seq, opts)?;
     let coded = code_against(&refr.consensi, lens, seq, &offs, opts)?;
-    serialize(VERSION, Some(&refr.consensi), lens, total_bases, &coded)
+    serialize(VERSION, Some(&refr.consensi), lens, seq, &coded)
 }
 
 /// Compress a block of long reads against a shared, externally-stored
@@ -852,75 +669,23 @@ pub fn encode_against(
     opts: &EncodeOpts,
 ) -> Result<Vec<u8>, Error> {
     let offs = compute_offs(lens, seq.len())?;
-    let total_bases: u64 = lens.iter().map(|&l| u64::from(l)).sum();
     let coded = code_against(&reference.consensi, lens, seq, &offs, opts)?;
-    serialize(VERSION_SHARED, None, lens, total_bases, &coded)
-}
-
-/// Parse the shared block header (`MAGIC`, expected version, `n`, `total_bases`)
-/// and read the per-read lengths, returning `(n, total_bases, lens, offs)` with
-/// `pos` advanced to the first stream after the lengths.
-fn read_header(
-    src: &[u8],
-    pos: &mut usize,
-    expect_version: u8,
-) -> Result<(usize, usize, Vec<u32>, Vec<usize>), Error> {
-    if src.get(..3) != Some(&MAGIC) {
-        return Err(Error::Corrupt);
-    }
-    *pos += 3;
-    let version = *src.get(*pos).ok_or(Error::Corrupt)?;
-    *pos += 1;
-    if version != expect_version {
-        return Err(Error::Corrupt);
-    }
-    let n = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    let total_bases = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    // Reject a header whose declared base count could not possibly fit the coded
-    // block before it drives the `vec![0u8; total_bases]` output allocation — and,
-    // via each read's length, the op-replay buffers — in `reconstruct`. The #142
-    // "bound the aggregate allocation against the input" rule the tiler already
-    // applies (see `MAX_BASES_PER_BYTE`). Deliberately loose (a real block decodes
-    // far below this); it only fails a hostile length. In `decode_against`, `src`
-    // excludes the shared reference, so bases/byte runs higher there, but the
-    // constant keeps a wide margin over any real block.
-    let limit = src
-        .len()
-        .saturating_mul(MAX_BASES_PER_BYTE)
-        .saturating_add(MAX_BASES_PER_BYTE);
-    if n > limit || total_bases > limit {
-        return Err(Error::Corrupt);
-    }
-
-    let lens_raw = get_stream(src, pos, stream_cap(n, total_bases))?;
-    let mut lp = 0usize;
-    // `Vec::new`, not `with_capacity(n)`: `n` is an unvalidated header varint, so a
-    // capacity hint would itself be the alloc bomb. The push loop is bounded by
-    // `lens_raw` (a real stream) exhausting into `Corrupt`. Mirrors `tile_decode`
-    // and `Reference::decode`.
-    let mut lens = Vec::new();
-    for _ in 0..n {
-        let l = read_varint(&lens_raw, &mut lp).ok_or(Error::Corrupt)?;
-        lens.push(u32::try_from(l).map_err(|_| Error::Corrupt)?);
-    }
-    let offs = compute_offs(&lens, total_bases)?;
-    Ok((n, total_bases, lens, offs))
+    serialize(VERSION_SHARED, None, lens, seq, &coded)
 }
 
 /// Reconstruct the reads from the edit streams, given the reference contigs
 /// `refs`. Shared by [`decode`] (reference read from the block) and
 /// [`decode_against`] (reference supplied by the caller). `pos` must point at the
 /// group-counts stream.
-#[allow(clippy::too_many_arguments)]
 fn reconstruct(
     src: &[u8],
     pos: &mut usize,
     refs: &[&[u8]],
-    n: usize,
     lens: &[u32],
     offs: &[usize],
     total_bases: usize,
 ) -> Result<Vec<u8>, Error> {
+    let n = lens.len();
     let n_contigs = refs.len();
 
     // Groups + manifest + streams.
@@ -936,47 +701,7 @@ fn reconstruct(
     let kinds = get_stream(src, pos, max)?;
     let flips = get_stream(src, pos, max)?;
     let placements = get_stream(src, pos, max)?;
-    // ops: range-coded with an order-3 op-history context (see `encode_ops`).
-    // Decoded inline during reconstruction; the rolling context is rebuilt from the
-    // decoded ops exactly as on encode.
-    let ops_count = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    let ops_blob_len = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    let ops_end = pos.checked_add(ops_blob_len).ok_or(Error::Corrupt)?;
-    let ops_blob = src.get(*pos..ops_end).ok_or(Error::Corrupt)?;
-    *pos = ops_end;
-    let mut op_dec = fqxv_range::Decoder::new(ops_blob);
-    let mut op_models: [fqxv_range::SimpleModel<4>; OP_CTXS] =
-        std::array::from_fn(|_| fqxv_range::SimpleModel::new());
-    let mut op_ctx = 0usize;
-    let mut ops_seen = 0usize;
-    let runs = get_stream(src, pos, max)?;
-    // subs: range-coded, conditioned on the reference base (see `encode_subs`).
-    // Decoded inline during reconstruction — the consensus base at each substitution
-    // selects the model, exactly as on encode.
-    let subs_count = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    let subs_blob_len = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    let subs_end = pos.checked_add(subs_blob_len).ok_or(Error::Corrupt)?;
-    let subs_blob = src.get(*pos..subs_end).ok_or(Error::Corrupt)?;
-    *pos = subs_end;
-    let mut sub_dec = fqxv_range::Decoder::new(subs_blob);
-    let mut sub_models: [fqxv_range::SimpleModel<SUB_SYMS>; SUB_SYMS] =
-        std::array::from_fn(|_| fqxv_range::SimpleModel::new());
-    let mut subs_seen = 0usize;
-    // ins_bases: range-coded, conditioned on the preceding read base. Decoded
-    // inline during reconstruction with the same rolling context.
-    let ins_count = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    let ins_blob_len = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    let ins_end = pos.checked_add(ins_blob_len).ok_or(Error::Corrupt)?;
-    let ins_blob = src.get(*pos..ins_end).ok_or(Error::Corrupt)?;
-    *pos = ins_end;
-    let mut ins_dec = fqxv_range::Decoder::new(ins_blob);
-    let mut ins_models: [fqxv_range::SimpleModel<SUB_SYMS>; SUB_SYMS] =
-        std::array::from_fn(|_| fqxv_range::SimpleModel::new());
-    let mut ins_seen = 0usize;
-    let indel_lens = get_stream(src, pos, max)?;
-    let literals = get_stream(src, pos, max)?;
-    let exc_pos = get_stream(src, pos, max)?;
-    let exc_bytes = get_stream(src, pos, max)?;
+    let mut edits = EditReader::new(src, pos, max)?;
 
     let mut seq = vec![0u8; total_bases];
     // Cursors into each stream, advanced in the exact order `serialize` wrote them.
@@ -984,18 +709,6 @@ fn reconstruct(
     let mut kp = 0usize; // kinds
     let mut fp = 0usize; // flips
     let mut pp = 0usize; // placements
-    let mut rp = 0usize; // runs
-    let mut dp = 0usize; // indel_lens
-    let mut litp = 0usize; // literals
-
-    let write_read = |seq: &mut [u8], r: usize, bytes: &[u8]| -> Result<(), Error> {
-        let want = lens[r] as usize;
-        if bytes.len() != want {
-            return Err(Error::Corrupt);
-        }
-        seq[offs[r]..offs[r + 1]].copy_from_slice(bytes);
-        Ok(())
-    };
 
     for (ci, &count) in counts.iter().enumerate() {
         let is_orphan_group = ci == n_contigs;
@@ -1008,16 +721,10 @@ fn reconstruct(
             let kind = *kinds.get(kp).ok_or(Error::Corrupt)?;
             kp += 1;
             if kind == 1 {
-                // Literal: `lens[r]` base codes, corrected later by exceptions.
-                let want = lens[r] as usize;
-                let bytes: Vec<u8> = literals
-                    .get(litp..litp.saturating_add(want))
-                    .ok_or(Error::Corrupt)?
-                    .iter()
-                    .map(|&c| base_of_sym(c))
-                    .collect();
-                litp += want;
-                write_read(&mut seq, r, &bytes)?;
+                // Corrected later by exceptions.
+                let mut read = Vec::new();
+                edits.literal(lens[r] as usize, &mut read)?;
+                seq[offs[r]..offs[r + 1]].copy_from_slice(&read);
                 continue;
             }
             if is_orphan_group {
@@ -1031,100 +738,15 @@ fn reconstruct(
             let cs = *refs.get(ci).ok_or(Error::Corrupt)?;
             let cs = cs.get(start..).ok_or(Error::Corrupt)?;
 
-            // Rebuild this read's ops until it has produced `lens[r]` bases. Track
-            // the reference position so each substitution is decoded with the same
-            // reference-base context the encoder used.
-            let want = lens[r] as usize;
-            let mut produced = 0usize;
-            let mut ref_pos = 0usize;
-            let mut last: u8 = 4; // preceding read base, for the insertion context
-            let mut read_ops: Vec<Op> = Vec::new();
-            while produced < want {
-                let code = op_models[op_ctx].decode(&mut op_dec) as u8;
-                op_ctx = ((op_ctx << 2) | code as usize) & (OP_CTXS - 1);
-                ops_seen += 1;
-                match code {
-                    0 => {
-                        let m = read_varint(&runs, &mut rp).ok_or(Error::Corrupt)? as usize;
-                        if m > 0 {
-                            last = cs
-                                .get(ref_pos.saturating_add(m) - 1)
-                                .map_or(4, |&x| base_code(x));
-                        }
-                        produced = produced.saturating_add(m);
-                        ref_pos = ref_pos.saturating_add(m);
-                        read_ops.push(Op::Match(m as u32));
-                    }
-                    1 => {
-                        let rc = cs.get(ref_pos).map_or(4, |&x| base_code(x)) as usize;
-                        let vc = sub_models[rc.min(SUB_SYMS - 1)].decode(&mut sub_dec);
-                        subs_seen += 1;
-                        produced += 1;
-                        ref_pos += 1;
-                        last = vc as u8;
-                        read_ops.push(Op::Sub(base_of_sym(vc as u8)));
-                    }
-                    2 => {
-                        let k = read_varint(&indel_lens, &mut dp).ok_or(Error::Corrupt)? as usize;
-                        // A single insertion cannot legitimately produce more bases
-                        // than the whole read (`want`), so reject a hostile `k`
-                        // before it sizes the allocation below — `ins_dec` is a
-                        // range decoder that never exhausts to stop the loop itself.
-                        if k > want {
-                            return Err(Error::Corrupt);
-                        }
-                        let mut bs: Vec<u8> = Vec::with_capacity(k);
-                        for _ in 0..k {
-                            let vc =
-                                ins_models[(last as usize).min(SUB_SYMS - 1)].decode(&mut ins_dec);
-                            last = vc as u8;
-                            bs.push(base_of_sym(vc as u8));
-                        }
-                        ins_seen += k;
-                        produced += k;
-                        read_ops.push(Op::Ins(bs));
-                    }
-                    3 => {
-                        let m = read_varint(&indel_lens, &mut dp).ok_or(Error::Corrupt)? as u32;
-                        ref_pos = ref_pos.saturating_add(m as usize);
-                        read_ops.push(Op::Del(m));
-                    }
-                    _ => return Err(Error::Corrupt),
-                }
+            let mut read = Vec::with_capacity(lens[r] as usize);
+            edits.replay(cs, lens[r] as usize, &mut read)?;
+            if flip {
+                read = revcomp_acgt(&read);
             }
-            if produced != want {
-                return Err(Error::Corrupt);
-            }
-            let oriented = apply(cs, &read_ops);
-            if oriented.len() != want {
-                return Err(Error::Corrupt);
-            }
-            let read = if flip {
-                revcomp_acgt(&oriented)
-            } else {
-                oriented
-            };
-            write_read(&mut seq, r, &read)?;
+            seq[offs[r]..offs[r + 1]].copy_from_slice(&read);
         }
     }
-    // The decoded op / substitution / insertion counts must match what was framed.
-    if subs_seen != subs_count || ops_seen != ops_count || ins_seen != ins_count {
-        return Err(Error::Corrupt);
-    }
-
-    // Apply non-ACGT exceptions last.
-    let mut ep = 0usize;
-    let mut gpos: u64 = 0;
-    for &b in &exc_bytes {
-        let delta = read_varint(&exc_pos, &mut ep).ok_or(Error::Corrupt)?;
-        gpos = gpos.saturating_add(delta);
-        let idx = gpos as usize;
-        *seq.get_mut(idx).ok_or(Error::Corrupt)? = b;
-        // The first delta is the absolute index; subsequent are gaps. Because
-        // the first `prev_pos` was 0 and the first stored value is the index
-        // itself, gpos already holds the absolute position.
-    }
-
+    edits.finish(&mut seq)?;
     Ok(seq)
 }
 
@@ -1132,27 +754,14 @@ fn reconstruct(
 /// original read order.
 pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let mut pos = 0usize;
-    let (n, total_bases, lens, offs) = read_header(src, &mut pos, VERSION)?;
+    let (total_bases, lens, offs) = read_header(src, &mut pos, MAGIC, VERSION)?;
 
     // References, stored inline in a `VERSION` block.
-    let n_contigs = read_varint(src, &mut pos).ok_or(Error::Corrupt)? as usize;
-    let max = stream_cap(n, total_bases);
-    let ref_lens_raw = get_stream(src, &mut pos, max)?;
-    let ref_bytes = get_stream(src, &mut pos, max)?;
-    let mut rlp = 0usize;
-    // `n_contigs` is an untrusted header varint; do not pre-reserve (a crafted
-    // count is an allocation bomb). The loop is bounded by `ref_lens_raw`
-    // exhausting into `Corrupt`, exactly as `Reference::decode` documents.
-    let mut refs: Vec<&[u8]> = Vec::new();
-    let mut roff = 0usize;
-    for _ in 0..n_contigs {
-        let rl = read_varint(&ref_lens_raw, &mut rlp).ok_or(Error::Corrupt)? as usize;
-        let end = roff.checked_add(rl).ok_or(Error::Corrupt)?;
-        refs.push(ref_bytes.get(roff..end).ok_or(Error::Corrupt)?);
-        roff = end;
-    }
+    let max = stream_cap(lens.len(), total_bases);
+    let (bytes, contigs) = get_contigs(src, &mut pos, max)?;
+    let refs: Vec<&[u8]> = contigs.into_iter().map(|c| &bytes[c]).collect();
 
-    let seq = reconstruct(src, &mut pos, &refs, n, &lens, &offs, total_bases)?;
+    let seq = reconstruct(src, &mut pos, &refs, &lens, &offs, total_bases)?;
     Ok((lens, seq))
 }
 
@@ -1161,9 +770,9 @@ pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
 /// block was coded against.
 pub fn decode_against(reference: &Reference, src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let mut pos = 0usize;
-    let (n, total_bases, lens, offs) = read_header(src, &mut pos, VERSION_SHARED)?;
+    let (total_bases, lens, offs) = read_header(src, &mut pos, MAGIC, VERSION_SHARED)?;
     let refs: Vec<&[u8]> = reference.consensi.iter().map(Vec::as_slice).collect();
-    let seq = reconstruct(src, &mut pos, &refs, n, &lens, &offs, total_bases)?;
+    let seq = reconstruct(src, &mut pos, &refs, &lens, &offs, total_bases)?;
     Ok((lens, seq))
 }
 
@@ -1313,28 +922,25 @@ mod tests {
     /// A read of two bases, coded as a deletion of `skip` reference bases and a match of
     /// two, over a reference of eight. As a self-contained block and as one coded against
     /// the reference, decoded.
-    fn decode_match_after(skip: u64) -> [Result<Vec<u8>, Error>; 2] {
+    fn decode_match_after(skip: u32) -> [Result<Vec<u8>, Error>; 2] {
         let reference = Reference {
             consensi: vec![b"ACGTACGT".to_vec()],
         };
         let mut all = Streams {
-            ops: vec![3, 0],
             flips: vec![0],
             kinds: vec![0],
             ..Streams::default()
         };
         write_varint(&mut all.read_ids, 0);
         write_varint(&mut all.placements, 0);
-        write_varint(&mut all.indel_lens, skip);
-        write_varint(&mut all.runs, 2);
+        all.edits
+            .push_script(b"ACGTACGT", &[Op::Del(skip), Op::Match(2)]);
         let coded = Coded {
             counts: vec![1, 0],
             all,
-            exc_pos: Vec::new(),
-            exc_bytes: Vec::new(),
         };
-        let own = serialize(VERSION, Some(&reference.consensi), &[2], 2, &coded).unwrap();
-        let shared = serialize(VERSION_SHARED, None, &[2], 2, &coded).unwrap();
+        let own = serialize(VERSION, Some(&reference.consensi), &[2], b"GT", &coded).unwrap();
+        let shared = serialize(VERSION_SHARED, None, &[2], b"GT", &coded).unwrap();
         [decode(&own), decode_against(&reference, &shared)].map(|r| r.map(|(_, seq)| seq))
     }
 
@@ -1344,7 +950,7 @@ mod tests {
             assert_eq!(r.unwrap(), b"GT");
         }
         // Across the end, from the end, and from beyond it.
-        for skip in [7, 8, 9, 1000, u64::from(u32::MAX)] {
+        for skip in [7, 8, 9, 1000, u32::MAX] {
             for r in decode_match_after(skip) {
                 assert!(matches!(r, Err(Error::Corrupt)), "skip {skip}: {r:?}");
             }

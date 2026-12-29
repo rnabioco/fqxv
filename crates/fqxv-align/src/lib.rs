@@ -35,5 +35,5 @@
 mod align;
 mod wfa;
 
-pub use align::{Alignment, Op, align_banded, apply};
+pub use align::{Alignment, Op, align_banded, apply, push_op};
 pub use wfa::{wfa_align, wfa_align_opt, wfa_cells};
