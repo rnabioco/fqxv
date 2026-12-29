@@ -221,14 +221,16 @@ pub(crate) fn compress_summary(run: &CompressRun<'_>) -> String {
     // comes before the detail. An empty input has no ratio.
     if run.in_size > 0 && stats.out_bytes > 0 {
         let ratio = run.in_size as f64 / stats.out_bytes as f64;
-        let saved = 100.0 * (1.0 - stats.out_bytes as f64 / run.in_size as f64);
+        let change = 100.0 * (stats.out_bytes as f64 / run.in_size as f64 - 1.0);
+        // Headers and checksums make the archive of a few reads larger than they are.
+        let word = if change > 0.0 { "larger" } else { "saved" };
         out.push_str(&format!(
-            "\n  {} {} {}  ({}, {} saved)",
+            "\n  {} {} {}  ({}, {} {word})",
             style::value(format_size(run.in_size)),
             style::header("->"),
             style::value(format_size(stats.out_bytes)),
             style::value(format!("{ratio:.2}x")),
-            style::value(format!("{saved:.1}%")),
+            style::value(format!("{:.1}%", change.abs())),
         ));
     } else {
         out.push_str(&format!(
@@ -372,6 +374,28 @@ mod tests {
                 "  0.5s · 2.0 MB/s",
             ]
         );
+    }
+
+    #[test]
+    fn a_tiny_input_grows() {
+        let stats = Stats {
+            reads: 1,
+            blocks: 1,
+            out_bytes: 300,
+            group_size: 1,
+        };
+        let said = compress_summary(&CompressRun {
+            inputs: &["a.fq".to_string()],
+            output: Path::new("a.fqxv"),
+            in_size: 100,
+            stats: &stats,
+            secs: 0.0,
+            info: None,
+            platform_set: false,
+            details: None,
+        });
+        assert!(said.contains("(0.33x, 200.0% larger)"), "{said}");
+        assert!(said.contains("single-end · 1 read\n"), "{said}");
     }
 
     #[test]
