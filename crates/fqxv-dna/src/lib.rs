@@ -132,16 +132,21 @@ pub fn revcomp_into(seq: &[u8], dst: &mut [u8]) {
 #[inline]
 #[must_use]
 pub fn revcomp_acgt(seq: &[u8]) -> Vec<u8> {
-    seq.iter()
-        .rev()
-        .map(|&b| match b {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' => b'A',
-            other => other,
-        })
-        .collect()
+    seq.iter().rev().map(|&b| complement_acgt(b)).collect()
+}
+
+/// The complement of an uppercase base, and any other byte as it is: what
+/// [`revcomp_acgt`] makes of each base.
+#[inline]
+#[must_use]
+pub fn complement_acgt(b: u8) -> u8 {
+    match b {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'T' => b'A',
+        other => other,
+    }
 }
 
 #[cfg(test)]

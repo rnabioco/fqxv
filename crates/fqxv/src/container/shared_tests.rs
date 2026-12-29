@@ -1078,3 +1078,24 @@ fn barcode_reads_beside_cdna_round_trip() {
         assert!(unpack(&archive).unwrap() == expected);
     }
 }
+
+/// A block's slices are found in its stream by where they are, so that they are listed
+/// once and not again for each (#471).
+#[test]
+fn slices_are_listed_by_place() {
+    let refs = BlockRefs {
+        digest: 1,
+        literals: 2,
+        first_slice: 3,
+    };
+    let slices = [b"one".to_vec(), Vec::new(), b"three".to_vec()];
+    let stream = refs.stream(&slices, &[10, 0, 30]).unwrap();
+    let (read, list) = BlockRefs::parse(&stream).unwrap();
+    assert_eq!(read, refs);
+    let found: Vec<_> = list
+        .iter()
+        .map(|(at, n)| (&stream[at.clone()], *n))
+        .collect();
+    assert_eq!(found, [(&b"one"[..], 10), (b"", 0), (b"three", 30)]);
+    assert!(BlockRefs::parse(&stream[..stream.len() - 1]).is_err());
+}

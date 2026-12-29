@@ -280,7 +280,9 @@ pub use decompress::{
 // Crate-internal only: builds an `ArchiveCipher` from a header + `DecodeOptions`,
 // shared by every decode entry point that reads blocks directly (not through
 // `decompress` itself).
-pub(crate) use decompress::{Opened, cipher_for_header, decode_grouped};
+pub(crate) use decompress::{
+    Opened, SearchRoom, cipher_for_header, decode_grouped, read_listed_block,
+};
 pub use estimate::{Estimate, estimate};
 pub use grouped::decode_read_order;
 pub use inspect::{ContentStats, Info, Platform, QUAL_MAX, inspect, peek};

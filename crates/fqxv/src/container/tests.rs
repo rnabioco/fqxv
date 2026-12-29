@@ -4190,6 +4190,77 @@ fn recover_scans_when_footer_is_lost() {
     assert!(!whole.footer_lost);
 }
 
+/// As [`shared_damage_tests`] has it for the other layout: markers that each claim the
+/// rest of the file are not checked forever (#471). What came before them is written.
+#[test]
+fn a_scan_through_false_markers_is_given_up_on() {
+    const MARKERS: usize = 1 << 19;
+    let full = multiblock_archive(40, 8);
+    let mut archive = full[..footer_of(&full).start as usize].to_vec();
+    for left in (0..MARKERS as u64).rev() {
+        archive.extend_from_slice(&BLOCK_MAGIC);
+        archive.extend_from_slice(&(16 * left).to_le_bytes());
+        archive.extend_from_slice(&[1; 4]);
+    }
+    let mut out = Vec::new();
+    let r = decompress_recover(io::Cursor::new(&archive), &mut out, 1);
+    assert!(matches!(r, Err(Error::Malformed(_))), "{r:?}");
+    let mut whole = Vec::new();
+    decompress(&full[..], &mut whole, 1).unwrap();
+    assert!(out == whole);
+}
+
+/// `archive` with the row groups of its footer changed.
+fn with_groups(archive: &[u8], change: impl FnOnce(&mut Footer)) -> Vec<u8> {
+    let mut footer = footer_of(archive);
+    change(&mut footer);
+    let mut out = archive[..footer.start as usize].to_vec();
+    let body = footer.body_bytes();
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32c(&body).to_le_bytes());
+    out.extend_from_slice(&archive[archive.len() - TRAILER_LEN..]);
+    out
+}
+
+/// A footer that names one block many times had recovery decode it as often (#471). Such
+/// a footer is damaged, and each block is then found once by its marker.
+#[test]
+fn a_block_named_twice_by_the_footer_is_recovered_once() {
+    let archive = multiblock_archive(40, 8);
+    let same = with_groups(&archive, |_| ());
+    assert!(same == archive);
+    let forged = with_groups(&archive, |f| {
+        f.groups = vec![f.groups[0]; 1000];
+        f.stream_locs = vec![f.stream_locs[0]; 1000];
+    });
+    assert!(Index::read(io::Cursor::new(&forged)).is_err());
+    let mut out = Vec::new();
+    let rec = decompress_recover(io::Cursor::new(&forged), &mut out, 1).unwrap();
+    assert!(rec.footer_lost);
+    let mut whole = Vec::new();
+    decompress(&archive[..], &mut whole, 1).unwrap();
+    assert!(out == whole);
+}
+
+/// Nor may blocks overlap, which would have the same bytes read for each (#471).
+#[test]
+fn a_block_may_not_reach_into_the_next() {
+    let mut archive = multiblock_archive(40, 8);
+    let footer = footer_of(&archive);
+    let (start, next) = footer.block_bounds(0);
+    let (_, end) = footer.block_bounds(1);
+    let read = |a: &[u8]| read_listed_block(&mut io::Cursor::new(a), &footer, 0);
+    assert!(read(&archive).is_ok());
+    assert_eq!(next, footer.groups[1].0);
+    // Its payload is all of the second block too, under a checksum that holds.
+    let body = start as usize + FRAME_HEAD_LEN;
+    let crc = crc32c(&archive[body..end as usize]);
+    let len = end - body as u64;
+    archive[body - 12..body - 4].copy_from_slice(&len.to_le_bytes());
+    archive[body - 4..body].copy_from_slice(&crc.to_le_bytes());
+    assert!(matches!(read(&archive), Err(Error::Truncated)));
+}
+
 /// `inspect` reports what is left of an archive that was cut short, and says so.
 #[test]
 fn inspect_tells_a_cut_archive_from_a_whole_one() {

@@ -1114,6 +1114,13 @@ pub(crate) struct Footer {
 }
 
 impl Footer {
+    /// Where row group `i` starts, and where it must have ended: at the next one, or the
+    /// footer.
+    pub(crate) fn block_bounds(&self, i: usize) -> (u64, u64) {
+        let end = self.groups.get(i + 1).map_or(self.start, |g| g.0);
+        (self.groups[i].0, end)
+    }
+
     /// Reconstruct the exact footer-body bytes [`write_footer`] fed to
     /// [`fqxv_crypt::ArchiveCipher::mac_footer`] (`n_groups .. whole_file_crc`,
     /// inclusive) from this struct's already-parsed fields, for
@@ -1286,6 +1293,11 @@ pub(crate) fn parse_footer_body(
         if off < HEADER_LEN as u64 || off >= footer_offset {
             return Err(Error::Malformed("footer row-group offset out of range"));
         }
+        // Blocks are listed as they were written. Else a small footer could have one
+        // block decoded once for each time it is named.
+        if groups.last().is_some_and(|&(before, _)| off <= before) {
+            return Err(Error::Malformed("footer row groups out of order"));
+        }
         let mut streams = [StreamLoc::default(); 3];
         for s in &mut streams {
             let s_off = u64::from_le_bytes(c.take(8)?.try_into().unwrap());
@@ -1349,6 +1361,7 @@ pub(crate) fn parse_footer_body(
         c.take(FOOTER_FRAMES_MAGIC.len())?;
         let n = c.u32()? as usize;
         let mut frames = Vec::with_capacity(n);
+        let mut frames_end = HEADER_LEN as u64;
         for _ in 0..n {
             let f = FrameLoc {
                 offset: c.u64()?,
@@ -1359,12 +1372,15 @@ pub(crate) fn parse_footer_body(
             let end = f
                 .len
                 .checked_add(FRAME_HEAD as u64)
-                .and_then(|n| n.checked_add(f.offset));
-            if f.offset < HEADER_LEN as u64 || end.is_none_or(|e| e > footer_offset) {
+                .and_then(|n| n.checked_add(f.offset))
+                .filter(|&e| e <= footer_offset);
+            // In file order, as the row groups are, and apart.
+            let Some(end) = end.filter(|_| f.offset >= frames_end) else {
                 return Err(Error::Malformed(
                     "footer reference-frame location out of range",
                 ));
-            }
+            };
+            frames_end = end;
             frames.push(f);
         }
         Some(frames)

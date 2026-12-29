@@ -52,7 +52,7 @@ use fqxv_bytes::{read_varint, write_varint};
 use fqxv_dna::{base_of_sym, revcomp_acgt};
 
 use crate::anchorgap::{coding_script, gap_chainer};
-use crate::codec::{REF_TAIL, base_code, compute_offs, get_stream, put_stream, stream_cap};
+use crate::codec::{REF_TAIL, base_code, compute_offs, get_stream, put_stream};
 use crate::edits::{EditReader, EditStreams, read_header, write_header};
 use crate::{
     ChainOpts, Chainer, EncodeOpts, Error, Index, Op, Overlap, Repeat, Sketch, find_overlaps,
@@ -586,17 +586,17 @@ fn tile_encode_with(
 /// a neighbour id that is not strictly earlier, an out-of-range offset, …).
 pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let mut pos = 0usize;
-    let (total_bases, lens, offs) = read_header(src, &mut pos, TILE_MAGIC, TILE_VERSION)?;
-    let max = stream_cap(lens.len(), total_bases);
+    let (total_bases, lens, offs, mut room) = read_header(src, &mut pos, TILE_MAGIC, TILE_VERSION)?;
+    let room = &mut room;
 
     // Manifest.
-    let markers = get_stream(src, &mut pos, max)?;
-    let tile_lens = get_stream(src, &mut pos, max)?;
-    let strands = get_stream(src, &mut pos, max)?;
-    let rs_stream = get_stream(src, &mut pos, max)?;
-    let lit_lens = get_stream(src, &mut pos, max)?;
+    let markers = get_stream(src, &mut pos, room)?;
+    let tile_lens = get_stream(src, &mut pos, room)?;
+    let strands = get_stream(src, &mut pos, room)?;
+    let rs_stream = get_stream(src, &mut pos, room)?;
+    let lit_lens = get_stream(src, &mut pos, room)?;
 
-    let mut edits = EditReader::new(src, &mut pos, max)?;
+    let mut edits = EditReader::new(src, &mut pos, room)?;
 
     let mut seq = vec![0u8; total_bases];
     // Cursors, advanced in the exact order `serialize` wrote each stream.
@@ -644,9 +644,11 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
             if rs > nb.len() {
                 return Err(Error::Corrupt);
             }
-            let cs = oriented_window(nb, strand, rs, nb.len());
-
-            edits.replay(&cs, tile_len, &mut out_read)?;
+            // From `rs` on, in the neighbour's orientation to this read.
+            match strand {
+                false => edits.replay::<false>(&nb[rs..], tile_len, &mut out_read)?,
+                true => edits.replay::<true>(&nb[..nb.len() - rs], tile_len, &mut out_read)?,
+            }
         }
         if out_read.len() != want {
             return Err(Error::Corrupt);
@@ -1095,5 +1097,50 @@ mod tests {
         fqxv_bytes::write_varint(&mut src, 4);
         src.extend_from_slice(&[0; 4]);
         assert!(matches!(tile_decode(&src), Err(Error::Corrupt)));
+    }
+
+    /// Read 1 is coded as `tiles` tiles of one base, each against the start of read 0's
+    /// reverse complement.
+    fn one_base_tiles(len: usize, tiles: usize) -> (Vec<u32>, Vec<u8>, Vec<u8>) {
+        let first = rand_seq(len, 7);
+        let flipped = revcomp_acgt(&first);
+        let mut all = TileStreams::default();
+        all.push_literal(&first);
+        let mut seq = first;
+        for i in 0..tiles {
+            all.push_tile(&flipped[i..], &[Op::Match(1)], 1, 1, true, i);
+            seq.push(flipped[i]);
+        }
+        let lens = vec![len as u32, tiles as u32];
+        let block = serialize(&lens, &seq, &all).unwrap();
+        (lens, seq, block)
+    }
+
+    /// A tile costs what it produces, not the length of the read it is coded against.
+    /// Copying that read for each of these tiles took hours (#471).
+    #[test]
+    fn short_reverse_tiles_do_not_copy_the_whole_neighbour() {
+        let (lens, seq, block) = one_base_tiles(4_000_000, 1_000_000);
+        assert!(tile_decode(&block).unwrap() == (lens, seq));
+    }
+
+    /// The streams of a block share one allowance: each of these is within it (#471).
+    #[test]
+    fn streams_that_only_together_exceed_the_cap_are_refused() {
+        let (lens, _, block) = one_base_tiles(1000, 1);
+        assert!(tile_decode(&block).is_ok());
+        let cap = crate::codec::stream_cap(2, 1001);
+        let with_streams_of = |n: usize| {
+            let mut src = write_header(TILE_MAGIC, TILE_VERSION, &lens).unwrap();
+            for _ in 0..5 {
+                put_stream(&mut src, &vec![0; n]).unwrap();
+            }
+            let mut pos = 0;
+            let header = read_header(&src, &mut pos, TILE_MAGIC, TILE_VERSION).unwrap();
+            let mut room = header.3;
+            (0..5).try_for_each(|_| get_stream(&src, &mut pos, &mut room).map(drop))
+        };
+        assert!(with_streams_of(cap / 6).is_ok());
+        assert!(matches!(with_streams_of(cap / 4), Err(Error::Corrupt)));
     }
 }
