@@ -83,6 +83,8 @@ pub use encoder::{
 };
 pub use histogram::Histogram;
 pub use index::Index;
+#[doc(hidden)]
+pub use kmer::sampled_kmers;
 pub use map::map_reads;
 pub use packed::PackedSeq;
 pub use quality::{ERROR_UNIT, expected_errors};

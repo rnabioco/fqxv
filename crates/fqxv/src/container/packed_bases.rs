@@ -3,6 +3,7 @@
 use fqxv_dna::is_acgt;
 use fqxv_shortref::PackedSeq;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// Bases one task looks at.
@@ -29,11 +30,6 @@ impl Default for PackedBases {
 impl PackedBases {
     pub(crate) fn new(seq: Vec<u8>) -> Self {
         Self::pack(&seq).unwrap_or(Self::Raw(seq))
-    }
-
-    /// [`PackedBases::new`], for bases that something else still needs.
-    pub(crate) fn of(seq: &[u8]) -> Self {
-        Self::pack(seq).unwrap_or_else(|| Self::Raw(seq.to_vec()))
     }
 
     fn pack(seq: &[u8]) -> Option<Self> {
@@ -99,6 +95,14 @@ impl PackedBases {
                 seq.len() / 4 + other.len() * size_of::<(u32, u32, u8)>()
             }
             Self::Raw(seq) => seq.len(),
+        }
+    }
+
+    /// The bases, copied only if they are packed.
+    pub(crate) fn bases(&self) -> Cow<'_, [u8]> {
+        match self {
+            Self::Packed { .. } => Cow::Owned(self.to_vec()),
+            Self::Raw(seq) => Cow::Borrowed(seq),
         }
     }
 

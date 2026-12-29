@@ -356,7 +356,7 @@ pub(crate) fn static_wanted(params: &Params, group: usize) -> bool {
 /// Fit a table to reads, which are whole spots of `group`. `None` if the coder does
 /// not apply to them: long reads, or more than four quality values after binning.
 /// Runs on the current `rayon` pool, and gives the same table at any thread count.
-fn fit(
+pub(crate) fn fit(
     lens: &[u32],
     bases: &[u8],
     quals: &[u8],
@@ -450,7 +450,11 @@ impl QualityPlan<'_> {
         CODER_NANOS[2].fetch_add(1, Ordering::Relaxed);
         let (fqz, coded) = rayon::join(
             || timed(0, fqz),
-            || timed(1, || code_static(table, b, group, binning)),
+            || {
+                timed(1, || {
+                    code_static(table, &b.lens, &b.seq, &b.qual, group, binning)
+                })
+            },
         );
         let fqz = fqz?;
         Ok(match coded? {
@@ -462,14 +466,39 @@ impl QualityPlan<'_> {
 
 fn code_static(
     table: &QualityTable,
-    b: &RawBlock,
+    lens: &[u32],
+    bases: &[u8],
+    quals: &[u8],
     group: usize,
     binning: QualityBinning,
 ) -> Result<Option<Vec<u8>>> {
-    if is_long_read(&b.lens) {
+    if is_long_read(lens) {
         return Ok(None);
     }
-    table.encode(&b.lens, &b.seq, &apply_binning(&b.qual, binning), group)
+    table.encode(lens, bases, &apply_binning(quals, binning), group)
+}
+
+/// The quality stream of a short-read block from today's coder.
+pub(crate) fn code_adaptive(
+    lens: &[u32],
+    quals: &[u8],
+    binning: QualityBinning,
+) -> Result<Vec<u8>> {
+    let coded = timed(0, || fqxv_fqzcomp::encode(lens, quals, binning))?;
+    Ok(coded)
+}
+
+/// The quality stream of a block from the archive's table, if it has one.
+pub(crate) fn code_from_table(
+    table: &QualityTable,
+    lens: &[u32],
+    bases: &[u8],
+    quals: &[u8],
+    group: usize,
+    binning: QualityBinning,
+) -> Result<Option<Vec<u8>>> {
+    CODER_NANOS[2].fetch_add(1, Ordering::Relaxed);
+    timed(1, || code_static(table, lens, bases, quals, group, binning))
 }
 
 /// A block's quality stream, and today's coder's where that is not the same one.
@@ -491,38 +520,38 @@ pub(crate) struct EitherWay<'a> {
     pub(crate) at_once: bool,
 }
 
-/// Code a block's quality with `fqz`, and from the table if there is one. The smaller is
-/// the block's, and a tie keeps today's.
+impl EitherQuality {
+    /// The smaller is the block's, and a tie keeps today's.
+    pub(crate) fn new(adaptive: Vec<u8>, from_table: Option<Vec<u8>>) -> Self {
+        match from_table.filter(|c| c.len() < adaptive.len()) {
+            Some(coded) => EitherQuality {
+                coded,
+                adaptive: Some(adaptive),
+            },
+            None => EitherQuality {
+                coded: adaptive,
+                adaptive: None,
+            },
+        }
+    }
+}
+
+/// Code a block's quality with today's coder, and from the table if there is one.
 pub(crate) fn code_either(
     b: &RawBlock,
     how: &EitherWay<'_>,
     binning: QualityBinning,
-    fqz: impl FnOnce() -> std::result::Result<Vec<u8>, fqxv_fqzcomp::Error> + Send,
 ) -> Result<EitherQuality> {
+    let adaptive = || code_adaptive(&b.lens, &b.qual, binning);
     let Some(table) = how.table else {
-        return Ok(EitherQuality {
-            coded: fqz()?,
-            adaptive: None,
-        });
+        return Ok(EitherQuality::new(adaptive()?, None));
     };
-    CODER_NANOS[2].fetch_add(1, Ordering::Relaxed);
-    let fqz = || timed(0, fqz);
-    let from_table = || timed(1, || code_static(table, b, how.group, binning));
+    let from_table = || code_from_table(table, &b.lens, &b.seq, &b.qual, how.group, binning);
     let (adaptive, coded) = match how.at_once {
-        true => rayon::join(fqz, from_table),
-        false => (fqz(), from_table()),
+        true => rayon::join(adaptive, from_table),
+        false => (adaptive(), from_table()),
     };
-    let (adaptive, coded) = (adaptive?, coded?);
-    Ok(match coded.filter(|c| c.len() < adaptive.len()) {
-        Some(coded) => EitherQuality {
-            coded,
-            adaptive: Some(adaptive),
-        },
-        None => EitherQuality {
-            coded: adaptive,
-            adaptive: None,
-        },
-    })
+    Ok(EitherQuality::new(adaptive?, coded?))
 }
 
 /// Decides whether a shared-reference archive gets its quality table: once the blocks of
@@ -625,7 +654,11 @@ pub(crate) fn adopt_table(
     CODER_NANOS[2].fetch_add(1, Ordering::Relaxed);
     let (fqz, coded) = rayon::join(
         || timed(0, fqz),
-        || timed(1, || code_static(&table, first, group, binning)),
+        || {
+            timed(1, || {
+                code_static(&table, &first.lens, &first.seq, &first.qual, group, binning)
+            })
+        },
     );
     let (fqz, coded) = (fqz?, coded?);
     let from_table = coded.as_ref().map_or(0, Vec::len);

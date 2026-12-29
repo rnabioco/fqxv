@@ -3,6 +3,7 @@
 use super::*;
 use fqxv_shortref::{Encoder, Reads};
 use std::io::Cursor as IoCursor;
+use std::sync::Arc;
 
 pub(super) struct Rng(pub(super) u64);
 
@@ -806,22 +807,112 @@ fn the_archive_does_not_depend_on_what_runs_beside_what() {
             .concat()
         })
         .collect();
+    // As chunks come, with one chunk only, and with the reference built first, from less
+    // than all if the blocks held for it take too much.
+    let one = |s: &mut SharedReference| s.first_chunk_spots = 1 << 20;
+    let first = |s: &mut SharedReference| s.build_first_spots = u64::MAX;
+    let some = |s: &mut SharedReference| {
+        (s.first_chunk_spots, s.chunk_spots) = (600, 500);
+        (s.build_first_spots, s.build_first_memory) = (u64::MAX, 150_000);
+    };
+    let ways: [&dyn Fn(&mut SharedReference); 4] = [&|_| (), &one, &first, &some];
+    // Trials that always have to be run again, sometimes, and never. And text that waits
+    // for a turn of its own, or for none.
+    let paces = [
+        (0, Some(1)),
+        (100, Some(60_000)),
+        (u32::MAX, None),
+        (60, None),
+    ];
     for (input, shared) in [(genomic, true), (vec![scattered], false)] {
-        let with = |threads| {
-            pack(
-                &input,
-                Params {
-                    threads,
-                    ..params()
-                },
-            )
-        };
-        let first = with(1);
-        assert_eq!(is_shared(&first), shared);
-        for threads in [2, 4, 8, 32] {
-            assert!(with(threads) == first, "{threads} threads, shared {shared}");
+        for (way, set) in ways.iter().enumerate() {
+            for static_quality in [false, true] {
+                let with = |threads, (trial_limit, max_waiting)| {
+                    let mut p = Params {
+                        threads,
+                        static_quality,
+                        ..params()
+                    };
+                    let s = p.shared_reference.as_mut().unwrap();
+                    set(s);
+                    (s.trial_limit, s.max_waiting) = (trial_limit, max_waiting);
+                    pack(&input, p)
+                };
+                let first = with(1, paces[2]);
+                assert_eq!(is_shared(&first), shared);
+                for threads in [1, 2, 4, 8, 32] {
+                    for pace in paces {
+                        assert!(
+                            with(threads, pace) == first,
+                            "{threads} threads, shared {shared}, way {way}, {pace:?}"
+                        );
+                    }
+                }
+                assert!(unpack(&first).unwrap() == interleaved(&input));
+            }
         }
-        assert!(unpack(&first).unwrap() == interleaved(&input));
+    }
+}
+
+/// What a trial says holds for the limit it is asked about, whatever it had got to by then.
+#[test]
+fn a_trial_answers_for_the_limit_it_is_asked_about() {
+    let mut r = Rng(5);
+    let seq = r.bases(50_000);
+    let lens = Arc::new(vec![100; 500]);
+    let (p, platform) = (params(), Platform::Unknown);
+    let whole = alone(&lens, &seq, &p, platform).unwrap();
+    let seq = Arc::new(PackedBases::new(seq));
+    let n = whole.len();
+    for guess in [0, n / 2, n, 2 * n, usize::MAX] {
+        for limit in [0, n / 3, n / 2, n - 1, n, 3 * n, usize::MAX] {
+            // Asked before it begins, after its first run, and after all of them.
+            for runs in 0..3 {
+                let (trial, job) = Trial::new(&lens, &seq, guess);
+                let mut job = Some(job);
+                for _ in 0..runs {
+                    job = job.and_then(|j| j.run(&p, platform));
+                }
+                let begun_over = runs == 1 && guess < n;
+                assert_eq!(job.is_some(), runs == 0 || begun_over, "{guess} {limit}");
+                let known = trial.finish(limit).unwrap();
+                let case = format!("guess {guess}, limit {limit}, {runs} runs of {n}");
+                match &known {
+                    Some(Some(coded)) => assert!(*coded == whole, "{case}"),
+                    Some(None) => assert!(limit < n, "{case}"),
+                    None => assert!(job.is_some(), "{case}"),
+                }
+                // It is known if the last run got that far.
+                let told = job.is_none() || begun_over && limit <= guess;
+                assert_eq!(known.is_some(), told, "{case}");
+                // Nobody asks any more.
+                assert!(job.and_then(|j| j.run(&p, platform)).is_none(), "{case}");
+            }
+        }
+        // Without a guess it is coded in one go.
+        let (trial, job) = Trial::new(&lens, &seq, guess);
+        job.forget_guess();
+        assert!(job.run(&p, platform).is_none());
+        assert!(trial.finish(n - 1).unwrap().flatten().as_ref() == Some(&whole));
+        // Asked while it runs.
+        for limit in [n / 3, n, usize::MAX] {
+            let (trial, job) = Trial::new(&lens, &seq, guess);
+            let known = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut job = Some(job);
+                    while let Some(j) = job {
+                        job = j.run(&p, platform);
+                    }
+                });
+                std::thread::sleep(std::time::Duration::from_micros(300));
+                trial.finish(limit).unwrap()
+            });
+            match &known {
+                Some(Some(coded)) => assert!(*coded == whole),
+                Some(None) => assert!(limit < n),
+                None => {}
+            }
+        }
     }
 }
 

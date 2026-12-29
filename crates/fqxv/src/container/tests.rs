@@ -1844,26 +1844,25 @@ fn items_coded_beside_other_work_never_interrupt_it() {
                     stepping.store(false, Ordering::Relaxed);
                 }
             });
-            let mut items = 0..200usize;
-            map_ordered_beside(
-                pool,
-                || threads,
-                || Ok(items.next()),
-                |i| {
-                    buried.fetch_add(IN_STEP.get(), Ordering::Relaxed);
-                    both.fetch_add(stepping.load(Ordering::Relaxed).into(), Ordering::Relaxed);
-                    nap(200);
-                    Ok(i)
-                },
-                |i| {
+            let queue = WorkQueue::new(vec![usize::MAX]);
+            let (done, items) = std::sync::mpsc::channel();
+            let work = |i| {
+                buried.fetch_add(IN_STEP.get(), Ordering::Relaxed);
+                both.fetch_add(stepping.load(Ordering::Relaxed).into(), Ordering::Relaxed);
+                nap(200);
+                done.send(i).unwrap();
+            };
+            work_beside(pool, &queue, work, || {
+                (0..200usize).for_each(|i| queue.push(0, i));
+                for i in items.iter().take(200) {
                     out.push(i);
                     let _ = tx.send(());
-                    Ok(())
-                },
-            )
+                }
+            })
             .unwrap();
             stop.store(true, Ordering::Relaxed);
         });
+        out.sort_unstable();
         assert_eq!(out, (0..200).collect::<Vec<_>>());
         assert_eq!(buried.into_inner(), 0, "{threads} threads");
         assert!(threads == 1 || both.into_inner() > 0, "nothing ran beside");
@@ -1871,43 +1870,51 @@ fn items_coded_beside_other_work_never_interrupt_it() {
 }
 
 #[test]
-fn errors_beside_other_work_come_in_order() {
-    let pool = build_pool(4).unwrap();
-    let run = |bad_input: usize, bad_item: usize, bad_sink: usize| {
-        let (mut items, mut out) = (0..1000usize, Vec::new());
-        let fail = |i, bad, what| match i == bad {
-            true => Err(Error::Malformed(what)),
-            false => Ok(i),
-        };
-        let done = map_ordered_beside(
-            &pool,
-            || 4,
-            || {
-                items
-                    .next()
-                    .map(|i| fail(i, bad_input, "input"))
-                    .transpose()
-            },
-            |i| fail(i, bad_item, "item"),
-            |i| {
-                out.push(i);
-                fail(i, bad_sink, "sink").map(drop)
-            },
-        );
-        (done.map_err(|e| e.to_string()), out)
-    };
-    let all = |n| (0..n).collect::<Vec<_>>();
-    let (done, out) = run(9999, 9999, 9999);
-    assert!(done.is_ok() && out == all(1000));
-    for ((input, item, sink), what, n) in [
-        ((9, 10, 11), "input", 9),
-        ((10, 9, 11), "item", 9),
-        ((11, 10, 9), "sink", 10),
-    ] {
-        let (done, out) = run(input, item, sink);
-        assert!(done.unwrap_err().contains(what), "{what}");
-        assert_eq!(out, all(n), "{what}");
+fn a_work_queue_goes_by_rank() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let nap = || std::thread::sleep(std::time::Duration::from_micros(200));
+    // One thread takes the first of the lowest rank there is.
+    let queue = WorkQueue::new(vec![usize::MAX; 3]);
+    for (rank, item) in [(2, 5), (0, 1), (1, 3), (2, 6), (0, 2), (1, 4)] {
+        queue.push(rank, item);
     }
+    let seen = std::sync::Mutex::new(Vec::new());
+    let pool = build_pool(1).unwrap();
+    let see = |i: i32| seen.lock().unwrap().push(i);
+    work_beside(&pool, &queue, see, || queue.wait_empty()).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [1, 2, 3, 4, 5, 6]);
+    // It is closed now, and drops what comes.
+    queue.push(0, 7);
+    assert_eq!(seen.into_inner().unwrap().len(), 6);
+
+    // No more of a rank at once than is allowed, which keeps no others back.
+    let queue = WorkQueue::new(vec![2, usize::MAX]);
+    let (busy, most, others) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
+    (0..60).for_each(|i| queue.push(usize::from(i % 3 == 0), i % 3 == 0));
+    let work = |other| {
+        if other {
+            others.fetch_add(1, Ordering::Relaxed);
+            return nap();
+        }
+        most.fetch_max(busy.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        nap();
+        busy.fetch_sub(1, Ordering::Relaxed);
+    };
+    let pool = build_pool(8).unwrap();
+    work_beside(&pool, &queue, work, || queue.wait_empty()).unwrap();
+    assert_eq!(others.into_inner(), 20);
+    assert!((1..=2).contains(&most.into_inner()));
+
+    // Items that nobody waits for are dropped.
+    let queue = WorkQueue::new(vec![0]);
+    let item = std::sync::Arc::new(());
+    queue.push(0, item.clone());
+    work_beside(&pool, &queue, drop, || ()).unwrap();
+    assert_eq!(std::sync::Arc::strong_count(&item), 1);
 }
 
 #[test]

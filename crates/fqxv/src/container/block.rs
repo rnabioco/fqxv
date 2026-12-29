@@ -323,31 +323,35 @@ pub(crate) fn stream_digests<'a>(
     seq: &[u8],
     qual: &[u8],
 ) -> StreamDigests {
-    let mut hn = Xxh3::new();
-    hn.update(&(n_reads as u64).to_le_bytes());
-    for name in names {
-        hn.update(&(name.len() as u32).to_le_bytes());
-        hn.update(name);
-    }
-
-    // Sequence and quality each pin their per-read boundaries with the shared
-    // `lens`, so a byte sliding between reads changes the digest even at constant
-    // total length.
-    let digest_lens_then = |bytes: &[u8]| {
-        let mut h = Xxh3::new();
-        h.update(&(n_reads as u64).to_le_bytes());
-        for &l in lens {
-            h.update(&l.to_le_bytes());
-        }
-        h.update(bytes);
-        h.digest()
-    };
-
     StreamDigests {
-        names: hn.digest(),
-        seq: digest_lens_then(seq),
-        qual: digest_lens_then(qual),
+        names: names_digest(n_reads, names),
+        seq: bases_digest(lens, seq),
+        qual: bases_digest(lens, qual),
     }
+}
+
+/// [`StreamDigests::names`].
+pub(crate) fn names_digest<'a>(n_reads: usize, names: impl Iterator<Item = &'a [u8]>) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&(n_reads as u64).to_le_bytes());
+    for name in names {
+        h.update(&(name.len() as u32).to_le_bytes());
+        h.update(name);
+    }
+    h.digest()
+}
+
+/// [`StreamDigests::seq`] and [`StreamDigests::qual`]. Each pins its per-read boundaries with
+/// the shared `lens`, so a byte sliding between reads changes the digest even at constant
+/// total length.
+pub(crate) fn bases_digest(lens: &[u32], bytes: &[u8]) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&(lens.len() as u64).to_le_bytes());
+    for &l in lens {
+        h.update(&l.to_le_bytes());
+    }
+    h.update(bytes);
+    h.digest()
 }
 
 /// Sequence-stream codec, recorded as a leading method byte (v4). Short reads use
@@ -1549,42 +1553,34 @@ where
     )
 }
 
-/// [`map_ordered`] for a pool that codes something else at the same time, in small steps.
+/// Have the threads of `pool` do what is in `queue`, beside what else the pool is given,
+/// until `lead` returns. That runs on the calling thread. What is in the queue then is
+/// dropped.
 ///
-/// There, `work` as a job of the pool ends up on top of such steps: a worker waiting for
-/// the other half of one takes up any job it finds, and the step then waits for a whole
-/// block, with all that waits for the step. Here the items are not jobs of the pool. Each
-/// of its workers takes them from a queue, and only when it is in the middle of nothing.
-/// It sees to the pool's jobs first, and while the queue is empty.
+/// As a job of the pool, an item would end up on top of others: a worker waiting for the
+/// other half of a step takes up any job it finds, and the step then waits for all of an
+/// item, with all that waits for the step. So the items are not jobs of the pool. Each
+/// of its workers takes them from the queue, and only when it is in the middle of nothing.
+/// It sees to the pool's jobs first, and while the queue has nothing for it.
 ///
 /// The pool must be idle when this is called.
-pub(crate) fn map_ordered_beside<P, T, N, W, S>(
+pub(crate) fn work_beside<P: Send, R>(
     pool: &rayon::ThreadPool,
-    cap: impl Fn() -> usize,
-    mut next: N,
-    work: W,
-    sink: S,
-) -> Result<()>
-where
-    P: Send,
-    T: Send,
-    N: FnMut() -> Result<Option<P>>,
-    W: Fn(P) -> Result<T> + Sync,
-    S: FnMut(T) -> Result<()>,
-{
+    queue: &WorkQueue<P>,
+    work: impl Fn(P) + Sync,
+    lead: impl FnOnce() -> R,
+) -> Result<R> {
     // Its thread only ever sleeps, waiting for items on behalf of the workers. A worker
     // waiting for another pool goes on with the jobs of its own.
     let waiting = build_pool(1)?;
-    let queue = WorkQueue::<(P, mpsc::SyncSender<Result<T>>)>::default();
     let started = std::sync::Barrier::new(pool.current_num_threads() + 1);
-    pool.in_place_scope(|scope| {
+    Ok(pool.in_place_scope(|scope| {
         scope.spawn_broadcast(|_, _| {
             started.wait();
             loop {
                 while let Some(rayon::Yield::Executed) = rayon::yield_now() {}
-                if let Some((item, tx)) = queue.pop() {
-                    // Received unless the rest failed.
-                    let _ = tx.send(work(item));
+                if let Some((item, _busy)) = queue.pop() {
+                    work(item);
                 } else if !waiting.install(|| queue.wait()) {
                     break;
                 }
@@ -1592,59 +1588,95 @@ where
         });
         // A worker that met its broadcast inside some later job would never leave that.
         started.wait();
-        let _close = CloseOnDrop(&queue);
-        in_order(
-            pool,
-            cap,
-            |_| {
-                let Some(p) = next()? else {
-                    return Ok(None);
-                };
-                let (tx, rx) = mpsc::sync_channel(1);
-                queue.push((p, tx));
-                Ok(Some(rx))
-            },
-            sink,
-        )
-    })
+        let _close = CloseOnDrop(queue);
+        lead()
+    }))
 }
 
-/// Items waiting for a thread to take them.
-struct WorkQueue<P> {
-    /// The items, and whether no more will come.
-    state: Mutex<(VecDeque<P>, bool)>,
+/// Items waiting for a thread to take them, by rank. Those of a lower rank go first, and
+/// within a rank those that came first.
+pub(crate) struct WorkQueue<P> {
+    state: Mutex<Queued<P>>,
     changed: Condvar,
+    /// Items of each rank that threads may be busy with at once.
+    most: Vec<usize>,
 }
 
-impl<P> Default for WorkQueue<P> {
-    fn default() -> Self {
-        WorkQueue {
-            state: Mutex::new((VecDeque::new(), false)),
-            changed: Condvar::new(),
-        }
+struct Queued<P> {
+    ranks: Vec<VecDeque<P>>,
+    /// Items of each rank being worked on.
+    busy: Vec<usize>,
+    /// Whether no more will come.
+    closed: bool,
+}
+
+impl<P> Queued<P> {
+    /// The rank of the item to take next, if there is one.
+    fn next(&self, most: &[usize]) -> Option<usize> {
+        (0..most.len()).find(|&r| !self.ranks[r].is_empty() && self.busy[r] < most[r])
+    }
+}
+
+/// Counts an item as being worked on.
+struct Busy<'a, P>(&'a WorkQueue<P>, usize);
+
+impl<P> Drop for Busy<'_, P> {
+    fn drop(&mut self) {
+        self.0.lock().busy[self.1] -= 1;
+        self.0.changed.notify_all();
     }
 }
 
 impl<P> WorkQueue<P> {
-    fn lock(&self) -> std::sync::MutexGuard<'_, (VecDeque<P>, bool)> {
+    /// With a rank for each of `most`.
+    pub(crate) fn new(most: Vec<usize>) -> Self {
+        WorkQueue {
+            state: Mutex::new(Queued {
+                ranks: most.iter().map(|_| VecDeque::new()).collect(),
+                busy: vec![0; most.len()],
+                closed: false,
+            }),
+            changed: Condvar::new(),
+            most,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queued<P>> {
         self.state.lock().expect("no panic while held")
     }
 
-    fn push(&self, item: P) {
-        self.lock().0.push_back(item);
-        self.changed.notify_all();
+    /// Add an item, which is dropped if the queue has closed.
+    pub(crate) fn push(&self, rank: usize, item: P) {
+        let mut state = self.lock();
+        if !state.closed {
+            state.ranks[rank].push_back(item);
+            drop(state);
+            self.changed.notify_all();
+        }
     }
 
-    fn pop(&self) -> Option<P> {
-        self.lock().0.pop_front()
+    fn pop(&self) -> Option<(P, Busy<'_, P>)> {
+        let mut state = self.lock();
+        let rank = state.next(&self.most)?;
+        let item = state.ranks[rank].pop_front()?;
+        state.busy[rank] += 1;
+        Some((item, Busy(self, rank)))
     }
 
     /// Wait until there is an item, which someone else may take first. `false` if there
     /// will be none.
     fn wait(&self) -> bool {
-        let idle = |s: &mut (VecDeque<P>, bool)| s.0.is_empty() && !s.1;
+        let idle = |s: &mut Queued<P>| s.next(&self.most).is_none() && !s.closed;
         let state = self.changed.wait_while(self.lock(), idle);
-        !state.expect("no panic while held").1
+        !state.expect("no panic while held").closed
+    }
+
+    /// Wait until every item has been worked on.
+    pub(crate) fn wait_empty(&self) {
+        let left = |s: &mut Queued<P>| {
+            s.ranks.iter().any(|r| !r.is_empty()) || s.busy.iter().any(|&n| n > 0)
+        };
+        drop(self.changed.wait_while(self.lock(), left));
     }
 }
 
@@ -1653,7 +1685,13 @@ struct CloseOnDrop<'a, P>(&'a WorkQueue<P>);
 
 impl<P> Drop for CloseOnDrop<'_, P> {
     fn drop(&mut self) {
-        *self.0.lock() = (VecDeque::new(), true);
+        let mut state = self.0.lock();
+        state.closed = true;
+        let left = std::mem::take(&mut state.ranks);
+        state.ranks = left.iter().map(|_| VecDeque::new()).collect();
+        // The items may have something to say to other threads as they go.
+        drop(state);
+        drop(left);
         self.0.changed.notify_all();
     }
 }

@@ -277,6 +277,16 @@ impl TextBlock {
         self.bases as u64
     }
 
+    /// Reads in it.
+    pub(crate) fn reads(&self) -> usize {
+        self.reads
+    }
+
+    /// Bytes of text.
+    pub(crate) fn text_len(&self) -> usize {
+        self.texts.iter().map(|t| t.end).sum()
+    }
+
     /// Mean length of the first reads.
     pub(crate) fn mean_len(&self) -> u64 {
         mean_read_len(&self.lens)
@@ -297,7 +307,7 @@ impl TextBlock {
 
     /// Take the text apart.
     pub(crate) fn parse(self) -> RawBlock {
-        let text: usize = self.texts.iter().map(|t| t.end).sum();
+        let text = self.text_len();
         let mut b = RawBlock::default();
         b.seq.reserve_exact(self.bases);
         b.qual.reserve_exact(self.bases);
@@ -354,14 +364,6 @@ impl From<RawBlock> for Cut {
 }
 
 impl Cut {
-    /// Reads and bases.
-    pub(crate) fn size(&self) -> (usize, usize) {
-        match self {
-            Cut::Text(b) => (b.reads, b.bases),
-            Cut::Parsed(b) => (b.lens.len(), b.seq.len()),
-        }
-    }
-
     pub(crate) fn parse(self) -> RawBlock {
         match self {
             Cut::Text(b) => b.parse(),

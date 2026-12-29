@@ -550,14 +550,20 @@ struct Setup<'a> {
 impl Setup<'_> {
     /// Code a chunk's sequence. The first, which might not be stored this way, is the only
     /// one for which this is called by itself.
-    fn sequence(self, pending: Pending, sorted: &Sorted) -> Result<Chunk> {
+    fn sequence(
+        self,
+        pool: &rayon::ThreadPool,
+        pending: Pending,
+        sorted: &Sorted,
+    ) -> Result<Chunk> {
         let alone = |lens: &[u32], seq: &[u8], _| {
             alone(lens, seq, self.params, self.platform).map(Some) // no limit is set
         };
         let lens = |at: &Range<usize>| pending.reads.lens_of(&sorted.order[at.clone()]);
         let blocks = sorted.blocks.iter();
-        let mut parts: Vec<Part> = blocks.map(|at| Part::of_lens(lens(at))).collect();
-        pending.finish(&mut parts, self.group, false, alone)
+        let part = |at| Part::of_lens(Arc::new(lens(at)));
+        let mut parts: Vec<Part> = blocks.map(part).collect();
+        pending.finish(pool, &mut parts, self.group, false, alone)
     }
 
     /// Code a chunk on `pool`, from a thread outside.
@@ -571,7 +577,7 @@ impl Setup<'_> {
         pool.in_place_scope(|scope| {
             scope.spawn(move |_| {
                 // Received unless the rest failed.
-                let _ = tx.send(self.sequence(pending, sorted));
+                let _ = tx.send(self.sequence(pool, pending, sorted));
             });
             let parts = self.rest(pool, sorted)?;
             let coded = rx
@@ -611,10 +617,16 @@ impl Setup<'_> {
             // Put together here, from outside the pool: a worker that waited for its block
             // would take up another, and code all of that before it came back to its own.
             || Ok((blocks.next()).map(|at| pool.install(|| sorted.block(at.clone())))),
-            |block| Part::code(block, params, self.platform, Sequence::Skip, &quality),
+            |block: RawBlock| {
+                let rest = Rest::code(&block, params, &quality)?;
+                Ok(Part {
+                    rest,
+                    ..Part::of_lens(Arc::new(block.lens))
+                })
+            },
             |mut p| {
                 if let Some(gate) = &mut gate {
-                    gate.pass(&mut p.qual);
+                    gate.pass(&mut p.rest.qual);
                 }
                 parts.push(p);
                 Ok(())
@@ -622,7 +634,7 @@ impl Setup<'_> {
         )?;
         if let Some(mut gate) = gate {
             let kept = gate.close();
-            parts.iter_mut().for_each(|p| gate.settle(&mut p.qual));
+            parts.iter_mut().for_each(|p| gate.settle(&mut p.rest.qual));
             let _ = self.table.set(fitted.clone().filter(|_| kept));
         }
         Ok(parts)
@@ -829,7 +841,7 @@ fn write_unordered<W: Write>(
         let (coded, parts) = setup.both(pool, pending, &sorted)?;
         (coded, Some(parts))
     } else {
-        (pool.install(|| setup.sequence(pending, &sorted))?, None)
+        (setup.sequence(pool, pending, &sorted)?, None)
     };
     let with = coded.size();
     let ahead = ahead.map(Ahead::finish).transpose()?;
