@@ -69,6 +69,22 @@ pub(crate) fn seed_column(b: u8) -> Column {
     col
 }
 
+/// Start a contig from the read that seeds it.
+pub(crate) fn seed_contig(read: &[u8]) -> Vec<Column> {
+    read.iter().map(|&b| seed_column(b)).collect()
+}
+
+/// Fold a read placed at `off` into the contig: vote its first `overlap` bases into
+/// the consensus and append the rest. Encoder and decoder must both do exactly this.
+#[inline]
+pub(crate) fn fold_read(contig: &mut Vec<Column>, read: &[u8], off: usize, overlap: usize) {
+    let (over, novel) = read.split_at(overlap);
+    for (col, &b) in contig[off..].iter_mut().zip(over) {
+        cast_vote(col, b);
+    }
+    contig.extend(novel.iter().map(|&b| seed_column(b)));
+}
+
 /// Decide whether read `cur` (with minimizer `anchor`) can be placed on the
 /// current `contig` (whose seed read sat at `ref_anchor`). Returns
 /// `Some((offset, overlap))` when the placement is cheaper than a literal, with

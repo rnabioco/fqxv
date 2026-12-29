@@ -13,9 +13,7 @@ use super::*;
 /// a read matches the consensus of all reads before it on the contig, not just
 /// its immediate predecessor. Byte-exact.
 pub fn encode_clustered(reads: &[&[u8]], anchors: &[u32], seq_order: usize) -> Result<Vec<u8>> {
-    let mut ops = Vec::with_capacity(reads.len());
-    let (mut offdelta, mut slen) = (Vec::new(), Vec::new());
-    let (mut nmis, mut pos, mut subs) = (Vec::new(), Vec::new(), Vec::new());
+    let mut block = BlockWriter::default();
     let (mut novel, mut lit_seq, mut lit_lens): (Vec<u8>, Vec<u8>, Vec<u32>) =
         (Vec::new(), Vec::new(), Vec::new());
 
@@ -30,7 +28,7 @@ pub fn encode_clustered(reads: &[&[u8]], anchors: &[u32], seq_order: usize) -> R
 
     for (i, &cur) in reads.iter().enumerate() {
         if i > 0 && cur == reads[i - 1] {
-            ops.push(OP_MATCH);
+            block.ops.push(OP_MATCH);
             continue;
         }
         // Place `cur` on the contig (shared-minimizer anchor, small indel-rescue
@@ -38,63 +36,28 @@ pub fn encode_clustered(reads: &[&[u8]], anchors: &[u32], seq_order: usize) -> R
         let placed = place_on_contig(&contig, cur, anchors[i], ref_anchor, &mut mism);
         match placed {
             Some((off, overlap)) => {
-                ops.push(OP_CONTIG);
-                write_varint(&mut offdelta, zigzag(off as i64 - prev_off as i64));
-                write_varint(&mut slen, cur.len() as u64);
-                write_varint(&mut nmis, mism.len() as u64);
-                let mut last = 0usize;
-                for &m in &mism {
-                    write_varint(&mut pos, (m - last) as u64);
-                    last = m;
-                    subs.push(cur[m]);
-                }
+                block.placed(off as i64 - prev_off as i64, cur, &mism);
                 novel.extend_from_slice(&cur[overlap..]);
                 // Fold this read into the consensus for the reads that follow.
-                for (j, &b) in cur.iter().enumerate().take(overlap) {
-                    cast_vote(&mut contig[off + j], b);
-                }
-                for &b in &cur[overlap..] {
-                    contig.push(seed_column(b));
-                }
+                fold_read(&mut contig, cur, off, overlap);
                 prev_off = off;
             }
             None => {
-                ops.push(OP_LITERAL);
+                block.ops.push(OP_LITERAL);
                 lit_seq.extend_from_slice(cur);
                 lit_lens.push(cur.len() as u32);
-                contig = cur.iter().map(|&b| seed_column(b)).collect();
+                contig = seed_contig(cur);
                 ref_anchor = anchors[i];
                 prev_off = 0;
             }
         }
     }
 
-    let ops_c = fqxv_rans::encode(&ops, fqxv_rans::Order::One)?;
-    let offdelta_c = fqxv_rans::encode(&offdelta, fqxv_rans::Order::Zero)?;
-    let slen_c = fqxv_rans::encode(&slen, fqxv_rans::Order::Zero)?;
-    let nmis_c = fqxv_rans::encode(&nmis, fqxv_rans::Order::Zero)?;
-    let pos_c = fqxv_rans::encode(&pos, fqxv_rans::Order::Zero)?;
-    let subs_c = fqxv_rans::encode(&subs, fqxv_rans::Order::One)?;
-    let novel_c = fqxv_seq::encode(&[novel.len() as u32], &novel, seq_order)?;
-    let lit_c = fqxv_seq::encode(&lit_lens, &lit_seq, seq_order)?;
-
-    let mut out = Vec::new();
-    out.push(2u8); // version 2: contig-assembly layout
-    write_varint(&mut out, reads.len() as u64);
-    for s in [
-        &ops_c,
-        &offdelta_c,
-        &slen_c,
-        &nmis_c,
-        &pos_c,
-        &subs_c,
-        &novel_c,
-        &lit_c,
-    ] {
-        write_varint(&mut out, s.len() as u64);
-        out.extend_from_slice(s);
-    }
-    Ok(out)
+    let rest = [
+        fqxv_seq::encode(&[novel.len() as u32], &novel, seq_order)?,
+        fqxv_seq::encode(&lit_lens, &lit_seq, seq_order)?,
+    ];
+    block.finish(V2, reads.len(), &rest)
 }
 
 /// Op-mix tally from the clustered contig-assembly codec — a diagnostic that
@@ -169,17 +132,12 @@ pub fn op_stats(reads: &[&[u8]], anchors: &[u32]) -> OpStats {
                 st.contig_mismatches += mism.len() as u64;
                 st.contig_overlap_bases += overlap as u64;
                 st.novel_tail_bases += (cur.len() - overlap) as u64;
-                for (j, &b) in cur.iter().enumerate().take(overlap) {
-                    cast_vote(&mut contig[off + j], b);
-                }
-                for &b in &cur[overlap..] {
-                    contig.push(seed_column(b));
-                }
+                fold_read(&mut contig, cur, off, overlap);
             }
             None => {
                 st.literals += 1;
                 st.literal_bases += cur.len() as u64;
-                contig = cur.iter().map(|&b| seed_column(b)).collect();
+                contig = seed_contig(cur);
                 ref_anchor = anchors[i];
             }
         }
@@ -187,149 +145,38 @@ pub fn op_stats(reads: &[&[u8]], anchors: &[u32]) -> OpStats {
     st
 }
 
-/// Allocate a `len`-byte read buffer fallibly. `len` is a per-read length decoded
-/// from an untrusted stream, so a corrupt value must error rather than abort the
-/// process on a huge infallible allocation.
-pub(crate) fn alloc_read(len: usize) -> Result<Vec<u8>> {
-    // Reorder is a short-read layout (mean length <= `REORDER_MAX_MEAN_LEN`), so a
-    // single read this large is a corrupt length, not real data. Reject it before
-    // allocating — a bomb declaring a multi-GB read would otherwise reserve (and
-    // fill) that much before any downstream check.
-    const MAX_READ_LEN: usize = 1 << 24; // 16 MiB — far above any real read
-    if len > MAX_READ_LEN {
-        return Err(Error::Malformed("read length implausibly large"));
-    }
-    let mut read = Vec::new();
-    read.try_reserve_exact(len)
-        .map_err(|_| Error::Malformed("read length too large to allocate"))?;
-    read.resize(len, 0);
-    Ok(read)
-}
-
 /// Decode a stream produced by [`encode_clustered`], returning the reads in the
 /// same (clustered) order.
 pub fn decode_clustered(src: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut r = Cursor::new(src);
-    if r.u8()? != 2 {
-        return Err(Error::Malformed("unsupported version"));
-    }
-    let n = check_n(r.varint()? as usize)?;
-    // Borrow every stream in the order the encoder wrote them, then decode in an
-    // order that lets each bound the next. `take_stream` borrows from `src`, not
-    // from the cursor, so the two orders need not agree.
-    let s_ops = r.take_stream()?;
-    let s_offdelta = r.take_stream()?;
-    let s_slen = r.take_stream()?;
-    let s_nmis = r.take_stream()?;
-    let s_pos = r.take_stream()?;
-    let s_subs = r.take_stream()?;
-    let s_novel = r.take_stream()?;
-    let s_lit = r.take_stream()?;
-
-    let ops = fqxv_rans::decode_bounded(s_ops, n)?; // exactly one op per read
-    let offdelta = fqxv_rans::decode_bounded(s_offdelta, per_read_varints(n))?;
-    let slen = fqxv_rans::decode_bounded(s_slen, per_read_varints(n))?;
-    let nmis = fqxv_rans::decode_bounded(s_nmis, per_read_varints(n))?;
-    // `subs` is one byte per mismatch, so decoding it first SIZES `pos`, which is
-    // one varint per mismatch. That is a real bound rather than a guess.
-    let subs = fqxv_rans::decode_bounded(s_subs, MAX_DECODED_BASES)?;
-    let pos = fqxv_rans::decode_bounded(s_pos, subs.len().saturating_mul(10))?;
-    let (_, novel) = fqxv_seq::decode(s_novel)?;
-    let (lit_lens, lit_seq) = fqxv_seq::decode(s_lit)?;
-
-    let mut c_offdelta = Cursor::new(&offdelta);
-    let mut c_slen = Cursor::new(&slen);
-    let mut c_nmis = Cursor::new(&nmis);
-    let mut c_pos = Cursor::new(&pos);
-    let (mut subs_pos, mut lit_pos, mut lit_idx, mut novel_pos) = (0usize, 0usize, 0usize, 0usize);
-    let mut reads: Vec<Vec<u8>> = Vec::with_capacity(n.min(1 << 22));
+    let (mut block, [s_novel, s_lit]) = BlockReader::new(src, V2)?;
+    let mut novel = Bases::new(fqxv_seq::decode(s_novel)?.1, "novel underrun");
+    let mut literals = Literals::decode(s_lit)?;
 
     // The current contig, voted identically to the encoder.
     let mut contig: Vec<Column> = Vec::new();
     let mut prev_off: usize = 0;
-    // Running total of reconstructed bases, bounded below (see the accumulation).
-    let mut out_bases = 0usize;
 
-    for i in 0..n {
-        let op = *ops.get(i).ok_or(Error::Malformed("op underrun"))?;
-        match op {
-            OP_MATCH => {
-                let read = reads
-                    .last()
-                    .ok_or(Error::Malformed("MATCH with no previous"))?
-                    .clone();
-                reads.push(read);
-            }
+    for i in 0..block.n {
+        match block.op(i)? {
+            OP_MATCH => block.repeat()?,
             OP_LITERAL => {
-                let l = *lit_lens
-                    .get(lit_idx)
-                    .ok_or(Error::Malformed("lit len underrun"))? as usize;
-                lit_idx += 1;
-                let bytes = lit_seq
-                    .get(lit_pos..lit_pos + l)
-                    .ok_or(Error::Malformed("lit data underrun"))?
-                    .to_vec();
-                lit_pos += l;
-                contig = bytes.iter().map(|&b| seed_column(b)).collect();
+                let read = literals.next()?;
+                contig = seed_contig(&read);
                 prev_off = 0;
-                reads.push(bytes);
+                block.push(read)?;
             }
             OP_CONTIG => {
-                let off = usize::try_from(prev_off as i64 + unzigzag(c_offdelta.varint()?))
-                    .map_err(|_| Error::Malformed("bad contig offset"))?;
-                if off > contig.len() {
-                    return Err(Error::Malformed("contig offset past reference"));
-                }
-                let cur_len = c_slen.varint()? as usize;
-                let overlap = cur_len.min(contig.len() - off);
-                let mut read = alloc_read(cur_len)?;
-                for (j, slot) in read.iter_mut().enumerate().take(overlap) {
-                    *slot = contig[off + j].base; // consensus of prior reads
-                }
-                let m = c_nmis.varint()? as usize;
-                let mut p = 0usize;
-                for _ in 0..m {
-                    p += c_pos.varint()? as usize;
-                    let b = *subs
-                        .get(subs_pos)
-                        .ok_or(Error::Malformed("subs underrun"))?;
-                    subs_pos += 1;
-                    *read
-                        .get_mut(p)
-                        .ok_or(Error::Malformed("mismatch position out of range"))? = b;
-                }
-                for slot in read.iter_mut().skip(overlap) {
-                    *slot = *novel
-                        .get(novel_pos)
-                        .ok_or(Error::Malformed("novel underrun"))?;
-                    novel_pos += 1;
-                }
+                let off = block.offset(prev_off)?;
+                let (read, overlap) = block.placed(&contig, |c| c.base, off, &mut novel)?;
                 // Fold this read into the consensus, exactly as the encoder did.
-                for (j, &b) in read.iter().enumerate().take(overlap) {
-                    cast_vote(&mut contig[off + j], b);
-                }
-                for &b in &read[overlap..] {
-                    contig.push(seed_column(b));
-                }
+                fold_read(&mut contig, &read, off, overlap);
                 prev_off = off;
-                reads.push(read);
+                block.push(read)?;
             }
             _ => return Err(Error::Malformed("unknown op")),
         }
-        // MATCH clones and CONTIG copies can expand a few KB of coded streams into
-        // unbounded output. Each per-read length is already capped (`alloc_read`,
-        // the literal streams), but the aggregate is not — bound it against the
-        // same per-block ceiling the rANS streams use. Reorder is a short-read
-        // layout written at <= `REORDER_BLOCK_READS` reads/block (~128 MiB honest
-        // max, half this ceiling), so only an amplification bomb trips it.
-        out_bases = out_bases
-            .checked_add(reads.last().map_or(0, Vec::len))
-            .filter(|&t| t <= MAX_DECODED_BASES)
-            .ok_or(Error::Malformed(
-                "reconstructed output exceeds decode limit",
-            ))?;
     }
-    Ok(reads)
+    Ok(block.reads)
 }
 
 // --- literal-rescue contig-assembly codec (prototype, version 3) -------------
