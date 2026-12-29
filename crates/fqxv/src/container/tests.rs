@@ -56,6 +56,110 @@ fn reorder_out_bytes_is_the_archive_length() {
     }
 }
 
+/// `Stats::out_bytes` after decoding the clustered layout is the length of the FASTQ
+/// written, to one output and split (#439).
+#[test]
+fn reorder_decode_out_bytes_is_the_fastq_length() {
+    let input = dup_rich_input('x');
+    for (keep_order, regenerate_names) in [(true, false), (false, false), (false, true)] {
+        let params = Params {
+            reorder: true,
+            keep_order,
+            regenerate_names,
+            ..Params::default()
+        };
+        let archive = compress_reorder_clustered(&input, params);
+        let mut out = Vec::new();
+        let stats = decompress(&archive[..], &mut out, 1).unwrap();
+        assert!(!out.is_empty());
+        assert_eq!(
+            stats.out_bytes,
+            out.len() as u64,
+            "keep_order={keep_order} regenerate_names={regenerate_names}"
+        );
+    }
+
+    let mut paired = Vec::new();
+    let params = Params {
+        reorder: true,
+        ..Params::default()
+    };
+    super::reorder::compress_clustered_forced(&input[..], &mut paired, params, 2).unwrap();
+    let mut whole = Vec::new();
+    let stats = decompress(&paired[..], &mut whole, 1).unwrap();
+    assert_eq!(stats.out_bytes, whole.len() as u64);
+    let mut parts = [Vec::new(), Vec::new()];
+    let stats = decompress_split(&paired[..], &mut parts, 1).unwrap();
+    assert!(parts.iter().all(|p| !p.is_empty()));
+    assert_eq!(stats.out_bytes, (parts[0].len() + parts[1].len()) as u64);
+}
+
+/// A keep-order archive never has a name template. One that does (only a crafted one)
+/// has no names to emit, so every decoder must refuse it: they used to index the empty
+/// name list, or hand out empty names (#439).
+#[test]
+fn keep_order_with_a_name_template_is_refused() {
+    // Put a template in the empty template frame, which follows n and the flip and
+    // permutation frames.
+    let craft = |group_size: u8| {
+        let params = Params {
+            reorder: true,
+            keep_order: true,
+            ..Params::default()
+        };
+        let mut archive = Vec::new();
+        let input = dup_rich_input('x');
+        super::reorder::compress_clustered_forced(&input[..], &mut archive, params, group_size)
+            .unwrap();
+        let mut c = io::Cursor::new(&archive[..]);
+        let header = read_header(&mut c).unwrap();
+        assert_ne!(header.flags & FLAG_KEEP_ORDER, 0);
+        c.set_position(header.header_len + 8);
+        read_framed(&mut c, "flip").unwrap();
+        read_framed(&mut c, "permutation").unwrap();
+        let at = c.position() as usize;
+        assert!(read_framed(&mut c, "template").unwrap().is_empty());
+        let end = c.position() as usize;
+        let mut frame = Vec::new();
+        write_framed(
+            &mut frame,
+            &fqxv_tokenizer::NameTemplate::renumber().to_bytes(),
+        )
+        .unwrap();
+        archive.splice(at..end, frame);
+        archive
+    };
+    let refused = |what: &str, r: Result<()>| {
+        assert!(matches!(r, Err(Error::Malformed(_))), "{what}: {r:?}");
+    };
+
+    for g in [1u8, 2] {
+        let a = craft(g);
+        let a = &a[..];
+        refused("decompress", decompress(a, io::sink(), 1).map(drop));
+        let mut parts = vec![Vec::new(); usize::from(g)];
+        refused("split", decompress_split(a, &mut parts, 1).map(drop));
+        refused("records", decompress_records(a, 1, |_| {}).map(drop));
+        refused("verify", verify(io::Cursor::new(a), 1));
+        for sel in [
+            StreamSelection::ALL,
+            StreamSelection::NAMES_ONLY,
+            StreamSelection::SEQUENCE_ONLY,
+            StreamSelection::QUALITY_ONLY,
+        ] {
+            refused(
+                &format!("select {sel:?}"),
+                decompress_records_select(a, 1, sel, |_| {}).map(drop),
+            );
+            refused(
+                &format!("parallel select {sel:?}"),
+                decompress_records_par_select(a, 1, sel, || (), |_, _, _| Ok(()), |_, _| ())
+                    .map(drop),
+            );
+        }
+    }
+}
+
 /// A truncated FASTQ must be an error in BOTH `--order` modes, not an abort in
 /// one of them.
 ///
