@@ -57,7 +57,7 @@
 
 use std::borrow::Cow;
 
-use fqxv_bytes::{ReaderError, read_lens, write_lens, write_varint};
+use fqxv_bytes::{ReaderError, read_lens, read_lens_bounded, write_lens, write_varint};
 use fqxv_range::{Decoder, Encoder, SimpleModel};
 use thiserror::Error;
 
@@ -435,6 +435,10 @@ pub fn selects_sequence_model(reads: usize, bases: usize) -> bool {
 /// is one byte per base and a container row group caps at 256 MiB of sequence — so
 /// it never rejects legitimate data; 16 GiB leaves a wide margin.
 const MAX_DECODED_QUALS: usize = 1 << 34;
+/// Reads [`decode_seq_bounded`] accepts however small the caller's quality bound
+/// is. Past this, a stream may declare one read per quality byte of the bound:
+/// empty reads cost no quality, so the byte bound alone does not limit them.
+const MIN_READ_BOUND: usize = 1 << 20;
 
 /// Position bucket: fine near the read start, then 32-wide buckets so the
 /// low-quality tail of long reads keeps positional resolution. The old `pos>>3`
@@ -1967,6 +1971,9 @@ pub fn decode_seq(src: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
 /// [`decode_seq`] for a caller that knows how much quality a stream can hold: one
 /// that declares more than `max_quals` bytes is refused before anything is sized by
 /// it. A few bytes can declare any length, so decode untrusted input with this.
+///
+/// The bound also limits the read count, which empty reads could otherwise raise
+/// without adding any quality: at most `max_quals` reads, or 2^20 if that is more.
 pub fn decode_seq_bounded(src: &[u8], seq: &[u8], max_quals: usize) -> Result<(Vec<u32>, Vec<u8>)> {
     let mut r = ByteReader::new(src);
     if r.u8()? != FORMAT_VERSION {
@@ -2018,7 +2025,8 @@ pub fn decode_seq_bounded(src: &[u8], seq: &[u8], max_quals: usize) -> Result<(V
         MODE_SEQ_CTXMIX => Some(read_chunk_table(&mut r, 1)?),
         _ => None,
     };
-    let lens = read_lens(&mut r)?;
+    let max_quals = max_quals.min(MAX_DECODED_QUALS);
+    let lens = read_lens_bounded(&mut r, max_quals.max(MIN_READ_BOUND))?;
 
     // Checked sum: a malformed stream can declare lengths whose total wraps
     // `usize`, which would under-allocate `quals` and then over-push.
@@ -2041,7 +2049,7 @@ pub fn decode_seq_bounded(src: &[u8], seq: &[u8], max_quals: usize) -> Result<(V
     // below. So first reject any `total` past an absolute ceiling. This is not a
     // ratio (which would lose data): no real single decode approaches it — quality
     // is one byte per base and a container block caps at `MAX_BLOCK_SEQ_BYTES`.
-    if total > max_quals.min(MAX_DECODED_QUALS) {
+    if total > max_quals {
         return Err(Error::Malformed("declared total length exceeds maximum"));
     }
     // A `MODE_SEQ` stream conditions each quality on its base, so the caller must
@@ -3413,6 +3421,38 @@ mod tests {
             decode_seq_bounded(&coded, &[], 7),
             Err(Error::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn a_few_bytes_cannot_declare_millions_of_empty_reads() {
+        // The reproducers of issue #407: about 2^28 reads of length zero, which
+        // pass any bound on quality bytes.
+        let slow: [&[u8]; 2] = [
+            b"\x02\x00\x00\x01\x2e\xff\xff\xff\x7f\x24\x00\xbb",
+            b"\x02\x01\x00\x04\x00\x02\x0b\x96\x9c\xec\xeb\xfd\x00\x01\x00\x13\x74",
+        ];
+        for src in slow {
+            assert!(matches!(
+                decode_seq_bounded(src, &[], 1 << 20),
+                Err(Error::Malformed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn empty_reads_within_the_read_bound_still_decode() {
+        // A small quality bound still admits `MIN_READ_BOUND` reads, and a larger
+        // one admits more.
+        for (n, max_quals) in [(MIN_READ_BOUND, 0), (MIN_READ_BOUND + 1, 1 << 21)] {
+            let lens = vec![0u32; n];
+            let coded = encode(&lens, &[], QualityBinning::Lossless).unwrap();
+            let (out_lens, quals) = decode_seq_bounded(&coded, &[], max_quals).unwrap();
+            assert_eq!(out_lens, lens);
+            assert!(quals.is_empty());
+        }
+        let lens = vec![0u32; MIN_READ_BOUND + 1];
+        let coded = encode(&lens, &[], QualityBinning::Lossless).unwrap();
+        assert!(decode_seq_bounded(&coded, &[], 0).is_err());
     }
 
     #[test]
