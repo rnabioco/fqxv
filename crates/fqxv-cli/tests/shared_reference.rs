@@ -1,14 +1,10 @@
 //! End-to-end CLI tests of the experimental `--shared-reference`.
 
 use std::fs;
-use std::path::PathBuf;
 use std::process::{Command, Output};
 
-const FQXV: &str = env!("CARGO_BIN_EXE_fqxv");
-
-fn tmp(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
-}
+mod common;
+use common::{FQXV, covering_reads, tmp};
 
 fn run(args: &[&str]) -> Output {
     let mut cmd = Command::new(FQXV);
@@ -19,24 +15,7 @@ fn run(args: &[&str]) -> Output {
 
 /// Reads that cover a small genome many times.
 fn reads() -> Vec<u8> {
-    let mut state = 1u64;
-    let mut below = |n: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % n as u64) as usize
-    };
-    let genome: Vec<u8> = (0..20_000).map(|_| b"ACGT"[below(4)]).collect();
-    let mut out = Vec::new();
-    for i in 0..6000 {
-        let at = below(genome.len() - 100);
-        out.extend_from_slice(format!("@r{i}\n").as_bytes());
-        out.extend_from_slice(&genome[at..at + 100]);
-        out.extend_from_slice(b"\n+\n");
-        out.extend_from_slice(&[b'I'; 100]);
-        out.push(b'\n');
-    }
-    out
+    covering_reads(6000, 0, |i| format!("r{i}"))
 }
 
 #[test]

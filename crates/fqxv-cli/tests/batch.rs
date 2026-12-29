@@ -2,18 +2,11 @@
 //! directory) and `compress --estimate tsv` machine-readable outputs.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-/// The fqxv binary under test (set by Cargo for integration tests).
-const FQXV: &str = env!("CARGO_BIN_EXE_fqxv");
-
-/// A private, per-test temp dir Cargo manages for this test binary.
-fn tmp(name: &str) -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    p.push(name);
-    p
-}
+mod common;
+use common::{FQXV, run, tmp};
 
 /// A tiny four-record FASTQ with `n`-influenced content so archives differ.
 fn fastq(seed: u8) -> Vec<u8> {
@@ -25,16 +18,6 @@ fn fastq(seed: u8) -> Vec<u8> {
         out.extend_from_slice(b"\n+\n");
         out.extend_from_slice(b"IIIIIIII\n");
     }
-    out
-}
-
-fn run(args: &[&str]) -> std::process::Output {
-    let out = Command::new(FQXV).args(args).output().expect("spawn fqxv");
-    assert!(
-        out.status.success(),
-        "fqxv {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     out
 }
 

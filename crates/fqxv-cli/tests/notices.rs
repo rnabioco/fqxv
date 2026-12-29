@@ -3,20 +3,17 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+mod common;
+use common::{FQXV, run, tmp};
+
+/// Run fqxv, which must succeed, for what it says.
 fn fqxv(args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_fqxv"))
-        .args(args)
-        .output()
-        .unwrap();
-    let said = String::from_utf8(out.stderr).unwrap();
-    assert!(out.status.success(), "{args:?}: {said}");
-    said
+    String::from_utf8(run(args).stderr).unwrap()
 }
 
 /// A small single-end FASTQ, and where to put its archive.
 fn input(name: &str) -> (PathBuf, PathBuf) {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let file = |ext| dir.join(format!("notices-{name}.{ext}"));
+    let file = |ext| tmp(&format!("notices-{name}.{ext}"));
     let mut text = String::new();
     for i in 0..200 {
         text.push_str(&format!("@SRR1.{i} {i}\nACGTACGTTGCA\n+\nIIIIIIIIIIII\n"));
@@ -88,7 +85,7 @@ fn reordering_a_large_input_says_what_it_holds() {
     std::fs::write(&i, "not FASTQ\n").unwrap();
     let f = std::fs::File::options().write(true).open(&i).unwrap();
     f.set_len(3 << 30).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_fqxv"))
+    let out = Command::new(FQXV)
         .args(["compress", i.to_str().unwrap(), "-o", a.to_str().unwrap()])
         .args(["--order", "any", "--no-rescue", "--interleaved", "1"])
         .output()
@@ -128,7 +125,7 @@ fn blocks_that_are_mostly_overhead_warn() {
 
 #[test]
 fn all_cores_by_default() {
-    let out = Command::new(env!("CARGO_BIN_EXE_fqxv"))
+    let out = Command::new(FQXV)
         .args(["compress", "--help"])
         .output()
         .unwrap();
