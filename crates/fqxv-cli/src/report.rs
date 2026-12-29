@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fqxv::Stats;
+use fqxv::{Info, Stats};
 
 /// Whether summary output should be colorized. Set once at startup by
 /// [`set_color`]; read by the `style::*` helpers.
@@ -67,7 +67,8 @@ mod style {
 
 /// Format a byte count as a human-readable string using decimal SI units
 /// (e.g. `276.15 MB`), matching how disk/file sizes are conventionally reported
-/// to users. `KB`/`MB`/`GB`/`TB` are powers of 1000.
+/// to users. `KB`/`MB`/`GB`/`TB` are powers of 1000. Every size `fqxv` prints for people
+/// goes through here.
 pub(crate) fn format_size(bytes: u64) -> String {
     const KB: u64 = 1_000;
     const MB: u64 = 1_000_000;
@@ -84,34 +85,6 @@ pub(crate) fn format_size(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
-}
-
-/// Format a byte count in binary units (`KiB`/`MiB`/`GiB`/`TiB`, powers of 1024) —
-/// the convention `ls -lh`/`du -h` use (labelled `M`/`G`). Shown alongside the SI
-/// figure so an archive size can be reconciled with a file listing at a glance.
-pub(crate) fn format_size_bin(bytes: u64) -> String {
-    const KIB: u64 = 1 << 10;
-    const MIB: u64 = 1 << 20;
-    const GIB: u64 = 1 << 30;
-    const TIB: u64 = 1 << 40;
-    if bytes >= TIB {
-        format!("{:.2} TiB", bytes as f64 / TIB as f64)
-    } else if bytes >= GIB {
-        format!("{:.2} GiB", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.2} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.2} KiB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-/// The SI size with the binary equivalent appended, e.g. `211.96 MB (202.14 MiB)`.
-/// Used only for on-disk artifact sizes (the archive, the written FASTQ) so the
-/// SI figure lines up with what `ls`/`du` report without surprising the user.
-fn format_size_dual(bytes: u64) -> String {
-    format!("{} ({})", format_size(bytes), format_size_bin(bytes))
 }
 
 /// Insert thousands separators into an integer (e.g. `1234567` -> `1,234,567`).
@@ -146,61 +119,138 @@ fn layout_label(group_size: u8) -> String {
     }
 }
 
-/// Build the multi-line compress summary. `in_size` is 0 for a stdin (`-`) input,
-/// where the input size isn't known up front — the before/ratio figures are then
-/// omitted, but the resulting archive size is always shown.
-pub(crate) fn compress_summary(
-    inputs: &[String],
-    output: &Path,
-    in_size: u64,
-    stats: &Stats,
-    secs: f64,
-) -> String {
-    let src = inputs.join(&style::header(" + "));
+/// `n` things, in the singular for one.
+fn counted(n: u64, thing: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{} {thing}{s}", style::count(thousands(n)))
+}
+
+/// How many levels lossy quality was rounded to, from the tag in an archive's header.
+/// `None` for lossless quality, `Some(None)` for a table this build does not know.
+fn lossy_levels(tag: u8) -> Option<Option<u8>> {
+    match tag {
+        0 => None,
+        1 => Some(Some(8)),
+        2 | 4 => Some(Some(4)),
+        3 => Some(Some(2)),
+        5 => Some(Some(5)),
+        _ => Some(None),
+    }
+}
+
+/// What a finished compress run is reported from.
+pub(crate) struct CompressRun<'a> {
+    pub(crate) inputs: &'a [String],
+    pub(crate) output: &'a Path,
+    /// Bytes read from the inputs, as they are on disk or in the pipe.
+    pub(crate) in_size: u64,
+    pub(crate) stats: &'a Stats,
+    pub(crate) secs: f64,
+    /// What the archive says of itself. `None` if it could not be read back.
+    pub(crate) info: Option<&'a Info>,
+    /// Whether the platform was given and not detected.
+    pub(crate) platform_set: bool,
+    /// The number of threads used, to add a line on how the reads were coded.
+    pub(crate) details: Option<usize>,
+}
+
+/// What the archive holds, and where it departs from the input.
+fn contents(info: &Info, platform_set: bool) -> Vec<String> {
+    let platform = match info.platform {
+        fqxv::Platform::Unknown => "unknown platform".to_string(),
+        p if platform_set => format!("{} (set)", p.label()),
+        p => p.label().to_string(),
+    };
+    let discarded = info.regenerated_names;
+    let quality = match lossy_levels(info.quality_binning) {
+        None if discarded => "lossless sequence and quality".to_string(),
+        None => "lossless".to_string(),
+        Some(None) => style::header("LOSSY quality"),
+        Some(Some(n)) => style::header(format!("LOSSY quality ({n} levels)")),
+    };
+    let mut parts = vec![platform, quality];
+    if discarded {
+        parts.push("order and names discarded".to_string());
+    } else if !info.keep_order {
+        parts.push("read order not kept".to_string());
+    }
+    if info.encrypted {
+        parts.push("encrypted".to_string());
+    }
+    parts
+}
+
+/// How the reads were coded, for `-v`.
+fn coding(info: &Info, threads: usize) -> Vec<String> {
+    let mut parts = vec![counted(info.blocks, "block")];
+    if info.shared_reference {
+        let size = format_size(info.reference_bytes);
+        parts.push(format!("shared reference ({size})"));
+    }
+    if info.grouped {
+        parts.push("overlapping reads grouped".to_string());
+    }
+    if info.reordered && !info.shared_reference {
+        parts.push("reads clustered".to_string());
+    }
+    if info.static_quality {
+        parts.push(match info.encrypted {
+            true => "quality table".to_string(),
+            false => format!(
+                "quality table ({} of {} blocks)",
+                thousands(info.static_quality_blocks),
+                thousands(info.blocks)
+            ),
+        });
+    }
+    parts.push(counted(threads as u64, "thread"));
+    parts
+}
+
+/// Build the multi-line compress summary.
+pub(crate) fn compress_summary(run: &CompressRun<'_>) -> String {
+    let stats = run.stats;
+    let src = run.inputs.join(&style::header(" + "));
     let mut out = format!(
         "{} {src} {} {}",
         style::header("compressed"),
         style::header("->"),
-        style::path(output.display()),
+        style::path(run.output.display()),
     );
-    // Size line: before -> after (ratio, % saved) whenever the input size is
-    // known; otherwise just the archive size. This is the headline result, so it
-    // comes before the read/block/timing detail.
-    if in_size > 0 && stats.out_bytes > 0 {
-        let ratio = in_size as f64 / stats.out_bytes as f64;
-        let saved = 100.0 * (1.0 - stats.out_bytes as f64 / in_size as f64);
+    // Size line: before -> after (ratio, % saved). This is the headline result, so it
+    // comes before the detail. An empty input has no ratio.
+    if run.in_size > 0 && stats.out_bytes > 0 {
+        let ratio = run.in_size as f64 / stats.out_bytes as f64;
+        let saved = 100.0 * (1.0 - stats.out_bytes as f64 / run.in_size as f64);
         out.push_str(&format!(
             "\n  {} {} {}  ({}, {} saved)",
-            style::value(format_size(in_size)),
+            style::value(format_size(run.in_size)),
             style::header("->"),
-            style::value(format_size_dual(stats.out_bytes)),
+            style::value(format_size(stats.out_bytes)),
             style::value(format!("{ratio:.2}x")),
             style::value(format!("{saved:.1}%")),
         ));
-    } else if stats.out_bytes > 0 {
+    } else {
         out.push_str(&format!(
             "\n  archive {}",
-            style::value(format_size_dual(stats.out_bytes))
+            style::value(format_size(stats.out_bytes))
         ));
     }
-    // Detail line: layout, counts, wall time, and throughput (measured against
-    // the input when known, else the archive written).
-    let mut detail = format!(
-        "\n  {} · {} reads · {} block(s) in {}",
-        layout_label(stats.group_size),
-        style::count(thousands(stats.reads)),
-        style::count(thousands(stats.blocks)),
-        style::value(format!("{secs:.1}s")),
-    );
-    let rate_bytes = if in_size > 0 {
-        in_size
-    } else {
-        stats.out_bytes
-    };
-    if let Some(rate) = mb_per_s(rate_bytes, secs) {
-        detail.push_str(&format!("  ·  {}", style::value(format!("{rate:.1} MB/s"))));
+    let mut parts = vec![layout_label(stats.group_size), counted(stats.reads, "read")];
+    if let Some(info) = run.info {
+        parts.extend(contents(info, run.platform_set));
     }
-    out.push_str(&detail);
+    out.push_str(&format!("\n  {}", parts.join(" · ")));
+    if let (Some(info), Some(threads)) = (run.info, run.details) {
+        out.push_str(&format!("\n  {}", coding(info, threads).join(" · ")));
+    }
+    out.push_str(&format!(
+        "\n  {}",
+        style::value(format!("{:.1}s", run.secs))
+    ));
+    if let Some(rate) = mb_per_s(run.in_size, run.secs) {
+        out.push_str(&format!(" · {}", style::value(format!("{rate:.1} MB/s"))));
+    }
     out
 }
 
@@ -215,15 +265,15 @@ pub(crate) fn decompress_summary(input: &Path, dest: &str, stats: &Stats, secs: 
         style::path(dest),
     );
     let mut line = format!(
-        "\n  {} reads · {} block(s) in {}",
-        style::count(thousands(stats.reads)),
-        style::count(thousands(stats.blocks)),
+        "\n  {} · {} in {}",
+        counted(stats.reads, "read"),
+        counted(stats.blocks, "block"),
         style::value(format!("{secs:.1}s")),
     );
     if stats.out_bytes > 0 {
         line.push_str(&format!(
             "  ·  {}",
-            style::value(format_size_dual(stats.out_bytes))
+            style::value(format_size(stats.out_bytes))
         ));
         if let Some(rate) = mb_per_s(stats.out_bytes, secs) {
             line.push_str(&format!(" ({})", style::value(format!("{rate:.1} MB/s"))));
@@ -231,6 +281,26 @@ pub(crate) fn decompress_summary(input: &Path, dest: &str, stats: &Stats, secs: 
     }
     out.push_str(&line);
     out
+}
+
+/// Say how decompressed reads differ from the ones that were compressed, or `None` if they
+/// do not. `quality` is whether quality was written, `stored_order` whether `--any-order`
+/// was given.
+pub(crate) fn departure_note(info: &Info, quality: bool, stored_order: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    match lossy_levels(info.quality_binning).filter(|_| quality) {
+        None => {}
+        Some(None) => parts.push("quality scores were rounded".to_string()),
+        Some(Some(n)) => parts.push(format!("quality scores were rounded to {n} levels")),
+    }
+    if info.regenerated_names {
+        parts.push("read order and names were discarded".to_string());
+    } else if !info.keep_order {
+        parts.push("read order was not kept".to_string());
+    } else if info.grouped && stored_order {
+        parts.push("reads are in stored order (--any-order)".to_string());
+    }
+    (!parts.is_empty()).then(|| format!("note: differs from the original: {}", parts.join("; ")))
 }
 
 #[cfg(test)]
@@ -248,24 +318,6 @@ mod tests {
     }
 
     #[test]
-    fn format_size_bin_scales() {
-        assert_eq!(format_size_bin(0), "0 B");
-        assert_eq!(format_size_bin(1023), "1023 B");
-        assert_eq!(format_size_bin(1 << 10), "1.00 KiB");
-        assert_eq!(format_size_bin(1 << 20), "1.00 MiB");
-        assert_eq!(format_size_bin(1 << 30), "1.00 GiB");
-        assert_eq!(format_size_bin(1 << 40), "1.00 TiB");
-        // The real case from the bug report: 211,956,078 bytes reads as 202.14 MiB,
-        // which is what `ls -lh`/`du -h` display (rounded) as `203M`.
-        assert_eq!(format_size_bin(211_956_078), "202.14 MiB");
-    }
-
-    #[test]
-    fn format_size_dual_shows_both() {
-        assert_eq!(format_size_dual(211_956_078), "211.96 MB (202.14 MiB)");
-    }
-
-    #[test]
     fn thousands_basics() {
         assert_eq!(thousands(0), "0");
         assert_eq!(thousands(1_000), "1,000");
@@ -279,51 +331,117 @@ mod tests {
         assert!(mb_per_s(1_000_000, 1.0).is_some());
     }
 
-    #[test]
-    fn compress_summary_always_shows_archive_size() {
-        // stdin input (in_size == 0): no ratio, but the archive size is present.
+    /// The lines of a summary of 40,000 paired reads, 1000 bytes in and 250 out.
+    fn summary(info: &Info, platform_set: bool, details: Option<usize>) -> Vec<String> {
         let stats = Stats {
-            reads: 5,
-            blocks: 1,
-            out_bytes: 2_000_000,
-            group_size: 1,
-        };
-        let s = compress_summary(&["-".to_string()], Path::new("out.fqxv"), 0, &stats, 1.0);
-        assert!(s.contains("2.00 MB"));
-        // The binary equivalent is shown alongside so it reconciles with `ls`/`du`.
-        assert!(s.contains("1.91 MiB"));
-        assert!(!s.contains("saved"));
-    }
-
-    #[test]
-    fn compress_summary_omits_ratio_for_stdin() {
-        let stats = Stats {
-            reads: 10,
-            blocks: 1,
-            out_bytes: 100,
+            reads: 40_000,
+            blocks: 2,
+            out_bytes: 250_000,
             group_size: 2,
         };
-        let s = compress_summary(&["-".to_string()], Path::new("out.fqxv"), 0, &stats, 1.0);
-        assert!(s.contains("paired"));
-        assert!(!s.contains("saved"));
+        let text = compress_summary(&CompressRun {
+            inputs: &["-".to_string()],
+            output: Path::new("out.fqxv"),
+            in_size: 1_000_000,
+            stats: &stats,
+            secs: 0.5,
+            info: Some(info),
+            platform_set,
+            details,
+        });
+        text.lines().map(str::to_string).collect()
+    }
+
+    fn plain() -> Info {
+        Info {
+            platform: fqxv::Platform::Illumina,
+            keep_order: true,
+            blocks: 2,
+            ..Info::default()
+        }
     }
 
     #[test]
-    fn compress_summary_reports_ratio_with_input_size() {
-        let stats = Stats {
-            reads: 10,
-            blocks: 1,
-            out_bytes: 250,
-            group_size: 1,
-        };
-        let s = compress_summary(
-            &["reads.fastq".to_string()],
-            Path::new("reads.fqxv"),
-            1000,
-            &stats,
-            1.0,
+    fn compress_summary_of_the_default() {
+        assert_eq!(
+            summary(&plain(), false, None),
+            [
+                "compressed - -> out.fqxv",
+                "  1.00 MB -> 250.00 KB  (4.00x, 75.0% saved)",
+                "  paired · 40,000 reads · Illumina · lossless",
+                "  0.5s · 2.0 MB/s",
+            ]
         );
-        assert!(s.contains("4.00x"));
-        assert!(s.contains("saved"));
+    }
+
+    #[test]
+    fn compress_summary_names_departures() {
+        let of = |info: &Info, set| summary(info, set, None)[2].clone();
+        let unknown = Info {
+            platform: fqxv::Platform::Unknown,
+            encrypted: true,
+            ..plain()
+        };
+        assert!(of(&unknown, false).ends_with("· unknown platform · lossless · encrypted"));
+        let set = Info {
+            platform: fqxv::Platform::Nanopore,
+            quality_binning: 3,
+            ..plain()
+        };
+        assert!(of(&set, true).ends_with("· Oxford Nanopore (set) · LOSSY quality (2 levels)"));
+        let shuffled = Info {
+            keep_order: false,
+            regenerated_names: true,
+            ..plain()
+        };
+        assert!(
+            of(&shuffled, false)
+                .ends_with("· lossless sequence and quality · order and names discarded")
+        );
+        let any = Info {
+            keep_order: false,
+            ..plain()
+        };
+        assert!(of(&any, false).ends_with("· lossless · read order not kept"));
+    }
+
+    #[test]
+    fn compress_summary_details() {
+        let info = Info {
+            shared_reference: true,
+            reference_bytes: 1_200_000,
+            static_quality: true,
+            static_quality_blocks: 1,
+            ..plain()
+        };
+        assert_eq!(
+            summary(&info, false, Some(1))[3],
+            "  2 blocks · shared reference (1.20 MB) · quality table (1 of 2 blocks) · 1 thread"
+        );
+    }
+
+    #[test]
+    fn departures_are_noted_on_decompress() {
+        assert_eq!(departure_note(&plain(), true, true), None);
+        let info = Info {
+            quality_binning: 3,
+            keep_order: false,
+            regenerated_names: true,
+            ..plain()
+        };
+        let said = departure_note(&info, true, false).unwrap();
+        assert!(said.contains("rounded to 2 levels; read order and names were discarded"));
+        // FASTA has no quality to differ.
+        assert!(
+            !departure_note(&info, false, false)
+                .unwrap()
+                .contains("quality")
+        );
+        let grouped = Info {
+            grouped: true,
+            ..plain()
+        };
+        assert_eq!(departure_note(&grouped, true, false), None);
+        assert!(departure_note(&grouped, true, true).is_some());
     }
 }
