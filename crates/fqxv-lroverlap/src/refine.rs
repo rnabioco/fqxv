@@ -208,6 +208,7 @@ pub fn place_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::mutate;
 
     /// Pseudo-random bases via splitmix64.
     ///
@@ -254,30 +255,6 @@ mod tests {
     }
 
     use fqxv_dna::revcomp_acgt as revcomp;
-
-    fn mutate(s: &[u8], rate: f64, seed: u32) -> Vec<u8> {
-        let mut x = seed;
-        let mut next = || {
-            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (x >> 16) as usize
-        };
-        let mut out = Vec::with_capacity(s.len());
-        for &b in s {
-            if ((next() % 10_000) as f64 / 10_000.0) < rate {
-                match next() % 3 {
-                    0 => {}
-                    1 => {
-                        out.push(b"ACGT"[next() % 4]);
-                        out.push(b);
-                    }
-                    _ => out.push(b"ACGT"[next() % 4]),
-                }
-            } else {
-                out.push(b);
-            }
-        }
-        out
-    }
 
     #[test]
     fn empty_reference_places_nothing() {

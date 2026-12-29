@@ -575,40 +575,7 @@ pub fn consensus(contig: &Contig, reads: &[Vec<u8>], opts: ConsensusOpts) -> Con
 mod tests {
     use super::*;
     use crate::Placement;
-
-    fn rand_seq(n: usize, seed: u32) -> Vec<u8> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                b"ACGT"[(x >> 16) as usize % 4]
-            })
-            .collect()
-    }
-
-    fn mutate(s: &[u8], rate: f64, seed: u32) -> Vec<u8> {
-        let mut x = seed;
-        let mut next = || {
-            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (x >> 16) as usize
-        };
-        let mut out = Vec::with_capacity(s.len());
-        for &b in s {
-            if ((next() % 10_000) as f64 / 10_000.0) < rate {
-                match next() % 3 {
-                    0 => {}
-                    1 => {
-                        out.push(b"ACGT"[next() % 4]);
-                        out.push(b);
-                    }
-                    _ => out.push(b"ACGT"[next() % 4]),
-                }
-            } else {
-                out.push(b);
-            }
-        }
-        out
-    }
+    use crate::testutil::{mutate, rand_seq};
 
     fn contig_of(offsets: &[u32], lens: &[u32]) -> Contig {
         Contig {
