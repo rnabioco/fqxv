@@ -69,7 +69,8 @@ impl StreamSelection {
         quality: true,
     };
     /// Decode nothing: every record comes back with all fields empty. Useful to
-    /// count reads at framing speed (no stream is entropy-decoded).
+    /// count reads: no stream is decoded, only the part of the names that the read
+    /// count of a block is checked against.
     pub const NONE: StreamSelection = StreamSelection {
         names: false,
         sequence: false,
@@ -510,6 +511,62 @@ mod tests {
                     .collect();
             let via_push = select_records(&archive, sel);
             assert_eq!(via_iter, via_push, "{sel:?}: iterator vs callback");
+        }
+    }
+
+    /// Records delivered under `sel`, or the error, from both visitors.
+    fn counts(archive: &[u8], sel: StreamSelection) -> [Result<u64>; 2] {
+        let serial = decompress_records_select(archive, 1, sel, |_| {});
+        let visit = |_: &mut (), _, _: RecordRef<'_>| Ok(());
+        let par = decompress_records_par_select(archive, 1, sel, || (), visit, |(), ()| ());
+        [serial.map(|s| s.reads), par.map(|(_, s)| s.reads)]
+    }
+
+    #[test]
+    fn block_read_count_is_checked_under_every_selection() {
+        // Any wrong count will do. A small one keeps this test from exhausting memory
+        // where the check is missing.
+        let plain = compress_bytes(SAMPLE, Params::default());
+        let fixture = "/tests/fixtures/shared_single.fqxv";
+        let shared = std::fs::read(format!("{}{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert!(read_header(&mut &shared[..]).unwrap().is_shared());
+        for (mut archive, extra) in [(plain.clone(), 1u32), (plain, 0xff00_0000), (shared, 1)] {
+            let head = archive.windows(4).position(|w| w == BLOCK_MAGIC).unwrap();
+            let start = head + FRAME_HEAD_LEN;
+            let len = u64::from_le_bytes(archive[head + 4..head + 12].try_into().unwrap());
+            let at = start + STREAM_DIGESTS_LEN;
+            let n = u32::from_le_bytes(archive[at..at + 4].try_into().unwrap());
+            archive[at..at + 4].copy_from_slice(&(n + extra).to_le_bytes());
+            let crc = crc32c(&archive[start..start + len as usize]);
+            archive[head + 12..start].copy_from_slice(&crc.to_le_bytes());
+            for sel in SELECTIONS {
+                for got in counts(&archive, sel) {
+                    assert!(got.is_err(), "{sel:?}: {got:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reorder_read_count_is_checked_under_every_selection() {
+        for keep_order in [false, true] {
+            let mut archive = Vec::new();
+            let params = Params {
+                reorder: true,
+                keep_order,
+                ..Params::default()
+            };
+            compress_clustered_forced(SAMPLE, &mut archive, params, 1).unwrap();
+            let at = read_header(&mut &archive[..]).unwrap().header_len as usize;
+            let n = u64::from_le_bytes(archive[at..at + 8].try_into().unwrap());
+            for extra in [8, 1 << 32] {
+                archive[at..at + 8].copy_from_slice(&(n + extra).to_le_bytes());
+                for sel in SELECTIONS {
+                    for got in counts(&archive, sel) {
+                        assert!(got.is_err(), "{sel:?}: {got:?}");
+                    }
+                }
+            }
         }
     }
 

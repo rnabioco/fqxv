@@ -1224,9 +1224,15 @@ pub(crate) fn decode_reordered_records<R: Read>(
     let mut n_buf = [0u8; 8];
     r.read_exact(&mut n_buf)?;
     let n = u64::from_le_bytes(n_buf) as usize;
-    // Clustered qualities are reversed for a flipped read, like its sequence.
-    let need_flip = need_seq || (sel.quality && !keep_order);
-    let flip = read_framed_if(r, need_flip, "reorder flip bitmap")?;
+    // Read whatever is selected, for its size: it has a bit for each read, and may be
+    // all there is to check `n` against, which no CRC covers. With names made from the
+    // template, or nothing selected, no decoded stream has a count.
+    let flip = read_framed(r, "reorder flip bitmap")?;
+    if flip.len() != n.div_ceil(8) {
+        return Err(Error::Malformed(
+            "reorder read count disagrees with the flip bitmap",
+        ));
+    }
     // Only sequences are out of the original order; without `keep_order` this is empty.
     let perm_c = read_framed_if(r, need_seq && keep_order, "reorder permutation")?;
     let template = read_name_template(r, keep_order)?;

@@ -52,7 +52,7 @@ fn stream_of(name: &str) -> PyResult<Stream> {
 /// Parse the `streams=` argument onto a [`StreamSelection`]: one stream name
 /// (the same names [`stream_of`] accepts) or an iterable of them, selecting the
 /// union. An empty iterable selects nothing — every record field comes back
-/// empty, which counts reads at framing speed without entropy-decoding any
+/// empty, which counts reads without decoding any
 /// stream. `str` is handled before iteration so a bare `"seq"` means one
 /// stream, not the three characters `'s'`, `'e'`, `'q'`.
 fn selection_of(obj: &Bound<'_, PyAny>) -> PyResult<StreamSelection> {

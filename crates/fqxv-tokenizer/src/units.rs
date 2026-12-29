@@ -533,6 +533,18 @@ fn max_numbers(len: usize) -> usize {
     len.saturating_mul(MAX_NUMBERS_PER_BYTE).max(MIN_NUMBERS)
 }
 
+/// Whether UUIDs are in capitals, and the stream of the names that [`Units::write`] was
+/// given. `r` is just past the version byte.
+pub(crate) fn inner_stream<'a>(r: &mut Cursor<'a>) -> Result<(bool, &'a [u8])> {
+    let capitals = match r.u8()? {
+        0 => false,
+        CAPITALS => true,
+        _ => return Err(Error::Malformed("unknown name stream flags")),
+    };
+    let len = r.varint()? as usize;
+    Ok((capitals, r.take(len)?))
+}
+
 /// The names of a stream, of which `src` is what follows the version byte. `inner` decodes
 /// the names that [`Units::write`] was given.
 pub(crate) fn decode(
@@ -540,13 +552,8 @@ pub(crate) fn decode(
     inner: impl FnOnce(&[u8]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<Vec<Vec<u8>>> {
     let mut r = Cursor::new(src);
-    let capitals = match r.u8()? {
-        0 => false,
-        CAPITALS => true,
-        _ => return Err(Error::Malformed("unknown name stream flags")),
-    };
-    let len = r.varint()? as usize;
-    let mut names = inner(r.take(len)?)?;
+    let (capitals, stream) = inner_stream(&mut r)?;
+    let mut names = inner(stream)?;
 
     // The marks say how much of everything there is.
     let mut marks = [0usize; REPEAT as usize + 1];
