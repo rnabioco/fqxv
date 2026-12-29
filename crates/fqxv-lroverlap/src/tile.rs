@@ -49,16 +49,13 @@ use std::borrow::Cow;
 use rayon::prelude::*;
 
 use fqxv_bytes::{read_varint, write_varint};
-use fqxv_dna::{base_of_sym, is_acgt, revcomp_acgt};
+use fqxv_dna::{base_of_sym, revcomp_acgt};
 
-use crate::anchorgap::{anchor_chain, anchorgap_build, gap_chainer};
-use crate::codec::{
-    OP_CTXS, REF_TAIL, SUB_SYMS, align_for_coding, base_code, compute_offs, encode_ops,
-    encode_subs, get_stream, put_stream, stream_cap,
-};
+use crate::anchorgap::{coding_script, gap_chainer};
+use crate::codec::{REF_TAIL, base_code, compute_offs, get_stream, put_stream, stream_cap};
+use crate::edits::{EditReader, EditStreams, read_header, write_header};
 use crate::{
-    ChainOpts, Chainer, EncodeOpts, Error, Index, MAX_BASES_PER_BYTE, Op, Overlap, Repeat, Sketch,
-    find_overlaps,
+    ChainOpts, Chainer, EncodeOpts, Error, Index, Op, Overlap, Repeat, Sketch, find_overlaps,
 };
 
 /// Format tag for a tiling sequence block. Distinct from the consensus codec's
@@ -72,17 +69,7 @@ const TILE_VERSION: u8 = 1;
 /// so the concatenation is byte-identical for any thread count.
 #[derive(Default)]
 struct TileStreams {
-    // ---- edit streams (identical shape to the consensus codec) ----
-    ops: Vec<u8>,
-    runs: Vec<u8>,
-    subs: Vec<u8>,
-    /// Parallel to `subs`: the neighbour base each substitution replaced (context).
-    sub_ctx: Vec<u8>,
-    ins_bases: Vec<u8>,
-    /// Parallel to `ins_bases`: the preceding read base (homopolymer context).
-    ins_ctx: Vec<u8>,
-    indel_lens: Vec<u8>,
-    literals: Vec<u8>,
+    edits: EditStreams,
     // ---- per-segment manifest ----
     /// Per segment: `0` = literal gap, `k >= 1` = a tile against read `id - k`.
     markers: Vec<u8>,
@@ -98,14 +85,7 @@ struct TileStreams {
 
 impl TileStreams {
     fn merge(&mut self, o: &TileStreams) {
-        self.ops.extend_from_slice(&o.ops);
-        self.runs.extend_from_slice(&o.runs);
-        self.subs.extend_from_slice(&o.subs);
-        self.sub_ctx.extend_from_slice(&o.sub_ctx);
-        self.ins_bases.extend_from_slice(&o.ins_bases);
-        self.ins_ctx.extend_from_slice(&o.ins_ctx);
-        self.indel_lens.extend_from_slice(&o.indel_lens);
-        self.literals.extend_from_slice(&o.literals);
+        self.edits.merge(&o.edits);
         self.markers.extend_from_slice(&o.markers);
         self.tile_lens.extend_from_slice(&o.tile_lens);
         self.strands.extend_from_slice(&o.strands);
@@ -113,59 +93,11 @@ impl TileStreams {
         self.lit_lens.extend_from_slice(&o.lit_lens);
     }
 
-    /// Walk one tile's edit script (`query` coded against `refslice`) into the
-    /// edit streams, deriving the same substitution / insertion contexts the
-    /// entropy coders key on. Mirrors the consensus codec's inline walk exactly,
-    /// so the streams entropy-code with the same models. `refslice` is the
-    /// neighbour span the tile was aligned against; `ref_pos`/`last` reset per
-    /// tile (each tile is an independent alignment).
-    fn walk_ops(&mut self, refslice: &[u8], ops: &[Op]) {
-        let mut ref_pos = 0usize;
-        let mut last = 4u8; // 4 = no preceding base (tile start)
-        for op in ops {
-            match op {
-                Op::Match(m) => {
-                    self.ops.push(0);
-                    write_varint(&mut self.runs, u64::from(*m));
-                    let mm = *m as usize;
-                    if mm > 0 {
-                        last = refslice.get(ref_pos + mm - 1).map_or(4, |&x| base_code(x));
-                    }
-                    ref_pos += mm;
-                }
-                Op::Sub(b) => {
-                    self.ops.push(1);
-                    let bc = base_code(*b);
-                    self.subs.push(bc);
-                    self.sub_ctx
-                        .push(refslice.get(ref_pos).map_or(4, |&x| base_code(x)));
-                    last = bc;
-                    ref_pos += 1;
-                }
-                Op::Ins(bs) => {
-                    self.ops.push(2);
-                    write_varint(&mut self.indel_lens, bs.len() as u64);
-                    for &b in bs {
-                        let bc = base_code(b);
-                        self.ins_ctx.push(last);
-                        self.ins_bases.push(bc);
-                        last = bc;
-                    }
-                }
-                Op::Del(m) => {
-                    self.ops.push(3);
-                    write_varint(&mut self.indel_lens, u64::from(*m));
-                    ref_pos += *m as usize;
-                }
-            }
-        }
-    }
-
     /// Emit a literal gap of `bases` (their 0..4 codes) as one segment.
     fn push_literal(&mut self, bases: &[u8]) {
         write_varint(&mut self.markers, 0);
         write_varint(&mut self.lit_lens, bases.len() as u64);
-        self.literals.extend(bases.iter().map(|&b| base_code(b)));
+        self.edits.push_literal(bases);
     }
 
     /// Emit one tile: its edit script (against `refwin`, the neighbour span the
@@ -183,7 +115,7 @@ impl TileStreams {
         strand: bool,
         rs: usize,
     ) {
-        self.walk_ops(refwin, ops);
+        self.edits.push_script(refwin, ops);
         write_varint(&mut self.markers, delta);
         write_varint(&mut self.tile_lens, tile_len as u64);
         self.strands.push(u8::from(strand));
@@ -267,24 +199,6 @@ struct ReadCtx<'a> {
     /// Which coding path each tile takes: the anchor-restricted coder, or the
     /// forced whole-window DP (`FQXV_TILE_NO_ANCHORGAP`).
     gate: GateCfg,
-}
-
-/// Build the non-ACGT exception list over the whole sequence buffer: for each
-/// non-ACGT byte, a delta-coded position and the original byte. Applied last on
-/// decode, this is the single source of truth for every non-ACGT base regardless
-/// of how the tile / literal streams coded it (identical to the consensus codec).
-fn build_exceptions(seq: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut exc_pos: Vec<u8> = Vec::new();
-    let mut exc_bytes: Vec<u8> = Vec::new();
-    let mut prev_pos: u64 = 0;
-    for (i, &b) in seq.iter().enumerate() {
-        if !is_acgt(b) {
-            write_varint(&mut exc_pos, i as u64 - prev_pos);
-            prev_pos = i as u64;
-            exc_bytes.push(b);
-        }
-    }
-    (exc_pos, exc_bytes)
 }
 
 /// Contiguous whole-read chunk boundaries with ~equal cumulative bases
@@ -517,25 +431,7 @@ fn eval_candidate<'a>(ctx: &ReadCtx<'a>, o: &Overlap, pos: usize) -> Option<Cand
     // whole read, often many times longer.
     let refwin = oriented_window(target, o.strand, rs, re);
     let query = &read[pos..te];
-    // Anchor-restricted coding (CoLoRd-style): recover the collinear anchor chain
-    // (cheap — the coder needs it anyway) and emit its anchors as free copy-runs,
-    // aligning only the inter-anchor gaps and two flanks. When no chain is found —
-    // or when the DP is forced (`FQXV_TILE_NO_ANCHORGAP`) — align the whole window
-    // with the banded DP (the always-correct baseline). The decoder just replays
-    // whichever Op stream this produced.
-    let mut ops = match anchorgap
-        .then(|| anchor_chain(&refwin, query, sketch, chainer))
-        .flatten()
-    {
-        Some(chain) => anchorgap_build(&refwin, query, band, &chain, sketch.k as u32),
-        None => align_for_coding(&refwin, query, band).ops,
-    };
-    // A trailing Del consumes only reference, never query, so it carries nothing
-    // the decoder needs and would desync the "produced == tile_len" termination —
-    // drop it (as the consensus coder does for its per-read scripts).
-    while matches!(ops.last(), Some(Op::Del(_))) {
-        ops.pop();
-    }
+    let ops = coding_script(&refwin, query, band, sketch, chainer, anchorgap);
     // Edit distance actually coded (subs + inserted + deleted bases) — the term
     // that drives a tile's size; matches are near-free under the order-3 op model.
     let dist: u64 = ops
@@ -568,34 +464,9 @@ fn oriented_window(read: &[u8], flip: bool, rs: usize, re: usize) -> Cow<'_, [u8
     }
 }
 
-/// Append a range-coded blob as `[varint symbol_count][varint blob_len][blob]`,
-/// matching the consensus codec's framing for its `ops`/`subs`/`ins` streams.
-fn put_range(out: &mut Vec<u8>, blob: &[u8], count: usize) {
-    write_varint(out, count as u64);
-    write_varint(out, blob.len() as u64);
-    out.extend_from_slice(blob);
-}
-
 /// Serialise the merged streams into a self-contained tiling block.
-fn serialize(
-    lens: &[u32],
-    total_bases: u64,
-    all: &TileStreams,
-    exc_pos: &[u8],
-    exc_bytes: &[u8],
-) -> Result<Vec<u8>, Error> {
-    let n = lens.len();
-    let mut out = Vec::new();
-    out.extend_from_slice(&TILE_MAGIC);
-    out.push(TILE_VERSION);
-    write_varint(&mut out, n as u64);
-    write_varint(&mut out, total_bases);
-
-    let mut lens_raw = Vec::new();
-    for &l in lens {
-        write_varint(&mut lens_raw, u64::from(l));
-    }
-    put_stream(&mut out, &lens_raw)?;
+fn serialize(lens: &[u32], seq: &[u8], all: &TileStreams) -> Result<Vec<u8>, Error> {
+    let mut out = write_header(TILE_MAGIC, TILE_VERSION, lens)?;
 
     // Manifest.
     put_stream(&mut out, &all.markers)?;
@@ -604,24 +475,7 @@ fn serialize(
     put_stream(&mut out, &all.rs)?;
     put_stream(&mut out, &all.lit_lens)?;
 
-    // Edit streams (ops/subs/ins range-coded, the rest raw + rANS via put_stream).
-    put_range(&mut out, &encode_ops(&all.ops), all.ops.len());
-    put_stream(&mut out, &all.runs)?;
-    put_range(
-        &mut out,
-        &encode_subs(&all.subs, &all.sub_ctx),
-        all.subs.len(),
-    );
-    put_range(
-        &mut out,
-        &encode_subs(&all.ins_bases, &all.ins_ctx),
-        all.ins_bases.len(),
-    );
-    put_stream(&mut out, &all.indel_lens)?;
-    put_stream(&mut out, &all.literals)?;
-
-    put_stream(&mut out, exc_pos)?;
-    put_stream(&mut out, exc_bytes)?;
+    all.edits.write(&mut out, seq)?;
     Ok(out)
 }
 
@@ -666,7 +520,6 @@ fn tile_encode_with(
 ) -> Result<Vec<u8>, Error> {
     let n = lens.len();
     let offs = compute_offs(lens, seq.len())?;
-    let total_bases: u64 = lens.iter().map(|&l| u64::from(l)).sum();
     let band = opts.tile_band;
     let max_refs = opts.tile_max_refs.max(1);
 
@@ -721,22 +574,7 @@ fn tile_encode_with(
         all.merge(p);
     }
 
-    let (exc_pos, exc_bytes) = build_exceptions(seq);
-    serialize(lens, total_bases, &all, &exc_pos, &exc_bytes)
-}
-
-/// A framed range-coded blob (`ops`/`subs`/`ins`): its declared symbol count and a
-/// fresh decoder over its bytes. `pos` is advanced past the blob.
-fn take_range<'a>(
-    src: &'a [u8],
-    pos: &mut usize,
-) -> Result<(usize, fqxv_range::Decoder<'a>), Error> {
-    let count = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    let blob_len = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    let end = pos.checked_add(blob_len).ok_or(Error::Corrupt)?;
-    let blob = src.get(*pos..end).ok_or(Error::Corrupt)?;
-    *pos = end;
-    Ok((count, fqxv_range::Decoder::new(blob)))
+    serialize(lens, seq, &all)
 }
 
 /// Decompress a block produced by [`tile_encode`], returning `(lens, seq)` in the
@@ -748,41 +586,8 @@ fn take_range<'a>(
 /// a neighbour id that is not strictly earlier, an out-of-range offset, …).
 pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let mut pos = 0usize;
-    if src.get(..TILE_MAGIC.len()) != Some(&TILE_MAGIC) {
-        return Err(Error::Corrupt);
-    }
-    pos += TILE_MAGIC.len();
-    let version = *src.get(pos).ok_or(Error::Corrupt)?;
-    pos += 1;
-    if version != TILE_VERSION {
-        return Err(Error::Corrupt);
-    }
-    let n = read_varint(src, &mut pos).ok_or(Error::Corrupt)? as usize;
-    let total_bases = read_varint(src, &mut pos).ok_or(Error::Corrupt)? as usize;
-    // Reject a header whose declared base count could not possibly fit the coded
-    // block before it drives the `vec![0u8; total_bases]` output allocation — the
-    // #142 "bound the aggregate allocation against the input" rule. Deliberately
-    // loose (a real block decodes far below this), it only fails a hostile length.
-    let limit = src
-        .len()
-        .saturating_mul(MAX_BASES_PER_BYTE)
-        .saturating_add(MAX_BASES_PER_BYTE);
-    if n > limit || total_bases > limit {
-        return Err(Error::Corrupt);
-    }
-
-    let max = stream_cap(n, total_bases);
-    let lens_raw = get_stream(src, &mut pos, max)?;
-    let mut lp = 0usize;
-    // `Vec::new`, not `with_capacity(n)`: `n` is an unvalidated header varint, so a
-    // capacity hint would itself be the alloc bomb. The push loop is bounded by
-    // `lens_raw` (a real stream) exhausting into `Corrupt`.
-    let mut lens = Vec::new();
-    for _ in 0..n {
-        let l = read_varint(&lens_raw, &mut lp).ok_or(Error::Corrupt)?;
-        lens.push(u32::try_from(l).map_err(|_| Error::Corrupt)?);
-    }
-    let offs = compute_offs(&lens, total_bases)?;
+    let (total_bases, lens, offs) = read_header(src, &mut pos, TILE_MAGIC, TILE_VERSION)?;
+    let max = stream_cap(lens.len(), total_bases);
 
     // Manifest.
     let markers = get_stream(src, &mut pos, max)?;
@@ -791,30 +596,7 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let rs_stream = get_stream(src, &mut pos, max)?;
     let lit_lens = get_stream(src, &mut pos, max)?;
 
-    // Edit streams. The range-coded ones are decoded inline during reconstruction,
-    // rebuilding their adaptive contexts exactly as encode did; the rest are raw.
-    let (ops_count, mut op_dec) = take_range(src, &mut pos)?;
-    let mut op_models: [fqxv_range::SimpleModel<4>; OP_CTXS] =
-        std::array::from_fn(|_| fqxv_range::SimpleModel::new());
-    let mut op_ctx = 0usize;
-    let mut ops_seen = 0usize;
-
-    let runs = get_stream(src, &mut pos, max)?;
-
-    let (subs_count, mut sub_dec) = take_range(src, &mut pos)?;
-    let mut sub_models: [fqxv_range::SimpleModel<SUB_SYMS>; SUB_SYMS] =
-        std::array::from_fn(|_| fqxv_range::SimpleModel::new());
-    let mut subs_seen = 0usize;
-
-    let (ins_count, mut ins_dec) = take_range(src, &mut pos)?;
-    let mut ins_models: [fqxv_range::SimpleModel<SUB_SYMS>; SUB_SYMS] =
-        std::array::from_fn(|_| fqxv_range::SimpleModel::new());
-    let mut ins_seen = 0usize;
-
-    let indel_lens = get_stream(src, &mut pos, max)?;
-    let literals = get_stream(src, &mut pos, max)?;
-    let exc_pos = get_stream(src, &mut pos, max)?;
-    let exc_bytes = get_stream(src, &mut pos, max)?;
+    let mut edits = EditReader::new(src, &mut pos, max)?;
 
     let mut seq = vec![0u8; total_bases];
     // Cursors, advanced in the exact order `serialize` wrote each stream.
@@ -823,28 +605,21 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let mut sp = 0usize; // strands
     let mut rsp = 0usize; // rs
     let mut llp = 0usize; // lit_lens
-    let mut runp = 0usize; // runs
-    let mut dp = 0usize; // indel_lens
-    let mut litp = 0usize; // literals
 
     // Reads are rebuilt in id order; every tile's neighbour has a strictly smaller
     // id, so it is already present in `seq` by the time this read needs it.
-    for i in 0..n {
+    for i in 0..lens.len() {
         let want = lens[i] as usize;
         let mut out_read: Vec<u8> = Vec::with_capacity(want);
         while out_read.len() < want {
             let marker = read_varint(&markers, &mut mp).ok_or(Error::Corrupt)?;
             if marker == 0 {
                 let ll = read_varint(&lit_lens, &mut llp).ok_or(Error::Corrupt)? as usize;
-                // A segment can't produce more than the read's remaining bases; the
-                // bound keeps `litp + ll` from overflowing and caps the copy.
+                // A segment can't produce more than the read's remaining bases.
                 if ll > want - out_read.len() {
                     return Err(Error::Corrupt);
                 }
-                let end = litp.checked_add(ll).ok_or(Error::Corrupt)?;
-                let seg = literals.get(litp..end).ok_or(Error::Corrupt)?;
-                litp = end;
-                out_read.extend(seg.iter().map(|&c| base_of_sym(c)));
+                edits.literal(ll, &mut out_read)?;
                 continue;
             }
             // Tile against read `i - delta`, which is strictly earlier.
@@ -871,74 +646,7 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
             }
             let cs = oriented_window(nb, strand, rs, nb.len());
 
-            // Replay the tile's ops, applying each **directly** to `out_read` — no
-            // intermediate `Vec<Op>`, so a hostile `tile_len` cannot inflate an op
-            // vector (`~32 B/op`) to OOM. `tprod` counts the query bases the ops
-            // declare; it must land exactly on `tile_len`, and the bases actually
-            // appended must match (a clamped over-long match desyncs the two).
-            let tile_start = out_read.len();
-            let mut tprod = 0usize;
-            let mut ref_pos = 0usize;
-            let mut last = 4u8;
-            while tprod < tile_len {
-                let code = op_models[op_ctx].decode(&mut op_dec) as u8;
-                op_ctx = ((op_ctx << 2) | code as usize) & (OP_CTXS - 1);
-                ops_seen += 1;
-                match code {
-                    0 => {
-                        let m = read_varint(&runs, &mut runp).ok_or(Error::Corrupt)? as usize;
-                        // Copy the matched reference span, clamped to what the
-                        // neighbour holds (as `apply` does). A valid tile never
-                        // overruns; a corrupt one is caught by the length check.
-                        let start = ref_pos.min(cs.len());
-                        let end = ref_pos.saturating_add(m).min(cs.len());
-                        out_read.extend_from_slice(&cs[start..end]);
-                        if m > 0 {
-                            last = cs
-                                .get(ref_pos.saturating_add(m) - 1)
-                                .map_or(4, |&x| base_code(x));
-                        }
-                        tprod = tprod.saturating_add(m);
-                        ref_pos = ref_pos.saturating_add(m);
-                    }
-                    1 => {
-                        let rc = cs.get(ref_pos).map_or(4, |&x| base_code(x)) as usize;
-                        let vc = sub_models[rc.min(SUB_SYMS - 1)].decode(&mut sub_dec);
-                        subs_seen += 1;
-                        out_read.push(base_of_sym(vc as u8));
-                        tprod += 1;
-                        ref_pos += 1;
-                        last = vc as u8;
-                    }
-                    2 => {
-                        let k = read_varint(&indel_lens, &mut dp).ok_or(Error::Corrupt)? as usize;
-                        // An insertion can't produce more query bases than the tile
-                        // has left, which bounds this loop against a hostile length.
-                        if k > tile_len - tprod {
-                            return Err(Error::Corrupt);
-                        }
-                        for _ in 0..k {
-                            let vc =
-                                ins_models[(last as usize).min(SUB_SYMS - 1)].decode(&mut ins_dec);
-                            last = vc as u8;
-                            out_read.push(base_of_sym(vc as u8));
-                        }
-                        ins_seen += k;
-                        tprod += k;
-                    }
-                    3 => {
-                        let m = read_varint(&indel_lens, &mut dp).ok_or(Error::Corrupt)? as usize;
-                        ref_pos = ref_pos.saturating_add(m);
-                    }
-                    _ => return Err(Error::Corrupt),
-                }
-            }
-            // The ops must have declared exactly `tile_len` query bases and appended
-            // exactly that many (a valid tile never clamps a match; a corrupt one
-            // desyncs one of these two counts).
-            if tprod != tile_len || out_read.len() - tile_start != tile_len {
-                return Err(Error::Corrupt);
-            }
+            edits.replay(&cs, tile_len, &mut out_read)?;
         }
         if out_read.len() != want {
             return Err(Error::Corrupt);
@@ -946,20 +654,7 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
         seq[offs[i]..offs[i + 1]].copy_from_slice(&out_read);
     }
 
-    // The decoded op / substitution / insertion counts must match what was framed.
-    if ops_seen != ops_count || subs_seen != subs_count || ins_seen != ins_count {
-        return Err(Error::Corrupt);
-    }
-
-    // Apply non-ACGT exceptions last — the source of truth for every non-ACGT byte.
-    let mut ep = 0usize;
-    let mut gpos: u64 = 0;
-    for &b in &exc_bytes {
-        let delta = read_varint(&exc_pos, &mut ep).ok_or(Error::Corrupt)?;
-        gpos = gpos.saturating_add(delta);
-        *seq.get_mut(gpos as usize).ok_or(Error::Corrupt)? = b;
-    }
-
+    edits.finish(&mut seq)?;
     Ok((lens, seq))
 }
 
