@@ -365,7 +365,7 @@ where
     let threads = pool.current_num_threads();
     let (plain, table) = (&AtomicBool::new(false), &OnceLock::new());
     let (queue, room) = (&ahead_queue(threads), &Room::new(&settings, threads));
-    let novelty = &Novelty::default();
+    let (novelty, seal) = (&Novelty::default(), &OnceLock::new());
     let setup = Setup {
         params: &params,
         settings: &settings,
@@ -396,7 +396,7 @@ where
             chunks: chunk_rx,
             room: setup.room,
         };
-        let written = write_chunks(writer, setup, group_size, pool, chunks);
+        let written = write_chunks(writer, setup, group_size, pool, chunks, seal);
         let coded = coder.join().unwrap_or_else(|_| Err(stopped()));
         let read = reader.join().unwrap_or_else(|_| Err(stopped()));
         // The cause comes before what it led to.
@@ -408,136 +408,31 @@ where
     })
 }
 
-/// An archive being written.
-pub(super) struct Archive<W: Write> {
-    out: CrcWriter<BufWriter<W>>,
-    index: FooterIndex,
-    stats: Stats,
-    chain: Chain,
-    metadata: Option<MetadataSource>,
-    /// Seals every frame and block, if the archive is to be encrypted.
-    cipher: Option<fqxv_crypt::ArchiveCipher>,
-}
-
-impl<W: Write> Archive<W> {
-    /// Write the header, and the quality table if there is one. `shared` has the feature
-    /// bits of the shared reference, unless this is the plain layout.
-    pub(super) fn new(
-        writer: W,
-        params: &Params,
-        group_size: u8,
-        platform: Platform,
-        shared: Option<u64>,
-        table: Option<QualityTable>,
-    ) -> Result<Self> {
-        let mut out = CrcWriter::new(BufWriter::new(writer));
-        let (cipher, encryption) = match &params.encrypt {
-            Some(e) => {
-                let (cipher, header) = setup_encryption(&e.passphrase, e.kdf)?;
-                (Some(cipher), Some(header))
-            }
-            None => (None, None),
-        };
-        let table = match &cipher {
-            Some(c) => table.map(|t| t.sealed(c)),
-            None => table,
-        };
-        let header = if let Some(mut required_features) = shared {
-            required_features |= params.names_feature();
-            if table.as_ref().is_some_and(QualityTable::is_matched) {
-                required_features |= crate::feature::QUALITY_MATCH;
-            }
-            let mut ext = params.descriptive_ext(group_size);
-            if let Some(e) = &encryption {
-                required_features |= crate::feature::ENCRYPTED;
-                ext.extend_from_slice(&encode_encryption_ext(e));
-            }
-            if let Some(t) = &table {
-                required_features |= crate::feature::STATIC_QUALITY;
-                ext.extend_from_slice(&encode_quality_table_ext(t));
-            }
-            let prefix = HeaderPrefix {
-                seq_order: params.seq_order,
-                binning: binning_tag(params.quality_binning),
-                flags: FLAG_PLUS_NORMALIZED,
-                group_size,
-                platform,
-                required_features,
-            };
-            write_header_prefix(&mut out, &prefix, &ext)?
-        } else {
-            // Quality mode 7 is for long reads.
-            write_header(
-                &mut out,
-                params,
-                group_size,
-                platform,
-                encryption.as_ref(),
-                0,
-                table.as_ref(),
-            )?
-        };
-        let mut index = FooterIndex::new_at(header);
-        if let Some(t) = &table {
-            t.write_frames(&mut out)?;
-            index.quality_table = Some(t.loc(header));
-            index.offset += t.frames_len() as u64;
-        }
-        Ok(Archive {
-            out,
-            stats: Stats {
-                group_size,
-                out_bytes: index.offset,
-                ..Stats::default()
-            },
-            index,
-            chain: Chain::default(),
-            metadata: params.metadata.clone(),
-            cipher,
-        })
-    }
-
-    pub(super) fn frame(&mut self, kind: FrameKind, body: &[u8]) -> Result<()> {
-        let (out, index, stats) = (&mut self.out, &mut self.index, &mut self.stats);
-        self.chain
-            .write(out, kind, body, self.cipher.as_ref(), index, stats)
-    }
-
-    fn block(&mut self, part: &Part, seq: &[u8]) -> Result<()> {
-        let n = part.lens.len();
-        let Rest {
-            digests,
-            names,
-            qual,
-            ..
-        } = &part.rest;
-        let payload = join_block_payload(digests, n, names, seq, &qual.coded)?;
-        let (out, stats, index) = (&mut self.out, &mut self.stats, &mut self.index);
-        write_block(out, n, payload, stats, index, self.cipher.as_ref())
-    }
-
-    /// Write the footer.
-    pub(super) fn finish(mut self) -> Result<Stats> {
-        let (index, reads) = (&self.index, self.stats.reads);
-        let (metadata, cipher) = (self.metadata.as_ref(), self.cipher.as_ref());
-        let footer = write_footer(&mut self.out, index, reads, metadata, cipher)?;
-        self.out.flush()?;
-        self.stats.out_bytes += footer;
-        Ok(self.stats)
-    }
+/// Write a block whose sequence is coded as `seq`.
+fn write_part<W: Write>(ar: &mut Archive<'_, W>, part: &Part, seq: &[u8]) -> Result<()> {
+    let n = part.lens.len();
+    let Rest {
+        digests,
+        names,
+        qual,
+        ..
+    } = &part.rest;
+    ar.block(n, join_block_payload(digests, n, names, seq, &qual.coded)?)
 }
 
 /// Another thread failed, whose error is the one reported.
 const STOPPED: Error = Error::Malformed("compression stopped");
 
 /// Code the sequence of each chunk and write the archive up to its footer.
-fn write_chunks<W: Write>(
+fn write_chunks<'a, W: Write>(
     writer: W,
-    setup: Setup<'_>,
+    setup: Setup<'a>,
     group_size: u8,
     pool: &rayon::ThreadPool,
     chunks: Chunks<'_>,
-) -> Result<Archive<W>> {
+    // Where the key goes, if the archive is to be encrypted.
+    seal: &'a OnceLock<Option<Seal>>,
+) -> Result<Archive<'a, W>> {
     // Lets the other threads stop if writing fails.
     let _close = CloseRoom(setup.room);
     let Setup {
@@ -584,14 +479,22 @@ fn write_chunks<W: Write>(
     parts.iter_mut().try_for_each(Part::wait)?;
     let table = setup.table.get().and_then(Option::as_ref);
     let open = |shared: bool, table: Option<&QualityTable>| {
-        let bit = shared.then_some(crate::feature::SHARED_REFERENCE);
-        Archive::new(writer, params, group_size, platform, bit, table.cloned())
+        let features = if shared {
+            crate::feature::SHARED_REFERENCE
+        } else {
+            0
+        };
+        let key = seal_for(params)?;
+        let seal = seal.get_or_init(|| key).as_ref();
+        let sealed = seal.and_then(|(cipher, _)| Some(table?.clone().sealed(cipher)));
+        let table = sealed.as_ref().or(table);
+        Archive::new(writer, params, group_size, platform, features, seal, table)
     };
     if !shared {
         let mut ar = open(false, table)?;
         drop(encoder);
         for (part, seq) in parts.iter().zip(&coded.alone) {
-            ar.block(part, seq.stream().unwrap_or_default())?;
+            write_part(&mut ar, part, seq.stream().unwrap_or_default())?;
         }
         drop((parts, coded));
         while let Some(mut parts) = next.take().or_else(|| chunks.next()) {
@@ -606,7 +509,7 @@ fn write_chunks<W: Write>(
                     .collect::<Result<_>>()
             })?;
             for (part, seq) in parts.iter().zip(&seqs) {
-                ar.block(part, seq)?;
+                write_part(&mut ar, part, seq)?;
             }
         }
         return Ok(ar);
@@ -701,7 +604,7 @@ fn write_chunks<W: Write>(
                     None => ar.insert(open.take().ok_or(STOPPED)?(true, recoder.table())?),
                 };
                 if let Some(body) = rewrite {
-                    ar.frame(FrameKind::Rewrite, &body)?;
+                    ar.reference_frame(FrameKind::Rewrite, &body)?;
                 }
                 coded.write(ar, &parts)?;
             }
@@ -988,19 +891,19 @@ impl Chunk {
         noted
     }
 
-    pub(super) fn write<W: Write>(&self, ar: &mut Archive<W>, parts: &[Part]) -> Result<()> {
-        ar.frame(FrameKind::Extend, &self.extend)?;
+    pub(super) fn write<W: Write>(&self, ar: &mut Archive<'_, W>, parts: &[Part]) -> Result<()> {
+        ar.reference_frame(FrameKind::Extend, &self.extend)?;
         let mut refs = BlockRefs {
             digest: ar.chain.digest,
             literals: ar.chain.frames,
             first_slice: 0,
         };
-        ar.frame(FrameKind::Literals, &self.literals)?;
+        ar.reference_frame(FrameKind::Literals, &self.literals)?;
         for (i, part) in parts.iter().enumerate() {
             let (slices, bases) = &self.slices[i];
             match self.alone[i].stream() {
-                Some(seq) if self.omit[i] => ar.block(part, seq)?,
-                _ => ar.block(part, &refs.stream(slices, bases)?)?,
+                Some(seq) if self.omit[i] => write_part(ar, part, seq)?,
+                _ => write_part(ar, part, &refs.stream(slices, bases)?)?,
             }
             refs.first_slice += slices.len() as u32;
         }

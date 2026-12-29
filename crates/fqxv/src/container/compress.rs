@@ -1317,7 +1317,7 @@ pub(crate) fn write_plain_layout<W: Write>(
     };
     let table = statics.as_ref().and_then(|s| s.table.as_ref());
     let (features, seal) = (quality_feature(ctxmix), seal.as_ref());
-    let mut ar = PlainArchive::new(writer, params, group_size, platform, features, seal, table)?;
+    let mut ar = Archive::new(writer, params, group_size, platform, features, seal, table)?;
     // Materialize and compress blocks one batch at a time so at most `batch`
     // `RawBlock`s (and their compressed payloads) are ever resident — building
     // every block up front would hold a second full copy of the input alongside
@@ -1773,7 +1773,7 @@ fn compress_longread_shared_ref<W: Write>(
     let seal = seal_for(&params)?;
     let features = crate::feature::GLOBAL_REFERENCE | quality_feature(ctxmix);
     let seal = seal.as_ref();
-    let mut ar = PlainArchive::new(writer, &params, group_size, platform, features, seal, None)?;
+    let mut ar = Archive::new(writer, &params, group_size, platform, features, seal, None)?;
     // The reference carries real assembled sequence, so it is sealed whenever the
     // archive is encrypted — the outer [4 len][4 crc] framing covers ciphertext
     // exactly as it covers plaintext, unchanged either way.
@@ -2003,7 +2003,7 @@ where
     //   gone. A block whose task panics still reports ([`Report`]).
     // - This thread, the drain of `work_rx` after a header error: ends when the
     //   reader goes, and the reader looks at `stop` before each block.
-    let ar = std::thread::scope(|scope| -> Result<PlainArchive<'_, W>> {
+    let ar = std::thread::scope(|scope| -> Result<Archive<'_, W>> {
         // Reader: serial, streaming each block as it is cut, from the
         // second on. The first was read ahead of the header.
         let (more, stop_ref) = (first.is_some(), &stop);
@@ -2048,7 +2048,7 @@ where
                 .as_ref()
                 .and_then(|s| s.table.as_ref());
             let (features, seal) = (quality_feature(ctxmix), seal.as_ref());
-            PlainArchive::new(writer, &params, group_size, platform, features, seal, table)
+            Archive::new(writer, &params, group_size, platform, features, seal, table)
         })();
         let mut ar = match header {
             Ok(ar) => ar,
