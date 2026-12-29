@@ -134,6 +134,17 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     h.finalize()
 }
 
+/// Whether a checksum read from an archive holds: `computed` is what its bytes hash to.
+/// Every reader's check goes through here.
+///
+/// A fuzz build (`--cfg fuzzing`, which only `cargo fuzz` sets) takes any stored value but
+/// zero, because a mutated payload never carries its own CRC and what lies behind the check
+/// would not be reached. Zero still fails, which leaves the repair and recovery paths
+/// reachable.
+pub(crate) fn crc_holds(computed: u32, stored: u32) -> bool {
+    computed == stored || (cfg!(fuzzing) && stored != 0)
+}
+
 /// Number of bits in a CRC-32 register — the dimension of the GF(2) operator
 /// matrices used by [`crc32c_combine`].
 const GF2_DIM: usize = 32;
@@ -289,6 +300,16 @@ mod tests {
             assert_eq!((w.crc(), w.written()), (0xE306_9283, 9));
         }
         assert_eq!(sink, b"123456789");
+    }
+
+    /// Skipping the check is for fuzz builds only.
+    #[test]
+    fn only_the_right_checksum_holds() {
+        let crc = crc32c(b"ACGT");
+        assert!(crc_holds(crc, crc));
+        for bit in 0..32 {
+            assert!(!crc_holds(crc, crc ^ (1 << bit)));
+        }
     }
 
     #[test]

@@ -2,18 +2,17 @@
 //! Fuzz the container decode entries. Every one must return `Ok`/`Err` on any
 //! input, never panic or abort.
 //!
-//! `verify` is intentionally omitted: its reorder path is the same decode
-//! `decompress` already drives, its plain path is a whole-file CRC (not a
-//! decode), and it would build an all-cores rayon pool per case. The entries
-//! here all stay on a single-thread pool.
+//! `verify` runs only where there is a footer: without one it is the same decode
+//! `decompress` already drives. Everything stays on a single-thread pool.
+//! `container_records` drives the record readers and `decompress_split`.
 //!
-//! Seed the corpus from `crates/fqxv/tests/fixtures/*.fqxv` so mutation starts
-//! past the magic and the header CRC. Without seeds this target is close to
-//! worthless: it has to guess `FQXV` *and* a valid CRC-32C over the 21-byte header
-//! prefix before it reaches a single decode path.
+//! Seed the corpus from `crates/fqxv/tests/fixtures/*.fqxv`. A fuzz build does not check
+//! CRCs (`crc_holds` in `crates/fqxv/src/crc.rs`), so a mutated payload gets to its
+//! decoder, but from an empty corpus this target would still have to guess a header,
+//! the block framing and a footer first.
 
 use libfuzzer_sys::fuzz_target;
-use std::io::{sink, Cursor};
+use std::io::{Cursor, sink};
 
 fuzz_target!(|data: &[u8]| {
     let opts = fqxv::DecodeOptions {
@@ -23,9 +22,11 @@ fuzz_target!(|data: &[u8]| {
         ..Default::default()
     };
     let _ = fqxv::decompress(Cursor::new(data), sink(), opts.clone());
-    let _ = fqxv::decompress_recover(Cursor::new(data), sink(), opts);
+    let _ = fqxv::decompress_recover(Cursor::new(data), sink(), opts.clone());
     let _ = fqxv::inspect(Cursor::new(data));
-    let _ = fqxv::expected_reads(Cursor::new(data));
+    if let Ok(Some(_)) = fqxv::expected_reads(Cursor::new(data)) {
+        let _ = fqxv::verify(Cursor::new(data), opts);
+    }
     let Ok(index) = fqxv::Index::read(Cursor::new(data)) else {
         return;
     };

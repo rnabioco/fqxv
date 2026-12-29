@@ -221,6 +221,34 @@ fqxv compress reads.fastq.gz -o reads.fqxv --encrypt --password-file secret.txt
 FQXV_PASSWORD=hunters2 fqxv compress reads.fastq.gz -o reads.fqxv --encrypt
 ```
 
+## The summary
+
+When it is done, `compress` says on stderr what it wrote:
+
+```text
+compressed sample_R1.fastq.gz + sample_R2.fastq.gz -> sample.fqxv
+  2.79 MB -> 823.92 KB  (3.38x, 70.4% saved)
+  paired · 40,000 reads · Illumina · lossless
+  0.7s · 4.1 MB/s
+```
+
+The third line describes the archive as it was written, and names whatever differs from the
+default:
+
+| Text | Meaning |
+| --- | --- |
+| `unknown platform` | The platform could not be told from the reads; give it with `--platform`. |
+| `Oxford Nanopore (set)` | The platform was given with `--platform`. |
+| `LOSSY quality (2 levels)` | Quality scores were rounded (`--max-lossy`, `--quality-bin`). |
+| `lossless sequence and quality · order and names discarded` | `--order shuffle` [took effect](#discarding-order-and-names). |
+| `read order not kept` | `--order any` gave up the order of the reads. |
+| `encrypted` | The archive needs its passphrase. |
+
+Sizes are decimal (1 MB is 1,000,000 bytes), here and in every other command. The size and
+speed on the left are of the input as it was read, compressed or not, from a file or a pipe. `-v` adds a line with the
+number of blocks and threads, and whether a shared reference, read grouping or a quality
+table was used. `-q` leaves the summary out.
+
 ## Verifying on write
 
 `--verify` closes the window between writing an archive and trusting it. After the
@@ -294,14 +322,14 @@ archive at the chosen `--level`/`--quality-bin` and prints the result — no arc
 is written:
 
 ```text
-reads.fastq.gz (59.99 MB)  →  estimated fqxv ~37.58 MB  (37% smaller, ~1.60x)
+reads.fastq.gz (62.90 MB)  →  estimated fqxv ~39.41 MB  (37% smaller, ~1.60x)
 
-Estimated from a 300,000-read sample (102.26 MB uncompressed FASTQ):
+Estimated from a 300,000-read sample (107.23 MB uncompressed FASTQ):
   stream      compressed     share   rate
-  names        11.27 KB     0.0%   0.31 bits/read
-  sequence      8.92 MB    31.6%   1.663 bits/base
-  quality      19.26 MB    68.3%   3.590 bits/base
-  vs uncompressed FASTQ (~136.32 MB):  ~3.63x
+  names        11.54 KB     0.0%   0.31 bits/read
+  sequence      9.35 MB    31.6%   1.663 bits/base
+  quality      20.20 MB    68.3%   3.590 bits/base
+  vs uncompressed FASTQ (~142.94 MB):  ~3.63x
 ```
 
 The top line leads with the outcome: input size(s) → estimated archive size, as a

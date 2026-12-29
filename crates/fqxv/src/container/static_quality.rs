@@ -449,7 +449,8 @@ pub(crate) fn intact_table_copies<R: Read + Seek>(
 pub(crate) fn check_table_frame<'a>(frame: &'a [u8], h: &QualityTableHeader) -> Option<&'a [u8]> {
     let (head, bytes) = frame.split_at(TABLE_FRAME_HEAD);
     let (magic, crc) = head.split_at(TABLE_MAGIC.len());
-    if magic != TABLE_MAGIC || crc != crc32c(bytes).to_le_bytes() {
+    let crc = u32::from_le_bytes(crc.try_into().expect("4 bytes"));
+    if magic != TABLE_MAGIC || !crc_holds(crc32c(bytes), crc) {
         return None;
     }
     (xxhash_rust::xxh3::xxh3_64(bytes) == h.digest).then_some(bytes)

@@ -99,6 +99,20 @@ whole-file streaming (`fqxv.open(response)` / `fqxv.remote.stream(url)`) or fetc
 just one column over HTTP range requests (`fqxv.remote.RemoteArchive`). See the
 [Python bindings](../python/index.md).
 
+## Output that differs from the original
+
+Most archives give back what was compressed. If one does not, `decompress` adds a line to its
+summary:
+
+```text
+decompressed reads.fqxv -> reads.fastq
+  20,000 reads · 1 block in 0.1s  ·  4.85 MB (70.9 MB/s)
+note: differs from the original: quality scores were rounded to 2 levels
+```
+
+It names rounded quality scores, read order or names that were discarded when compressing, and
+reads that `--any-order` left as they are stored. `-q` leaves it out.
+
 ## Grouped long-read archives
 
 Long-read archives written without `--fast` may store overlapping reads together instead of in file order (`fqxv info`
