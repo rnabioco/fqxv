@@ -644,11 +644,13 @@ pub fn tile_decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
             if rs > nb.len() {
                 return Err(Error::Corrupt);
             }
-            // From `rs` on, in the neighbour's orientation to this read.
-            match strand {
-                false => edits.replay::<false>(&nb[rs..], tile_len, &mut out_read)?,
-                true => edits.replay::<true>(&nb[..nb.len() - rs], tile_len, &mut out_read)?,
-            }
+            // Every encoder has aligned a tile against at most this much of the neighbour
+            // (see `eval_candidate`). Orienting all of it for each tile would make many
+            // short tiles over a long read quadratic.
+            let re = rs.saturating_add(tile_len + REF_TAIL).min(nb.len());
+            let cs = oriented_window(nb, strand, rs, re);
+
+            edits.replay(&cs, tile_len, &mut out_read)?;
         }
         if out_read.len() != want {
             return Err(Error::Corrupt);

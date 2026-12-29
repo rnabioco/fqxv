@@ -116,6 +116,8 @@ const MAX_LAYOUT_SUBSAMPLE: usize = 32_768;
 
 /// One extra reference base past a read's own length, so the banded aligner has
 /// somewhere to place a trailing deletion.
+/// Part of the format of a tile, whose decoder orients no more of the neighbour than this
+/// past the tile's own length: it may grow only with [`crate::tile`]'s version.
 pub(crate) const REF_TAIL: usize = 64;
 
 /// Options for [`encode`]. None affect [`decode`] — the block self-describes.
@@ -741,7 +743,7 @@ fn reconstruct(
             let cs = cs.get(start..).ok_or(Error::Corrupt)?;
 
             let mut read = Vec::with_capacity(lens[r] as usize);
-            edits.replay::<false>(cs, lens[r] as usize, &mut read)?;
+            edits.replay(cs, lens[r] as usize, &mut read)?;
             if flip {
                 read = revcomp_acgt(&read);
             }

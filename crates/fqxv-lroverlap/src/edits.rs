@@ -2,7 +2,7 @@
 //! alike: the block header, the edit streams, and the non-ACGT exception list.
 
 use fqxv_bytes::{read_varint, write_varint};
-use fqxv_dna::{base_of_sym, complement_acgt, is_acgt};
+use fqxv_dna::{base_of_sym, is_acgt};
 use fqxv_range::{Decoder, Encoder, SimpleModel};
 
 use crate::codec::{base_code, compute_offs, get_stream, put_stream, stream_cap};
@@ -21,40 +21,6 @@ const OP_CTXS: usize = 64;
 #[inline]
 fn code_at(refr: &[u8], i: usize) -> u8 {
     refr.get(i).map_or(4, |&b| base_code(b))
-}
-
-/// `refr` as a script is replayed against it: as it is, or its reverse complement if
-/// `FLIP`. The latter is made where the script reads it, never as a whole: a script of a
-/// few bases may stand against a read of a million.
-struct Oriented<'a, const FLIP: bool>(&'a [u8]);
-
-impl<const FLIP: bool> Oriented<'_, FLIP> {
-    /// [`code_at`] of the oriented bases.
-    #[inline]
-    fn code_at(&self, i: usize) -> u8 {
-        if !FLIP {
-            return code_at(self.0, i);
-        }
-        let at = self
-            .0
-            .len()
-            .checked_sub(1)
-            .and_then(|last| last.checked_sub(i));
-        at.map_or(4, |at| base_code(complement_acgt(self.0[at])))
-    }
-
-    /// Append the oriented bases `from..to`, or what there is of them.
-    #[inline]
-    fn copy(&self, from: usize, to: usize, out: &mut Vec<u8>) {
-        let len = self.0.len();
-        let (from, to) = (from.min(len), to.min(len));
-        if FLIP {
-            let own = &self.0[len - to..len - from];
-            out.extend(own.iter().rev().map(|&b| complement_acgt(b)));
-        } else {
-            out.extend_from_slice(&self.0[from..to]);
-        }
-    }
 }
 
 /// Range-code base codes, each conditioned on its context base: for `subs` the
@@ -327,16 +293,15 @@ impl<'a> EditReader<'a> {
         Ok(())
     }
 
-    /// Replay the next script against `refr`, or its reverse complement if `FLIP`, appending the `want` bases it produces to
+    /// Replay the next script against `refr`, appending the `want` bases it produces to
     /// `out`. The ops are applied **directly**, with no intermediate `Vec<Op>`, so a
     /// hostile `want` cannot inflate an op vector (`~32 B/op`) to OOM.
-    pub(crate) fn replay<const FLIP: bool>(
+    pub(crate) fn replay(
         &mut self,
         refr: &[u8],
         want: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let refr = Oriented::<FLIP>(refr);
         let start = out.len();
         let mut produced = 0usize; // query bases the ops declare
         let mut ref_pos = 0usize;
@@ -351,15 +316,15 @@ impl<'a> EditReader<'a> {
                     let end = ref_pos.saturating_add(m as usize);
                     // Clamped to what the reference holds. A valid script never
                     // overruns; a corrupt one is caught by the length check.
-                    refr.copy(ref_pos, end, out);
+                    out.extend_from_slice(&refr[ref_pos.min(refr.len())..end.min(refr.len())]);
                     if m > 0 {
-                        last = refr.code_at(end - 1);
+                        last = code_at(refr, end - 1);
                     }
                     produced = produced.saturating_add(m as usize);
                     ref_pos = end;
                 }
                 1 => {
-                    let ctx = refr.code_at(ref_pos) as usize;
+                    let ctx = code_at(refr, ref_pos) as usize;
                     last = self.sub_models[ctx].decode(&mut self.sub_dec) as u8;
                     self.seen[1] += 1;
                     out.push(base_of_sym(last));
