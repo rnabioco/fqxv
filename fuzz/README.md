@@ -94,6 +94,33 @@ The codec targets carry no CRC, so coverage feedback reaches their internals fro
 an empty corpus; seeding still speeds them up (drop any encoded stream in
 `fuzz/corpus/<target>/`).
 
+## On a Slurm cluster
+
+`fuzz/slurm.sh` runs every target at once, one array task per target, each with as many
+libFuzzer processes (`-fork`) as it has CPUs:
+
+```bash
+bash fuzz/slurm.sh                                                 # all targets, 16 CPUs and an hour each
+FQXV_FUZZ_TIME=28800 FQXV_FUZZ_TARGETS="container reorder" bash fuzz/slurm.sh
+FQXV_FUZZ_CPUS=32 FQXV_FUZZ_JOBS=4 bash fuzz/slurm.sh              # four targets at a time
+```
+
+It builds the targets once, sets the allocation flags, and seeds `container*` with the
+golden fixtures. A failure does not stop a target: the input is saved and the fuzzing
+goes on. The last job writes `runs/<time>/summary.txt` under `$SCRATCH/fqxv/fuzz`
+(`FQXV_FUZZ_DIR`): executions per second, coverage, corpus size and failures of each
+target, then one reproducer for each distinct failure.
+
+The corpora are kept there too, one minimised archive per target, and the next campaign
+starts from them. To use one with `cargo fuzz`:
+
+```bash
+mkdir -p fuzz/corpus/rans
+tar -C fuzz/corpus/rans --zstd -xf "${SCRATCH:-$HOME/scratch}/fqxv/fuzz/corpus/rans.tar.zst"
+```
+
+The other settings are listed at the top of the script.
+
 ## CI
 
 `.github/workflows/fuzz.yml` runs the fuzz targets for a short, bounded time. The

@@ -46,7 +46,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tabled = "0.22"
 indicatif = "0.18"
-ctrlc = "3"
+ctrlc = { version = "3", features = ["termination"] }
+# fqxv-cli only: to leave SIGHUP ignored under `nohup`.
+libc = "0.2"
 owo-colors = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

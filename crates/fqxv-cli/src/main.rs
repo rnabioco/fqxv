@@ -564,8 +564,8 @@ enum Command {
     /// Verify archive integrity (CRC checks) without writing output.
     ///
     /// Prints a table of per-check results; exits non-zero if any archive is
-    /// corrupt. Give several files or a directory (scanned recursively for
-    /// `*.fqxv`) to verify a batch.
+    /// corrupt or could not be checked. Give several files or a directory (scanned
+    /// recursively for `*.fqxv`) to verify a batch.
     Verify {
         /// Input `.fqxv` file(s), or a directory scanned for `*.fqxv`.
         #[arg(num_args = 1.., required = true)]
@@ -759,7 +759,32 @@ fn configure_global_pool(threads: usize) -> Result<(), rayon::ThreadPoolBuildErr
         .build_global()
 }
 
+/// The exit code of a program that SIGPIPE ends, as a shell reports it.
+const EXIT_BROKEN_PIPE: i32 = 141;
+
+/// Whether `e` comes from writing to a pipe whose reader is gone, as in `| head`.
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        let io = match cause.downcast_ref() {
+            Some(fqxv::Error::Io(e)) => Some(e),
+            _ => cause.downcast_ref::<io::Error>(),
+        };
+        io.is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+    })
+}
+
 fn main() -> anyhow::Result<()> {
+    let done = run();
+    if let Err(e) = &done
+        && is_broken_pipe(e)
+    {
+        // The reader has what it wanted. Not 0, since not all was written.
+        std::process::exit(EXIT_BROKEN_PIPE);
+    }
+    done
+}
+
+fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let subject = match &cli.command {
         Command::Compress { inputs, .. } => errors::Subject::Fastq(inputs.clone()),
@@ -780,7 +805,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
     report::set_color(!cli.quiet && color_stderr());
     progress::set_quiet(cli.quiet);
     configure_global_pool(cli.threads).context("configuring the global thread pool")?;
-    // Clean up an in-progress temp archive if the user Ctrl-C's mid-compress, so
+    // Clean up an in-progress temp archive if we are interrupted mid-compress, so
     // an interrupted stream never orphans a partial file (the atomic rename
     // already guarantees no corrupt archive lands at the destination path).
     output::install_interrupt_handler();
@@ -811,6 +836,9 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             shared_reference,
             static_quality,
         } => {
+            if output.as_deref().is_some_and(is_stdin) {
+                anyhow::bail!("compress cannot write to stdout; pass -o FILE");
+            }
             if max {
                 warn!(
                     "--max is deprecated: maximum lossless compression is now the default \
@@ -1041,6 +1069,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                         (reader, counter)
                     }
                 };
+                let reader = warn_crlf(reader, &inputs[0])?;
                 let bar = progress::Bar::start(spin_msg, cli.quiet, Arc::clone(&counter), total);
                 let stats = match interleaved {
                     None => fqxv::compress_auto(reader, out, params)?,
@@ -1058,7 +1087,11 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 let total = multi_input_len(&inputs, clusters);
                 let readers: Vec<Box<dyn Read + Send>> = inputs
                     .iter()
-                    .map(|p| open_input_recorded(p, Arc::clone(&counter), recorder.as_ref()))
+                    .map(|p| {
+                        let reader =
+                            open_input_recorded(p, Arc::clone(&counter), recorder.as_ref())?;
+                        warn_crlf(reader, p)
+                    })
                     .collect::<anyhow::Result<_>>()?;
                 let bar = progress::Bar::start(spin_msg, cli.quiet, Arc::clone(&counter), total);
                 let stats = fqxv::compress_multi(readers, out, params)?;
@@ -1275,12 +1308,6 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                     .with_context(|| format!("opening input {}", input.display()))?;
                 let rec = fqxv::decompress_recover(archive, &mut sink, opts)?;
                 sink.finish()?;
-                // Recovery's output is deliberately incomplete, but it is still a
-                // *finished* artifact — publish it only once the salvage is done,
-                // so an interrupt mid-recover doesn't masquerade as one.
-                if let Some(pending) = pending {
-                    pending.commit()?;
-                }
                 let secs = t0.elapsed().as_secs_f64();
                 sp.abandon();
                 if rec.frames_repaired > 0 {
@@ -1297,8 +1324,19 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                         rec.frames_lost
                     );
                 }
-                if rec.blocks_skipped > 0 {
-                    // On stderr so it shows even when decoded FASTQ is piped out.
+                // On stderr so these show even when decoded FASTQ is piped out.
+                if rec.footer_lost {
+                    let skipped = match rec.blocks_skipped {
+                        0 => String::new(),
+                        n => format!(", skipped {n} corrupt block(s)"),
+                    };
+                    eprintln!(
+                        "warning: the archive is cut short or its end is damaged (no footer): \
+                         recovered {} block(s), {} read(s){skipped}; how many reads are missing \
+                         is unknown",
+                        rec.blocks_recovered, rec.stats.reads
+                    );
+                } else if rec.blocks_skipped > 0 {
                     eprintln!(
                         "warning: recovered {} block(s), skipped {} corrupt block(s) — {} read(s) lost",
                         rec.blocks_recovered, rec.blocks_skipped, rec.reads_lost
@@ -1309,6 +1347,16 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                         "warning: the original read order could not be restored — reads are in \
                          stored order"
                     );
+                }
+                // An archive of no reads has none to recover, and that is no failure.
+                if rec.stats.reads == 0 && (rec.footer_lost || rec.blocks_skipped > 0) {
+                    anyhow::bail!("no reads could be recovered from {}", input.display());
+                }
+                // Recovery's output is deliberately incomplete, but it is still a
+                // *finished* artifact — publish it only once the salvage is done,
+                // so an interrupt mid-recover doesn't masquerade as one.
+                if let Some(pending) = pending {
+                    pending.commit()?;
                 }
                 if !cli.quiet {
                     eprintln!(
@@ -1504,6 +1552,9 @@ struct InfoReport {
     /// Human-readable file size (e.g. `"1.06 MB"`).
     file_size_human: String,
     platform: String,
+    /// False if the end of the archive is missing or damaged: `reads`, `blocks` and the
+    /// sizes are then only of what was found.
+    complete: bool,
     reads: u64,
     /// Present only for grouped/paired archives (`group_size > 1`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1610,28 +1661,41 @@ struct InfoStreams {
     total: StreamJson,
 }
 
+/// An `info`/`verify` input, or what stands in the way of reading it.
+struct Listed {
+    path: PathBuf,
+    found: anyhow::Result<()>,
+}
+
 /// Resolve `info`/`verify` inputs to a concrete `.fqxv` file list. A file path is
 /// taken as-is; a directory is walked recursively for `*.fqxv` (sorted for a
 /// deterministic order). Returns the file list and whether this is a *batch* — more
 /// than one input path, or any directory — which selects the per-file
 /// (filename-keyed) output. A single explicit file keeps the original
 /// single-archive output, so scripts and the benchmark harness are unaffected.
-fn resolve_fqxv_inputs(inputs: &[PathBuf]) -> anyhow::Result<(Vec<PathBuf>, bool)> {
+///
+/// What cannot be read is listed with the reason, so that it does not keep a batch from
+/// the rest.
+fn resolve_fqxv_inputs(inputs: &[PathBuf]) -> anyhow::Result<(Vec<Listed>, bool)> {
     let mut files = Vec::new();
     let mut batch = inputs.len() > 1;
     for input in inputs {
-        let meta =
-            std::fs::metadata(input).with_context(|| format!("reading {}", input.display()))?;
-        if meta.is_dir() {
-            batch = true;
-            let mut dir_files = Vec::new();
-            collect_fqxv(input, &mut dir_files)?;
-            // Sort within each directory subtree for a stable, reproducible order;
-            // explicit file arguments keep the order the user gave them.
-            dir_files.sort();
-            files.extend(dir_files);
-        } else {
-            files.push(input.clone());
+        match std::fs::metadata(input) {
+            Ok(meta) if meta.is_dir() => {
+                batch = true;
+                let mut dir_files = Vec::new();
+                collect_fqxv(input, &mut dir_files);
+                // Sort within each directory subtree for a stable, reproducible order;
+                // explicit file arguments keep the order the user gave them.
+                dir_files.sort_by(|a, b| a.path.cmp(&b.path));
+                files.extend(dir_files);
+            }
+            found => files.push(Listed {
+                path: input.clone(),
+                found: found
+                    .map(drop)
+                    .with_context(|| format!("reading {}", input.display())),
+            }),
         }
     }
     if files.is_empty() {
@@ -1641,24 +1705,31 @@ fn resolve_fqxv_inputs(inputs: &[PathBuf]) -> anyhow::Result<(Vec<PathBuf>, bool
 }
 
 /// Recursively collect files with a `.fqxv` extension (case-insensitive) under
-/// `dir` into `out`.
-fn collect_fqxv(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    let entries =
-        std::fs::read_dir(dir).with_context(|| format!("reading directory {}", dir.display()))?;
-    for entry in entries {
-        let path = entry
-            .with_context(|| format!("reading directory {}", dir.display()))?
-            .path();
-        if path.is_dir() {
-            collect_fqxv(&path, out)?;
-        } else if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("fqxv"))
-        {
-            out.push(path);
+/// `dir` into `out`, and the directories that cannot be read.
+fn collect_fqxv(dir: &Path, out: &mut Vec<Listed>) {
+    let mut list = || -> io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                collect_fqxv(&path, out);
+            } else if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("fqxv"))
+            {
+                out.push(Listed {
+                    path,
+                    found: Ok(()),
+                });
+            }
         }
+        Ok(())
+    };
+    if let Err(e) = list() {
+        out.push(Listed {
+            path: dir.to_path_buf(),
+            found: Err(e).with_context(|| format!("reading directory {}", dir.display())),
+        });
     }
-    Ok(())
 }
 
 /// One archive's inspected metadata plus the optional `--stats` content decode,
@@ -1680,7 +1751,8 @@ fn gather_info(path: &Path, stats: bool, opts: &fqxv::DecodeOptions) -> anyhow::
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let info = fqxv::inspect(
         File::open(path).with_context(|| format!("opening input {}", path.display()))?,
-    )?;
+    )
+    .with_context(|| format!("reading {}", path.display()))?;
     // `--stats` requires a full decode (unlike the metadata above, which comes
     // from the header + footer index); do it once and share across formats.
     let content = if stats {
@@ -1712,6 +1784,8 @@ fn gather_info(path: &Path, stats: bool, opts: &fqxv::DecodeOptions) -> anyhow::
     })
 }
 
+/// Report on each input. In a batch, one that cannot be read is named on stderr and left
+/// out, and the run fails once the others are done.
 fn print_info(
     inputs: &[PathBuf],
     tsv: bool,
@@ -1720,6 +1794,19 @@ fn print_info(
     opts: &fqxv::DecodeOptions,
 ) -> anyhow::Result<()> {
     let (files, batch) = resolve_fqxv_inputs(inputs)?;
+    let total = files.len();
+    let mut failed = 0usize;
+    let mut infos = files.into_iter().filter_map(|Listed { path, found }| {
+        match found.and_then(|()| gather_info(&path, stats, opts)) {
+            Err(e) if batch => {
+                failed += 1;
+                eprintln!("error: {e:#}");
+                None
+            }
+            fi => Some(fi),
+        }
+    });
+    let mut out = io::stdout().lock();
 
     if tsv {
         // Header printed once. A batch prepends a `file` column and one row per
@@ -1730,40 +1817,42 @@ fn print_info(
             header.push_str("file\t");
         }
         header.push_str(&info_tsv_header(stats));
-        println!("{header}");
-        for path in &files {
-            let fi = gather_info(path, stats, opts)?;
+        writeln!(out, "{header}")?;
+        for fi in &mut infos {
+            let fi = fi?;
+            if fi.info.incomplete {
+                // The columns are fixed, so there is no other place to say it.
+                warn!("{} is {INCOMPLETE}", fi.path.display());
+            }
             if batch {
-                println!("{}\t{}", path.display(), info_tsv_row(&fi));
+                writeln!(out, "{}\t{}", fi.path.display(), info_tsv_row(&fi))?;
             } else {
-                println!("{}", info_tsv_row(&fi));
+                writeln!(out, "{}", info_tsv_row(&fi))?;
             }
         }
-        return Ok(());
-    }
-
-    if json {
+    } else if json {
         // A batch emits a JSON array; a single file stays a bare object so
         // existing single-archive consumers keep parsing one object.
-        if batch {
-            let reports = files
-                .iter()
-                .map(|p| gather_info(p, stats, opts).map(|fi| info_json_report(&fi)))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            println!("{}", serde_json::to_string_pretty(&reports)?);
+        let reports = (&mut infos)
+            .map(|fi| fi.map(|fi| info_json_report(&fi)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let text = if batch {
+            serde_json::to_string_pretty(&reports)?
         } else {
-            let fi = gather_info(&files[0], stats, opts)?;
-            println!("{}", serde_json::to_string_pretty(&info_json_report(&fi))?);
+            serde_json::to_string_pretty(&reports[0])?
+        };
+        writeln!(out, "{text}")?;
+    } else {
+        for (i, fi) in (&mut infos).enumerate() {
+            if i > 0 {
+                writeln!(out)?;
+            }
+            print_info_human(&mut out, &fi?)?;
         }
-        return Ok(());
     }
-
-    for (i, path) in files.iter().enumerate() {
-        if i > 0 {
-            println!();
-        }
-        let fi = gather_info(path, stats, opts)?;
-        print_info_human(&fi);
+    drop(infos);
+    if failed > 0 {
+        anyhow::bail!("{failed} of {total} inputs could not be read");
     }
     Ok(())
 }
@@ -1869,6 +1958,7 @@ fn info_json_report(fi: &FileInfo) -> InfoReport {
         file_size: fi.file_size,
         file_size_human: format_size(fi.file_size),
         platform: info.platform.token().to_string(),
+        complete: !info.incomplete,
         reads: info.reads,
         spots,
         blocks: info.blocks,
@@ -1938,9 +2028,12 @@ fn info_json_report(fi: &FileInfo) -> InfoReport {
     }
 }
 
+/// What `info` says of an archive whose end is missing.
+const INCOMPLETE: &str = "cut short or damaged; counts and sizes are of what is left";
+
 /// Print the human `info` report for one archive: a metadata table, a per-stream
 /// size table, and — with `--stats` — content statistics and a quality histogram.
-fn print_info_human(fi: &FileInfo) {
+fn print_info_human(out: &mut impl Write, fi: &FileInfo) -> io::Result<()> {
     let info = &fi.info;
     let report = info_json_report(fi);
 
@@ -1959,6 +2052,9 @@ fn print_info_human(fi: &FileInfo) {
     let mut meta = TableBuilder::default();
     let mut meta_row = |k: &str, v: String| meta.push_record([k.to_string(), v]);
     meta_row("property", "value".to_string());
+    if info.incomplete {
+        meta_row("INCOMPLETE", INCOMPLETE.to_string());
+    }
     meta_row(
         "layout",
         format!("{} (group size {})", report.layout, info.group_size),
@@ -2046,8 +2142,8 @@ fn print_info_human(fi: &FileInfo) {
     let mut meta = meta.build();
     meta.with(Style::rounded());
 
-    println!("{}", report.file);
-    println!("{meta}");
+    writeln!(out, "{}", report.file)?;
+    writeln!(out, "{meta}")?;
     // Per-stream sizes can't be known without decrypting every block, so an
     // encrypted archive skips this table rather than showing a fabricated split
     // (the meta table above already reports the real ciphertext total).
@@ -2077,17 +2173,18 @@ fn print_info_human(fi: &FileInfo) {
         streams
             .with(Style::rounded())
             .with(Modify::new(Columns::new(1..)).with(Alignment::right()));
-        println!("{streams}");
+        writeln!(out, "{streams}")?;
         if let Some(bpr) = report.bytes_per_read {
-            println!("{bpr:.2} bytes/read");
+            writeln!(out, "{bpr:.2} bytes/read")?;
         }
     }
     if let Ok(Some(user)) = fi.metadata.as_ref().map(|m| m.user.as_deref()) {
-        println!("metadata\n{}", origin::user_text(user));
+        writeln!(out, "metadata\n{}", origin::user_text(user))?;
     }
     if let Some(cs) = &fi.content {
-        print!("{}", render_content_stats(cs));
+        write!(out, "{}", render_content_stats(cs))?;
     }
+    Ok(())
 }
 
 /// Render the `--stats` content-statistics table and quality histogram as a
@@ -2204,6 +2301,9 @@ struct VerifyCheckJson {
 struct VerifyJson {
     file: String,
     passed: bool,
+    /// `ok`, `corrupt`, or `not_checked`: nothing is known to be wrong with the archive,
+    /// but it could not be read, or a check needed another passphrase.
+    verdict: &'static str,
     checks: Vec<VerifyCheckJson>,
     /// Indices of blocks whose CRC failed (omitted when intact).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2214,7 +2314,7 @@ struct VerifyJson {
 /// JSON. A single file keeps the original single-archive output; a batch (several
 /// files or a directory) prepends a `file` column (TSV) or emits a JSON array,
 /// and stays resilient — an unreadable archive becomes a failing entry instead of
-/// aborting the run. Exits the process non-zero when *any* archive is corrupt so
+/// aborting the run. Exits the process non-zero unless *every* archive passed so
 /// scripts can branch on `$?` regardless of the chosen format.
 fn print_verify(
     inputs: &[PathBuf],
@@ -2232,20 +2332,22 @@ fn print_verify(
     // abort the rest. The same passphrase (if any) applies to every archive in
     // the batch — it enables the extra footer-tag check only on the ones that
     // are actually encrypted; a plain archive ignores it.
-    let mut results: Vec<(PathBuf, Result<fqxv::VerifyReport, String>)> =
-        Vec::with_capacity(files.len());
-    for path in &files {
+    let mut results: Vec<Verified> = Vec::with_capacity(files.len());
+    for Listed { path, found } in files {
         let _spinner = progress::Spinner::live(format!("verifying {}…", path.display()));
         let opts = fqxv::DecodeOptions {
             threads,
             password: password.clone(),
             ..Default::default()
         };
-        let r = File::open(path)
-            .map_err(|e| format!("opening input {}: {e}", path.display()))
+        let shown = path.display();
+        let r = found
+            .and_then(|()| File::open(&path).with_context(|| format!("opening input {shown}")))
+            .map_err(|e| (fqxv::Verdict::NotChecked, format!("{e:#}")))
             .and_then(|mut f| {
                 let mut report = fqxv::verify_report(&f, quick, opts.clone()).map_err(|e| {
-                    format!("{} is not a readable fqxv archive: {e}", path.display())
+                    let why = format!("{shown} is not a readable fqxv archive: {e}");
+                    (fqxv::Verdict::Corrupt, why)
                 })?;
                 // Damage has been reported by now, and would only be so again.
                 if source && report.passed() {
@@ -2253,6 +2355,9 @@ fn print_verify(
                     report.checks.push(fqxv::VerifyCheck {
                         name: "source fastq".to_string(),
                         ok: found.is_ok(),
+                        locked: found.as_ref().is_err_and(|e| {
+                            matches!(e.downcast_ref(), Some(fqxv::Error::PasswordRequired))
+                        }),
                         detail: found.unwrap_or_else(|e| format!("{e:#}")),
                     });
                 }
@@ -2260,18 +2365,61 @@ fn print_verify(
             });
         if !batch {
             // Single file: surface the error with context, exactly as before.
-            results.push((path.clone(), Ok(r.map_err(anyhow::Error::msg)?)));
+            results.push((path, Ok(r.map_err(|(_, why)| anyhow::Error::msg(why))?)));
         } else {
-            results.push((path.clone(), r));
+            results.push((path, r));
         }
     }
 
+    // A reader that is gone does not change the result.
+    let written = write_verify(&mut io::stdout().lock(), &results, batch, tsv, json);
+    if let Err(e) = &written
+        && !is_broken_pipe(e)
+    {
+        return written;
+    }
+    if !results
+        .iter()
+        .all(|(_, r)| verdict_of(r) == fqxv::Verdict::Intact)
+    {
+        std::process::exit(1);
+    }
+    written
+}
+
+/// An archive and its report, or why there is none.
+type Verified = (PathBuf, Result<fqxv::VerifyReport, (fqxv::Verdict, String)>);
+
+fn verdict_of(r: &Result<fqxv::VerifyReport, (fqxv::Verdict, String)>) -> fqxv::Verdict {
+    match r {
+        Ok(rep) => rep.verdict(),
+        Err((verdict, _)) => *verdict,
+    }
+}
+
+/// How the human report puts a verdict.
+fn verdict_word(verdict: fqxv::Verdict) -> &'static str {
+    match verdict {
+        fqxv::Verdict::Intact => "OK",
+        fqxv::Verdict::NotChecked => "NOT CHECKED",
+        fqxv::Verdict::Corrupt => "CORRUPT",
+    }
+}
+
+/// Write the results of [`print_verify`] in the chosen format.
+fn write_verify(
+    out: &mut impl Write,
+    results: &[Verified],
+    batch: bool,
+    tsv: bool,
+    json: bool,
+) -> anyhow::Result<()> {
     if json {
         let entries: Vec<VerifyJson> = results.iter().map(|(p, r)| verify_json_of(p, r)).collect();
         if batch {
-            println!("{}", serde_json::to_string_pretty(&entries)?);
+            writeln!(out, "{}", serde_json::to_string_pretty(&entries)?)?;
         } else {
-            println!("{}", serde_json::to_string_pretty(&entries[0])?);
+            writeln!(out, "{}", serde_json::to_string_pretty(&entries[0])?)?;
         }
     } else if tsv {
         let mut header = String::new();
@@ -2279,8 +2427,8 @@ fn print_verify(
             header.push_str("file\t");
         }
         header.push_str("check\tresult\tdetail");
-        println!("{header}");
-        for (p, r) in &results {
+        writeln!(out, "{header}")?;
+        for (p, r) in results {
             let prefix = if batch {
                 format!("{}\t", p.display())
             } else {
@@ -2289,45 +2437,50 @@ fn print_verify(
             match r {
                 Ok(rep) => {
                     for c in &rep.checks {
-                        println!(
+                        writeln!(
+                            out,
                             "{prefix}{}\t{}\t{}",
                             c.name,
                             if c.ok { "ok" } else { "fail" },
                             c.detail
-                        );
+                        )?;
                     }
                 }
-                Err(e) => println!("{prefix}readable\tfail\t{e}"),
+                Err((_, e)) => writeln!(out, "{prefix}readable\tfail\t{e}")?,
             }
         }
     } else {
         for (i, (p, r)) in results.iter().enumerate() {
             if i > 0 {
-                println!();
+                writeln!(out)?;
             }
             match r {
-                Ok(rep) => print_verify_human_one(p, rep),
-                Err(e) => println!("{}: CORRUPT ({e})", p.display()),
+                Ok(rep) => print_verify_human_one(out, p, rep)?,
+                Err((verdict, e)) => {
+                    writeln!(out, "{}: {} ({e})", p.display(), verdict_word(*verdict))?;
+                }
             }
         }
-    }
-
-    let all_passed = results
-        .iter()
-        .all(|(_, r)| r.as_ref().map(|rep| rep.passed()).unwrap_or(false));
-    if !all_passed {
-        std::process::exit(1);
     }
     Ok(())
 }
 
 /// Build the [`VerifyJson`] for one archive, mapping an unreadable archive to a
 /// single failing `readable` check.
-fn verify_json_of(path: &Path, r: &Result<fqxv::VerifyReport, String>) -> VerifyJson {
+fn verify_json_of(
+    path: &Path,
+    r: &Result<fqxv::VerifyReport, (fqxv::Verdict, String)>,
+) -> VerifyJson {
+    let verdict = match verdict_of(r) {
+        fqxv::Verdict::Intact => "ok",
+        fqxv::Verdict::NotChecked => "not_checked",
+        fqxv::Verdict::Corrupt => "corrupt",
+    };
     match r {
         Ok(rep) => VerifyJson {
             file: path.display().to_string(),
             passed: rep.passed(),
+            verdict,
             checks: rep
                 .checks
                 .iter()
@@ -2339,9 +2492,10 @@ fn verify_json_of(path: &Path, r: &Result<fqxv::VerifyReport, String>) -> Verify
                 .collect(),
             failed_blocks: rep.failed_blocks.clone(),
         },
-        Err(e) => VerifyJson {
+        Err((_, e)) => VerifyJson {
             file: path.display().to_string(),
             passed: false,
+            verdict,
             checks: vec![VerifyCheckJson {
                 name: "readable".to_string(),
                 ok: false,
@@ -2353,8 +2507,12 @@ fn verify_json_of(path: &Path, r: &Result<fqxv::VerifyReport, String>) -> Verify
 }
 
 /// Print the human `verify` report for one archive: the per-check table and a
-/// final `path: OK/CORRUPT` line.
-fn print_verify_human_one(path: &Path, report: &fqxv::VerifyReport) {
+/// final `path: OK/NOT CHECKED/CORRUPT` line.
+fn print_verify_human_one(
+    out: &mut impl Write,
+    path: &Path,
+    report: &fqxv::VerifyReport,
+) -> io::Result<()> {
     let mut table = TableBuilder::default();
     table.push_record([
         "check".to_string(),
@@ -2364,19 +2522,25 @@ fn print_verify_human_one(path: &Path, report: &fqxv::VerifyReport) {
     for c in &report.checks {
         table.push_record([
             c.name.clone(),
-            if c.ok { "ok" } else { "FAIL" }.to_string(),
+            match (c.ok, c.locked) {
+                (true, _) => "ok",
+                (false, true) => "not checked",
+                (false, false) => "FAIL",
+            }
+            .to_string(),
             c.detail.clone(),
         ]);
     }
     let mut table = table.build();
     table.with(Style::rounded());
-    println!("{}", path.display());
-    println!("{table}");
-    println!(
+    writeln!(out, "{}", path.display())?;
+    writeln!(out, "{table}")?;
+    writeln!(
+        out,
         "{}: {}",
         path.display(),
-        if report.passed() { "OK" } else { "CORRUPT" }
-    );
+        verdict_word(report.verdict())
+    )
 }
 
 /// Pick one of two words by a flag and own it (small helper so the metadata
@@ -2470,6 +2634,24 @@ fn binning_levels(binning: fqxv::QualityBinning) -> (&'static str, usize) {
         fqxv::QualityBinning::BinOnt => ("ont", 4),
         fqxv::QualityBinning::BinHifi => ("hifi", 5),
     }
+}
+
+/// Warn if `input` has Windows line endings. Gives back a reader of the same bytes.
+fn warn_crlf(mut input: Box<dyn Read + Send>, path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
+    let (head, crlf) = sources::first_line(&mut input)
+        .with_context(|| format!("reading input {}", path.display()))?;
+    if crlf {
+        let shown = if is_stdin(path) {
+            "the input".to_string()
+        } else {
+            path.display().to_string()
+        };
+        warn!(
+            "{shown} has Windows line endings, which an archive does not keep: \
+             decompressing gives the same reads with Unix line endings"
+        );
+    }
+    Ok(Box::new(io::Cursor::new(head).chain(input)))
 }
 
 /// Open a FASTQ input, transparently decoding gzip (detected by magic bytes).
@@ -2970,6 +3152,7 @@ fn run_estimate(
     crosses: bool,
     fmt: EstimateFormat,
 ) -> anyhow::Result<()> {
+    let mut stdout = io::stdout();
     let g = inputs.len().max(1);
     // Keep the aggregate sample ~one block: split the cap across grouped inputs.
     let per_input = (ESTIMATE_SAMPLE_READS / g).max(1);
@@ -3069,11 +3252,11 @@ fn run_estimate(
             .join(",");
         match fmt {
             EstimateFormat::Tsv => {
-                println!("file\tinput_bytes\test_fqxv_bytes\tratio");
-                println!("{file}\t{disk_in}\t0\t0.0000");
+                writeln!(stdout, "file\tinput_bytes\test_fqxv_bytes\tratio")?;
+                writeln!(stdout, "{file}\t{disk_in}\t0\t0.0000")?;
             }
             EstimateFormat::Human => {
-                println!("{file}: input has no reads — nothing to estimate");
+                writeln!(stdout, "{file}: input has no reads — nothing to estimate")?;
             }
         }
         return Ok(());
@@ -3110,8 +3293,8 @@ fn run_estimate(
             })
             .collect::<Vec<_>>()
             .join(",");
-        println!("file\tinput_bytes\test_fqxv_bytes\tratio");
-        println!("{file}\t{cur}\t{est}\t{ratio:.4}");
+        writeln!(stdout, "file\tinput_bytes\test_fqxv_bytes\tratio")?;
+        writeln!(stdout, "{file}\t{cur}\t{est}\t{ratio:.4}")?;
         return Ok(());
     }
 
@@ -3258,7 +3441,7 @@ fn run_estimate(
         );
     }
 
-    print!("{out}");
+    stdout.write_all(out.as_bytes())?;
     Ok(())
 }
 

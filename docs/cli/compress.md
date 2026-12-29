@@ -28,7 +28,7 @@ preserved for the split.
 
 | Option | Description |
 | --- | --- |
-| `-o, --output <PATH>` | Output `.fqxv` path. Defaults to the first input's name with the FASTQ/gzip extension replaced by `.fqxv` (`reads.fastq.gz` → `reads.fqxv`), alongside the input. Required when reading from stdin (`-`). |
+| `-o, --output <PATH>` | Output `.fqxv` path. Defaults to the first input's name with the FASTQ/gzip extension replaced by `.fqxv` (`reads.fastq.gz` → `reads.fqxv`), alongside the input. Required when reading from stdin (`-`). An archive cannot be written to stdout, so `-o -` is refused. |
 | `-f, --force` | Overwrite the output archive if it already exists. By default `compress` refuses to clobber an existing file and errors before doing any work. |
 | `--verify` | After writing the archive, re-read and fully decode it to confirm it round-trips before reporting success — recommended before deleting the source FASTQ. See [Verifying on write](#verifying-on-write). |
 | `--rm-source` | Delete the input files, but only once the archive has been compared with them and flushed to disk. Implies `--verify`. See [Deleting the source](#deleting-the-source). |
@@ -511,6 +511,8 @@ The passphrase is resolved from, in order:
    fails cleanly and can be retried) — the safest source against shell-history
    or process-inspection leakage, but needs a real terminal.
 
+An empty passphrase is refused, whichever of these it comes from.
+
 **There is no recovery without the passphrase.** Losing it means losing the
 archive; there is no back door, and no CLI flag to reset or rotate it in
 place. `fqxv info`/`fqxv verify` on an encrypted archive both work without a
@@ -537,6 +539,8 @@ Full design and rationale: [Encryption](../design/encryption.md).
 
 ## Notes
 
+- Windows line endings are not kept: decompressing gives the same reads with Unix line
+  endings. `compress` warns when an input starts with one.
 - **Losslessness:** read name + description, sequence, and quality are preserved
   exactly. The `+` separator line is normalized to a bare `+`.
 - **Grouping:** interleaving mates shrinks the archive — near-identical mate

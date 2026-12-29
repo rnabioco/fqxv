@@ -588,8 +588,12 @@ pub struct Recovery {
     pub blocks_recovered: u64,
     /// Blocks skipped because their CRC failed or they would not decode.
     pub blocks_skipped: u64,
-    /// Reads lost to the skipped blocks (from the footer's per-group counts).
+    /// Reads lost to the skipped blocks (from the footer's per-group counts). Not all
+    /// that is lost if [`Recovery::footer_lost`].
     pub reads_lost: u64,
+    /// The archive's footer is missing, as it is when the end was cut off, or damaged.
+    /// Blocks were found by scanning, so how many are missing is not known.
+    pub footer_lost: bool,
     /// The recovered reads are not in their original order: the archive groups
     /// overlapping reads, and its read-order frame or its footer was damaged.
     pub order_lost: bool,
@@ -614,8 +618,8 @@ pub struct Recovery {
 /// per-block `BLOCK_MAGIC` sync marker**: it needs no index and resynchronizes past
 /// a corrupt length prefix or a bad block, so every intact block is still
 /// recovered (loss counts aren't available without the footer, so `reads_lost` is
-/// 0 in that mode). Only the plain layout is recoverable; the globally-clustered
-/// reorder layout is all-or-nothing (its streams are mutually dependent) and
+/// 0 in that mode and [`Recovery::footer_lost`] is set). Only the plain layout is
+/// recoverable; the globally-clustered reorder layout is all-or-nothing (its streams are mutually dependent) and
 /// returns an error directing the caller to plain [`decompress`].
 ///
 /// Sequence in a shared-reference archive needs the reference frames before it. A frame
@@ -686,7 +690,8 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     if header.is_shared() && (footer.is_ok() || cipher.is_none()) {
         let (footer, cipher) = (footer.as_ref().ok(), cipher.as_ref());
         let table = qtable.as_ref();
-        let rec = recover_shared(&mut r, &pool, &header, footer, writer, &opts, cipher, table)?;
+        let mut rec = recover_shared(&mut r, &pool, &header, footer, writer, &opts, cipher, table)?;
+        rec.footer_lost = footer.is_none();
         info!(
             recovered = rec.blocks_recovered,
             skipped = rec.blocks_skipped,
@@ -726,6 +731,7 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
             let mut rec = recover_via_scan(&mut r, &pool, writer, shared, header.frames_end())?;
             // The scan cannot tell which block a frame was, so it cannot place reads.
             rec.order_lost = header.is_grouped();
+            rec.footer_lost = true;
             rec
         }
     };

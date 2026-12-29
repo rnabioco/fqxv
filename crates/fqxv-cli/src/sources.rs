@@ -131,15 +131,29 @@ impl Sources {
     }
 }
 
+/// Read the start of `input`, past the end of its first line unless that is very long.
+/// Gives what was read, and whether the line ends as on Windows.
+pub(crate) fn first_line(input: &mut impl Read) -> io::Result<(Vec<u8>, bool)> {
+    let mut head = Vec::new();
+    while head.len() < 1 << 20 {
+        let start = head.len();
+        if input.by_ref().take(1 << 13).read_to_end(&mut head)? == 0 {
+            break;
+        }
+        if let Some(at) = head[start..].iter().position(|&b| b == b'\n') {
+            let crlf = head[..start + at].ends_with(b"\r");
+            return Ok((head, crlf));
+        }
+    }
+    Ok((head, false))
+}
+
 /// Refuse input with Windows line endings before a long run, rather than after it.
 /// Archives do not keep them, so [`Compare`] would find a difference in every line.
-pub(crate) fn refuse_crlf(input: impl Read, path: &Path) -> anyhow::Result<()> {
-    let mut line = Vec::new();
-    BufReader::new(input)
-        .take(1 << 20)
-        .read_until(b'\n', &mut line)
-        .with_context(|| format!("reading input {}", path.display()))?;
-    if line.ends_with(b"\r\n") {
+pub(crate) fn refuse_crlf(mut input: impl Read, path: &Path) -> anyhow::Result<()> {
+    let (_, crlf) =
+        first_line(&mut input).with_context(|| format!("reading input {}", path.display()))?;
+    if crlf {
         anyhow::bail!(
             "--rm-source: {} has Windows line endings, which an archive does not keep",
             path.display()

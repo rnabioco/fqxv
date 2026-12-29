@@ -12,7 +12,7 @@ fqxv verify [--quick] [--tsv | --json] <INPUTS>...
 ```
 
 Give several files, or a directory (scanned recursively for `*.fqxv`), to verify
-a batch; the exit status is non-zero if *any* archive is corrupt.
+a batch; the exit status is non-zero if *any* archive is corrupt or could not be checked.
 
 ## Arguments
 
@@ -34,8 +34,14 @@ a batch; the exit status is non-zero if *any* archive is corrupt.
 ## Output and exit status
 
 The default output is a table of per-check results followed by an overall
-verdict line. It exits `0` when intact and **non-zero (`1`) when corrupt** in
-every output format, so it drops cleanly into scripts and CI.
+verdict line. It exits `0` when intact and **non-zero (`1`) otherwise** in
+every output format, so it drops cleanly into scripts and CI. The verdict is one of:
+
+| Verdict | `--json` | Meaning | Exit status |
+| --- | --- | --- | --- |
+| `OK` | `ok` | Every check passed. | `0` |
+| `NOT CHECKED` | `not_checked` | No damage was found, but the passphrase is wrong, or `--source` needs one, or (in a batch) the file could not be opened. | `1` |
+| `CORRUPT` | `corrupt` | A check failed. | `1` |
 
 ```text
 sample.fqxv
@@ -65,7 +71,8 @@ sample.fqxv: CORRUPT
 
 ### Machine-readable output
 
-`--tsv` emits a header line plus one row per check (`result` is `ok`/`fail`):
+`--tsv` emits a header line plus one row per check (`result` is `ok`/`fail`; a check that
+the passphrase stopped is a `fail` too, and `detail` says so):
 
 ```bash
 fqxv verify sample.fqxv --tsv
@@ -79,13 +86,14 @@ block CRCs	ok	128/128 intact
 whole-file CRC	ok	
 ```
 
-`--json` emits an object with the overall `passed` verdict, the per-check array,
+`--json` emits an object with the overall `passed` and `verdict`, the per-check array,
 and any `failed_blocks` (`--tsv` and `--json` are mutually exclusive):
 
 ```json
 {
   "file": "sample.fqxv",
   "passed": true,
+  "verdict": "ok",
   "checks": [
     { "name": "header", "ok": true, "detail": "format v1.0, plain layout" },
     { "name": "footer", "ok": true, "detail": "128 blocks, 33200000 reads" },
@@ -166,6 +174,10 @@ passphrase supplied)`, not silently omitted:
 ```text
 │ footer auth tag │ ok     │ skipped (no passphrase supplied)                    │
 ```
+
+With the wrong passphrase that row is `not checked` and the verdict is `NOT CHECKED`,
+unless another check found damage. If the passphrase opens the blocks but the footer does
+not match it, the footer was tampered with, and the verdict is `CORRUPT`.
 
 `verify` **never prompts interactively** for this, unlike `compress`/
 `decompress` — a routine `fqxv verify archives/*.fqxv` batch run should never

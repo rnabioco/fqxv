@@ -4181,9 +4181,32 @@ fn recover_scans_when_footer_is_lost() {
     let rec = decompress_recover(io::Cursor::new(&truncated), &mut out, 1).unwrap();
     assert_eq!(rec.blocks_recovered, footer.groups.len() as u64);
     assert_eq!(rec.stats.reads, footer.total_reads);
+    assert!(rec.footer_lost);
     let mut full_out = Vec::new();
     decompress(&full[..], &mut full_out, 1).unwrap();
     assert_eq!(out, full_out, "scan recovery yields the same reads");
+
+    let whole = decompress_recover(io::Cursor::new(&full), io::sink(), 1).unwrap();
+    assert!(!whole.footer_lost);
+}
+
+/// `inspect` reports what is left of an archive that was cut short, and says so.
+#[test]
+fn inspect_tells_a_cut_archive_from_a_whole_one() {
+    let plain = multiblock_archive(40, 8);
+    let params = Params {
+        reorder: true,
+        ..Default::default()
+    };
+    let reordered = compress_reorder_clustered(&dup_rich_input('q'), params);
+    assert_ne!(reordered[HDR_OFF_FLAGS] & FLAG_GLOBAL_REORDER, 0);
+    for archive in [plain, reordered] {
+        let whole = inspect(io::Cursor::new(&archive)).unwrap();
+        assert!(!whole.incomplete);
+        // One byte is within the footer, or the digest.
+        let cut = &archive[..archive.len() - 1];
+        assert!(inspect(io::Cursor::new(cut)).unwrap().incomplete);
+    }
 }
 
 /// Footer lost AND a middle block corrupt: the scan resynchronizes to the next
@@ -5011,6 +5034,16 @@ fn footer_auth_tag_catches_a_forged_but_crc_consistent_footer() {
         verify(io::Cursor::new(archive.clone()), 1).is_ok(),
         "keyless checks alone must not catch a forged-but-consistent footer"
     );
+    // The blocks open, so the report does not put it down to the passphrase.
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&archive).unwrap();
+    let verdict = |pw: &[u8]| {
+        (&file).rewind().unwrap();
+        let report = verify_report(&file, false, decode_opts(1, pw)).unwrap();
+        report.verdict()
+    };
+    assert_eq!(verdict(b"footer tag test"), Verdict::Corrupt);
+    assert_eq!(verdict(b"another"), Verdict::NotChecked);
     let err = verify(io::Cursor::new(archive), decode_opts(1, b"footer tag test")).unwrap_err();
     assert!(
         matches!(err, Error::Crypt(_)),

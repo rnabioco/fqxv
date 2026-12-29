@@ -24,5 +24,15 @@ recursively for `*.fqxv`, and report one entry per archive.
 | `-h, --help` | Print help (`-h` for the summary, `--help` for the long form). |
 | `-V, --version` | Print version. A build that is not a clean release tag also reports its git description (`0.8.0 (v0.8.0-5-gb2c6fee)`). |
 
+## Exit status
+
+| Status | Meaning |
+| --- | --- |
+| `0` | Success. |
+| `1` | An error, a failed check, or an input of a batch that could not be read. |
+| `2` | Wrong usage. |
+| `130` | Ended by Ctrl-C, `SIGTERM` or `SIGHUP`. Unfinished output files are removed. |
+| `141` | Whatever read stdout stopped before the end, as `head` does. Nothing is printed about it. |
+
 `compress` and `decompress` fan blocks out across threads with `rayon`; the
 output is byte-identical regardless of thread count.

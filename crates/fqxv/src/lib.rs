@@ -19,7 +19,7 @@ pub use container::{
     BlockContents, Checksum, ContentStats, DecodeOptions, EncryptSpec, Estimate, GroupLoc, Index,
     Info, Metadata, MetadataSource, Params, Platform, QUAL_MAX, QualityTable, Record, RecordReader,
     RecordRef, Recovery, SequenceReader, SharedReference, SourceFile, SpoolOptions, Stats, Stream,
-    StreamSelection, SuffixParse, VerifyCheck, VerifyReport, compress, compress_auto,
+    StreamSelection, SuffixParse, Verdict, VerifyCheck, VerifyReport, compress, compress_auto,
     compress_interleaved, compress_multi, content_stats, decode_block_contents,
     decode_block_contents_with_table, decode_names, decode_quality, decode_quality_with_seq,
     decode_quality_with_table, decode_read_order, decode_sequence, decompress, decompress_fasta,

@@ -20,15 +20,23 @@ const FQXV_PASSWORD_ENV: &str = "FQXV_PASSWORD";
 /// Interactive fallback asks twice and requires the two entries to match: a
 /// typo here is unrecoverable (there is no way to decrypt without the exact
 /// passphrase), unlike a decode-time guess, which just fails cleanly and can
-/// be retried. Also rejects an empty passphrase, which would provide
-/// essentially no confidentiality.
+/// be retried. Rejects an empty passphrase from any source, which would provide
+/// essentially no confidentiality. Decoding does not, so that archives made with one by
+/// fqxv 0.9 and older can still be read.
 pub(crate) fn resolve_passphrase_for_compress(
     password_file: Option<&Path>,
 ) -> anyhow::Result<Vec<u8>> {
     if let Some(path) = password_file {
-        return read_password_file(path);
+        let pw = read_password_file(path)?;
+        if pw.is_empty() {
+            anyhow::bail!("the passphrase in {} is empty", path.display());
+        }
+        return Ok(pw);
     }
     if let Ok(pw) = std::env::var(FQXV_PASSWORD_ENV) {
+        if pw.is_empty() {
+            anyhow::bail!("the passphrase in ${FQXV_PASSWORD_ENV} is empty");
+        }
         return Ok(pw.into_bytes());
     }
     let first = rpassword::prompt_password("passphrase: ").context("reading passphrase")?;

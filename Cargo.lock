@@ -651,6 +651,7 @@ dependencies = [
  "fqxv",
  "fqxv-fqzcomp",
  "indicatif",
+ "libc",
  "md-5",
  "memchr",
  "noodles-bgzf",
