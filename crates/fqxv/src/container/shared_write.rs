@@ -3,7 +3,7 @@
 //! [`shared_read`]: super::shared_read
 
 use super::*;
-use fqxv_shortref::{Encoder, PendingChunk, Reads, SLICE_SPOTS};
+use fqxv_shortref::{Encoder, Matches, PendingChunk, Reads, SLICE_SPOTS};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -67,6 +67,10 @@ pub struct SharedReference {
     /// up, until it is known what it has to be smaller than. It is coded again if that is
     /// more. This never changes what is written either.
     pub trial_limit: u32,
+    /// Fit the quality table to where the reads match the reference too
+    /// ([`crate::feature::QUALITY_MATCH`]), where there is a table and that makes the first
+    /// chunk smaller. Not for spots that are to be sorted ([`Params::reorder`]).
+    pub quality_matches: bool,
 }
 
 impl Default for SharedReference {
@@ -84,6 +88,7 @@ impl Default for SharedReference {
             split_bases: 1 << 26,
             max_waiting: None,
             trial_limit: 60,
+            quality_matches: true,
         }
     }
 }
@@ -439,6 +444,9 @@ impl<W: Write> Archive<W> {
         };
         let header = if let Some(mut required_features) = shared {
             required_features |= params.names_feature();
+            if table.as_ref().is_some_and(QualityTable::is_matched) {
+                required_features |= crate::feature::QUALITY_MATCH;
+            }
             let mut ext = params.descriptive_ext(group_size);
             if let Some(e) = &encryption {
                 required_features |= crate::feature::ENCRYPTED;
@@ -519,6 +527,9 @@ impl<W: Write> Archive<W> {
     }
 }
 
+/// Another thread failed, whose error is the one reported.
+const STOPPED: Error = Error::Malformed("compression stopped");
+
 /// Code the sequence of each chunk and write the archive up to its footer.
 fn write_chunks<W: Write>(
     writer: W,
@@ -544,9 +555,13 @@ fn write_chunks<W: Write>(
     let (reads, bases) = parts.iter().fold((0u64, 0u64), |(n, b), p| {
         (n + p.lens.len() as u64, b + p.seq.len() as u64)
     });
-    let mut encoder = Encoder::new(settings.codec(bases / reads.max(1)))?;
+    let mut encoder = Encoder::new(fqxv_shortref::Params {
+        note_matches: settings.quality_matches && static_wanted(params, group),
+        ..settings.codec(bases / reads.max(1))
+    })?;
 
-    let pending = Pending::begin(pool, &mut encoder, parts.iter().map(Part::piece), group)?;
+    let mut pending = Pending::begin(pool, &mut encoder, parts.iter().map(Part::piece), group)?;
+    let matches = pending.coded.matches();
     // With more to come, this chunk will be coded again, if the reference pays.
     let mut next = match settings.build_first_spots {
         0 => None,
@@ -567,10 +582,13 @@ fn write_chunks<W: Write>(
     }
     // The header has the quality table, which is chosen on the qualities of this chunk.
     parts.iter_mut().try_for_each(Part::wait)?;
-    let table = setup.table.get().cloned().flatten();
-    let bit = shared.then_some(crate::feature::SHARED_REFERENCE);
-    let mut ar = Archive::new(writer, params, group_size, platform, bit, table)?;
+    let table = setup.table.get().and_then(Option::as_ref);
+    let open = |shared: bool, table: Option<&QualityTable>| {
+        let bit = shared.then_some(crate::feature::SHARED_REFERENCE);
+        Archive::new(writer, params, group_size, platform, bit, table.cloned())
+    };
     if !shared {
+        let mut ar = open(false, table)?;
         drop(encoder);
         for (part, seq) in parts.iter().zip(&coded.alone) {
             ar.block(part, seq.stream().unwrap_or_default())?;
@@ -594,6 +612,11 @@ fn write_chunks<W: Write>(
         return Ok(ar);
     }
 
+    // Which may give way to one that goes by the matches, once there are any to keep.
+    let before = table.filter(|_| settings.quality_matches);
+    let mut recoder = Recoder::new(params, group, table, before.is_some());
+    let mut open = Some(open);
+    let mut ar = None;
     // Chunks to be coded once the reference is built.
     let mut held = VecDeque::new();
     if next.is_some() {
@@ -633,7 +656,10 @@ fn write_chunks<W: Write>(
         let bases = encoder.reference().len();
         info!(spots, size, bases, "built the reference");
     } else {
-        coded.write(&mut ar, &parts)?;
+        let matches = coded.matches(matches, &parts);
+        recoder.chunk(pool, &mut parts, &matches)?;
+        let ar = ar.insert(open.take().ok_or(STOPPED)?(true, recoder.table())?);
+        coded.write(ar, &parts)?;
         drop((parts, coded));
     }
     // From here each chunk is finished and written while the next is encoded. The
@@ -649,7 +675,12 @@ fn write_chunks<W: Write>(
                 let pieces = parts.iter().map(Part::piece);
                 let chunk = Pending::begin(pool, &mut encoder, pieces, group)?;
                 for p in &mut parts {
-                    p.forget_reads();
+                    if before.is_some() {
+                        // The bases are for coding the qualities again.
+                        p.errors = Vec::new();
+                    } else {
+                        p.forget_reads();
+                    }
                 }
                 if tx.send((rewrite, chunk, parts)).is_err() {
                     break; // writing failed
@@ -659,13 +690,20 @@ fn write_chunks<W: Write>(
         });
         // `rx` moves in, and is gone if writing fails.
         let written = (|| -> Result<()> {
-            for (rewrite, chunk, mut parts) in rx {
+            for (rewrite, mut chunk, mut parts) in rx {
+                let matches = chunk.coded.matches();
+                let coded = chunk.finish(pool, &mut parts, group, false, within)?;
+                parts.iter_mut().try_for_each(Part::wait)?;
+                let matches = coded.matches(matches, &parts);
+                recoder.chunk(pool, &mut parts, &matches)?;
+                let ar = match &mut ar {
+                    Some(ar) => ar,
+                    None => ar.insert(open.take().ok_or(STOPPED)?(true, recoder.table())?),
+                };
                 if let Some(body) = rewrite {
                     ar.frame(FrameKind::Rewrite, &body)?;
                 }
-                let coded = chunk.finish(pool, &mut parts, group, false, within)?;
-                parts.iter_mut().try_for_each(Part::wait)?;
-                coded.write(&mut ar, &parts)?;
+                coded.write(ar, &parts)?;
             }
             Ok(())
         })();
@@ -675,7 +713,7 @@ fn write_chunks<W: Write>(
         written?;
         encoded
     })?;
-    Ok(ar)
+    ar.ok_or(STOPPED)
 }
 
 /// A chunk on its way from the encoding thread to the writing one, with the rewrite
@@ -935,6 +973,19 @@ impl Chunk {
             .sum();
         let frames = frame_size(self.extend.len()) + frame_size(self.literals.len());
         FRAME_LIST + frames + blocks as u64
+    }
+
+    /// Where the reads of each block match the reference, as a decoder will know:
+    /// `noted` by the encoder, except for blocks that are stored without it.
+    fn matches(&self, noted: Option<Vec<Matches>>, parts: &[Part]) -> Vec<Matches> {
+        let mut noted = noted.unwrap_or_default();
+        noted.resize_with(parts.len(), Matches::default);
+        for ((m, &omit), p) in noted.iter_mut().zip(&self.omit).zip(parts) {
+            if omit {
+                *m = Matches::none(p.lens.len());
+            }
+        }
+        noted
     }
 
     pub(super) fn write<W: Write>(&self, ar: &mut Archive<W>, parts: &[Part]) -> Result<()> {

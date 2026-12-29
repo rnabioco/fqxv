@@ -263,6 +263,7 @@ const _: () = assert!(wide_base(5, LEVELS.len() - 1) as usize + 127 + (1 << 16) 
 unsafe fn idx6(v: &Level, p: usize, bv3: uint8x16_t, mbv: uint8x16_t) -> Idx {
     let lv = v.lv;
     let none = vdupq_n_u8(NONE);
+    let (after, at_after) = v.after(p);
     // SAFETY: the caller's contract is that every position loaded exists: each
     // pointer of `v` is at most 48 positions before or 40 after position 0.
     let (l1, l3, l5, r1, r3, r5, mate, mq, before, here, after) = unsafe {
@@ -286,7 +287,7 @@ unsafe fn idx6(v: &Level, p: usize, bv3: uint8x16_t, mbv: uint8x16_t) -> Idx {
             mq,
             ld(v.before, p),
             ld(v.before, p + 1),
-            ld(v.before, p + 2),
+            ld(after, at_after),
         )
     };
     // Left neighbour in bits 0-2, right neighbour in bits 3-5.
@@ -465,6 +466,8 @@ struct DecPass<'a> {
     /// Read 1's roles, when this is read 2.
     mq: Option<&'a [u8]>,
     tb: &'a [u8],
+    /// Each lane's class, if the reads have one.
+    class: Option<&'a [u8; LANES]>,
     lens: &'a [i32; LANES],
     maxlen: usize,
     /// Each lane's mate bucket.
@@ -491,6 +494,7 @@ fn dec_mate(
         q: qp,
         mq: c.mq.map(<[u8]>::as_ptr),
         tb: c.tb.as_ptr(),
+        class: c.class.map(|c| c.as_ptr()),
     };
     let lenv = row(&c.lens.map(|n| n as u32));
     let mut known = Counts::zero();
@@ -573,6 +577,7 @@ pub(crate) fn decode(table: &Table, src: &[u8], bases: &[u8], blk: &Block<'_>) -
                 q,
                 mq,
                 tb: &sc.b[0],
+                class: bt.class.as_ref().map(|c| &c[mate]),
                 lens: &bt.lens[mate],
                 maxlen: bt.maxlen[mate],
                 mbv: nt.map(&MATE_BUCKET),
@@ -689,6 +694,8 @@ struct EncPass<'a> {
     /// Read 1's roles, when this is read 2.
     mq: Option<&'a [u8]>,
     tb: &'a [u8],
+    /// Each lane's class, if the reads have one.
+    class: Option<&'a [u8; LANES]>,
     maxlen: usize,
     /// Each lane's mate bucket.
     mbv: uint8x16_t,
@@ -721,6 +728,7 @@ fn enc_ctx(c: &EncPass<'_>, out: &mut Steps<'_>) -> Counts {
         q: c.q.as_ptr(),
         mq: c.mq.map(<[u8]>::as_ptr),
         tb: c.tb.as_ptr(),
+        class: c.class.map(|c| c.as_ptr()),
     };
     let mut known = Counts::zero();
     for (lv, &(first, stride)) in LEVELS.iter().enumerate() {
@@ -827,6 +835,7 @@ pub(crate) fn encode(table: &Table, reads: &Reads<'_>, blk: &Block<'_>) -> Resul
                 q: &sc.q[mate],
                 mq: (mate == 1).then(|| sc.q[0].as_slice()),
                 tb: &sc.b[mate],
+                class: bt.class.as_ref().map(|c| &c[mate]),
                 maxlen: bt.maxlen[mate],
                 mbv: nt.map(&MATE_BUCKET),
             };

@@ -18,7 +18,7 @@ use crate::patch::{self, Patch};
 use crate::quality::ERROR_UNIT;
 use crate::reads::Reads;
 use crate::reference::{MAX_REFERENCE, PAD, Reference};
-use crate::slice::{SLICE_SPOTS, encode_slice, literal_bases, sort_position};
+use crate::slice::{Matches, SLICE_SPOTS, encode_slice_matched, literal_bases, sort_position};
 use crate::{Error, MAX_GROUP, Result};
 
 /// Spots the first chunk should hold. It is large because small chunks assemble a
@@ -65,6 +65,9 @@ pub struct Params {
     /// Code the spots of each chunk in order of position instead of the order they came
     /// in. Smaller, but the order is lost: [`PendingChunk::order`] says where each went.
     pub sort_spots: bool,
+    /// Keep note of where the reads match the reference, for [`PendingChunk::matches`].
+    /// Unlike the rest this changes nothing that is stored.
+    pub note_matches: bool,
 }
 
 impl Default for Params {
@@ -77,6 +80,7 @@ impl Default for Params {
             rewrite_after: vec![48 << 20, 112 << 20],
             assembly_memory: 24 << 30,
             sort_spots: false,
+            note_matches: false,
         }
     }
 }
@@ -108,6 +112,8 @@ pub struct PendingChunk {
     literals: ChunkBases,
     blocks: Vec<Vec<Vec<u8>>>,
     order: Option<Vec<u32>>,
+    /// For each block, if they are noted.
+    matches: Option<Vec<Matches>>,
 }
 
 impl PendingChunk {
@@ -134,6 +140,13 @@ impl PendingChunk {
     #[must_use]
     pub fn literals(&self, i: usize) -> usize {
         self.literals.of_block(i)
+    }
+
+    /// Take out where the reads of each block match the reference, as a decoder of the
+    /// block's slices will see it. `None` without [`Params::note_matches`].
+    #[must_use]
+    pub fn matches(&mut self) -> Option<Vec<Matches>> {
+        self.matches.take()
     }
 
     /// Roughly how many bytes the chunk will take, rather more than less.
@@ -401,7 +414,8 @@ impl Encoder {
 
         let slices = slices_of(blocks);
         let literals = literals_of(reads, &alignments, &slices, order.as_deref());
-        let blocks = slices
+        let noted = self.params.note_matches;
+        let coded: Vec<Vec<(Vec<u8>, Matches)>> = slices
             .into_par_iter()
             .map(|block| {
                 block
@@ -410,13 +424,25 @@ impl Encoder {
                         Some(order) => {
                             let (reads, alignments) = gather(reads, &alignments, &order[s])?;
                             let spots = 0..reads.spots();
-                            encode_slice(&self.rf, &hist, &reads, &alignments, spots)
+                            encode_slice_matched(&self.rf, &hist, &reads, &alignments, spots, noted)
                         }
-                        None => encode_slice(&self.rf, &hist, reads, &alignments, s),
+                        None => encode_slice_matched(&self.rf, &hist, reads, &alignments, s, noted),
                     })
                     .collect()
             })
             .collect::<Result<_>>()?;
+        let mut blocks = Vec::with_capacity(coded.len());
+        let mut matches = Vec::with_capacity(coded.len());
+        for block in coded {
+            let mut whole = Matches::default();
+            let mut own = Vec::with_capacity(block.len());
+            for (slice, m) in block {
+                whole.append(&m);
+                own.push(slice);
+            }
+            blocks.push(own);
+            matches.push(whole);
+        }
         Ok(PendingChunk {
             extend,
             copies,
@@ -424,6 +450,7 @@ impl Encoder {
             literals,
             blocks,
             order,
+            matches: noted.then_some(matches),
         })
     }
 

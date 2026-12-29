@@ -30,7 +30,7 @@ use fqxv_core::{
     Index, Params, Platform, QualityBinning, QualityTable, SequenceReader, Stream, StreamSelection,
     SuffixParse, decode_block_contents_with_table, decode_names, decode_quality,
     decode_quality_with_seq, decode_quality_with_table, decode_read_order, decode_sequence,
-    quality_needs_sequence, quality_needs_table,
+    quality_needs_matches, quality_needs_sequence, quality_needs_table,
 };
 
 /// Map a stream name (`"names"`, `"sequence"`, `"quality"`, plus the obvious
@@ -594,7 +594,9 @@ impl PyIndex {
     ///
     /// An index from `open_index` knows the archive's reads per spot and refuses a
     /// column that names another number. One from `index_from_suffix` has not read
-    /// the header and cannot make that check.
+    /// the header and cannot make that check. A column for which
+    /// `quality_needs_matches_bytes` is true is refused: that is for
+    /// `SequenceReader.qualities`.
     fn decode_qualities_with_table<'py>(
         &self,
         py: Python<'py>,
@@ -625,7 +627,7 @@ impl PyIndex {
     }
 }
 
-/// Decodes the sequence of single row groups, also of an archive that stores a reference
+/// Decodes the sequence and quality of single row groups, also of an archive that stores a reference
 /// for it (`Index.needs_reference`). `header` is the first `MAX_HEADER` bytes of the
 /// archive, or all of it if it is shorter. Keep one reader and go through the groups in
 /// file order, so that each part of the reference is fetched once.
@@ -655,29 +657,76 @@ impl PySequenceReader {
         group: usize,
         fetch: Py<PyAny>,
     ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
-        let mut raised = None;
         let inner = &mut self.inner;
-        let got = py.detach(|| {
-            inner.sequence(group, |r| {
-                Python::attach(|py| fetch.call1(py, (r.start, r.end))?.extract::<Vec<u8>>(py))
-                    .map_err(|e| {
-                        raised = Some(e);
-                        io::Error::other("fetch raised an exception")
-                    })
-            })
-        });
-        if let Some(e) = raised {
-            return Err(e);
-        }
-        let (lens, bases) = got.map_err(map_err)?;
-        let mut out = Vec::new();
-        slice_reads(&lens, &bases, &mut out);
-        Ok(to_bytes_list(py, out))
+        let (lens, bases) = with_fetch(py, fetch, |f| inner.sequence(group, f))?;
+        Ok(reads_of(py, &lens, &bases))
+    }
+
+    /// The quality of each read in row group `group`, however it is coded. `fetch` is as
+    /// for `sequences`, and is also asked for the sequence and the quality table if the
+    /// quality needs them.
+    fn qualities<'py>(
+        &mut self,
+        py: Python<'py>,
+        group: usize,
+        fetch: Py<PyAny>,
+    ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        let inner = &mut self.inner;
+        let (lens, quals) = with_fetch(py, fetch, |f| inner.quality(group, f))?;
+        Ok(reads_of(py, &lens, &quals))
+    }
+
+    /// `(sequences(...), qualities(...))` for the work of one of them, where quality
+    /// depends on sequence.
+    #[allow(clippy::type_complexity)]
+    fn sequences_and_qualities<'py>(
+        &mut self,
+        py: Python<'py>,
+        group: usize,
+        fetch: Py<PyAny>,
+    ) -> PyResult<(Vec<Bound<'py, PyBytes>>, Vec<Bound<'py, PyBytes>>)> {
+        let inner = &mut self.inner;
+        let (lens, bases, quals) = with_fetch(py, fetch, |f| inner.sequence_and_quality(group, f))?;
+        Ok((reads_of(py, &lens, &bases), reads_of(py, &lens, &quals)))
     }
 
     fn __repr__(&self) -> String {
         format!("{:?}", self.inner)
     }
+}
+
+/// Run `f`, which gets its bytes from the Python function `fetch`. An exception that raises
+/// comes before the error it led to.
+fn with_fetch<T: Send>(
+    py: Python<'_>,
+    fetch: Py<PyAny>,
+    f: impl FnOnce(
+        &mut dyn FnMut(std::ops::Range<u64>) -> io::Result<Vec<u8>>,
+    ) -> Result<T, fqxv_core::Error>
+    + Send,
+) -> PyResult<T> {
+    let mut raised = None;
+    let got = py.detach(|| {
+        f(&mut |r| {
+            Python::attach(|py| fetch.call1(py, (r.start, r.end))?.extract::<Vec<u8>>(py)).map_err(
+                |e| {
+                    raised = Some(e);
+                    io::Error::other("fetch raised an exception")
+                },
+            )
+        })
+    });
+    match raised {
+        Some(e) => Err(e),
+        None => got.map_err(map_err),
+    }
+}
+
+/// A concatenated stream as one `bytes` a read.
+fn reads_of<'py>(py: Python<'py>, lens: &[u32], data: &[u8]) -> Vec<Bound<'py, PyBytes>> {
+    let mut out = Vec::new();
+    slice_reads(lens, data, &mut out);
+    to_bytes_list(py, out)
 }
 
 /// A `fetch` for [`SequenceReader`] on a local archive.
@@ -763,26 +812,27 @@ fn project(
                 // can't be projected alone — fetch and decode this group's
                 // sequence first, then hand it to the quality decoder.
                 let (lens, qual) = if quality_needs_sequence(&buf) {
-                    let (slens, bases) = if index.needs_reference() {
+                    if index.needs_reference() {
                         if with_reference.is_none() {
                             r.seek(SeekFrom::Start(0))?;
                             let reader = SequenceReader::new(&mut r, index.clone(), None)?;
                             with_reference = Some(reader);
                         }
                         let reader = with_reference.as_mut().expect("just set");
-                        reader.sequence(g, fetch_from(&mut r))?
-                    } else {
-                        let srange = index.byte_ranges(&[g], Stream::Sequence)?;
-                        let srange = srange
-                            .into_iter()
-                            .next()
-                            .ok_or(fqxv_core::Error::Malformed("row-group index out of range"))?;
-                        r.seek(SeekFrom::Start(srange.start))?;
-                        let mut sbuf = vec![0u8; (srange.end - srange.start) as usize];
-                        r.read_exact(&mut sbuf)?;
-                        index.verify_stream(g, Stream::Sequence, &sbuf)?;
-                        decode_sequence(&sbuf)?
-                    };
+                        let (lens, qual) = reader.quality(g, fetch_from(&mut r))?;
+                        slice_reads(&lens, &qual, &mut out);
+                        continue;
+                    }
+                    let srange = index.byte_ranges(&[g], Stream::Sequence)?;
+                    let srange = srange
+                        .into_iter()
+                        .next()
+                        .ok_or(fqxv_core::Error::Malformed("row-group index out of range"))?;
+                    r.seek(SeekFrom::Start(srange.start))?;
+                    let mut sbuf = vec![0u8; (srange.end - srange.start) as usize];
+                    r.read_exact(&mut sbuf)?;
+                    index.verify_stream(g, Stream::Sequence, &sbuf)?;
+                    let (slens, bases) = decode_sequence(&sbuf)?;
                     if quality_needs_table(&buf) {
                         if table.is_none() {
                             table = read_quality_table(&mut r, &index)?;
@@ -1170,6 +1220,13 @@ fn quality_needs_table_bytes(coded: &[u8]) -> bool {
     quality_needs_table(coded)
 }
 
+/// Whether a fetched quality column is coded beside where the reads match the archive's
+/// shared reference. Only `SequenceReader.qualities` decodes it.
+#[pyfunction]
+fn quality_needs_matches_bytes(coded: &[u8]) -> bool {
+    quality_needs_matches(coded)
+}
+
 /// Decode just the read names for the given row groups (or all). `list[bytes]`.
 #[pyfunction]
 #[pyo3(signature = (source, groups = None))]
@@ -1537,5 +1594,6 @@ fn _fqxv(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_qualities_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(quality_needs_sequence_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(quality_needs_table_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(quality_needs_matches_bytes, m)?)?;
     Ok(())
 }

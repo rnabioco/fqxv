@@ -480,8 +480,13 @@ fn shared_pairs(encrypt: Option<EncryptSpec>) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// Pairs coded against a shared reference, with qualities coded from a table, but for
-/// one block of a later chunk. With `unordered`, spots lose their order and names.
-fn shared_static(encrypt: Option<EncryptSpec>, unordered: bool) -> (Vec<u8>, Vec<u8>) {
+/// one block of a later chunk. With `unordered`, spots lose their order and names. With
+/// `matched`, reads have errors of poor quality, and the table goes by them.
+fn shared_static(
+    encrypt: Option<EncryptSpec>,
+    unordered: bool,
+    matched: bool,
+) -> (Vec<u8>, Vec<u8>) {
     let mut r = rng(32);
     let reference = genome(&mut r, 30_000);
     let name = |m: u8| move |i: usize| format!("{} {m}:N:0:ATCACG", illumina_name(i));
@@ -495,7 +500,25 @@ fn shared_static(encrypt: Option<EncryptSpec>, unordered: bool) -> (Vec<u8>, Vec
                 *q = b'F';
             }
         }
-        f
+        if !matched {
+            return f;
+        }
+        let mut out = Vec::new();
+        for (i, (name, mut s, mut q)) in records(&f).into_iter().enumerate() {
+            for v in q.iter_mut().filter(|v| b",#".contains(v)) {
+                *v = b'F';
+            }
+            if i % 50 == 0 {
+                q[7] = b',';
+            }
+            for _ in 0..[0, 0, 1, 4][i % 4] {
+                let at = r.below(s.len());
+                s[at] = if s[at] == b'A' { b'C' } else { b'A' };
+                q[at] = b'#';
+            }
+            record(&mut out, std::str::from_utf8(&name).expect("ASCII"), &s, &q);
+        }
+        out
     };
     let (r1, r2) = (reads(1), reads(2));
     let mut out = Vec::new();
@@ -509,6 +532,7 @@ fn shared_static(encrypt: Option<EncryptSpec>, unordered: bool) -> (Vec<u8>, Vec
                 first_chunk_spots: 6_000,
                 chunk_spots: 1_500,
                 build_first_spots: 0,
+                quality_matches: matched,
                 ..SharedReference::default()
             }),
             encrypt,
@@ -1083,19 +1107,25 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
         "shared_static",
         Expect::Exact,
         "G=2 short reads against a shared reference, qualities coded from a quality table",
-        || shared_static(None, false),
+        || shared_static(None, false, false),
+    );
+    f.emit(
+        "shared_matched",
+        Expect::Exact,
+        "G=2 short reads with errors, qualities coded beside where the reads match the reference",
+        || shared_static(None, false, true),
     );
     f.emit(
         "encrypted_shared_static",
         Expect::Exact,
         "the same reads encrypted: sealed reference frames and quality table",
-        || shared_static(encrypt(), false),
+        || shared_static(encrypt(), false, false),
     );
     f.emit(
         "shared_unordered",
         Expect::Reordered,
         "the same reads with their spots sorted by position and numbered",
-        || shared_static(None, true),
+        || shared_static(None, true, false),
     );
     f.emit(
         "static_reorder",

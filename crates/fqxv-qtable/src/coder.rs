@@ -7,7 +7,8 @@
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::lanes::{Block, MAX_LEN};
 use crate::{
-    Error, LANES, LEVELS, NONE, OFFSETS, ONE, Reads, Result, SCALE, SETS, SIG, Table, starts,
+    CLASSES, Error, LANES, LEVELS, NONE, OFFSETS, ONE, Reads, Result, SCALE, SETS, SIG, Table,
+    starts,
 };
 
 /// Bucket of a read's count of non-top qualities known so far: 0, 1, 2, 3-4, 5-8, more.
@@ -41,6 +42,8 @@ pub(crate) struct Lane<'a> {
     pub(crate) bases: &'a [u8],
     /// Read 1's count of non-top qualities, bucketed; 0 for read 1.
     pub(crate) mate_bucket: usize,
+    /// What stands in for the base after every position, if anything does.
+    pub(crate) class: Option<u8>,
 }
 
 /// The six table rows for position `p` of level `lv`. `bk` is the read's own count bucket.
@@ -72,10 +75,10 @@ pub(crate) fn rows(lane: &Lane<'_>, lv: usize, p: usize, bk: usize) -> [usize; 6
     let b = lane.bases;
     let here = base_code(b[p]);
     let before = if p > 0 { base_code(b[p - 1]) } else { 5 };
-    let after = if p + 1 < b.len() {
-        base_code(b[p + 1])
-    } else {
-        5
+    let after = match lane.class {
+        Some(class) => usize::from(class),
+        None if p + 1 < b.len() => base_code(b[p + 1]),
+        None => 5,
     };
     let cyc = (p / 4).min(63);
     [
@@ -183,13 +186,19 @@ impl Path {
 /// The block for a vector coder, or `None` when the scalar coder has to take
 /// it: a read longer than the vector coders' buffers allow, or no qualities at all.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn vector_block<'a>(lens: &'a [u32], st: &'a [usize], group: usize) -> Option<Block<'a>> {
+fn vector_block<'a>(
+    lens: &'a [u32],
+    st: &'a [usize],
+    group: usize,
+    classes: Option<&'a [u8]>,
+) -> Option<Block<'a>> {
     let maxlen = lens.iter().copied().max().unwrap_or(0) as usize;
     // A block without qualities is not worth the vector coders' table.
     (maxlen > 0 && maxlen <= MAX_LEN).then_some(Block {
         lens,
         st,
         group,
+        classes,
         maxlen,
     })
 }
@@ -202,7 +211,27 @@ fn vector_block<'a>(lens: &'a [u32], st: &'a [usize], group: usize) -> Option<Bl
 /// # Errors
 /// If the lengths do not describe the data, or a quality is not in the table.
 pub fn encode(table: &Table, reads: &Reads<'_>) -> Result<Vec<u8>> {
-    encode_with(Path::best(), table, reads)
+    encode_any(Path::best(), table, reads, None)
+}
+
+/// [`encode`] for reads that each have a class, which takes the place of the base after
+/// every position (see [`Table::fit_classed`]).
+///
+/// # Errors
+/// As [`encode`], and if `classes` is not one class for each read, each below
+/// [`CLASSES`].
+pub fn encode_classed(table: &Table, reads: &Reads<'_>, classes: &[u8]) -> Result<Vec<u8>> {
+    encode_any(Path::best(), table, reads, Some(classes))
+}
+
+/// Check that there is one class for each read.
+pub(crate) fn check_classes(classes: Option<&[u8]>, lens: &[u32]) -> Result<()> {
+    match classes {
+        Some(c) if c.len() != lens.len() || c.iter().any(|&c| c >= CLASSES) => {
+            Err(Error::Shape("read classes do not match the reads"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// [`encode`] on a chosen path.
@@ -211,6 +240,21 @@ pub fn encode(table: &Table, reads: &Reads<'_>) -> Result<Vec<u8>> {
 /// As [`encode`], and [`Error::Unsupported`] if the CPU cannot run `path`.
 #[doc(hidden)]
 pub fn encode_with(path: Path, table: &Table, reads: &Reads<'_>) -> Result<Vec<u8>> {
+    encode_any(path, table, reads, None)
+}
+
+/// [`encode_with`] or, with `classes`, [`encode_classed`] on a chosen path.
+///
+/// # Errors
+/// As those.
+#[doc(hidden)]
+pub fn encode_any(
+    path: Path,
+    table: &Table,
+    reads: &Reads<'_>,
+    classes: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    check_classes(classes, reads.lens)?;
     if !path.available() {
         return Err(Error::Unsupported("the CPU cannot run this path"));
     }
@@ -222,7 +266,7 @@ pub fn encode_with(path: Path, table: &Table, reads: &Reads<'_>) -> Result<Vec<u
             reads.bases.len(),
             Some(reads.quals.len()),
         )?;
-        if let Some(blk) = vector_block(reads.lens, &st, reads.group) {
+        if let Some(blk) = vector_block(reads.lens, &st, reads.group, classes) {
             let coded = match path {
                 // SAFETY: `available` saw every feature the function is compiled for.
                 #[cfg(target_arch = "x86_64")]
@@ -241,11 +285,11 @@ pub fn encode_with(path: Path, table: &Table, reads: &Reads<'_>) -> Result<Vec<u
             }
         }
     }
-    encode_scalar(table, reads)
+    encode_scalar(table, reads, classes)
 }
 
 /// The scalar encoder: the specification of the stream.
-fn encode_scalar(table: &Table, reads: &Reads<'_>) -> Result<Vec<u8>> {
+fn encode_scalar(table: &Table, reads: &Reads<'_>, classes: Option<&[u8]>) -> Result<Vec<u8>> {
     let st = starts(
         reads.lens,
         reads.group,
@@ -281,6 +325,7 @@ fn encode_scalar(table: &Table, reads: &Reads<'_>) -> Result<Vec<u8>> {
                         } else {
                             0
                         },
+                        class: classes.map(|c| c[ri]),
                     }
                 })
                 .collect();
@@ -443,7 +488,22 @@ pub fn decode(
     lens: &[u32],
     group: usize,
 ) -> Result<Vec<u8>> {
-    decode_with(Path::best(), table, src, bases, lens, group)
+    decode_any(Path::best(), table, src, bases, lens, group, None)
+}
+
+/// [`decode`] for what [`encode_classed`] wrote, given the same classes.
+///
+/// # Errors
+/// As [`decode`], and if `classes` is not one class for each read. Never panics.
+pub fn decode_classed(
+    table: &Table,
+    src: &[u8],
+    bases: &[u8],
+    lens: &[u32],
+    group: usize,
+    classes: &[u8],
+) -> Result<Vec<u8>> {
+    decode_any(Path::best(), table, src, bases, lens, group, Some(classes))
 }
 
 /// [`decode`] on a chosen path.
@@ -459,6 +519,24 @@ pub fn decode_with(
     lens: &[u32],
     group: usize,
 ) -> Result<Vec<u8>> {
+    decode_any(path, table, src, bases, lens, group, None)
+}
+
+/// [`decode_with`] or, with `classes`, [`decode_classed`] on a chosen path.
+///
+/// # Errors
+/// As those.
+#[doc(hidden)]
+pub fn decode_any(
+    path: Path,
+    table: &Table,
+    src: &[u8],
+    bases: &[u8],
+    lens: &[u32],
+    group: usize,
+    classes: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    check_classes(classes, lens)?;
     if !path.available() {
         return Err(Error::Unsupported("the CPU cannot run this path"));
     }
@@ -471,7 +549,7 @@ pub fn decode_with(
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if path != Path::Scalar
-        && let Some(blk) = vector_block(lens, &st, group)
+        && let Some(blk) = vector_block(lens, &st, group, classes)
     {
         return match path {
             // SAFETY: `available` saw every feature the function is compiled for.
@@ -486,7 +564,7 @@ pub fn decode_with(
             _ => unreachable!("not available on this architecture"),
         };
     }
-    decode_scalar(table, src, bases, lens, group, &st)
+    decode_scalar(table, src, bases, lens, group, &st, classes)
 }
 
 /// The scalar decoder: the specification of the stream.
@@ -497,6 +575,7 @@ fn decode_scalar(
     lens: &[u32],
     group: usize,
     st: &[usize],
+    classes: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let Head { mut x, at, end } = head(src)?;
     let mut streams: Vec<Words<'_>> = (0..SETS)
@@ -540,6 +619,7 @@ fn decode_scalar(
                                 } else {
                                     0
                                 },
+                                class: classes.map(|c| c[ri(l)]),
                             };
                             pr[l] = probs(table, &rows(&lane, lv, p, bk[l]));
                             role[l] = 3; // has this position; the three rounds below lower it
@@ -737,28 +817,43 @@ mod tests {
         }
     }
 
-    /// Every vector path writes the scalar coder's bytes and decodes them to the input.
+    /// Classes for the reads of `b`, every one of them in use.
+    fn classes_of(b: &Blk) -> Vec<u8> {
+        (0..b.lens.len())
+            .map(|i| (i * 5 / 3) as u8 % CLASSES)
+            .collect()
+    }
+
+    /// Every vector path writes the scalar coder's bytes and decodes them to the input,
+    /// with read classes and without.
     fn check(table: &Table, b: &Blk) -> std::result::Result<(), TestCaseError> {
         let reads = b.reads();
-        let coded = encode_with(Path::Scalar, table, &reads).unwrap();
-        let back = decode_with(Path::Scalar, table, &coded, &b.bases, &b.lens, b.group).unwrap();
-        prop_assert_eq!(&back, &b.quals);
-        for path in vector_paths() {
-            let fast = encode_with(path, table, &reads).unwrap();
-            prop_assert_eq!(&fast, &coded, "{:?} encoder", path);
-            let back = decode_with(path, table, &coded, &b.bases, &b.lens, b.group).unwrap();
-            prop_assert_eq!(&back, &b.quals, "{:?} decoder", path);
+        let classes = classes_of(b);
+        for c in [None, Some(&classes[..])] {
+            let decode = |path, coded: &[u8]| {
+                decode_any(path, table, coded, &b.bases, &b.lens, b.group, c).unwrap()
+            };
+            let coded = encode_any(Path::Scalar, table, &reads, c).unwrap();
+            prop_assert_eq!(&decode(Path::Scalar, &coded), &b.quals);
+            for path in vector_paths() {
+                let fast = encode_any(path, table, &reads, c).unwrap();
+                prop_assert_eq!(&fast, &coded, "{:?} encoder", path);
+                prop_assert_eq!(&decode(path, &coded), &b.quals, "{:?} decoder", path);
+            }
         }
         Ok(())
     }
 
     /// The vector decoders do what the scalar one does with any stream: the same
-    /// bytes, or an error from both.
+    /// bytes, or an error from both. With read classes and without.
     fn agree(table: &Table, src: &[u8], b: &Blk) -> std::result::Result<(), TestCaseError> {
-        let want = decode_with(Path::Scalar, table, src, &b.bases, &b.lens, b.group).ok();
-        for path in vector_paths() {
-            let got = decode_with(path, table, src, &b.bases, &b.lens, b.group).ok();
-            prop_assert_eq!(&got, &want, "{:?}", path);
+        let classes = classes_of(b);
+        for c in [None, Some(&classes[..])] {
+            let decode = |path| decode_any(path, table, src, &b.bases, &b.lens, b.group, c).ok();
+            let want = decode(Path::Scalar);
+            for path in vector_paths() {
+                prop_assert_eq!(&decode(path), &want, "{:?}", path);
+            }
         }
         Ok(())
     }
@@ -839,6 +934,40 @@ mod tests {
             // The wrong table: other rows, and a table with values for two roles only.
             agree(&OTHER4, &good, &b)?;
             agree(&NOISE2, &good, &b)?;
+        }
+    }
+
+    /// Reads whose class says how good they are, and nothing else does: a table that knows
+    /// the classes learns it. Classes that are not one each, or not classes, are refused.
+    #[test]
+    fn classes_are_learned_and_checked() {
+        let mut b = structured(3000, 2, |_| 100, VALUES);
+        let mut s = 0x0BAD_CAFE_1234_5678u64;
+        let classes: Vec<u8> = (0..b.lens.len()).map(|i| (i * 7 % 6) as u8).collect();
+        for (i, q) in b.quals.iter_mut().enumerate() {
+            let worse = u64::from(classes[i / 100]) * 8;
+            *q = VALUES[usize::from(xorshift(&mut s) % 100 < 2 + worse)];
+        }
+        let reads = b.reads();
+        let plain = encode(&Table::fit(&reads).unwrap(), &reads).unwrap();
+        let table = Table::fit_classed(&reads, &classes).unwrap();
+        let coded = encode_classed(&table, &reads, &classes).unwrap();
+        assert!(coded.len() < plain.len(), "{} {}", coded.len(), plain.len());
+        let decode = |c: &[u8]| decode_classed(&table, &coded, &b.bases, &b.lens, 2, c);
+        assert_eq!(decode(&classes).unwrap(), b.quals);
+
+        let mut wrong = classes.clone();
+        wrong[17] = CLASSES;
+        for bad in [&classes[1..], &wrong[..]] {
+            assert!(matches!(decode(bad), Err(Error::Shape(_))));
+            assert!(matches!(
+                encode_classed(&table, &reads, bad),
+                Err(Error::Shape(_))
+            ));
+            assert!(matches!(
+                Table::fit_classed(&reads, bad),
+                Err(Error::Shape(_))
+            ));
         }
     }
 

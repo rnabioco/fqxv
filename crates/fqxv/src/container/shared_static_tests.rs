@@ -322,6 +322,8 @@ fn the_gate_adds_up_blocks_and_settles_them() {
     let block = |saves: usize| EitherQuality {
         coded: vec![1; 10],
         adaptive: Some(vec![2; 10 + saves]),
+        adaptive_len: 10 + saves,
+        passed_over: None,
     };
     // A tie does not pay, sealed or not.
     for (encrypted, seals) in [(false, 0), (true, TABLE_COPIES * fqxv_crypt::TAG_LEN)] {

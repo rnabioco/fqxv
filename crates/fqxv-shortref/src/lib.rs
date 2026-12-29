@@ -90,7 +90,9 @@ pub use packed::PackedSeq;
 pub use quality::{ERROR_UNIT, expected_errors};
 pub use reads::Reads;
 pub use reference::{MAX_REFERENCE, PAD, Reference};
-pub use slice::{Literals, SLICE_SPOTS, decode_slice, encode_slice, literal_bases};
+pub use slice::{
+    Literals, Matches, SLICE_SPOTS, decode_slice, decode_slice_matched, encode_slice, literal_bases,
+};
 
 /// Most reads in a spot.
 pub const MAX_GROUP: usize = 4;

@@ -57,6 +57,7 @@ back to another codec and pins nothing new.
 | `static_paired` | quality table (`required_features` bit 0x20, extension tag `0x82`, two table frames), quality coded from it and, in one block, by the adaptive coder |
 | `static_reorder` | the same table in the reorder layout, `G=2` |
 | `shared_static` | a quality table beside the frames of a short-read reference; feature bits 0x28 |
+| `shared_matched` | quality coded from the table beside where the reads match the reference (`required_features` bit 0x200, stream method `0x41`), and one block by the adaptive coder; feature bits 0x228 |
 | `names_compact` | compact names (`required_features` bit 0x40): a coordinate pair and a string list, and one block in the older form; `G=2` |
 | `names_units` | UUIDs and number lists apart from the names (`required_features` bit 0x100): new, repeated and recurring UUIDs, both forms of a list and repeated lists, and one block in an older form |
 | `shared_unordered` | the reads of `shared_static` with their spots sorted and numbered; feature bits 0xA8 |

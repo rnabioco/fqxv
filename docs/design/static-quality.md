@@ -344,8 +344,72 @@ Nothing in either format changed. Releases up to 0.8.1 know neither bit.
 - **Quality needs the reference.** A block's quality is decoded once its bases are, on
   whichever thread is free, while the reference goes on to the next chunk. Reading only
   names still skips the reference. Reading only quality no longer does.
+- **Mismatches count.** Where that is smaller, the table goes by where the reads match the
+  reference too: see [below](#beside-matches-to-the-reference).
 - **Damage.** A lost piece of the reference now takes the quality of the blocks that
   need it as well as their sequence. `--recover` already skipped those blocks whole.
+
+### Beside matches to the reference
+
+A base that differs from the reference is likely an error, and errors have poor quality.
+A read with many of them is poor all over. A decoder knows both once it has the block's
+sequence, for which table-coded quality waits anyway. So in an archive with a shared
+reference (#382):
+
+- A base that is not the reference's is taken for N, wherever table 4 looks at it: as the
+  base of the position and as the one before.
+- In place of the base after the position, table 4 has the read's class: 0, 1 or 2
+  mismatches, 3 for three or four of them, 4 for more, and 5 for a read that is not on the
+  reference.
+
+The table keeps its 65,250 rows, its byte form and its two frames. A stream coded this way
+opens with `0x41` instead of `0x40`, and the archive sets `required_features` bit 9
+(`QUALITY_MATCH`), at which 0.9 and earlier ask for an upgrade.
+
+- **The writer codes these qualities a second time.** It codes them before the encoder has
+  placed the reads, and that is still what decides whether there is a table. When a chunk's
+  sequence is done, the streams coded from that table are decoded and coded again from one
+  fitted to the first block's matches. That includes blocks for which the first table was
+  passed over: the second does better on them than the adaptive coder on SRR31911293. Neither step runs the adaptive coder.
+- **The first chunk decides.** The new table replaces the old if the chunk's qualities,
+  with the table, take fewer bytes. Otherwise the archive is the bytes it would have been.
+- **Never larger than without a table.** The size of each block's adaptive stream is
+  remembered. A later block that would exceed it is coded the adaptive way again.
+- **Not with `--order any` or `shuffle`,** which keep the table that goes by the bases.
+  Their readers would accept the bit.
+- `SharedReference::quality_matches` set to `false` turns it off.
+
+What else the digits could hold was measured by coding every block of whole archives again,
+each time with a table fitted to the first block. The change is in the quality
+stream with both copies of the table:
+
+| input | mismatches, literal reads | quality, by the bases | flag | N | N and class |
+| --- | --- | --- | --- | --- | --- |
+| DRR174812 (RNA, NovaSeq 6000) | 0.72%, 0.97% | 253,595,600 | -1.21% | -1.85% | -2.40% |
+| ERR13510779 (Arabidopsis genome, NovaSeq X) | 2.70%, 2.05% | 148,157,494 | +0.92% | -0.96% | -1.12% |
+| SRR14344971 (Drosophila) | 2.58%, 4.39% | 309,722,390 | -0.38% | -1.03% | -1.17% |
+| SRR30762237 (NovaSeq 6000) | 0.81%, 1.05% | 153,607,946 | -1.66% | -2.31% | -3.20% |
+| SRR30835853 (mouse, about 1.2-fold) | 1.62%, 2.57% | 84,771,674 | +1.55% | -0.42% | -0.13% |
+| SRR31911293 (yeast) | 0.40%, 0.31% | 154,364,632 | -2.18% | -3.07% | -3.22% |
+
+"Flag" is one bit, match or mismatch, in place of a base, as #382 first proposed: that
+loses on the runs where the base itself says much. "N" keeps the base unless it is a mismatch.
+
+Whole archives, before and after, on a Xeon Gold 6240R with 32 threads on 16 cores. Compression
+is the mean of two runs and decompression the median of three, or the mean of two at 8 threads:
+
+| input | archive | compress | decompress | at 8 threads |
+| --- | --- | --- | --- | --- |
+| DRR174812 | 408,155,566 to 402,072,024 (-1.49%) | 62.3 to 69.2 s | 9.8 to 9.6 s | 13.0 to 12.6 s |
+| ERR13510779 | 552,196,132 to 550,537,422 (-0.30%) | 87.7 to 94.5 s | 16.4 to 16.2 s | 22.9 to 22.3 s |
+| SRR30835853 | 464,110,931 to 463,997,059 (-0.02%) | 66.3 to 72.9 s | 13.9 to 13.9 s | 19.2 to 19.1 s |
+| SRR31911293 | 247,865,725 to 243,258,444 (-1.86%) | 44.6 to 51.1 s | 8.4 to 7.9 s | 13.2 to 10.7 s |
+
+Compression takes 8 to 15% longer, for 6 to 11% more CPU time. Decompression takes no
+longer: the quality of a block waited for its sequence before. On SRR31911293 it is faster
+because three blocks no longer need the adaptive coder. Peak memory is within 5% when
+compressing and up to 7% higher when decompressing. The first 28
+million spots of a human genome (ERR3239334) get no quality table, so nothing changes there.
 
 ## In the container
 
