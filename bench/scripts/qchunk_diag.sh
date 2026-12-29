@@ -43,6 +43,8 @@ DATASETS="${FQXV_QCHUNK_DATASETS:-DRR205413 ecoli_hifi novaseq_4m}"
 REPS="${FQXV_REPS:-3}"
 REPREP="${FQXV_REPREP:-0}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=./common.sh
+. "$ROOT/bench/scripts/common.sh"
 FQXV_BIN="${FQXV_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/fqxv}"
 NPROC="$(nproc)"
 
@@ -56,8 +58,6 @@ SHARE_TSV="$RESULTS_DIR/qchunk_decode_share.tsv"
   echo "error: fqxv binary not found at $FQXV_BIN (cargo build --release -p fqxv-cli)" >&2
   exit 1
 }
-
-ver() { "$@" 2>&1 | head -n1; }
 
 meta_header() {
   echo "# $1 — $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -80,15 +80,6 @@ meta_header() {
   meta_header "fqxv decode share: full vs --fasta (quality share of decode)"
   printf 'dataset\tmode\tthreads\tseconds\tmb_per_s\tbytes_out\tcomp_bytes\tquality_share\treps\n'
 } > "$SHARE_TSV"
-
-fresh() {
-  local out="$1"; shift
-  [[ "$REPREP" == 1 ]] && return 1
-  [[ -s "$out" ]] || return 1
-  local d
-  for d in "$@"; do [[ "$out" -nt "$d" ]] || return 1; done
-  return 0
-}
 
 # median <newline-separated floats> -> stdout
 median() {

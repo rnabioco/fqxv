@@ -1,0 +1,20 @@
+name: Rust setup
+description: lld, a Rust toolchain and the cargo cache. Check the repository out first.
+inputs:
+  toolchain:
+    description: Toolchain to install.
+    default: stable
+  components:
+    description: Extra rustup components, comma-separated.
+runs:
+  using: composite
+  steps:
+    # `.cargo/config.toml` links with lld, and proc macros and build scripts link
+    # even under `cargo check` and `cargo clippy`.
+    - run: sudo apt-get update && sudo apt-get install -y lld
+      shell: bash
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ inputs.toolchain }}
+        components: ${{ inputs.components }}
+    - uses: Swatinem/rust-cache@v2

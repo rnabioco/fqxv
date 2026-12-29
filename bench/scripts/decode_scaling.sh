@@ -61,6 +61,8 @@ REPREP="${FQXV_REPREP:-0}"
 # Same binary resolution as run_bench.sh: cargo honors CARGO_TARGET_DIR, so
 # resolve the location cargo actually wrote to, not a hardcoded ROOT/target.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=./common.sh
+. "$ROOT/bench/scripts/common.sh"
 FQXV_BIN="${FQXV_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/fqxv}"
 
 WORK="${FQXV_WORK_DIR:-$RESULTS_DIR}/decode_scaling"
@@ -86,8 +88,6 @@ for n in $STEPS; do [[ "$n" -le "$NPROC" ]] && RUN_STEPS="$RUN_STEPS $n"; done
 RUN_STEPS="${RUN_STEPS# }"
 [[ -n "$RUN_STEPS" ]] || { echo "error: no thread step <= nproc ($NPROC)" >&2; exit 1; }
 
-ver() { "$@" 2>&1 | head -n1; }  # pigz prints --version to stderr
-
 if [[ -n "$HYPERFINE" ]]; then
   TIMER_DESC="$(ver "$HYPERFINE" --version) (median of $REPS timed run(s) after an untimed one)"
 else
@@ -107,17 +107,6 @@ fi
   echo "# thread_steps: $RUN_STEPS  tools: $TOOLS"
   printf 'dataset\ttool\tthreads\tseconds\tmb_per_s\tbytes_out\tbytes_ok\tcomp_bytes\treps\n'
 } > "$OUT_TSV"
-
-# fresh <out> <dep>... -> true when <out> exists, is non-empty, and is newer
-# than every dependency (and re-prep was not forced).
-fresh() {
-  local out="$1"; shift
-  [[ "$REPREP" == 1 ]] && return 1
-  [[ -s "$out" ]] || return 1
-  local d
-  for d in "$@"; do [[ "$out" -nt "$d" ]] || return 1; done
-  return 0
-}
 
 # time_cell <cmd-with-pipe-to-wc> -> CELL_SECS (median wall seconds).
 time_cell() {

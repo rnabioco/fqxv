@@ -56,22 +56,8 @@ if [[ -n "${SRA_ONLY:-}" ]]; then
 fi
 WORK="${FQXV_WORK_DIR:-$RESULTS_DIR/work}"; mkdir -p "$WORK"
 
-# GNU time for wall + peak RSS; fall back to bash timing (RSS unknown = -1).
-GNU_TIME=""
-for c in /usr/bin/time "$(command -v time || true)"; do
-  if [[ -x "$c" ]] && "$c" -f '%e %M' true >/dev/null 2>&1; then GNU_TIME="$c"; break; fi
-done
-measure() {  # measure CMD... -> MEAS_SECS, MEAS_RSS_KB, MEAS_RC
-  local tf; tf="$(mktemp)"; MEAS_RC=0
-  if [[ -n "$GNU_TIME" ]]; then
-    "$GNU_TIME" -o "$tf" -f '%e %M' "$@" || MEAS_RC=$?
-    read -r MEAS_SECS MEAS_RSS_KB < <(tail -n1 "$tf") || { MEAS_SECS=-1; MEAS_RSS_KB=-1; }
-  else
-    local t0 t1; t0="$EPOCHREALTIME"; { "$@" || MEAS_RC=$?; }; t1="$EPOCHREALTIME"
-    MEAS_SECS="$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.2f", b-a}')"; MEAS_RSS_KB=-1
-  fi
-  rm -f "$tf"
-}
+# shellcheck source=./common.sh
+. "$HERE/common.sh"
 
 # Rows of the panel, minus comments/blanks and (unless opted in) large runs.
 panel_rows() {

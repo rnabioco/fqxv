@@ -95,30 +95,8 @@ else
   META="$RESULTS_DIR/meta.tsv"
 fi
 
-# GNU time for wall + peak RSS; fall back to bash timing (RSS unknown = -1).
-GNU_TIME=""
-for c in /usr/bin/time "$(command -v time || true)"; do
-  if [[ -x "$c" ]] && "$c" -f '%e %M' true >/dev/null 2>&1; then GNU_TIME="$c"; break; fi
-done
-
-# measure CMD... -> sets MEAS_SECS, MEAS_RSS_KB, MEAS_RC (the command's exit
-# code). Never returns non-zero itself, so a tool that fails — e.g. fqz_comp,
-# which cannot parse long-read (Nanopore) FASTQ — is captured in MEAS_RC and
-# recorded rather than aborting the whole run under `set -e`.
-measure() {
-  local tf; tf="$(mktemp)"; MEAS_RC=0
-  if [[ -n "$GNU_TIME" ]]; then
-    "$GNU_TIME" -o "$tf" -f '%e %M' "$@" || MEAS_RC=$?
-    # On failure GNU time prepends a "Command exited with non-zero status N"
-    # line before the "%e %M" line, so read the *last* line for the metrics.
-    read -r MEAS_SECS MEAS_RSS_KB < <(tail -n1 "$tf") || { MEAS_SECS=-1; MEAS_RSS_KB=-1; }
-  else
-    local t0 t1; t0="$EPOCHREALTIME"; { "$@" || MEAS_RC=$?; }; t1="$EPOCHREALTIME"
-    MEAS_SECS="$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.2f", b-a}')"
-    MEAS_RSS_KB="-1"
-  fi
-  rm -f "$tf"
-}
+# shellcheck source=./common.sh
+. "$HERE/common.sh"
 
 fastq_records() { echo $(( $(wc -l < "$1") / 4 )); }
 

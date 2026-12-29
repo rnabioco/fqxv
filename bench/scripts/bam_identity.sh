@@ -57,6 +57,8 @@ THREADS="${FQXV_THREADS:-$(nproc)}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 FQXV_BIN="${FQXV_BIN:-$ROOT/target/release/fqxv}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./common.sh
+. "$HERE/common.sh"
 BAMCMP="${FQXV_BAMCMP:-${SCRATCH:-$HOME/scratch}/fqxv/tools/bin/bamcmp}"
 BINS="${FQXV_QUALITY_BINS:-bin8 bin4 bin2}"
 READS="${FQXV_READS:-4000000}"          # subsample cap; 0 = all reads
@@ -79,21 +81,6 @@ build_tool() {  # src bin
 }
 build_tool "$HERE/../tools/bamcmp.rs" "$BAMCMP"
 build_tool "$HERE/../tools/fqdigest.rs" "$FQDIGEST"
-
-prepare_ref() {  # src -> echoes local .fa path
-  local src="$1" base fa
-  base="$(basename "$src")"; base="${base%.gz}"
-  fa="$REFDIR/$base"
-  if [[ ! -f "$fa" ]]; then
-    if [[ -f "$src" ]]; then
-      if [[ "$src" == *.gz ]]; then gzip -dc "$src" > "$fa"; else cp "$src" "$fa"; fi
-    elif [[ "$src" == *.gz ]]; then curl -fsSL "$src" | gzip -dc > "$fa"
-    else curl -fsSL "$src" > "$fa"; fi
-  fi
-  [[ -f "$fa.fai" ]] || samtools faidx "$fa"
-  [[ -f "$fa.bwt" ]] || bwa index "$fa" >/dev/null 2>&1
-  echo "$fa"
-}
 
 align() {  # fastq ref out.bam
   bwa mem -t "$THREADS" "$2" "$1" 2>/dev/null | samtools view -b -@ "$THREADS" -o "$3" -

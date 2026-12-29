@@ -33,10 +33,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      # `.cargo/config.toml` links with lld; install it for the build step.
-      - run: sudo apt-get update && sudo apt-get install -y lld
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust
       - uses: taiki-e/install-action@nextest
       # No examples: building them is a fifth of the compile, and the clippy job
       # already checks that they compile.
@@ -91,10 +88,7 @@ jobs:
     # nextest does not run doctests; keep them alive on a separate job.
     steps:
       - uses: actions/checkout@v7
-      # `.cargo/config.toml` links with lld; install it for the build step.
-      - run: sudo apt-get update && sudo apt-get install -y lld
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust
       - run: cargo test --doc --workspace
 
   fmt:
@@ -115,13 +109,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      # `.cargo/config.toml` links with lld (proc-macros/build scripts link
-      # even under `cargo clippy`); install it.
-      - run: sudo apt-get update && sudo apt-get install -y lld
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --features fqxv-rans/bench
 
   msrv:
@@ -130,13 +120,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      # `.cargo/config.toml` links with lld (proc-macros/build scripts link
-      # even under `cargo check`); install it.
-      - run: sudo apt-get update && sudo apt-get install -y lld
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust
         with:
           toolchain: "1.95"
-      - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace
 
   python:
@@ -148,10 +134,7 @@ jobs:
     # binding fails a PR rather than first surfacing when a release tag is cut.
     steps:
       - uses: actions/checkout@v7
-      # `.cargo/config.toml` links with lld; install it for the build steps.
-      - run: sudo apt-get update && sudo apt-get install -y lld
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust
       - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
@@ -185,10 +168,7 @@ jobs:
     # exchange archives in both directions.
     steps:
       - uses: actions/checkout@v7
-      # `.cargo/config.toml` links with lld; install it for the build step.
-      - run: sudo apt-get update && sudo apt-get install -y lld
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust
 
       # release.yml attaches one archive per target, named
       # `fqxv-<tag>-<target>.<ext>`. x86_64-unknown-linux-musl is the static
