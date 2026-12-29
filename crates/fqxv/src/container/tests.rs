@@ -4456,6 +4456,34 @@ fn compress_encrypted(input: &[u8], passphrase: &[u8], params: Params) -> Vec<u8
     )
 }
 
+/// Blocks without a shared reference (as `--fast` writes) decode their streams side
+/// by side; the text is the same whatever the thread count.
+#[test]
+fn per_block_decode_is_thread_count_invariant() {
+    let mut input = Vec::new();
+    for i in 0..400usize {
+        let seq: String = (0..50 + i % 7)
+            .map(|j| ['A', 'C', 'G', 'T', 'N'][(i * 7 + j * j) % 5])
+            .collect();
+        let qual: String = (0..seq.len())
+            .map(|j| char::from(b'!' + ((i + j) % 40) as u8))
+            .collect();
+        input.extend_from_slice(format!("@r.{i}\n{seq}\n+\n{qual}\n").as_bytes());
+    }
+    let archive = compress_bytes(
+        &input,
+        Params {
+            block_reads: 16,
+            ..Params::default()
+        },
+    );
+    for threads in [1, 2, 8] {
+        let mut out = Vec::new();
+        decompress(&archive[..], &mut out, threads).unwrap();
+        assert_eq!(out, input, "threads={threads}");
+    }
+}
+
 fn decode_opts(threads: usize, passphrase: &[u8]) -> DecodeOptions {
     DecodeOptions {
         threads,
