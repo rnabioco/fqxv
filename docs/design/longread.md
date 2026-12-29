@@ -7,8 +7,9 @@ against the field (CoLoRd, NanoSpring, ENANO/RENANO).
 
 In the analysis on this page `--max` is the CLI's default, by its old name, and "default"
 is `--fast`. The tables under [Where the bytes are](#where-the-bytes-are-measured) use the
-current names. One thing has changed: on Nanopore the default now takes `--fast`'s block budget and
-quality segments, to decode in parallel (#273). `--level 9` keeps the serial layout.
+current names. One thing has changed: the default now takes `--fast`'s block budget (which differs
+on Nanopore only) and quality segments, to decode in parallel (#273). `--level 9` keeps the serial
+layout.
 
 Where each lever stands:
 
@@ -104,7 +105,8 @@ high-Q, low error):
 The two Revio sets are in [Benchmarks](../benchmarks.md#long-reads-ont-pacbio).
 
 Measured 2026-12-28 at `31aa27f` (CoLoRd's streams 2026-12-26). `--fast`, and the default on Nanopore, code quality in
-chunks that decode in parallel (`docs/design/parallel-decode.md`); the other rows are serial.
+chunks that decode in parallel (`docs/design/parallel-decode.md`); the other rows are serial. The
+default has since come to chunk PacBio too.
 
 Where that leaves the two streams:
 

@@ -36,3 +36,6 @@ md-5.workspace = true
 memchr.workspace = true
 xxhash-rust.workspace = true
 rpassword.workspace = true
+
+[dev-dependencies]
+fqxv-fqzcomp.workspace = true

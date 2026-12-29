@@ -20,8 +20,8 @@ bars in this document were written **before** the measurements landed.
 > which keeps this chunking (same boundaries, warm-clone only) around a different
 > model. The costs and model sizes measured below are those of modes 3-6.
 >
-> The CLI's default, which took over from `--max`, chunks Nanopore and leaves PacBio
-> serial. `--fast` chunks both, and `--level 9` neither.
+> The CLI's default, which took over from `--max`, chunks both, as `--fast` does.
+> `--level 9` chunks neither.
 
 ## Problem
 
