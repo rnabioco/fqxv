@@ -2021,39 +2021,49 @@ pub(crate) fn fastq_of(
     mut out: Vec<u8>,
 ) -> Result<(u64, Vec<u8>)> {
     out.reserve(seq.len() * 2 + qual.len());
-    let mut off = 0usize;
-    for i in 0..n_reads {
-        let l = lens[i] as usize;
-        // Checked slicing: a block whose per-read lengths overrun the decoded
-        // sequence/quality buffers is malformed, not a reason to panic.
-        let (s, q) = read_slices(&seq, &qual, off, l)?;
-        write_record(&mut out, &names[i], s, q);
-        off += l;
+    let reads = read_slices(n_reads, &lens, &seq, &qual, StreamSelection::ALL);
+    for (name, read) in names.iter().zip(reads) {
+        let (s, q) = read?;
+        write_record(&mut out, name, s, q);
     }
     Ok((n_reads as u64, out))
 }
 
-/// Bounds-checked `(seq, qual)` slices for one read at `off..off+l`, erroring
-/// instead of panicking when corrupted lengths overrun either buffer.
+/// The `(sequence, quality)` of each read of a decoded block, empty for a stream that
+/// `sel` leaves out. Lengths that overrun a stream are an error, not a panic.
 pub(crate) fn read_slices<'a>(
+    n_reads: usize,
+    lens: &'a [u32],
     seq: &'a [u8],
     qual: &'a [u8],
-    off: usize,
-    l: usize,
-) -> Result<(&'a [u8], &'a [u8])> {
-    let end = off
-        .checked_add(l)
-        .ok_or(Error::Malformed("read length overflow"))?;
-    let s = seq.get(off..end).ok_or(Error::Malformed(
-        "sequence shorter than declared read lengths",
-    ))?;
-    let q = qual.get(off..end).ok_or(Error::Malformed(
-        "quality shorter than declared read lengths",
-    ))?;
-    Ok((s, q))
+    sel: StreamSelection,
+) -> impl Iterator<Item = Result<(&'a [u8], &'a [u8])>> {
+    let mut off = 0usize;
+    (0..n_reads).map(move |i| {
+        // Without sequence and quality there are no lengths either.
+        let len = lens.get(i).map_or(0, |&l| l as usize);
+        let end = off
+            .checked_add(len)
+            .ok_or(Error::Malformed("read length overflow"))?;
+        let s = match sel.sequence {
+            true => seq.get(off..end).ok_or(Error::Malformed(
+                "sequence shorter than declared read lengths",
+            ))?,
+            false => &[],
+        };
+        let q = match sel.quality {
+            true => qual.get(off..end).ok_or(Error::Malformed(
+                "quality shorter than declared read lengths",
+            ))?,
+            false => &[],
+        };
+        off = end;
+        Ok((s, q))
+    })
 }
 
-/// Split a grouped block into `g` FASTQ buffers by local read index mod `g`.
+/// Split a decoded grouped block into `g` FASTQ buffers, from `text`, by local read index
+/// mod `g`.
 ///
 /// De-interleaving is a block-local `i % g`, which is correct only because every
 /// block holds whole spots and starts on member 0 (enforced at encode by
@@ -2062,15 +2072,6 @@ pub(crate) fn read_slices<'a>(
 /// regression in the block splitter, or a crafted archive — would silently
 /// misroute the trailing partial spot and shift every following block's members.
 /// Reject it here so the failure is loud and localized rather than wrong output.
-pub(crate) fn decode_block_group(
-    buf: &[u8],
-    g: usize,
-    shared: Shared<'_>,
-) -> Result<(u64, Vec<Vec<u8>>)> {
-    split_fastq_of(decode_block_parts(buf, shared)?, g, Vec::new)
-}
-
-/// [`decode_block_group`] for a block already decoded.
 pub(crate) fn split_fastq_of(
     (n_reads, names, lens, seq, qual): BlockParts,
     g: usize,
@@ -2082,12 +2083,10 @@ pub(crate) fn split_fastq_of(
         ));
     }
     let mut outs: Vec<Vec<u8>> = (0..g).map(|_| text()).collect();
-    let mut off = 0usize;
-    for i in 0..n_reads {
-        let l = lens[i] as usize;
-        let (s, q) = read_slices(&seq, &qual, off, l)?;
-        write_record(&mut outs[i % g], &names[i], s, q);
-        off += l;
+    let reads = read_slices(n_reads, &lens, &seq, &qual, StreamSelection::ALL);
+    for (i, (name, read)) in names.iter().zip(reads).enumerate() {
+        let (s, q) = read?;
+        write_record(&mut outs[i % g], name, s, q);
     }
     Ok((n_reads as u64, outs))
 }

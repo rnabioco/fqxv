@@ -83,6 +83,120 @@ pub(crate) fn cipher_for_header(
     }
 }
 
+/// What stands between the header and the blocks of an archive that is made of blocks,
+/// and the key to it.
+pub(crate) struct Opened {
+    pub(crate) cipher: Option<fqxv_crypt::ArchiveCipher>,
+    pub(crate) table: Option<QualityTable>,
+    reference: Option<fqxv_lroverlap::Reference>,
+    /// The original order of the reads, if they are stored in another.
+    pub(crate) order: Option<ReadOrder>,
+}
+
+impl Opened {
+    /// Read up to the first block. `r` is just past the header.
+    pub(crate) fn read<R: Read>(
+        r: &mut R,
+        header: &Header,
+        opts: &DecodeOptions,
+        sel: StreamSelection,
+    ) -> Result<Self> {
+        let cipher = cipher_for_header(header, opts)?;
+        let table = read_quality_table(r, header, cipher.as_ref())?;
+        // Only sequence, and quality coded beside it, needs the whole-file reference.
+        let reference =
+            if header.flags & FLAG_GLOBAL_REFERENCE != 0 && !(sel.sequence || sel.quality) {
+                skip_framed(r)?;
+                None
+            } else {
+                read_reference_frame(r, header.flags, cipher.as_ref())?
+            };
+        let order = read_order_frame(r, header, cipher.as_ref())?;
+        Ok(Opened {
+            cipher,
+            table,
+            reference,
+            order,
+        })
+    }
+
+    pub(crate) fn shared(&self) -> Shared<'_> {
+        Shared::new(self.reference.as_ref(), self.table.as_ref())
+    }
+
+    /// Decode the streams `sel` of every block. `finish` turns a block into its number of
+    /// reads and a result on the pool; `sink` takes the results in order, on this thread.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode<R: Read, T: Send>(
+        &self,
+        r: &mut R,
+        pool: &rayon::ThreadPool,
+        header: &Header,
+        opts: &DecodeOptions,
+        sel: StreamSelection,
+        finish: impl Fn(BlockParts) -> Result<(u64, T)> + Sync,
+        mut sink: impl FnMut(T) -> Result<()>,
+    ) -> Result<Stats> {
+        let mut stats = Stats::default();
+        let sink = |(reads, block): (u64, T)| {
+            if let Some(o) = &self.order {
+                o.check_block(stats.blocks, reads)?;
+            }
+            sink(block)?;
+            trace!(reads, "block decoded");
+            stats.reads += reads;
+            stats.blocks += 1;
+            Ok(())
+        };
+        let cipher = self.cipher.as_ref();
+        if header.is_shared() {
+            let table = self.table.as_ref();
+            let prep = |_, _| Ok(());
+            let finish = |(), parts| finish(parts);
+            decode_shared(
+                r, pool, header, cipher, table, opts, sel, prep, finish, sink,
+            )?;
+        } else {
+            let decode = |(i, raw): (u64, Vec<u8>)| {
+                let buf = open_block_payload(&raw, cipher.map(|c| (c, i)))?;
+                finish(decode_block_parts_select(&buf, self.shared(), sel)?)
+            };
+            decode_ordered(
+                r,
+                pool,
+                opts.budget(sel),
+                |i, raw| Ok((i, raw)),
+                decode,
+                sink,
+            )?;
+        }
+        if let Some(o) = &self.order {
+            o.check_complete(stats.blocks)?;
+        }
+        Ok(stats)
+    }
+}
+
+/// [`decode_grouped`], writing the reads to `writer` as FASTQ.
+fn write_grouped<R: Read, W: Write>(
+    r: &mut R,
+    pool: &rayon::ThreadPool,
+    order: &ReadOrder,
+    cipher: Option<&fqxv_crypt::ArchiveCipher>,
+    opts: &DecodeOptions,
+    writer: W,
+) -> Result<Stats> {
+    let mut w = BufWriter::new(writer);
+    let mut out_bytes = 0;
+    let all = StreamSelection::ALL;
+    let stats = decode_grouped(r, pool, order, cipher, all, opts, |name, seq, qual| {
+        out_bytes += write_fastq(&mut w, name, seq, qual)?;
+        Ok(())
+    })?;
+    w.flush()?;
+    Ok(Stats { out_bytes, ..stats })
+}
+
 /// Decode every block of a grouped archive under `sel`, then hand the reads to `emit`
 /// in their original order as `(name, sequence, quality)`. `r` is just past the
 /// read-order frame. Nothing is emitted until every block has been decoded and
@@ -182,27 +296,10 @@ fn decompress_blocks<R: Read, W: Write>(
     // permutation — not the per-block loop below. Encryption is not supported on
     // this layout (rejected at compress time), so no cipher is needed here.
     if header.flags & FLAG_GLOBAL_REORDER != 0 {
-        let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
-        let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-        let qtable = read_quality_table(&mut r, &header, None)?;
-        return decode_reordered_whole(
-            r,
-            writer,
-            opts.threads,
-            keep_order,
-            header.group_size,
-            has_reference,
-            qtable.as_ref(),
-        );
+        return decode_reordered_fastq(r, &mut [writer], &pool, &header);
     }
-    let cipher = cipher_for_header(&header, &opts)?;
-    // Whole-file shared reference frame (plain layout, issue #168): read it once,
-    // right after the header, and thread it into every block's sequence decode.
-    let qtable = read_quality_table(&mut r, &header, cipher.as_ref())?;
-    let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
-    let shared = Shared::new(reference.as_ref(), qtable.as_ref());
-    let order = read_order_frame(&mut r, &header, cipher.as_ref())?;
-    let mut w = BufWriter::new(writer);
+    let all = StreamSelection::ALL;
+    let opened = Opened::read(&mut r, &header, &opts, all)?;
 
     debug!(
         threads = pool.current_num_threads(),
@@ -210,80 +307,31 @@ fn decompress_blocks<R: Read, W: Write>(
         backend = ?fqxv_rans::Backend::detect(),
         "decompress pool ready"
     );
-    if let Some(order) = order.as_ref().filter(|_| !opts.stored_order) {
-        let mut bytes = 0;
-        let mut stats = decode_grouped(
-            &mut r,
-            &pool,
-            order,
-            cipher.as_ref(),
-            StreamSelection::ALL,
-            &opts,
-            |name, seq, qual| {
-                bytes += write_fastq(&mut w, name, seq, qual)?;
-                Ok(())
-            },
-        )?;
-        w.flush()?;
-        stats.out_bytes = bytes;
-        return Ok(stats);
+    if let Some(order) = opened.order.as_ref().filter(|_| !opts.stored_order) {
+        let cipher = opened.cipher.as_ref();
+        return write_grouped(&mut r, &pool, order, cipher, &opts, writer);
     }
-    let mut stats = Stats::default();
+    let mut w = BufWriter::new(writer);
     let used = UsedText::default();
-    let sink = |(reads, fastq): (u64, Vec<u8>)| {
-        if let Some(o) = &order {
-            o.check_block(stats.blocks, reads)?;
-        }
-        w.write_all(&fastq)?;
-        trace!(reads, bytes = fastq.len(), "block decoded");
-        stats.reads += reads;
-        stats.blocks += 1;
-        stats.out_bytes += fastq.len() as u64;
-        used.give(fastq);
-        Ok(())
-    };
-    // On the worker: fold the block's text and leave nothing to write. The emptied
-    // buffer still goes on to the sink, which hands it back for a later block.
-    let folded = |(reads, mut fastq): (u64, Vec<u8>)| {
+    // With `fold`, on the worker: fold the block's text and leave nothing to write. The
+    // emptied buffer still goes on to the sink, which hands it back for a later block.
+    let finish = |parts| {
+        let (reads, mut fastq) = fastq_of(parts, used.take())?;
         if let Some(fold) = fold {
             fold(&fastq);
             fastq.clear();
         }
-        (reads, fastq)
+        Ok((reads, fastq))
     };
-    if header.is_shared() {
-        let finish = |(), parts| fastq_of(parts, used.take()).map(folded);
-        let all = StreamSelection::ALL;
-        decode_shared(
-            &mut r,
-            &pool,
-            &header,
-            cipher.as_ref(),
-            qtable.as_ref(),
-            &opts,
-            all,
-            |_, _| Ok(()),
-            finish,
-            sink,
-        )?;
-    } else {
-        decode_ordered(
-            &mut r,
-            &pool,
-            opts.budget(StreamSelection::ALL),
-            |i, raw| Ok((i, raw)),
-            |(i, raw)| {
-                let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
-                decode_block(&buf, shared).map(folded)
-            },
-            sink,
-        )?;
-    }
-    if let Some(o) = &order {
-        o.check_complete(stats.blocks)?;
-    }
+    let mut out_bytes = 0;
+    let stats = opened.decode(&mut r, &pool, &header, &opts, all, finish, |fastq| {
+        w.write_all(&fastq)?;
+        out_bytes += fastq.len() as u64;
+        used.give(fastq);
+        Ok(())
+    })?;
     w.flush()?;
-    Ok(stats)
+    Ok(Stats { out_bytes, ..stats })
 }
 
 /// Byte counts in four interleaved tables, so that runs of one byte do not wait on
@@ -493,47 +541,19 @@ pub fn decompress_split<R: Read, W: Write>(
         let global = header.flags & FLAG_GLOBAL_REORDER != 0;
         let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
         if global && keep_order {
-            let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-            let qtable = read_quality_table(&mut r, &header, None)?;
-            return decode_reordered_split(
-                r,
-                writers,
-                opts.threads,
-                g,
-                has_reference,
-                qtable.as_ref(),
-            );
+            return decode_reordered_fastq(r, writers, &pool, &header);
         }
         return Err(Error::Malformed(
             "reordered archive without preserved order: use decompress, not split",
         ));
     }
 
-    let cipher = cipher_for_header(&header, &opts)?;
-    let qtable = read_quality_table(&mut r, &header, cipher.as_ref())?;
-    let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
-    let shared = Shared::new(reference.as_ref(), qtable.as_ref());
+    let all = StreamSelection::ALL;
+    let mut opened = Opened::read(&mut r, &header, &opts, all)?;
     // A grouped archive is single-end (`read_header`), so there is nothing to split.
-    if let Some(order) =
-        read_order_frame(&mut r, &header, cipher.as_ref())?.filter(|_| !opts.stored_order)
-    {
-        let mut w = BufWriter::new(&mut writers[0]);
-        let mut bytes = 0;
-        let mut stats = decode_grouped(
-            &mut r,
-            &pool,
-            &order,
-            cipher.as_ref(),
-            StreamSelection::ALL,
-            &opts,
-            |name, seq, qual| {
-                bytes += write_fastq(&mut w, name, seq, qual)?;
-                Ok(())
-            },
-        )?;
-        w.flush()?;
-        stats.out_bytes = bytes;
-        return Ok(stats);
+    if let Some(order) = opened.order.take().filter(|_| !opts.stored_order) {
+        let cipher = opened.cipher.as_ref();
+        return write_grouped(&mut r, &pool, &order, cipher, &opts, &mut writers[0]);
     }
     debug!(
         threads = pool.current_num_threads(),
@@ -542,50 +562,21 @@ pub fn decompress_split<R: Read, W: Write>(
         backend = ?fqxv_rans::Backend::detect(),
         "decompress-split pool ready"
     );
-    let mut stats = Stats::default();
     let used = UsedText::default();
-    let sink = |(reads, parts): (u64, Vec<Vec<u8>>)| {
-        for (w, part) in writers.iter_mut().zip(&parts) {
-            w.write_all(part)?;
+    let mut out_bytes = 0;
+    let finish = |parts| split_fastq_of(parts, g, || used.take());
+    let stats = opened.decode(&mut r, &pool, &header, &opts, all, finish, |parts| {
+        for (w, part) in writers.iter_mut().zip(parts) {
+            w.write_all(&part)?;
+            out_bytes += part.len() as u64;
+            used.give(part);
         }
-        stats.reads += reads;
-        stats.blocks += 1;
-        stats.out_bytes += parts.iter().map(|p| p.len() as u64).sum::<u64>();
-        parts.into_iter().for_each(|p| used.give(p));
         Ok(())
-    };
-    if header.is_shared() {
-        let finish = |(), parts| split_fastq_of(parts, g, || used.take());
-        let all = StreamSelection::ALL;
-        decode_shared(
-            &mut r,
-            &pool,
-            &header,
-            cipher.as_ref(),
-            qtable.as_ref(),
-            &opts,
-            all,
-            |_, _| Ok(()),
-            finish,
-            sink,
-        )?;
-    } else {
-        decode_ordered(
-            &mut r,
-            &pool,
-            opts.budget(StreamSelection::ALL),
-            |i, raw| Ok((i, raw)),
-            |(i, raw)| {
-                let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
-                decode_block_group(&buf, g, shared)
-            },
-            sink,
-        )?;
-    }
+    })?;
     for w in writers.iter_mut() {
         w.flush()?;
     }
-    Ok(stats)
+    Ok(Stats { out_bytes, ..stats })
 }
 
 /// Outcome of a best-effort [`decompress_recover`] run.
