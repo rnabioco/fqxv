@@ -661,8 +661,11 @@ pub fn decode_global_block(src: &[u8], reference: &GlobalReference) -> Result<Ve
         match block.op(i)? {
             OP_MATCH => block.repeat()?,
             OP_CONTIG => {
-                prev_cid += unzigzag(block.contigs.next()?);
-                let ci = u32::try_from(prev_cid).map_err(|_| Error::Malformed("bad contig id"))?;
+                let ci = prev_cid
+                    .checked_add(unzigzag(block.contigs.next()?))
+                    .and_then(|ci| u32::try_from(ci).ok())
+                    .ok_or(Error::Malformed("bad contig id"))?;
+                prev_cid = i64::from(ci);
                 if ci as usize >= reference.n_contigs() {
                     return Err(Error::Malformed("contig id out of range"));
                 }
@@ -695,6 +698,26 @@ pub fn decode_global_block(src: &[u8], reference: &GlobalReference) -> Result<Ve
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    /// Contig ids are sums of stored steps, which could overflow.
+    #[test]
+    fn a_contig_step_that_overflows_is_refused() {
+        let reference = GlobalReference {
+            seq: b"ACGTACGT".to_vec(),
+            offs: vec![0, 4, 8],
+        };
+        let mut w = BlockWriter::default();
+        for step in [1, i64::MAX] {
+            write_varint(&mut w.contigs, zigzag(step));
+            w.placed(0, b"ACGT", &[]);
+        }
+        let tail = fqxv_rans::encode(&[], fqxv_rans::Order::One).unwrap();
+        let src = w.finish(V4, 2, &[tail]).unwrap();
+        assert!(matches!(
+            decode_global_block(&src, &reference),
+            Err(Error::Malformed("bad contig id"))
+        ));
+    }
 
     fn same(reads: &[Vec<u8>], anchors: &[u32]) -> std::result::Result<(), String> {
         let refs: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();

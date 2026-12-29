@@ -367,7 +367,7 @@ fn read_item<R: Read>(r: &mut R, block: u64, frame: u32, skip: bool) -> Result<O
         if payload.len() as u64 != len {
             return Err(Error::Truncated);
         }
-        if crc32c(&payload) != crc {
+        if !crc_holds(crc32c(&payload), crc) {
             return Err(Error::Corrupt {
                 what: format!("reference frame {frame}"),
             });
@@ -417,7 +417,7 @@ pub(crate) fn read_listed_frame<R: Read + Seek>(r: &mut R, f: &FrameLoc) -> Resu
     r.by_ref()
         .take(parity_len(f.len))
         .read_to_end(&mut parity)?;
-    let whole = crc32c(&payload) == f.crc;
+    let whole = crc_holds(crc32c(&payload), f.crc);
     let head_is = |parity: usize| {
         let len = f.len.to_le_bytes();
         let sizes = (f.crc.to_le_bytes(), (parity as u32).to_le_bytes());

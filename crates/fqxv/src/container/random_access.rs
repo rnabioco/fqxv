@@ -210,7 +210,7 @@ impl Index {
 
     /// Verify the bytes fetched for [`Index::read_order_range`].
     pub fn verify_read_order(&self, coded: &[u8]) -> Result<()> {
-        if self.order.is_some_and(|o| o.crc != crc32c(coded)) {
+        if self.order.is_some_and(|o| !crc_holds(crc32c(coded), o.crc)) {
             return Err(Error::Corrupt {
                 what: "read order".to_string(),
             });
@@ -250,7 +250,7 @@ impl Index {
         let table = self
             .quality_table
             .ok_or(Error::Malformed("the archive has no quality table"))?;
-        if table.crc != crc32c(bytes) {
+        if !crc_holds(crc32c(bytes), table.crc) {
             return Err(Error::Corrupt {
                 what: "quality table".to_string(),
             });
@@ -315,7 +315,7 @@ impl Index {
             .groups
             .get(group)
             .ok_or(Error::Malformed("row-group index out of range"))?;
-        if crc32c(coded) != loc.stream_crc(stream) {
+        if !crc_holds(crc32c(coded), loc.stream_crc(stream)) {
             return Err(Error::Corrupt {
                 what: format!("row group {group} {stream:?} stream"),
             });

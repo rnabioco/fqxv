@@ -99,6 +99,12 @@ const MAX_COL: usize = 63;
 // [`fqxv_rans::decode_bounded`].
 const MAX_STREAM_EXPANSION: usize = 1 << 16;
 const MIN_STREAM_BOUND: usize = 1 << 20;
+// Cap on the text of all decoded names together. A listed string or a MATCH costs nothing
+// to repeat, so the per-stream cap leaves the product of a long string and many records
+// open. Names have `MIN_TEXT_BOUND`, or what one stream may hold if that is more, and
+// `TEXT_PER_NAME` for each: names of over 1 KiB on average, in more than 1 GiB of them.
+const MIN_TEXT_BOUND: usize = 1 << 30;
+const TEXT_PER_NAME: usize = 1 << 10;
 
 /// One token of a name being encoded. `bytes` borrows a slice of the input name, so
 /// millions of names cost no per-token allocation.
@@ -1013,6 +1019,11 @@ fn read_head(r: &mut Cursor<'_>, len: usize) -> Result<Head> {
 
 /// Decode a stream of version 1 or 2.
 fn decode_names(src: &[u8]) -> Result<Vec<Vec<u8>>> {
+    decode_names_within(src, MIN_TEXT_BOUND)
+}
+
+/// [`decode_names`], with `min_text` for [`MIN_TEXT_BOUND`].
+fn decode_names_within(src: &[u8], min_text: usize) -> Result<Vec<Vec<u8>>> {
     let mut r = Cursor::new(src);
     let Head {
         flags,
@@ -1076,6 +1087,9 @@ fn decode_names(src: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut names = Vec::with_capacity(n_records.min(1 << 20));
     let mut prev = DecName::default();
     let mut cur = DecName::default();
+    let mut text_left = n_records
+        .saturating_mul(TEXT_PER_NAME)
+        .saturating_add(min_text.max(max_out));
 
     for _ in 0..n_records {
         let n_toks = c_counts.varint()? as usize;
@@ -1131,13 +1145,19 @@ fn decode_names(src: &[u8]) -> Result<Vec<Vec<u8>>> {
                         .get(i)
                         .and_then(|t| t.num)
                         .ok_or(Error::Malformed("DELTA without numeric prior"))?;
-                    let value = p + d;
+                    let value = p
+                        .checked_add(d)
+                        .ok_or(Error::Malformed("DELTA out of range"))?;
                     let width = natural_digits(value) + next_pad(&mut pad_pos)?;
                     cur.push_num(value, width);
                 }
                 _ => return Err(Error::Malformed("unknown op")),
             }
+            if cur.bytes.len() > text_left {
+                return Err(Error::Malformed("names longer than their stream can hold"));
+            }
         }
+        text_left -= cur.bytes.len();
         names.push(cur.bytes.clone());
         std::mem::swap(&mut prev, &mut cur);
     }
@@ -1432,6 +1452,78 @@ mod tests {
     }
 
     // --- hardening: corrupt-input allocation guards ---
+
+    /// A stream of version 1 whose names have one token each, all in column 0: `ops` and
+    /// the streams those take from.
+    fn one_column(ops: &[u8], strings: &[u8], nums: &[u64], deltas: &[u64]) -> Vec<u8> {
+        let varints = |values: &[u64]| {
+            let mut out = Vec::new();
+            for &v in values {
+                write_varint(&mut out, v);
+            }
+            out
+        };
+        let mut out = vec![FORMAT_VERSION];
+        write_varint(&mut out, ops.len() as u64);
+        let str_lens = match strings {
+            [] => Vec::new(),
+            s => varints(&[s.len() as u64]),
+        };
+        let mut runs = vec![0; MAX_COL + 1];
+        runs[0] = ops.len() as u64;
+        let pads = vec![0; nums.len() + deltas.len()];
+        for s in [
+            &vec![1; ops.len()],
+            &str_lens,
+            &strings.to_vec(),
+            &varints(nums),
+            &pads,
+            &varints(&runs),
+            &ops.to_vec(),
+            &vec![1; ops.len()],
+        ] {
+            push_stream(&mut out, s).unwrap();
+        }
+        let width = if deltas.is_empty() { 0 } else { 8 };
+        write_varint(&mut out, width as u64);
+        for byte in 0..width {
+            let plane: Vec<u8> = deltas.iter().map(|d| d.to_le_bytes()[byte]).collect();
+            push_stream(&mut out, &plane).unwrap();
+        }
+        out.extend_from_slice(&[0; MAX_COL]); // no deltas in the other columns
+        out
+    }
+
+    #[test]
+    fn a_delta_that_overflows_is_refused() {
+        let zigzag = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
+        let last = i64::MAX as u64;
+        let ok = one_column(&[NUM, DELTA], b"", &[last - 1], &[zigzag(1)]);
+        let max = i64::MAX.to_string().into_bytes();
+        assert_eq!(decode(&ok).unwrap()[1], max);
+        let bad = one_column(&[NUM, DELTA], b"", &[last], &[zigzag(1)]);
+        assert!(matches!(
+            decode(&bad),
+            Err(Error::Malformed("DELTA out of range"))
+        ));
+    }
+
+    #[test]
+    fn a_long_name_repeated_many_times_is_refused() {
+        let names = |n: usize| {
+            let mut ops = vec![MATCH; n];
+            ops[0] = STR;
+            one_column(&ops, &vec![b'x'; 1_000_000], &[], &[])
+        };
+        assert_eq!(decode_names_within(&names(10), 0).unwrap().len(), 10);
+        // 10 GB of names from a few kilobytes.
+        let src = names(10_000);
+        assert!(src.len() < 8000, "{}", src.len());
+        assert!(matches!(
+            decode_names_within(&src, 0),
+            Err(Error::Malformed("names longer than their stream can hold"))
+        ));
+    }
 
     #[test]
     fn from_bytes_rejects_huge_counter_pad() {

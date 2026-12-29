@@ -745,7 +745,7 @@ pub(crate) fn read_framed<R: Read>(r: &mut R, what: &str) -> Result<Vec<u8>> {
     if got != len {
         return Err(Error::Truncated);
     }
-    if crc32c(&buf) != expected {
+    if !crc_holds(crc32c(&buf), expected) {
         return Err(Error::Corrupt {
             what: what.to_string(),
         });
@@ -867,7 +867,7 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     let mut covered = Vec::with_capacity(HEADER_PREFIX_LEN + ext.len());
     covered.extend_from_slice(&prefix);
     covered.extend_from_slice(&ext);
-    if u32::from_le_bytes(crcb) != crc32c(&covered) {
+    if !crc_holds(crc32c(&covered), u32::from_le_bytes(crcb)) {
         return Err(Error::Corrupt {
             what: "header".to_string(),
         });
@@ -1226,7 +1226,7 @@ pub(crate) fn parse_footer_body(
     }
     let (covered, footer_crc_bytes) = body.split_at(body_len - CRC_LEN);
     let footer_crc = u32::from_le_bytes(footer_crc_bytes.try_into().unwrap());
-    if crc32c(covered) != footer_crc {
+    if !crc_holds(crc32c(covered), footer_crc) {
         return Err(Error::Corrupt {
             what: "footer".to_string(),
         });
