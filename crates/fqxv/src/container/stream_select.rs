@@ -251,47 +251,13 @@ fn records_of(
     sel: StreamSelection,
 ) -> Result<(u64, Vec<Record>)> {
     let mut recs = Vec::with_capacity(n_reads);
-    let mut off = 0usize;
-    for i in 0..n_reads {
-        // Per-read length: present whenever sequence or quality was decoded
-        // (validated to have exactly n_reads entries); irrelevant otherwise.
-        let l = if sel.sequence || sel.quality {
-            lens[i] as usize
-        } else {
-            0
-        };
-        let end = off
-            .checked_add(l)
-            .ok_or(Error::Malformed("read length overflow"))?;
-        let s = if sel.sequence {
-            seq.get(off..end)
-                .ok_or(Error::Malformed(
-                    "sequence shorter than declared read lengths",
-                ))?
-                .to_vec()
-        } else {
-            Vec::new()
-        };
-        let q = if sel.quality {
-            qual.get(off..end)
-                .ok_or(Error::Malformed(
-                    "quality shorter than declared read lengths",
-                ))?
-                .to_vec()
-        } else {
-            Vec::new()
-        };
-        let name = if sel.names {
-            std::mem::take(&mut names[i])
-        } else {
-            Vec::new()
-        };
+    for (i, read) in read_slices(n_reads, &lens, &seq, &qual, sel).enumerate() {
+        let (seq, qual) = read?;
         recs.push(Record {
-            name,
-            seq: s,
-            qual: q,
+            name: names.get_mut(i).map(std::mem::take).unwrap_or_default(),
+            seq: seq.to_vec(),
+            qual: qual.to_vec(),
         });
-        off = end;
     }
     Ok((n_reads as u64, recs))
 }

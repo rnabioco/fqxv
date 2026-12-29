@@ -202,29 +202,15 @@ const RECORD_HEAD: usize = 12;
 pub(crate) fn frame_records(parts: BlockParts, sel: StreamSelection) -> Result<(u64, Vec<u8>)> {
     let (n, names, lens, seq, qual) = parts;
     let mut out = Vec::with_capacity(seq.len() + qual.len() + n * (RECORD_HEAD + 32));
-    let mut off = 0usize;
-    for i in 0..n {
-        let len = lens.get(i).map_or(0, |&l| l as usize);
-        let end = off
-            .checked_add(len)
-            .ok_or(Error::Malformed("read length overflow"))?;
-        let name: &[u8] = names.get(i).map_or(&[], Vec::as_slice);
-        let field = |on: bool, all: &'_ [u8]| -> Result<std::ops::Range<usize>> {
-            match on {
-                true if end <= all.len() => Ok(off..end),
-                true => Err(Error::Malformed("stream shorter than its read lengths")),
-                false => Ok(0..0),
-            }
-        };
-        let s = &seq[field(sel.sequence, &seq)?];
-        let q = &qual[field(sel.quality, &qual)?];
+    for (i, read) in read_slices(n, &lens, &seq, &qual, sel).enumerate() {
+        let (s, q) = read?;
+        let name = names.get(i).map_or(&[][..], Vec::as_slice);
         for f in [name, s, q] {
             out.extend_from_slice(&(f.len() as u32).to_le_bytes());
         }
         for f in [name, s, q] {
             out.extend_from_slice(f);
         }
-        off = end;
     }
     Ok((n as u64, out))
 }

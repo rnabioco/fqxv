@@ -453,45 +453,12 @@ where
     V: Fn(&mut S, u64, RecordRef<'_>) -> Result<()>,
 {
     let mut st = states.take();
-    let mut off = 0usize;
     let mut bytes = 0u64;
-    for i in 0..n_reads {
-        // Per-read lengths exist whenever sequence or quality was decoded (they
-        // share them); with neither selected every slice is empty.
-        let l = if sel.sequence || sel.quality {
-            lens[i] as usize
-        } else {
-            0
-        };
-        let end = off
-            .checked_add(l)
-            .ok_or(Error::Malformed("read length overflow"))?;
-        let s: &[u8] = if sel.sequence {
-            seq.get(off..end).ok_or(Error::Malformed(
-                "sequence shorter than declared read lengths",
-            ))?
-        } else {
-            &[]
-        };
-        let q: &[u8] = if sel.quality {
-            qual.get(off..end).ok_or(Error::Malformed(
-                "quality shorter than declared read lengths",
-            ))?
-        } else {
-            &[]
-        };
-        let name: &[u8] = if sel.names { &names[i] } else { &[] };
-        bytes += (name.len() + s.len() + q.len()) as u64;
-        visit(
-            &mut st,
-            at.get(i)?,
-            RecordRef {
-                name,
-                seq: s,
-                qual: q,
-            },
-        )?;
-        off = end;
+    for (i, read) in read_slices(n_reads, &lens, &seq, &qual, sel).enumerate() {
+        let (seq, qual) = read?;
+        let name = names.get(i).map_or(&[][..], Vec::as_slice);
+        bytes += (name.len() + seq.len() + qual.len()) as u64;
+        visit(&mut st, at.get(i)?, RecordRef { name, seq, qual })?;
     }
     states.put(st);
     Ok((n_reads as u64, bytes))
