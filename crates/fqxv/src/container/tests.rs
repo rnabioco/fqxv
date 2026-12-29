@@ -6246,3 +6246,84 @@ fn damaged_metadata_is_noticed_and_costs_no_reads() {
         assert!(out == input, "{at}");
     }
 }
+
+/// The statistics as they follow from the text `decompress` writes, one byte at a time.
+fn stats_of_text(text: &[u8]) -> ContentStats {
+    let mut s = ContentStats::default();
+    let mut lines = text.split(|&b| b == b'\n');
+    while let (Some(_), Some(seq), Some(_), Some(qual)) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    {
+        let len = seq.len() as u32;
+        s.min_len = if s.reads == 0 {
+            len
+        } else {
+            s.min_len.min(len)
+        };
+        s.max_len = s.max_len.max(len);
+        s.reads += 1;
+        s.bases += u64::from(len);
+        for &b in seq {
+            match b {
+                b'A' => s.a += 1,
+                b'C' => s.c += 1,
+                b'G' => s.g += 1,
+                b'T' => s.t += 1,
+                b'N' => s.n += 1,
+                _ => s.other += 1,
+            }
+        }
+        for &b in qual {
+            let phred = usize::from(b - 33);
+            s.qual_sum += phred as u64;
+            s.qual_hist[phred] += 1;
+        }
+    }
+    s
+}
+
+#[test]
+fn content_stats_match_the_decompressed_text_in_every_layout() {
+    use super::shared_tests::{files, interleaved, params as shared, unpack};
+    let short = files(2, 3000, 7);
+    let long = [nanopore_reads(300, 1, 900)];
+    let plain = || Params {
+        block_reads: 500,
+        ..Params::default()
+    };
+    let reorder = |keep_order| Params {
+        reorder: true,
+        keep_order,
+        ..plain()
+    };
+    let cases: [(&str, &[Vec<u8>], Params); 6] = [
+        ("plain", &short, plain()),
+        ("shared", &short, shared()),
+        ("reorder, order kept", &short, reorder(true)),
+        ("reorder, order dropped", &short[..1], reorder(false)),
+        ("long", &long, plain()),
+        ("empty", &[Vec::new()], plain()),
+    ];
+    for (what, files, params) in cases {
+        let mut archive = Vec::new();
+        let readers = files
+            .iter()
+            .map(|f| Box::new(&f[..]) as Box<dyn Read + Send>);
+        compress_multi(readers.collect(), &mut archive, params).expect("compress");
+        let text = unpack(&archive).expect("decompress");
+        let expected = stats_of_text(&text);
+        assert_eq!(expected, stats_of_text(&interleaved(files)), "{what}");
+        for threads in [1, 4] {
+            let got = content_stats(&archive[..], threads).expect("stats");
+            assert_eq!(got, expected, "{what}, {threads} threads");
+        }
+    }
+
+    // Blocks of a grouped archive hold reads out of order.
+    let input = dealt_longreads(60);
+    let archive = grouped_archive(&input);
+    assert_eq!(
+        content_stats(&archive[..], 4).expect("stats"),
+        stats_of_text(&input)
+    );
+}
