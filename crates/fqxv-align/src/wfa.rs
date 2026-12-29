@@ -43,7 +43,7 @@
 //! but the reason a memory-safe production form (BiWFA, `O(s)` space) would be
 //! needed for the high-error ONT regime. See the crate's WFA benchmark example.
 
-use crate::align::{Alignment, Op};
+use crate::align::{Alignment, Op, push_op};
 
 /// Sentinel offset for a diagonal not (yet) reached at a given score.
 const NEG: i32 = i32::MIN;
@@ -336,12 +336,7 @@ pub fn wfa_align_opt(refr: &[u8], query: &[u8], max_score: u32) -> Option<Alignm
     // Compact runs exactly as `align_banded` does.
     let mut ops: Vec<Op> = Vec::with_capacity(rev.len());
     for op in rev {
-        match (ops.last_mut(), op) {
-            (Some(Op::Match(a)), Op::Match(b)) => *a += b,
-            (Some(Op::Del(a)), Op::Del(b)) => *a += b,
-            (Some(Op::Ins(a)), Op::Ins(b)) => a.extend(b),
-            (_, op) => ops.push(op),
-        }
+        push_op(&mut ops, op);
     }
     ops.shrink_to_fit();
     Some(Alignment {

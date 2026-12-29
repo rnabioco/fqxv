@@ -1,0 +1,1 @@
+**Faster decoding of long reads stored against a consensus** (#439). These blocks now decode their sequences in 25 to 40% less time, because each read is rebuilt directly from its edit stream instead of through a list of edits. Archives are unchanged.

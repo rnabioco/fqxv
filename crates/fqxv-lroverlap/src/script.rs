@@ -10,6 +10,8 @@
 //! That is what keeps a 14 kb read at 18% error affordable — the quadratic DP
 //! only ever runs over tens of bases.
 
+use fqxv_align::push_op;
+
 use crate::{Anchor, Op, align_banded};
 
 /// How to turn a chain into a script.
@@ -89,7 +91,9 @@ pub fn script_from_chain(
             if !gap_t.is_empty() || !gap_q.is_empty() {
                 let al = align_banded(gap_t, gap_q, opts.band);
                 dist += al.dist;
-                ops.extend(al.ops);
+                for op in al.ops {
+                    push_op(&mut ops, op);
+                }
             }
         }
         first = false;
@@ -105,36 +109,13 @@ pub fn script_from_chain(
              emitted as Match and silently corrupts the read"
         );
         if klen > 0 {
-            push_match(&mut ops, klen as u32);
+            push_op(&mut ops, Op::Match(klen as u32));
         }
         t = at + klen;
         q = aq + klen;
     }
 
-    // Merge adjacent match runs the anchor loop may have emitted separately.
-    (compact(ops), dist)
-}
-
-fn push_match(ops: &mut Vec<Op>, n: u32) {
-    match ops.last_mut() {
-        Some(Op::Match(m)) => *m += n,
-        _ => ops.push(Op::Match(n)),
-    }
-}
-
-/// Merge adjacent same-kind ops. Dense minimizers mean consecutive anchors often
-/// abut, and a run of `Match(15)` costs far more to code than one `Match(150)`.
-fn compact(ops: Vec<Op>) -> Vec<Op> {
-    let mut out: Vec<Op> = Vec::with_capacity(ops.len());
-    for op in ops {
-        match (out.last_mut(), op) {
-            (Some(Op::Match(a)), Op::Match(b)) => *a += b,
-            (Some(Op::Del(a)), Op::Del(b)) => *a += b,
-            (Some(Op::Ins(a)), Op::Ins(b)) => a.extend(b),
-            (_, op) => out.push(op),
-        }
-    }
-    out
+    (ops, dist)
 }
 
 /// The chain's span: `(t_from, t_to, q_from, q_to)` — the region the script

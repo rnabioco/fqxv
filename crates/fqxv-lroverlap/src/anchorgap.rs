@@ -20,6 +20,8 @@
 //! `None` and the caller aligns the whole window with the DP — the anchor path
 //! never *loses* coverage, it only avoids re-proving matches the chain proved.
 
+use fqxv_align::push_op;
+
 use crate::{
     Anchor, ChainOpts, Chainer, Op, ScriptOpts, Sketch, chain_span, codec::align_for_coding,
     script_from_chain,
@@ -131,6 +133,38 @@ pub(crate) fn anchor_chain(
     Some(on_chain)
 }
 
+/// The edit script a read (or tile) `query` is stored as against `refwin`.
+///
+/// With `anchorgap`, recover the collinear anchor chain, emit its anchors as free
+/// copy-runs and align only the inter-anchor gaps and two flanks (CoLoRd-style). On
+/// HiFi a read shares nearly all of its k-mers with a good consensus, so the DP area
+/// collapses from `O(read_len * band)` to the sum of the (tiny) gaps. Where no chain is
+/// found, or without `anchorgap`, align the whole window. Encoder-only: the decoder
+/// replays whichever [`Op`] stream this produced.
+pub(crate) fn coding_script(
+    refwin: &[u8],
+    query: &[u8],
+    band: usize,
+    sketch: Sketch,
+    chainer: &Chainer,
+    anchorgap: bool,
+) -> Vec<Op> {
+    let chain = anchorgap
+        .then(|| anchor_chain(refwin, query, sketch, chainer))
+        .flatten();
+    let mut ops = match chain {
+        Some(chain) => anchorgap_build(refwin, query, band, &chain, sketch.k as u32),
+        None => align_for_coding(refwin, query, band).ops,
+    };
+    // Trailing deletions consume only reference (the `REF_TAIL` slack), never query, so
+    // they carry nothing the decoder needs. It ends a script once the produced length
+    // is reached, so a trailing Del would desync the stream.
+    while matches!(ops.last(), Some(Op::Del(_))) {
+        ops.pop();
+    }
+    ops
+}
+
 /// Assemble the anchor-restricted edit script for `query` against `refwin` from a
 /// recovered `on_chain` (see [`anchor_chain`]): emit each anchor span as a free
 /// [`Op::Match`] copy-run and run the banded aligner ONLY on the short inter-anchor
@@ -183,17 +217,9 @@ pub(crate) fn anchorgap_build(
     ops
 }
 
-/// Append `src` onto `dst`, merging a leading op into `dst`'s trailing one when
-/// they are the same kind — so the flank / chain / flank seams do not leave a
-/// `Match(3), Match(4)` pair the op model would code as two symbols. Mirrors the
-/// consensus/script codec's `compact`, keeping the produced stream tight.
+/// Append `src` onto `dst`, joining the two at the seam (see [`push_op`]).
 fn extend_ops(dst: &mut Vec<Op>, src: Vec<Op>) {
     for op in src {
-        match (dst.last_mut(), op) {
-            (Some(Op::Match(a)), Op::Match(b)) => *a += b,
-            (Some(Op::Del(a)), Op::Del(b)) => *a += b,
-            (Some(Op::Ins(a)), Op::Ins(b)) => a.extend(b),
-            (_, op) => dst.push(op),
-        }
+        push_op(dst, op);
     }
 }
