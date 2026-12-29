@@ -7,7 +7,7 @@ use fqxv_shortref::{Encoder, PendingChunk, Reads, SLICE_SPOTS};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, channel, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::info;
 
@@ -59,6 +59,14 @@ pub struct SharedReference {
     pub min_blocks: usize,
     /// Fewest bases in a block, on average, that [`Self::min_blocks`] leads to.
     pub split_bases: u64,
+    /// Bytes of text that may wait to have its names and qualities coded while its bases go
+    /// ahead into the reference. `None` goes by the number of threads. This only takes
+    /// memory to save time, and never changes what is written.
+    pub max_waiting: Option<usize>,
+    /// Hundredths of a bit per base at which coding a block without the reference is given
+    /// up, until it is known what it has to be smaller than. It is coded again if that is
+    /// more. This never changes what is written either.
+    pub trial_limit: u32,
 }
 
 impl Default for SharedReference {
@@ -74,6 +82,8 @@ impl Default for SharedReference {
             sample_bits: None,
             min_blocks: 6,
             split_bases: 1 << 26,
+            max_waiting: None,
+            trial_limit: 60,
         }
     }
 }
@@ -117,48 +127,52 @@ pub(crate) fn clusters(params: &Params, group: usize) -> bool {
 /// which reads find their place. Clustering does better on them.
 const SHORTEST_TO_PLACE: u64 = 32;
 
-/// A block with its names and quality coded.
+/// What a block takes besides its sequence.
+#[derive(Default)]
+pub(super) struct Rest {
+    pub(super) digests: StreamDigests,
+    pub(super) names: Vec<u8>,
+    pub(super) qual: EitherQuality,
+    /// The sequence coded without the reference, where it was known that there is none.
+    pub(super) coded: Option<Vec<u8>>,
+}
+
+impl Rest {
+    pub(super) fn code(b: &RawBlock, params: &Params, quality: &EitherWay<'_>) -> Result<Self> {
+        // In turn, not joined: a worker waiting in a join takes up other work, a
+        // whole block or a step of the encoder's, and buries this one beneath it.
+        // Blocks are coded side by side as it is.
+        let names = params.code_names(&b.header_refs());
+        // From the table, by sequence too. A reader of quality then needs the reference,
+        // but quality is most of the archive.
+        let qual = code_either(b, quality, params.quality_binning);
+        Ok(Rest {
+            digests: content_digests(b, params),
+            names: names?,
+            qual: qual?,
+            coded: None,
+        })
+    }
+}
+
+/// A block on its way into the archive.
 #[derive(Default)]
 pub(super) struct Part {
-    digests: StreamDigests,
-    names: Vec<u8>,
-    pub(super) qual: EitherQuality,
-    lens: Vec<u32>,
+    /// Nothing, as long as it is coming.
+    pub(super) rest: Rest,
+    pub(super) coming: Option<Mutex<Receiver<Rest>>>,
+    pub(super) lens: Arc<Vec<u32>>,
     /// Packed, because blocks wait here for the encoder, a long time if the reference is
-    /// built first. Shared with the block's trial, while one runs.
-    seq: Arc<PackedBases>,
+    /// built first. Shared with what else is done with it.
+    pub(super) seq: Arc<PackedBases>,
     /// Expected sequencing errors of each read.
-    errors: Vec<u32>,
+    pub(super) errors: Vec<u32>,
     /// The sequence coded without the reference, where that is done already.
-    coded: Option<Vec<u8>>,
+    pub(super) coded: Option<Vec<u8>>,
     /// Where a trial running in the background will leave it.
-    trial: Option<Trial>,
+    pub(super) trial: Option<Trial>,
     /// Whether the trial was given up.
-    over: bool,
-}
-
-/// What [`Part::code`] does with a block's sequence.
-#[derive(Clone, Copy)]
-pub(super) enum Sequence<'a> {
-    /// Code it without the reference.
-    Alone,
-    /// Keep it, packed, for the encoder.
-    Hold,
-    /// The same, and code it without the reference in the background.
-    Try(&'a Trials),
-    /// Nothing, because it is coded elsewhere.
-    Skip,
-}
-
-/// A block's sequence being coded in the background.
-struct Trial {
-    /// Set by whoever codes it: the background, or [`Part::finish_trial`].
-    taken: Arc<AtomicBool>,
-    /// Bytes past which it is given up. Lowered once it is known what the block has to
-    /// be compared with.
-    limit: Arc<AtomicUsize>,
-    /// `None` if it was given up.
-    result: Mutex<Receiver<Result<Option<Vec<u8>>>>>,
+    pub(super) over: bool,
 }
 
 /// A block's sequence without the reference.
@@ -198,71 +212,24 @@ impl Alone {
 
 impl Part {
     /// A block of which only the read lengths are known.
-    pub(super) fn of_lens(lens: Vec<u32>) -> Self {
+    pub(super) fn of_lens(lens: Arc<Vec<u32>>) -> Self {
         Part {
             lens,
             ..Part::default()
         }
     }
 
-    pub(super) fn code(
-        b: RawBlock,
-        params: &Params,
-        platform: Platform,
-        sequence: Sequence<'_>,
-        quality: &EitherWay<'_>,
-    ) -> Result<Self> {
-        // First, because it takes about as long as the qualities do.
-        let begun = match sequence {
-            Sequence::Try(trials) => {
-                let seq = Arc::new(PackedBases::of(&b.seq));
-                let trial = trials.start(b.lens.clone(), Arc::clone(&seq));
-                Some((seq, trial))
-            }
-            _ => None,
-        };
-        let headers = b.header_refs();
-        // In turn, not joined: a worker waiting in a join takes up other work, a
-        // whole block or a step of the encoder's, and buries this one beneath it.
-        // Blocks are coded side by side as it is.
-        let names = params.code_names(&headers);
-        // From the table, by sequence too. A reader of quality then needs the reference,
-        // but quality is most of the archive.
-        let qual = code_either(&b, quality, params.quality_binning, || {
-            fqxv_fqzcomp::encode(&b.lens, &b.qual, params.quality_binning)
-        });
-        let mut rest = &b.qual[..];
-        let errors = b.lens.iter().map(|&l| {
-            let (q, r) = rest.split_at(l as usize);
-            rest = r;
-            fqxv_shortref::expected_errors(q)
-        });
-        let errors = match sequence {
-            Sequence::Skip => Vec::new(),
-            _ => errors.collect(),
-        };
-        let digests = content_digests(&b, params);
-        let mut part = Part {
-            digests,
-            names: names?,
-            qual: qual?,
-            lens: b.lens,
-            seq: Arc::new(PackedBases::Raw(Vec::new())),
-            errors,
-            coded: None,
-            trial: None,
-            over: false,
-        };
-        match sequence {
-            Sequence::Alone => part.coded = Some(alone(&part.lens, &b.seq, params, platform)?),
-            Sequence::Hold => part.seq = Arc::new(PackedBases::new(b.seq)),
-            Sequence::Try(_) | Sequence::Skip => {}
+    /// Wait until its names and qualities are coded.
+    fn wait(&mut self) -> Result<()> {
+        if let Some(coming) = self.coming.take() {
+            let rest = coming.into_inner().map(|c| c.recv());
+            // If coding failed, its error is the one reported.
+            let Ok(Ok(rest)) = rest else {
+                return Err(Error::Malformed("compression stopped"));
+            };
+            self.rest = rest;
         }
-        if let Some((seq, trial)) = begun {
-            part.seq = seq;
-            part.trial = Some(trial);
-        }
-        Ok(part)
+        Ok(())
     }
 
     /// What the encoder needs.
@@ -276,15 +243,16 @@ impl Part {
 
     /// Drop what only the encoder needs.
     pub(super) fn forget_reads(&mut self) {
-        self.seq = Arc::new(PackedBases::Raw(Vec::new()));
+        self.seq = Arc::default();
         self.errors = Vec::new();
     }
 
-    /// About how many bytes the block takes. The same block gives the same number
-    /// anywhere.
+    /// About how many bytes the block takes, once it is all there. The same block gives
+    /// the same number anywhere.
     fn size(&self) -> usize {
         let numbers = self.lens.len() + self.errors.len();
-        self.names.len() + self.qual.coded.len() + self.seq.size() + numbers * size_of::<u32>()
+        let rest = self.rest.names.len() + self.rest.qual.coded.len();
+        rest + self.seq.size() + numbers * size_of::<u32>()
     }
 
     /// Whether the block is within the limits of the shared codec.
@@ -293,111 +261,22 @@ impl Part {
         bases <= MAX_SHARED_BLOCK_BASES && self.lens.len() <= MAX_SHARED_BLOCK_READS
     }
 
-    /// Have the trial given up when it is past `limit` bytes.
-    fn limit_trial(&self, limit: usize) {
-        if let Some(t) = &self.trial {
-            t.limit.store(limit, Ordering::Relaxed);
-        }
-    }
-
-    /// Wait for the trial, if it is under way. If it is not, or its result was lost,
-    /// which takes a panic, the sequence is coded when it is wanted.
-    fn finish_trial(&mut self) -> Result<()> {
-        let done = self.trial.take().and_then(|t| {
-            if !t.taken.swap(true, Ordering::Relaxed) {
-                return None;
-            }
-            t.result.into_inner().ok()?.recv().ok()
-        });
-        if let Some(coded) = done {
-            self.coded = coded?;
-            self.over = self.coded.is_none();
+    /// Take what the trial has found of whether the sequence takes more than `limit` bytes.
+    /// If it does not say, that is seen to later.
+    fn finish_trial(&mut self, limit: usize) -> Result<()> {
+        if let Some(coded) = self
+            .trial
+            .take()
+            .map(|t| t.finish(limit))
+            .transpose()?
+            .flatten()
+        {
+            self.over = coded.is_none();
+            self.coded = coded;
         }
         Ok(())
     }
 }
-
-/// Codes blocks without the reference beside the pool.
-pub(super) struct Trials {
-    pool: rayon::ThreadPool,
-    params: Arc<Params>,
-    platform: Platform,
-    /// Trials that have not ended.
-    open: Arc<AtomicUsize>,
-}
-
-impl Trials {
-    /// With a quarter of `threads`, or `None` if that is not one.
-    fn new(threads: usize, params: &Params, platform: Platform) -> Result<Option<Self>> {
-        let n = (threads / 4).min(MAX_TRIALS);
-        if n == 0 {
-            return Ok(None);
-        }
-        Ok(Some(Trials {
-            pool: build_pool(n)?,
-            params: Arc::new(params.clone()),
-            platform,
-            open: Arc::default(),
-        }))
-    }
-
-    /// Threads at work.
-    fn busy(&self) -> usize {
-        let open = self.open.load(Ordering::Relaxed);
-        open.min(self.pool.current_num_threads())
-    }
-
-    /// Start coding a block.
-    fn start(&self, lens: Vec<u32>, seq: Arc<PackedBases>) -> Trial {
-        let (tx, rx) = sync_channel(1);
-        let (params, platform) = (Arc::clone(&self.params), self.platform);
-        let taken = Arc::new(AtomicBool::new(false));
-        let limit = Arc::new(AtomicUsize::new(usize::MAX));
-        let trial = Trial {
-            taken: Arc::clone(&taken),
-            limit: Arc::clone(&limit),
-            result: Mutex::new(rx),
-        };
-        let open = Arc::clone(&self.open);
-        open.fetch_add(1, Ordering::Relaxed);
-        self.pool.spawn(move || {
-            if !taken.swap(true, Ordering::Relaxed) {
-                // Nothing waits for it if compression has stopped.
-                let _ = tx.send(alone_within(
-                    &lens,
-                    &seq.to_vec(),
-                    &params,
-                    platform,
-                    &limit,
-                ));
-            }
-            open.fetch_sub(1, Ordering::Relaxed);
-        });
-        trial
-    }
-}
-
-/// Which blocks make up a chunk.
-struct ChunkSize {
-    spots: usize,
-    bases: u64,
-    /// Spots a chunk is to hold.
-    target: usize,
-}
-
-impl ChunkSize {
-    /// Count in the next block. Returns whether it completes the chunk.
-    fn add(&mut self, spots: usize, bases: u64) -> bool {
-        self.spots += spots;
-        self.bases += bases;
-        // Stop while another block of the usual size still fits.
-        self.spots >= self.target || self.bases + MAX_SHARED_BLOCK_BASES > MAX_CHUNK_BASES
-    }
-}
-
-/// Most trials run at once. Each has a model of its own, hundreds of megabytes, and
-/// more of them do not get through the blocks any sooner.
-const MAX_TRIALS: usize = 4;
 
 /// Code a block's sequence without the reference.
 pub(super) fn alone(
@@ -411,7 +290,7 @@ pub(super) fn alone(
 
 /// [`alone`], or `None` if that takes more than `limit` bytes, which another thread may
 /// lower meanwhile.
-fn alone_within(
+pub(super) fn alone_within(
     lens: &[u32],
     seq: &[u8],
     params: &Params,
@@ -427,9 +306,9 @@ fn alone_within(
 /// Compress short reads against a reference built from them, if that makes the archive
 /// smaller, and as the plain layout otherwise. `next` is as for [`drive`].
 ///
-/// One thread cuts the input into blocks, one keeps the pool coding names and quality
-/// and gathers blocks into chunks, and the calling thread codes the sequence of one
-/// chunk after another.
+/// One thread cuts the input into blocks, one gathers those into chunks and keeps the pool
+/// coding names and quality, and the calling thread codes the sequence of one chunk after
+/// another.
 /// Which layout is smaller is decided on the first chunk, before anything is written.
 pub(crate) fn compress_shared<W, F>(
     writer: W,
@@ -478,122 +357,47 @@ where
     }
 
     let pool = &build_pool(params.threads)?;
-    let params = &params;
-    let group = usize::from(group_size.max(1));
-    // Set once the plain layout is chosen, to have the sequence coded with the rest. That
-    // only saves time: a block is the same bytes whichever thread codes its sequence.
-    let plain = &AtomicBool::new(false);
-    // The quality table, or that there is none. Set when the first chunk is complete.
-    let table = &OnceLock::<Option<QualityTable>>::new();
-    // The first chunk is coded both ways. The way without the reference needs nothing
-    // from the rest, so it starts as soon as a block is parsed, a few at a time and
-    // beside the pool, which takes fewer blocks meanwhile. With too few threads to spare
-    // any, it waits for the chunk.
-    let trials = Trials::new(pool.current_num_threads(), params, platform)?;
+    let threads = pool.current_num_threads();
+    let (plain, table) = (&AtomicBool::new(false), &OnceLock::new());
+    let (queue, room) = (&ahead_queue(threads), &Room::new(&settings, threads));
+    let novelty = &Novelty::default();
+    let setup = Setup {
+        params: &params,
+        settings: &settings,
+        platform,
+        group: usize::from(group_size.max(1)),
+        threads,
+        plain,
+        table,
+        queue,
+        room,
+        novelty,
+    };
     let stopped = || Error::Malformed("compression stopped");
     std::thread::scope(|threads| {
-        let (raw_tx, raw_rx) = sync_channel::<TextBlock>(2);
-        let (chunk_tx, chunk_rx) = sync_channel::<Vec<Part>>(1);
-        let reader = threads.spawn(move || -> Result<()> {
-            while let Some(b) = next()? {
-                if raw_tx.send(b).is_err() {
-                    break;
-                }
-            }
-            Ok(())
-        });
-        let empty = |target| ChunkSize {
-            spots: 0,
-            bases: 0,
-            target,
-        };
-        let mut filling = empty(settings.first_chunk_spots);
-        let later = settings.chunk_spots;
+        let (events_tx, events_rx) = channel();
+        let (chunk_tx, chunk_rx) = channel();
+        let events = events_tx.clone();
+        let reader = threads.spawn(move || feed(next, setup, events));
         let coder = threads.spawn(move || -> Result<()> {
-            let mut chunk = Vec::new();
-            let mut first_chunk = true;
-            // As `filling`, but of blocks on their way in, to know those that are tried.
-            let mut coming = trials.is_some().then(|| empty(filling.target));
-            let mut first = raw_rx.recv().ok().map(TextBlock::parse);
-            let fitted = match &first {
-                Some(b) if static_wanted(params, group) => {
-                    pool.install(|| fit_block(b, group, params.quality_binning))?
-                }
-                _ => None,
-            };
-            let mut gate = TableGate::new(fitted.as_ref(), params.encrypt.is_some());
-            let decide = |gate: &mut TableGate, chunk: &mut [Part]| {
-                let kept = gate.close();
-                chunk.iter_mut().for_each(|p| gate.settle(&mut p.qual));
-                let _ = table.set(fitted.clone().filter(|_| kept));
-            };
-            map_ordered_beside(
-                pool,
-                || pool.current_num_threads() - trials.as_ref().map_or(0, Trials::busy),
-                || {
-                    let parsed = first.take().map(Cut::Parsed);
-                    let next = parsed.or_else(|| raw_rx.recv().ok().map(Cut::Text));
-                    Ok(next.map(|b| {
-                        let tried = coming.is_some();
-                        let (reads, bases) = b.size();
-                        coming = coming.take().and_then(|mut c| {
-                            let full = c.add(reads / group, bases as u64);
-                            (!full).then_some(c)
-                        });
-                        (b, tried)
-                    }))
-                },
-                |(b, tried)| {
-                    // Not once it is known that the archive has no table.
-                    let from = fitted
-                        .as_ref()
-                        .filter(|_| !matches!(table.get(), Some(None)));
-                    let sequence = match (plain.load(Ordering::Relaxed), &trials) {
-                        (true, _) => Sequence::Alone,
-                        (false, Some(trials)) if tried => Sequence::Try(trials),
-                        (false, _) => Sequence::Hold,
-                    };
-                    let quality = EitherWay {
-                        table: from,
-                        group,
-                        at_once: false,
-                    };
-                    Part::code(b.parse(), params, platform, sequence, &quality)
-                },
-                |mut part| {
-                    gate.pass(&mut part.qual);
-                    let bases = part.lens.iter().map(|&l| u64::from(l)).sum();
-                    let full = filling.add(part.lens.len() / group, bases);
-                    chunk.push(part);
-                    if full {
-                        filling = empty(later);
-                        let mut full = std::mem::take(&mut chunk);
-                        if first_chunk {
-                            decide(&mut gate, &mut full);
-                        }
-                        first_chunk = false;
-                        chunk_tx.send(full).map_err(|_| stopped())?;
-                    }
-                    Ok(())
-                },
-            )?;
-            if !chunk.is_empty() {
-                if first_chunk {
-                    decide(&mut gate, &mut chunk);
-                }
-                chunk_tx.send(chunk).map_err(|_| stopped())?;
-            }
-            Ok(())
+            // Whatever comes of this, nobody is to wait for it.
+            let _close = CloseRoom(setup.room);
+            let work = |job| setup.work(job, &events_tx);
+            work_beside(pool, setup.queue, work, || {
+                gather_chunks(setup, &events_rx, chunk_tx)
+            })?
         });
-        let written = write_chunks(
-            writer, &settings, params, group_size, platform, pool, plain, table, chunk_rx,
-        );
+        let chunks = Chunks {
+            chunks: chunk_rx,
+            room: setup.room,
+        };
+        let written = write_chunks(writer, setup, group_size, pool, chunks);
         let coded = coder.join().unwrap_or_else(|_| Err(stopped()));
         let read = reader.join().unwrap_or_else(|_| Err(stopped()));
         // The cause comes before what it led to.
         read?;
-        let w = written?;
         coded?;
+        let w = written?;
         log_quality_coders();
         w.finish()
     })
@@ -693,7 +497,13 @@ impl<W: Write> Archive<W> {
 
     fn block(&mut self, part: &Part, seq: &[u8]) -> Result<()> {
         let n = part.lens.len();
-        let payload = join_block_payload(&part.digests, n, &part.names, seq, &part.qual.coded)?;
+        let Rest {
+            digests,
+            names,
+            qual,
+            ..
+        } = &part.rest;
+        let payload = join_block_payload(digests, n, names, seq, &qual.coded)?;
         let (out, stats, index) = (&mut self.out, &mut self.stats, &mut self.index);
         write_block(out, n, payload, stats, index, self.cipher.as_ref())
     }
@@ -710,22 +520,24 @@ impl<W: Write> Archive<W> {
 }
 
 /// Code the sequence of each chunk and write the archive up to its footer.
-#[allow(clippy::too_many_arguments)]
 fn write_chunks<W: Write>(
     writer: W,
-    settings: &SharedReference,
-    params: &Params,
+    setup: Setup<'_>,
     group_size: u8,
-    platform: Platform,
     pool: &rayon::ThreadPool,
-    plain: &AtomicBool,
-    table: &OnceLock<Option<QualityTable>>,
-    // Taken by value: dropped on the way out, which lets the other threads stop if
-    // writing failed.
-    chunks: Receiver<Vec<Part>>,
+    chunks: Chunks<'_>,
 ) -> Result<Archive<W>> {
+    // Lets the other threads stop if writing fails.
+    let _close = CloseRoom(setup.room);
+    let Setup {
+        params,
+        settings,
+        platform,
+        group,
+        ..
+    } = setup;
     let alone = |lens: &[u32], seq: &[u8]| alone(lens, seq, params, platform);
-    let Ok(mut parts) = chunks.recv() else {
+    let Some(mut parts) = chunks.next() else {
         // Reading or coding failed, and its error is the one reported.
         return Err(Error::Malformed("compression stopped"));
     };
@@ -733,39 +545,43 @@ fn write_chunks<W: Write>(
         (n + p.lens.len() as u64, b + p.seq.len() as u64)
     });
     let mut encoder = Encoder::new(settings.codec(bases / reads.max(1)))?;
-    let group = usize::from(group_size.max(1));
 
     let pending = Pending::begin(pool, &mut encoder, parts.iter().map(Part::piece), group)?;
     // With more to come, this chunk will be coded again, if the reference pays.
     let mut next = match settings.build_first_spots {
         0 => None,
-        _ => chunks.recv().ok(),
+        _ => chunks.next(),
     };
     let within = |lens: &[u32], seq: &[u8], limit| {
         alone_within(lens, seq, params, platform, &AtomicUsize::new(limit))
     };
-    let mut coded = pool.install(|| pending.finish(&mut parts, group, true, within))?;
+    let mut coded = pending.finish(pool, &mut parts, group, true, within)?;
     let (with, mut without) = coded.sizes();
     if with >= without && pool.install(|| coded.complete(&parts, alone))? {
         without = coded.sizes().1;
     }
     let shared = with < without;
     info!(with, without, shared, "tried a shared reference");
-    let table = table.get().cloned().flatten();
+    if !shared {
+        setup.plain.store(true, Ordering::Relaxed);
+    }
+    // The header has the quality table, which is chosen on the qualities of this chunk.
+    parts.iter_mut().try_for_each(Part::wait)?;
+    let table = setup.table.get().cloned().flatten();
     let bit = shared.then_some(crate::feature::SHARED_REFERENCE);
     let mut ar = Archive::new(writer, params, group_size, platform, bit, table)?;
     if !shared {
-        plain.store(true, Ordering::Relaxed);
         drop(encoder);
         for (part, seq) in parts.iter().zip(&coded.alone) {
             ar.block(part, seq.stream().unwrap_or_default())?;
         }
         drop((parts, coded));
-        while let Some(parts) = next.take().or_else(|| chunks.recv().ok()) {
+        while let Some(mut parts) = next.take().or_else(|| chunks.next()) {
+            parts.iter_mut().try_for_each(Part::wait)?;
             let seqs: Vec<Vec<u8>> = pool.install(|| {
                 parts
                     .par_iter()
-                    .map(|p| match &p.coded {
+                    .map(|p| match &p.rest.coded {
                         Some(seq) => Ok(seq.clone()),
                         None => alone(&p.lens, &p.seq.to_vec()),
                     })
@@ -803,12 +619,14 @@ fn write_chunks<W: Write>(
         if !small.is_empty() {
             hold(small);
         }
-        while let Some(chunk) = next.take() {
+        while let Some(mut chunk) = next.take() {
             let (reads, errors) = gather(pool, chunk.iter().map(Part::piece), group)?;
             pool.install(|| encoder.learn(&reads, &errors))?;
             drop(reads);
+            // Whether to go on depends on how much the chunk takes, all of it.
+            chunk.iter_mut().try_for_each(Part::wait)?;
             if hold(chunk) {
-                next = chunks.recv().ok();
+                next = chunks.next();
             }
         }
         pool.install(|| encoder.end_learning());
@@ -824,7 +642,7 @@ fn write_chunks<W: Write>(
     std::thread::scope(|threads| {
         let (tx, rx) = sync_channel::<Encoded>(0);
         let encoding = threads.spawn(move || -> Result<()> {
-            while let Some(mut parts) = held.pop_front().or_else(|| chunks.recv().ok()) {
+            while let Some(mut parts) = held.pop_front().or_else(|| chunks.next()) {
                 // Only now that something follows is a better reference worth
                 // anything.
                 let rewrite = pool.install(|| encoder.rewrite())?;
@@ -845,7 +663,8 @@ fn write_chunks<W: Write>(
                 if let Some(body) = rewrite {
                     ar.frame(FrameKind::Rewrite, &body)?;
                 }
-                let coded = pool.install(|| chunk.finish(&mut parts, group, false, within))?;
+                let coded = chunk.finish(pool, &mut parts, group, false, within)?;
+                parts.iter_mut().try_for_each(Part::wait)?;
                 coded.write(&mut ar, &parts)?;
             }
             Ok(())
@@ -952,6 +771,7 @@ impl Pending {
     /// bytes.
     pub(super) fn finish(
         self,
+        pool: &rayon::ThreadPool,
         parts: &mut [Part],
         group: usize,
         both: bool,
@@ -998,7 +818,9 @@ impl Pending {
             vec![usize::MAX; parts.len()]
         };
         for (p, &limit) in parts.iter().zip(&limits) {
-            p.limit_trial(limit);
+            if let Some(t) = &p.trial {
+                t.limit_to(limit);
+            }
         }
         let mut starts = vec![0];
         for (i, n) in spots.iter().enumerate() {
@@ -1006,10 +828,7 @@ impl Pending {
         }
         let (literals, order) = coded.detach();
         // The blocks without the reference, and which of them are stored that way.
-        let try_alone = || -> Result<(Vec<Alone>, Vec<bool>)> {
-            for p in parts.iter_mut() {
-                p.finish_trial()?;
-            }
+        let try_alone = |parts: &mut [Part]| -> Result<(Vec<Alone>, Vec<bool>)> {
             let tried = parts.par_iter_mut().enumerate().map(|(i, p)| {
                 if both || barred[i] || taken[i] * 80 > bases_of(p) * TRY_ALONE_ABOVE {
                     if p.over || p.coded.is_some() {
@@ -1037,21 +856,25 @@ impl Pending {
         // The literals wait for that. What is added to the reference does not. If trials
         // are under way, it is coded beside them, and otherwise once the reads are gone,
         // as it needs memory of its own.
-        let (coded, (alone, omit, literals)) = if both {
-            let (coded, rest) = rayon::join(
-                || coded.finish(),
-                || {
-                    let (alone, omit) = try_alone()?;
-                    let literals = literals.encode(|i| omit[i])?;
-                    Ok::<_, Error>((alone, omit, literals))
-                },
-            );
-            (coded?, rest?)
-        } else {
-            let (alone, omit) = try_alone()?;
-            let (coded, literals) = rayon::join(|| coded.finish(), || literals.encode(|i| omit[i]));
-            (coded?, (alone, omit, literals?))
-        };
+        let mut added = None;
+        let to = &mut added;
+        let (alone, omit, literals) = pool.in_place_scope(|scope| -> Result<_> {
+            let mut add = Some(move || *to = Some(coded.finish()));
+            let mut start = |now: bool| {
+                if let Some(add) = add.take_if(|_| now) {
+                    scope.spawn(|_| add());
+                }
+            };
+            start(both);
+            for (p, &limit) in parts.iter_mut().zip(&limits) {
+                p.finish_trial(limit)?;
+            }
+            let (alone, omit) = pool.install(|| try_alone(parts))?;
+            start(true);
+            let literals = pool.install(|| literals.encode(|i| omit[i]))?;
+            Ok((alone, omit, literals))
+        })?;
+        let coded = added.ok_or(Error::Malformed("block worker terminated"))??;
         let slices = coded
             .blocks
             .into_iter()

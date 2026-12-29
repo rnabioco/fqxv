@@ -18,7 +18,7 @@ fn mix(mut x: u64) -> u64 {
 /// `reversed` says the canonical form is the reverse complement. K-mers spanning
 /// anything but A/C/G/T are skipped.
 #[inline]
-pub(crate) fn sampled_kmers(s: &[u8], sample_bits: u32, mut f: impl FnMut(usize, u64, bool)) {
+pub fn sampled_kmers(s: &[u8], sample_bits: u32, mut f: impl FnMut(usize, u64, bool)) {
     const MASK: u64 = (1 << (2 * K)) - 1;
     let sample = (1u64 << sample_bits) - 1;
     let (mut fwd, mut rev, mut run) = (0u64, 0u64, 0usize);
