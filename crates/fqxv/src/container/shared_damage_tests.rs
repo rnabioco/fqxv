@@ -680,3 +680,28 @@ fn a_block_alone_says_what_it_needs() {
     let e = decode_block_contents(&l.mid[i][FRAME_HEAD_LEN..]).unwrap_err();
     assert!(e.to_string().contains("SequenceReader"), "{e}");
 }
+
+/// A file of markers that each claim the rest of it, behind an intact archive without its
+/// footer, is given up on. Checking every claim took time in the square of its length
+/// (#471).
+#[test]
+fn a_file_full_of_false_markers_is_given_up_on() {
+    const MARKERS: usize = 1 << 18;
+    let archive = pack(&files(2, 500, 40), params());
+    let end = footer_of(&archive).start as usize;
+    for magic in [BLOCK_MAGIC, FRAME_MAGIC] {
+        let mut forged = archive[..end].to_vec();
+        for left in (1..=MARKERS as u64).rev() {
+            forged.extend_from_slice(&magic);
+            forged.extend_from_slice(&(20 * left).to_le_bytes()[..8]);
+            forged.extend_from_slice(&[1; 8]);
+        }
+        forged.resize(forged.len() + 64, 0);
+        let r = recover(&forged, 2);
+        assert!(
+            matches!(r, Err(Error::Malformed(_))),
+            "{:?}",
+            r.map(|r| r.1)
+        );
+    }
+}

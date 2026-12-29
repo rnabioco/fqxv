@@ -21,6 +21,7 @@ use fqxv_shortref::{
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -275,8 +276,8 @@ pub(crate) struct BlockRefs {
     pub(crate) first_slice: u32,
 }
 
-/// A coded slice, and how many bases it holds.
-type Slice<'a> = (&'a [u8], usize);
+/// Where a coded slice is in the stream, and how many bases it holds.
+type Slice = (Range<usize>, usize);
 
 impl BlockRefs {
     /// Put a stream together from slices and the bases each decodes to.
@@ -302,8 +303,8 @@ impl BlockRefs {
         Ok(out)
     }
 
-    /// Read a stream back into its slices, each with its number of bases.
-    pub(crate) fn parse(stream: &[u8]) -> Result<(Self, Vec<Slice<'_>>)> {
+    /// Read a stream back: where its slices are, each with its number of bases.
+    pub(crate) fn parse(stream: &[u8]) -> Result<(Self, Vec<Slice>)> {
         let mut c = Cursor::new(stream);
         c.u8()?;
         let refs = BlockRefs {
@@ -320,7 +321,11 @@ impl BlockRefs {
         }
         let slices = sizes
             .into_iter()
-            .map(|(len, bases)| Ok((c.take(len)?, bases)))
+            .map(|(len, bases)| {
+                let at = stream.len() - c.rest().len();
+                c.take(len)?;
+                Ok((at..at + len, bases))
+            })
             .collect::<Result<_>>()?;
         if !c.rest().is_empty() {
             return Err(Error::Malformed("bytes after the slices of a block"));
@@ -602,21 +607,22 @@ impl<F: Sync> Task<'_, F> {
                         Ok((hist, literals)) => {
                             let slices = BlockView::parse(&job.payload)
                                 .and_then(|v| Slices::parse(v.seq, v.n_reads, self.group))
-                                .map(|s| s.list.len());
+                                .map(Arc::new);
                             let hand_in = move |job: Arc<Job<P, T>>, parts| {
                                 completing.spawn(move |_| {
                                     let seq = joined(parts);
                                     self.hand_in(&job, |w| w.sequence = Some(seq));
                                 });
                             };
-                            let n = match slices {
-                                Ok(n) => n,
+                            let slices = match slices {
+                                Ok(s) => s,
                                 Err(e) => {
                                     self.hand_in(&job, |w| w.sequence = Some(Err(e)));
                                     step = steps.recv().ok();
                                     continue;
                                 }
                             };
+                            let n = slices.list.len();
                             let parts = Arc::new(Parts::new(n));
                             if n == 0 {
                                 hand_in(Arc::clone(&job), Vec::new());
@@ -624,16 +630,12 @@ impl<F: Sync> Task<'_, F> {
                             for i in 0..n {
                                 let (job, parts) = (Arc::clone(&job), Arc::clone(&parts));
                                 let literals = Arc::clone(&literals);
+                                let slices = Arc::clone(&slices);
                                 scope.spawn(move |_| {
                                     let rf = (state.reference.reference(), hist);
                                     let part = BlockView::parse(&job.payload).and_then(|v| {
                                         let matched = self.sel.quality && is_matched(v.qual);
-                                        Slices::parse(v.seq, v.n_reads, self.group)?.decode(
-                                            i,
-                                            rf,
-                                            &literals.0,
-                                            matched,
-                                        )
+                                        slices.decode(v.seq, i, rf, &literals.0, matched)
                                     });
                                     drop(literals);
                                     if let Some(parts) = parts.put(i, part) {
@@ -898,16 +900,17 @@ pub(crate) fn decode_block_against(
 /// Read lengths and bases of a slice, and where its reads match the reference.
 type Part = (Vec<u32>, Vec<u8>, Matches);
 
-/// The slices of a block, checked against its reads.
-struct Slices<'a> {
+/// The slices of a block, checked against its reads. Read once, and shared by the tasks
+/// that decode them.
+struct Slices {
     refs: BlockRefs,
-    list: Vec<Slice<'a>>,
+    list: Vec<Slice>,
     spots: usize,
     group: usize,
 }
 
-impl<'a> Slices<'a> {
-    fn parse(seq: &'a [u8], n_reads: usize, group: usize) -> Result<Self> {
+impl Slices {
+    fn parse(seq: &[u8], n_reads: usize, group: usize) -> Result<Self> {
         let (refs, list) = BlockRefs::parse(seq)?;
         if n_reads > MAX_SHARED_BLOCK_READS {
             return Err(Error::Malformed("block states too many reads"));
@@ -924,14 +927,17 @@ impl<'a> Slices<'a> {
         })
     }
 
+    /// Decode slice `i` of the stream `seq` that this was read from.
     fn decode(
         &self,
+        seq: &[u8],
         i: usize,
         (reference, coverage): (&fqxv_shortref::Reference, &Histogram),
         literals: &ChunkLiterals,
         matched: bool,
     ) -> Result<Part> {
-        let (src, bases) = self.list[i];
+        let (at, bases) = self.list[i].clone();
+        let src = &seq[at];
         let own: Literals<'_> = literals.slice(self.refs.first_slice as usize + i)?;
         let n = SLICE_SPOTS.min(self.spots - i * SLICE_SPOTS);
         let part = fqxv_shortref::decode_slice_matched(
@@ -988,7 +994,7 @@ pub(crate) fn decode_slices(
     let slices = Slices::parse(seq, n_reads, group)?;
     let parts = (0..slices.list.len())
         .into_par_iter()
-        .map(|i| slices.decode(i, rf, literals, matched))
+        .map(|i| slices.decode(seq, i, rf, literals, matched))
         .collect();
     joined(parts)
 }

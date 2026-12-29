@@ -1169,8 +1169,13 @@ pub(crate) struct ReorderedRecords {
 }
 
 impl ReorderedRecords {
-    pub(crate) fn name(&self, i: usize) -> &[u8] {
-        self.names.get(i).map_or(&[], Vec::as_slice)
+    /// A name that comes from the template is made here each time and not kept: a long
+    /// constant part of it would take that much memory for every read.
+    pub(crate) fn name(&self, i: usize) -> Cow<'_, [u8]> {
+        match &self.template {
+            Some(t) => Cow::Owned(t.regenerate(i)),
+            None => Cow::Borrowed(self.names.get(i).map_or(&[], Vec::as_slice)),
+        }
     }
 
     pub(crate) fn seq(&self, i: usize) -> &[u8] {
@@ -1182,17 +1187,13 @@ impl ReorderedRecords {
         at.map_or(&[], |at| &self.quals[at[0]..at[1]])
     }
 
-    /// Make every name that comes from the template, and check the digest if all
-    /// streams are here: for a caller that needs any record at any time.
-    pub(crate) fn complete(mut self, pool: &rayon::ThreadPool) -> Result<Self> {
-        if let Some(t) = self.template.take() {
-            let names = (0..self.n).into_par_iter().map(|j| t.regenerate(j));
-            self.names = pool.install(|| names.collect());
-        }
+    /// Check the digest if all streams are here: for a caller that needs any record at any
+    /// time.
+    pub(crate) fn check(self) -> Result<Self> {
         if self.digest.is_some() {
             let mut od = OutputDigest::new();
             for i in 0..self.n {
-                od.push(self.name(i), self.seq(i), self.qual(i));
+                od.push(&self.name(i), self.seq(i), self.qual(i));
             }
             od.check(self.digest)?;
         }
@@ -1580,6 +1581,34 @@ mod tests {
             let rt = GlobalReference::decode_blocked(&payload).unwrap();
             assert_eq!(rt.raw_bases(), r.raw_bases());
             assert_eq!(rt.contig_lens(), r.contig_lens());
+        }
+    }
+
+    /// Names from a template are not kept for every read, whatever its constant part
+    /// adds up to (#471).
+    #[test]
+    fn names_from_a_template_are_made_when_asked_for() {
+        let long = "x".repeat(5000);
+        let name = |i: usize| format!("{long}.{i}");
+        let input: String = (1..=50)
+            .map(|i| format!("@{}\nACGTACGTAA\n+\nIIIIFFFFHH\n", name(i)))
+            .collect();
+        let params = Params {
+            reorder: true,
+            regenerate_names: true,
+            ..Params::default()
+        };
+        let mut archive = Vec::new();
+        compress_clustered_forced(input.as_bytes(), &mut archive, params, 1).unwrap();
+        let mut r = &archive[..];
+        let header = read_header(&mut r).unwrap();
+        let pool = build_pool(2).unwrap();
+        let all = StreamSelection::ALL;
+        let records = decode_reordered_records(r, &pool, &header, all).unwrap();
+        let records = records.check().unwrap();
+        assert!(records.template.is_some() && records.names.is_empty());
+        for i in 0..records.n {
+            assert_eq!(*records.name(i), *name(i + 1).as_bytes());
         }
     }
 

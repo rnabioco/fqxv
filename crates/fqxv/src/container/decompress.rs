@@ -747,6 +747,42 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     Ok(rec)
 }
 
+/// The payload of row group `i`, still sealed in an encrypted archive. It must end where
+/// the next one starts: if blocks could overlap, a file of block heads would have most of
+/// itself read again for each.
+pub(crate) fn read_listed_block<R: Read + Seek>(
+    r: &mut R,
+    footer: &Footer,
+    i: usize,
+) -> Result<Vec<u8>> {
+    let (start, end) = footer.block_bounds(i);
+    r.seek(SeekFrom::Start(start))?;
+    read_block(&mut r.by_ref().take(end - start), i as u64)?.ok_or(Error::Malformed(
+        "row-group offset points at the terminator",
+    ))
+}
+
+/// What a search for markers may still spend on checksums that do not hold, in bytes.
+/// In a damaged archive those are of the damaged pieces, which together are no longer than
+/// the file. A file made of markers that each claim the rest of it would cost its length
+/// squared.
+pub(crate) struct SearchRoom(u64);
+
+impl SearchRoom {
+    /// For a search through `len` bytes. The factor leaves room for damaged lengths.
+    pub(crate) fn new(len: u64) -> Self {
+        SearchRoom(len.saturating_mul(16))
+    }
+
+    /// Count a marker whose `len` bytes were read in vain.
+    pub(crate) fn spend(&mut self, len: u64) -> Result<()> {
+        self.0 = self.0.checked_sub(len).ok_or(Error::Malformed(
+            "too many false block markers to search for blocks",
+        ))?;
+        Ok(())
+    }
+}
+
 /// [`recover_via_footer`] for a grouped archive: the surviving blocks' reads, in
 /// original order.
 fn recover_grouped<R: Read + Seek, W: Write>(
@@ -761,12 +797,9 @@ fn recover_grouped<R: Read + Seek, W: Write>(
     let mut rec = Recovery::default();
     let mut restorer = Restorer::new(spool, cipher.is_some());
     for (i, &(off, read_count)) in footer.groups.iter().enumerate() {
+        let payload = read_listed_block(r, footer, i);
         let i = i as u64;
-        r.seek(SeekFrom::Start(off))?;
-        let outcome = read_block(r, i).and_then(|payload| {
-            let payload = payload.ok_or(Error::Malformed(
-                "row-group offset points at the terminator",
-            ))?;
+        let outcome = payload.and_then(|payload| {
             let payload = open_block_payload(&payload, cipher.map(|c| (c, i)))?;
             let framed = pool.install(|| {
                 let parts = decode_block_parts(&payload, Shared::default())?;
@@ -812,18 +845,13 @@ fn recover_via_footer<R: Read + Seek, W: Write>(
     let mut rec = Recovery::default();
     let mut w = BufWriter::new(writer);
     for (i, &(off, read_count)) in footer.groups.iter().enumerate() {
-        r.seek(SeekFrom::Start(off))?;
         // read_block checks the marker, bounds the length, and verifies the CRC;
         // any failure — bad marker/CRC, truncation, a decrypt failure, or a
         // decode error — drops just this group.
-        let outcome = match read_block(r, i as u64) {
-            Ok(Some(payload)) => open_block_payload(&payload, cipher.map(|c| (c, i as u64)))
-                .and_then(|buf| pool.install(|| decode_block(&buf, shared))),
-            Ok(None) => Err(Error::Malformed(
-                "row-group offset points at the terminator",
-            )),
-            Err(e) => Err(e),
-        };
+        let outcome = read_listed_block(r, footer, i).and_then(|payload| {
+            let buf = open_block_payload(&payload, cipher.map(|c| (c, i as u64)))?;
+            pool.install(|| decode_block(&buf, shared))
+        });
         match outcome {
             Ok((reads, fastq)) => {
                 w.write_all(&fastq)?;
@@ -868,6 +896,7 @@ fn recover_via_scan<R: Read + Seek, W: Write>(
     let mut region = Vec::new();
     r.read_to_end(&mut region)?;
 
+    let mut room = SearchRoom::new(region.len() as u64);
     let mut rec = Recovery::default();
     let mut w = BufWriter::new(writer);
     let mut pos = 0usize;
@@ -877,7 +906,7 @@ fn recover_via_scan<R: Read + Seek, W: Write>(
             break;
         };
         let m = pos + rel;
-        match read_frame_at(&region, m) {
+        match read_frame_at(&region, m, &mut room)? {
             Some((len, payload)) => {
                 match pool.install(|| decode_block(payload, shared)) {
                     Ok((reads, fastq)) => {
@@ -913,15 +942,26 @@ fn find_block_marker(buf: &[u8]) -> Option<usize> {
 /// If a valid data-block frame starts at `region[m]`, return its payload length
 /// and the CRC-verified payload slice. `None` for the terminator (`len == 0`), a
 /// bad/oversized length, a frame that runs past the buffer, or a CRC mismatch —
-/// i.e. a false-positive marker or a corrupt frame.
-fn read_frame_at(region: &[u8], m: usize) -> Option<(usize, &[u8])> {
-    let (len, expected) = parse_frame_head(region.get(m..m + FRAME_HEAD_LEN)?)?;
-    if len == 0 || len > MAX_BLOCK_PAYLOAD {
-        return None;
+/// i.e. a false-positive marker or a corrupt frame. An error if checksums that do not
+/// hold have used up `room`.
+fn read_frame_at<'a>(
+    region: &'a [u8],
+    m: usize,
+    room: &mut SearchRoom,
+) -> Result<Option<(usize, &'a [u8])>> {
+    let head = region.get(m..m + FRAME_HEAD_LEN).and_then(parse_frame_head);
+    let Some((len, expected)) = head.filter(|h| (1..=MAX_BLOCK_PAYLOAD).contains(&h.0)) else {
+        return Ok(None);
+    };
+    let body = m + FRAME_HEAD_LEN;
+    let Some(payload) = region.get(body..body + len as usize) else {
+        return Ok(None);
+    };
+    if !crc_holds(crc32c(payload), expected) {
+        room.spend(len)?;
+        return Ok(None);
     }
-    let len = len as usize;
-    let payload = region.get(m + FRAME_HEAD_LEN..m + FRAME_HEAD_LEN + len)?;
-    crc_holds(crc32c(payload), expected).then_some((len, payload))
+    Ok(Some((len as usize, payload)))
 }
 
 #[cfg(test)]

@@ -483,7 +483,7 @@ where
     I: Fn() -> S + Sync,
     V: Fn(&mut S, u64, RecordRef<'_>) -> Result<()> + Sync,
 {
-    let rr = decode_reordered_records(r, pool, header, sel)?.complete(pool)?;
+    let rr = decode_reordered_records(r, pool, header, sel)?.check()?;
     let n = rr.n;
     let chunk = n
         .div_ceil(pool.current_num_threads().max(1) * 8)
@@ -501,6 +501,7 @@ where
                 for i in a..b {
                     let (name, seq, qual) = (rr.name(i), rr.seq(i), rr.qual(i));
                     bytes += (name.len() + seq.len() + qual.len()) as u64;
+                    let name = &name[..];
                     visit(&mut st, i as u64, RecordRef { name, seq, qual })?;
                 }
                 states.put(st);

@@ -243,13 +243,10 @@ fn by_footer<R: Read + Seek, W: Write>(
                 }
             }
         }
-        r.seek(SeekFrom::Start(at))?;
-        let payload = read_block(r, i)
-            .and_then(|p| p.ok_or(Error::Malformed("row group starts at the terminator")))
-            .and_then(|p| match cipher {
-                Some(c) => Ok(c.open_block(i, &p)?),
-                None => Ok(p),
-            });
+        let payload = read_listed_block(r, footer, i as usize).and_then(|p| match cipher {
+            Some(c) => Ok(c.open_block(i, &p)?),
+            None => Ok(p),
+        });
         s.block(i, Some(reads), payload)?;
     }
     Ok(())
@@ -267,6 +264,7 @@ fn by_markers<R: Read + Seek, W: Write>(
         pos: start,
         window: Vec::new(),
         window_at: start,
+        room: SearchRoom::new(end.saturating_sub(start)),
     };
     // Frames found, and how many there must have been.
     let (mut found, mut expected) = (0u64, 0u64);
@@ -308,6 +306,8 @@ struct Scan<'a, R> {
     /// Part of the file, and where it starts.
     window: Vec<u8>,
     window_at: u64,
+    /// Shared by the pieces that turn out not to be whole.
+    room: SearchRoom,
 }
 
 enum Piece {
@@ -382,14 +382,22 @@ impl<R: Read + Seek> Scan<'_, R> {
         let body = self.pos + head_len;
         let mut payload = self.read(body, len)?;
         let whole = crc_holds(crc32c(&payload), crc);
+        if !is_frame && whole {
+            return Ok(Some((Piece::Block(payload), head_len + len)));
+        }
         if !is_frame {
-            return Ok(whole.then_some((Piece::Block(payload), head_len + len)));
+            self.room.spend(len)?;
+            return Ok(None);
         }
         if whole {
             return Ok(Some((Piece::Frame(payload, false), head_len + len)));
         }
         let parity = self.read(body + len, parity_len(len))?;
         let whole = payload.len() as u64 == len && repair(&mut payload, &parity, crc);
-        Ok(whole.then_some((Piece::Frame(payload, true), head_len + len)))
+        if !whole {
+            self.room.spend(len)?;
+            return Ok(None);
+        }
+        Ok(Some((Piece::Frame(payload, true), head_len + len)))
     }
 }

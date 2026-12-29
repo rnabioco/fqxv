@@ -242,13 +242,13 @@ pub(crate) fn quick_check_blocks(file: &File, footer: &Footer, threads: usize) -
     let pool = build_pool(threads)?;
     pool.install(|| {
         let groups = footer.groups.par_iter().enumerate();
-        groups.try_for_each(|(i, &(off, _read_count))| check_block_at(file, i, off))
+        groups.try_for_each(|(i, _)| check_block_at(file, i, footer.block_bounds(i)))
     })
 }
 
-/// Check the stored CRC of block `i`, whose frame is at `off`.
+/// Check the stored CRC of block `i`, whose frame is at `off` and ends by `end`.
 #[cfg(unix)]
-fn check_block_at(file: &File, i: usize, off: u64) -> Result<()> {
+fn check_block_at(file: &File, i: usize, (off, end): (u64, u64)) -> Result<()> {
     use std::os::unix::fs::FileExt;
 
     let mut head = [0u8; FRAME_HEAD_LEN];
@@ -266,6 +266,9 @@ fn check_block_at(file: &File, i: usize, off: u64) -> Result<()> {
     }
     if len > MAX_BLOCK_PAYLOAD {
         return Err(Error::Malformed("block payload length exceeds the maximum"));
+    }
+    if off + FRAME_HEAD_LEN as u64 + len > end {
+        return Err(Error::Truncated);
     }
     // Fallible allocation: a corrupt-but-in-range length must not abort
     // the process (mirrors `read_block`).
@@ -595,8 +598,9 @@ pub(crate) fn scan_failed_blocks(file: &File, footer: &Footer, threads: usize) -
             .groups
             .par_iter()
             .enumerate()
-            .filter_map(|(i, &(off, _read_count))| {
-                check_block_at(file, i, off).is_err().then_some(i as u64)
+            .filter_map(|(i, _)| {
+                let checked = check_block_at(file, i, footer.block_bounds(i));
+                checked.is_err().then_some(i as u64)
             })
             .collect()
     })
@@ -606,10 +610,8 @@ pub(crate) fn scan_failed_blocks(file: &File, footer: &Footer, threads: usize) -
 pub(crate) fn scan_failed_blocks_serial(file: &File, footer: &Footer) -> Vec<u64> {
     let mut r = BufReader::new(file);
     let mut failed = Vec::new();
-    for (i, &(off, _read_count)) in footer.groups.iter().enumerate() {
-        let ok = r.seek(SeekFrom::Start(off)).is_ok()
-            && matches!(read_block(&mut r, i as u64), Ok(Some(_)));
-        if !ok {
+    for i in 0..footer.groups.len() {
+        if read_listed_block(&mut r, footer, i).is_err() {
             failed.push(i as u64);
         }
     }

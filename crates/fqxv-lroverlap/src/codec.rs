@@ -241,8 +241,8 @@ impl Reference {
         }
         // No read counts here to bound by; the floor spares a small frame of very
         // repetitive contigs.
-        let max = src.len().saturating_mul(MAX_BASES_PER_BYTE).max(1 << 26);
-        let (bytes, contigs) = get_contigs(src, &mut pos, max)?;
+        let mut room = src.len().saturating_mul(MAX_BASES_PER_BYTE).max(1 << 26);
+        let (bytes, contigs) = get_contigs(src, &mut pos, &mut room)?;
         if contigs.last().map_or(0, |c| c.end) != bytes.len() {
             return Err(Error::Corrupt);
         }
@@ -266,11 +266,11 @@ fn put_contigs(out: &mut Vec<u8>, contigs: &[Vec<u8>]) -> Result<(), Error> {
 fn get_contigs(
     src: &[u8],
     pos: &mut usize,
-    max: usize,
+    room: &mut usize,
 ) -> Result<(Vec<u8>, Vec<Range<usize>>), Error> {
     let n_contigs = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
-    let lens_raw = get_stream(src, pos, max)?;
-    let bytes = get_stream(src, pos, max)?;
+    let lens_raw = get_stream(src, pos, room)?;
+    let bytes = get_stream(src, pos, room)?;
     // `n_contigs` is untrusted, so do NOT pre-reserve it (a crafted count is an
     // allocation bomb); each contig length costs at least one varint byte, so the loop
     // errors out of `lens_raw` long before an absurd count is reached.
@@ -288,8 +288,10 @@ fn get_contigs(
     Ok((bytes, contigs))
 }
 
-/// The most bytes any one stream of a block of `n` reads and `total_bases` bases
-/// can hold. The largest hold a varint or so per base or per read.
+/// The most bytes that all streams of a block of `n` reads and `total_bases` bases can
+/// hold together. Most bases cost a byte or less, in a match run or as a literal. The
+/// worst, a tile or an indel of its own that is also an exception, stays below 16, and so
+/// do a read's length and manifest.
 pub(crate) fn stream_cap(n: usize, total_bases: usize) -> usize {
     n.saturating_add(total_bases)
         .saturating_mul(16)
@@ -321,12 +323,12 @@ pub(crate) fn put_stream(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn get_stream(src: &[u8], pos: &mut usize, max: usize) -> Result<Vec<u8>, Error> {
+/// Read a stream framed by [`put_stream`], and take its length off `room`: what the
+/// streams of the block may still hold.
+pub(crate) fn get_stream(src: &[u8], pos: &mut usize, room: &mut usize) -> Result<Vec<u8>, Error> {
     let raw_len = read_varint(src, pos).ok_or(Error::Corrupt)? as usize;
     // The declared length sizes the output, and a few coded bytes can declare any.
-    if raw_len > max {
-        return Err(Error::Corrupt);
-    }
+    *room = room.checked_sub(raw_len).ok_or(Error::Corrupt)?;
     if raw_len == 0 {
         return Ok(Vec::new());
     }
@@ -670,7 +672,7 @@ pub fn encode_against(
 /// Reconstruct the reads from the edit streams, given the reference contigs
 /// `refs`. Shared by [`decode`] (reference read from the block) and
 /// [`decode_against`] (reference supplied by the caller). `pos` must point at the
-/// group-counts stream.
+/// group-counts stream, and `room` is what the streams from there on may hold.
 fn reconstruct(
     src: &[u8],
     pos: &mut usize,
@@ -678,24 +680,27 @@ fn reconstruct(
     lens: &[u32],
     offs: &[usize],
     total_bases: usize,
+    mut room: usize,
 ) -> Result<Vec<u8>, Error> {
     let n = lens.len();
     let n_contigs = refs.len();
 
     // Groups + manifest + streams.
-    let max = stream_cap(n.max(n_contigs), total_bases);
-    let counts_raw = get_stream(src, pos, max)?;
+    // Each contig has a count, however few the reads.
+    room = room.saturating_add(stream_cap(n_contigs, 0));
+    let room = &mut room;
+    let counts_raw = get_stream(src, pos, room)?;
     let mut cp = 0usize;
     let mut counts = Vec::with_capacity(n_contigs + 1);
     for _ in 0..n_contigs + 1 {
         counts.push(read_varint(&counts_raw, &mut cp).ok_or(Error::Corrupt)? as usize);
     }
 
-    let read_ids = get_stream(src, pos, max)?;
-    let kinds = get_stream(src, pos, max)?;
-    let flips = get_stream(src, pos, max)?;
-    let placements = get_stream(src, pos, max)?;
-    let mut edits = EditReader::new(src, pos, max)?;
+    let read_ids = get_stream(src, pos, room)?;
+    let kinds = get_stream(src, pos, room)?;
+    let flips = get_stream(src, pos, room)?;
+    let placements = get_stream(src, pos, room)?;
+    let mut edits = EditReader::new(src, pos, room)?;
 
     let mut seq = vec![0u8; total_bases];
     // Each read is coded once. Without this, a few bytes of manifest could have a long
@@ -736,7 +741,7 @@ fn reconstruct(
             let cs = cs.get(start..).ok_or(Error::Corrupt)?;
 
             let mut read = Vec::with_capacity(lens[r] as usize);
-            edits.replay(cs, lens[r] as usize, &mut read)?;
+            edits.replay::<false>(cs, lens[r] as usize, &mut read)?;
             if flip {
                 read = revcomp_acgt(&read);
             }
@@ -751,14 +756,13 @@ fn reconstruct(
 /// original read order.
 pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let mut pos = 0usize;
-    let (total_bases, lens, offs) = read_header(src, &mut pos, MAGIC, VERSION)?;
+    let (total_bases, lens, offs, mut room) = read_header(src, &mut pos, MAGIC, VERSION)?;
 
     // References, stored inline in a `VERSION` block.
-    let max = stream_cap(lens.len(), total_bases);
-    let (bytes, contigs) = get_contigs(src, &mut pos, max)?;
+    let (bytes, contigs) = get_contigs(src, &mut pos, &mut room)?;
     let refs: Vec<&[u8]> = contigs.into_iter().map(|c| &bytes[c]).collect();
 
-    let seq = reconstruct(src, &mut pos, &refs, &lens, &offs, total_bases)?;
+    let seq = reconstruct(src, &mut pos, &refs, &lens, &offs, total_bases, room)?;
     Ok((lens, seq))
 }
 
@@ -767,9 +771,9 @@ pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
 /// block was coded against.
 pub fn decode_against(reference: &Reference, src: &[u8]) -> Result<(Vec<u32>, Vec<u8>), Error> {
     let mut pos = 0usize;
-    let (total_bases, lens, offs) = read_header(src, &mut pos, MAGIC, VERSION_SHARED)?;
+    let (total_bases, lens, offs, room) = read_header(src, &mut pos, MAGIC, VERSION_SHARED)?;
     let refs: Vec<&[u8]> = reference.consensi.iter().map(Vec::as_slice).collect();
-    let seq = reconstruct(src, &mut pos, &refs, &lens, &offs, total_bases)?;
+    let seq = reconstruct(src, &mut pos, &refs, &lens, &offs, total_bases, room)?;
     Ok((lens, seq))
 }
 
