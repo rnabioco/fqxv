@@ -769,10 +769,10 @@ fn main() -> anyhow::Result<()> {
         },
         Command::Info { .. } | Command::Verify { .. } => errors::Subject::Batch,
     };
-    run(cli).map_err(|e| subject.explain(e))
+    run_command(cli).map_err(|e| subject.explain(e))
 }
 
-fn run(cli: Cli) -> anyhow::Result<()> {
+fn run_command(cli: Cli) -> anyhow::Result<()> {
     init_tracing(cli.verbose, cli.quiet);
     // Color the user-facing summaries only on an interactive stderr with color
     // permitted; honor the `NO_COLOR` convention. Quiet mode prints no summary,
