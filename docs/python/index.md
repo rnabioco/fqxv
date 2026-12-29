@@ -166,7 +166,7 @@ print(info.reads, info.blocks, info.format_version, info.platform)
 `format_version`, `seq_order`, `quality_binning`, `names_bytes`,
 `sequence_bytes`, `quality_bytes`, `platform`, `whole_file_crc`,
 `required_features`, `member_labels`, `grouped`, `encrypted`, `encrypted_bytes`, and, for
-the experimental [fitted quality table](../design/static-quality.md), `static_quality`,
+the [fitted quality table](../design/static-quality.md), `static_quality`,
 `quality_table_bytes` and `static_quality_blocks`.
 `read_metadata()` returns what `compress` recorded about the
 [source files](../cli/compress.md#source-files-and-metadata), and the JSON stored with `--metadata`,

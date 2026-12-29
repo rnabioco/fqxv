@@ -12,7 +12,7 @@ one-crate-per-algorithm codecs plus a container format and CLI.
 ![fqxv compress and decompress demo](docs/images/readme.gif)
 
 **The on-disk format is stable at 1.0** — a number independent of the crate
-version (currently 0.8.x); the format and the software are versioned separately.
+version (currently 0.9.x); the format and the software are versioned separately.
 Archives written today stay readable by later releases: a reader accepts its own
 format major version and tolerates newer minors, additions it can safely ignore
 (a skippable header record) it skips, and anything it cannot — a required feature
@@ -153,7 +153,9 @@ it, or `--rm-source` to compare it with the source and then delete the source. R
 
 **Reading archives with an older fqxv.** fqxv 0.8 and older refuse most archives this
 release writes, with an "upgrade fqxv" error. `--fast` does not avoid that: most Illumina runs
-and all long reads need this release there too. Upgrade everywhere the archives will be
+and all long reads need this release there too. fqxv 0.9 refuses those of most Nanopore runs,
+and most default archives of short reads with binned qualities.
+Upgrade everywhere the archives will be
 read. [Which archives 0.8 can read](docs/cli/compress.md#reading-archives-with-fqxv-08) has
 the details. This release reads every archive that older ones wrote.
 

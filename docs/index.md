@@ -29,7 +29,9 @@ block-based container.
 
     fqxv 0.8 and older refuse most archives this release writes, with an "upgrade fqxv"
     error. `--fast` does not avoid that: most Illumina runs and all long reads need this
-    release there too. Upgrade everywhere the archives will be read.
+    release there too. fqxv 0.9 refuses those of most Nanopore runs,
+    and most default archives of short reads with binned qualities.
+    Upgrade everywhere the archives will be read.
     [Which archives 0.8 can read](cli/compress.md#reading-archives-with-fqxv-08) has the
     details. This release reads every archive that older ones wrote.
 

@@ -45,14 +45,15 @@ every output format, so it drops cleanly into scripts and CI. The verdict is one
 
 ```text
 sample.fqxv
-╭────────────────┬────────┬───────────────────────────╮
-│ check          │ result │ detail                    │
-├────────────────┼────────┼───────────────────────────┤
-│ header         │ ok     │ format v1.0, plain layout │
-│ footer         │ ok     │ 128 blocks, 33200000 …    │
-│ block CRCs     │ ok     │ 128/128 intact            │
-│ whole-file CRC │ ok     │                           │
-╰────────────────┴────────┴───────────────────────────╯
+╭─────────────────┬────────┬───────────────────────────╮
+│ check           │ result │ detail                    │
+├─────────────────┼────────┼───────────────────────────┤
+│ header          │ ok     │ format v1.0, plain layout │
+│ footer          │ ok     │ 20 blocks, 100000 reads   │
+│ source metadata │ ok     │                           │
+│ block CRCs      │ ok     │ 20/20 intact              │
+│ whole-file CRC  │ ok     │                           │
+╰─────────────────┴────────┴───────────────────────────╯
 sample.fqxv: OK
 ```
 
@@ -60,8 +61,8 @@ When a check fails, its row shows `FAIL` and the reason. A whole-file CRC failur
 triggers a block-by-block scan that names the damaged blocks:
 
 ```text
-│ block CRCs     │ FAIL   │ 126/128 intact; failed: 5, 91 │
-│ whole-file CRC │ FAIL   │ digest mismatch               │
+│ block CRCs      │ FAIL   │ 18/20 intact; failed: 6, 9 │
+│ whole-file CRC  │ FAIL   │ digest mismatch            │
 ...
 sample.fqxv: CORRUPT
 ```
@@ -81,8 +82,9 @@ fqxv verify sample.fqxv --tsv
 ```text
 check	result	detail
 header	ok	format v1.0, plain layout
-footer	ok	128 blocks, 33200000 reads
-block CRCs	ok	128/128 intact
+footer	ok	20 blocks, 100000 reads
+source metadata	ok	
+block CRCs	ok	20/20 intact
 whole-file CRC	ok	
 ```
 
@@ -96,8 +98,9 @@ and any `failed_blocks` (`--tsv` and `--json` are mutually exclusive):
   "verdict": "ok",
   "checks": [
     { "name": "header", "ok": true, "detail": "format v1.0, plain layout" },
-    { "name": "footer", "ok": true, "detail": "128 blocks, 33200000 reads" },
-    { "name": "block CRCs", "ok": true, "detail": "128/128 intact" },
+    { "name": "footer", "ok": true, "detail": "20 blocks, 100000 reads" },
+    { "name": "source metadata", "ok": true, "detail": "" },
+    { "name": "block CRCs", "ok": true, "detail": "20/20 intact" },
     { "name": "whole-file CRC", "ok": true, "detail": "" }
   ]
 }
@@ -172,7 +175,7 @@ access can always recompute them for a forged, shorter footer. Without
 passphrase supplied)`, not silently omitted:
 
 ```text
-│ footer auth tag │ ok     │ skipped (no passphrase supplied)                    │
+│ footer auth tag │ ok     │ skipped (no passphrase supplied) │
 ```
 
 With the wrong passphrase that row is `not checked` and the verdict is `NOT CHECKED`,

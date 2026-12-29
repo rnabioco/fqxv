@@ -13,6 +13,15 @@ input's name with the FASTQ/gzip extension replaced by `.fqxv`:
 fqxv compress reads.fastq.gz            # writes reads.fqxv
 ```
 
+When it is done, it says what it wrote ([what each part means](../cli/compress.md#the-summary)):
+
+```text
+compressed reads.fastq.gz -> reads.fqxv
+  6.13 MB -> 681.16 KB  (9.00x, 88.9% saved)
+  single-end · 100,000 reads · Illumina · lossless
+  1.1s · 5.6 MB/s
+```
+
 This writes the smallest lossless archive, which takes time and memory: about 43 GB
 for a 30x human genome, against 9.5 GB with `--fast`, whose archive is 3.1 times the size.
 Use `--fast` on smaller machines. Set
@@ -28,7 +37,9 @@ See [Choosing a mode](../cli/compress.md#choosing-a-mode).
 
     fqxv 0.8 and older refuse most archives this release writes, with an "upgrade fqxv"
     error. `--fast` does not avoid that: most Illumina runs and all long reads need this
-    release there too. Upgrade everywhere the archives will be read.
+    release there too. fqxv 0.9 refuses those of most Nanopore runs,
+    and most default archives of short reads with binned qualities.
+    Upgrade everywhere the archives will be read.
     [Which archives 0.8 can read](../cli/compress.md#reading-archives-with-fqxv-08) has the
     details. This release reads every archive that older ones wrote.
 
@@ -38,7 +49,7 @@ for `--fast`; the default comes out that size or smaller:
 
 ```bash
 fqxv compress reads.fastq.gz --estimate
-# reads.fastq.gz (458.15 MB)  →  estimated fqxv ~227.40 MB  (50% smaller, ~2.01x)
+# reads.fastq.gz (6.13 MB)  →  estimated fqxv ~2.89 MB  (53% smaller, ~2.12x)
 ```
 
 A per-stream breakdown (names / sequence / quality) follows that headline; see
@@ -53,31 +64,35 @@ fqxv info reads.fqxv
 
 ```text
 reads.fqxv
-╭────────────────┬─────────────────────────────╮
-│ property       │ value                       │
-├────────────────┼─────────────────────────────┤
-│ layout         │ single-end (group size 1)   │
-│ reads          │ 1,000,000                   │
-│ platform       │ Illumina                    │
-│ quality        │ lossless                    │
-│ reordered      │ no                          │
-│ file size      │ 46.25 MB (46,254,058 bytes) │
-│ encrypted      │ no                          │
-│ blocks         │ 4 (avg 250,000 reads)       │
-│ sequence order │ 11                          │
-│ plus line      │ normalized                  │
-│ format         │ v1.0                        │
-│ whole-file crc │ a1b2c3d4                    │
-╰────────────────┴─────────────────────────────╯
-╭──────────┬────────────┬────────┬────────────╮
-│ stream   │      bytes │  share │ bytes/read │
-├──────────┼────────────┼────────┼────────────┤
-│ names    │  6,189,536 │  13.4% │      6.190 │
-│ sequence │ 17,980,884 │  38.9% │     17.981 │
-│ quality  │ 22,083,418 │  47.7% │     22.083 │
-│ total    │ 46,253,838 │ 100.0% │     46.254 │
-╰──────────┴────────────┴────────┴────────────╯
-46.25 bytes/read
+╭──────────────────┬──────────────────────────────────╮
+│ property         │ value                            │
+├──────────────────┼──────────────────────────────────┤
+│ layout           │ single-end (group size 1)        │
+│ reads            │ 100,000                          │
+│ platform         │ Illumina                         │
+│ quality          │ lossless                         │
+│ reordered        │ no                               │
+│ file size        │ 681.16 KB (681,160 bytes)        │
+│ encrypted        │ no                               │
+│ blocks           │ 1 (avg 100,000 reads)            │
+│ sequence order   │ 11                               │
+│ shared reference │ 104.27 KB, part of the sequence  │
+│ plus line        │ normalized                       │
+│ format           │ v1.0                             │
+│ whole-file crc   │ ae25aa12                         │
+│ source file      │ reads.fastq.gz                   │
+│ source md5       │ bf0193dd501befcfb9a81bcf1c136a17 │
+│ fastq xxh128     │ 3244ae95644ee9740779e82d3614cc31 │
+╰──────────────────┴──────────────────────────────────╯
+╭──────────┬─────────┬────────┬────────────╮
+│ stream   │   bytes │  share │ bytes/read │
+├──────────┼─────────┼────────┼────────────┤
+│ names    │  74,176 │  11.0% │      0.742 │
+│ sequence │ 372,885 │  55.1% │      3.729 │
+│ quality  │ 229,943 │  34.0% │      2.299 │
+│ total    │ 677,004 │ 100.0% │      6.770 │
+╰──────────┴─────────┴────────┴────────────╯
+6.77 bytes/read
 ```
 
 `info` reads only the header and footer index, so it does not decode any payload;
