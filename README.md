@@ -85,7 +85,7 @@ Or download a prebuilt binary — every release attaches a static `fqxv`
 [GitHub Release](https://github.com/rnabioco/fqxv/releases):
 
 ```bash
-VER=v0.8.1   # the latest release tag
+VER=v0.9.0   # the latest release tag
 curl -LO https://github.com/rnabioco/fqxv/releases/download/$VER/fqxv-$VER-x86_64-unknown-linux-musl.tar.gz
 tar xzf fqxv-$VER-x86_64-unknown-linux-musl.tar.gz && mv fqxv ~/.local/bin/
 ```
@@ -104,11 +104,11 @@ local build required.
 
 ```bash
 # Docker / Podman
-docker run --rm quay.io/biocontainers/fqxv:0.8.0--hfa8f182_0 fqxv --help
+docker run --rm quay.io/biocontainers/fqxv:0.9.0--hfa8f182_0 fqxv --help
 
 # Singularity / Apptainer
 singularity run \
-  https://depot.galaxyproject.org/singularity/fqxv:0.8.0--hfa8f182_0 fqxv --help
+  https://depot.galaxyproject.org/singularity/fqxv:0.9.0--hfa8f182_0 fqxv --help
 ```
 
 quay.io publishes no `latest` tag for Bioconda-derived images, so a tag has to
