@@ -1860,16 +1860,20 @@ pub(crate) fn decode_block_parts_select(
             Ok((Vec::new(), Vec::new()))
         }
     };
-    let (names, (seq_r, qual_r)) = rayon::join(
-        || {
-            if sel.names {
-                fqxv_tokenizer::decode(names_s)
-            } else {
-                Ok(Vec::new())
-            }
-        },
-        || {
-            if want_qual && seq_first {
+    let decode_names = || {
+        if sel.names {
+            fqxv_tokenizer::decode(names_s)
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    // The thread that has the block decodes its longest stream, sequence, itself and
+    // leaves the others to be stolen. If it did the names instead, it would be done at
+    // once and, waiting for the rest, take up another whole block on top of this one,
+    // which would hold this one's output back until that was decoded too.
+    let ((seq_r, qual_r), names) = if want_qual && seq_first {
+        rayon::join(
+            || {
                 let seq_r = decode_seq();
                 let qual_r = match &seq_r {
                     Ok((lens, seq)) if from_table => {
@@ -1881,17 +1885,24 @@ pub(crate) fn decode_block_parts_select(
                     Err(_) => Ok((Vec::new(), Vec::new())),
                 };
                 (seq_r, qual_r)
-            } else {
-                rayon::join(decode_seq, || {
+            },
+            decode_names,
+        )
+    } else {
+        let (seq_r, (qual_r, names)) = rayon::join(decode_seq, || {
+            rayon::join(
+                || {
                     if want_qual {
                         decode_block_quality(qual_s, &[]).map_err(Error::from)
                     } else {
                         Ok((Vec::new(), Vec::new()))
                     }
-                })
-            }
-        },
-    );
+                },
+                decode_names,
+            )
+        });
+        ((seq_r, qual_r), names)
+    };
     view.finish(sel, want_seq, names?, seq_r?, qual_r?)
 }
 
