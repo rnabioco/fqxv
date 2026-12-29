@@ -412,9 +412,8 @@ pub(crate) fn write_header<W: Write>(
     features: u64,
     table: Option<&QualityTable>,
 ) -> Result<u64> {
-    // The block layout is always non-reorder — reorder (both keep-order modes)
-    // uses the whole-file path, which writes its own header.
-    debug_assert!(!params.reorder);
+    // The clustered layouts write their own header.
+    debug_assert!(!params.reorder || features & crate::feature::UNORDERED != 0);
     // The plain layout needs nothing beyond the base format for its major (unless
     // encrypted): any per-block codec choice (e.g. the long-read overlap codec) is
     // recorded by the sequence stream's method byte and rejected per block on
@@ -427,6 +426,9 @@ pub(crate) fn write_header<W: Write>(
     }
     if let Some(table) = table {
         required_features |= crate::feature::STATIC_QUALITY;
+        if table.is_matched() {
+            required_features |= crate::feature::QUALITY_MATCH;
+        }
         ext.extend_from_slice(&encode_quality_table_ext(table));
     }
     let mut flags = FLAG_PLUS_NORMALIZED;

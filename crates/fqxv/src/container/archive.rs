@@ -12,18 +12,19 @@ pub(crate) fn seal_for(params: &Params) -> Result<Option<Seal>> {
         .transpose()
 }
 
-/// A plain-layout archive being written, or one that differs only by a frame ahead of
-/// its blocks. The shared-reference layouts have [`Archive`].
-pub(crate) struct PlainArchive<'a, W: Write> {
+/// An archive being written.
+pub(crate) struct Archive<'a, W: Write> {
     out: CrcWriter<BufWriter<W>>,
     pub(crate) index: FooterIndex,
     /// [`Stats::out_bytes`] is of the header and the blocks until [`Self::finish`].
     stats: Stats,
+    /// The reference frames so far, in a shared-reference layout.
+    pub(crate) chain: Chain,
     metadata: Option<&'a MetadataSource>,
     cipher: Option<&'a fqxv_crypt::ArchiveCipher>,
 }
 
-impl<'a, W: Write> PlainArchive<'a, W> {
+impl<'a, W: Write> Archive<'a, W> {
     /// Write the header, as [`write_header`] does, and the quality table if there is one.
     pub(crate) fn new(
         writer: W,
@@ -34,6 +35,8 @@ impl<'a, W: Write> PlainArchive<'a, W> {
         seal: Option<&'a Seal>,
         table: Option<&QualityTable>,
     ) -> Result<Self> {
+        // Not to store what was to be encrypted as it is.
+        assert_eq!(params.encrypt.is_some(), seal.is_some());
         let mut out = CrcWriter::new(BufWriter::new(writer));
         let encryption = seal.map(|s| &s.1);
         let header_len = write_header(
@@ -45,7 +48,7 @@ impl<'a, W: Write> PlainArchive<'a, W> {
             index.quality_table = Some(t.loc(header_len));
             index.offset = out.written();
         }
-        Ok(PlainArchive {
+        Ok(Archive {
             stats: Stats {
                 group_size,
                 out_bytes: index.offset,
@@ -53,6 +56,7 @@ impl<'a, W: Write> PlainArchive<'a, W> {
             },
             out,
             index,
+            chain: Chain::default(),
             metadata: params.metadata.as_ref(),
             cipher: seal.map(|s| &s.0),
         })
@@ -69,6 +73,12 @@ impl<'a, W: Write> PlainArchive<'a, W> {
         write_framed(&mut self.out, bytes)?;
         self.index.offset = self.out.written();
         Ok(loc)
+    }
+
+    /// Write a frame of the shared reference, and note it for the footer.
+    pub(crate) fn reference_frame(&mut self, kind: FrameKind, body: &[u8]) -> Result<()> {
+        let (out, index, stats) = (&mut self.out, &mut self.index, &mut self.stats);
+        self.chain.write(out, kind, body, self.cipher, index, stats)
     }
 
     /// Write the next block, of `n_reads` reads.
