@@ -13,6 +13,7 @@
 
 use super::*;
 use fqxv_qtable::{Reads, Table};
+use fqxv_shortref::Matches;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tracing::debug;
@@ -46,6 +47,9 @@ pub(crate) fn log_quality_coders() {
 /// First byte of a quality stream coded from the archive's table. Every other
 /// quality stream is `fqxv-fqzcomp`'s, which opens with its format version, 2.
 pub(crate) const QUAL_METHOD_STATIC: u8 = 0x40;
+/// First byte of one coded from the table beside where the reads match the shared
+/// reference ([`crate::feature::QUALITY_MATCH`]). The rest is laid out the same.
+pub(crate) const QUAL_METHOD_MATCHED: u8 = 0x41;
 /// `[1 method][8 table digest][1 reads per spot]`, ahead of the coded qualities.
 const STATIC_HEAD_LEN: usize = 1 + DIGEST_LEN + 1;
 /// Marker at the head of each table frame.
@@ -83,6 +87,9 @@ pub struct QualityTable {
     /// group size, so only a table read through an [`Index`] that was parsed from
     /// the archive's tail alone, which never saw the header, lacks it.
     group: Option<u8>,
+    /// Whether it was fitted by [`fit_matched`]. Only a writer knows: a stream says for
+    /// itself how it was coded.
+    matched: bool,
 }
 
 impl std::fmt::Debug for QualityTable {
@@ -105,6 +112,7 @@ impl QualityTable {
             bytes,
             digest,
             group: None,
+            matched: false,
         }
     }
 
@@ -127,7 +135,13 @@ impl QualityTable {
             bytes: bytes.to_vec(),
             digest: xxhash_rust::xxh3::xxh3_64(bytes),
             group: None,
+            matched: false,
         })
+    }
+
+    /// Whether the table is for [`Self::encode_matched`].
+    pub(crate) fn is_matched(&self) -> bool {
+        self.matched
     }
 
     /// The table as stored.
@@ -186,6 +200,32 @@ impl QualityTable {
         quals: &[u8],
         group: usize,
     ) -> Result<Option<Vec<u8>>> {
+        self.encode_any(lens, bases, quals, group, None)
+    }
+
+    /// [`Self::encode`] beside where the reads match the shared reference, for a table from
+    /// [`fit_matched`]: `bases` are [masked](mask), and `classes` is
+    /// [`Matches::classes`].
+    pub(crate) fn encode_matched(
+        &self,
+        lens: &[u32],
+        bases: &[u8],
+        quals: &[u8],
+        group: usize,
+        classes: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        self.encode_any(lens, bases, quals, group, Some(classes))
+    }
+
+    fn encode_any(
+        &self,
+        lens: &[u32],
+        bases: &[u8],
+        quals: &[u8],
+        group: usize,
+        classes: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        debug_assert_eq!(self.matched, classes.is_some());
         if !lens.len().is_multiple_of(group) {
             return Ok(None);
         }
@@ -195,13 +235,20 @@ impl QualityTable {
             lens,
             group,
         };
-        let coded = match fqxv_qtable::encode(&self.table, &reads) {
+        let coded = match classes {
+            Some(c) => fqxv_qtable::encode_classed(&self.table, &reads, c),
+            None => fqxv_qtable::encode(&self.table, &reads),
+        };
+        let coded = match coded {
             Ok(c) => c,
             Err(fqxv_qtable::Error::UnknownValue(_)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let mut out = Vec::with_capacity(STATIC_HEAD_LEN + coded.len());
-        out.push(QUAL_METHOD_STATIC);
+        out.push(match classes {
+            Some(_) => QUAL_METHOD_MATCHED,
+            None => QUAL_METHOD_STATIC,
+        });
         out.extend_from_slice(&self.digest.to_le_bytes());
         out.push(group as u8);
         out.extend_from_slice(&coded);
@@ -212,7 +259,49 @@ impl QualityTable {
 /// Whether a quality stream was coded from the archive's table, and so needs it, the
 /// block's read lengths and its bases to decode.
 pub(crate) fn is_static(coded: &[u8]) -> bool {
-    coded.first() == Some(&QUAL_METHOD_STATIC)
+    matches!(
+        coded.first(),
+        Some(&(QUAL_METHOD_STATIC | QUAL_METHOD_MATCHED))
+    )
+}
+
+/// Whether it was also coded beside where the reads match the shared reference, and so
+/// needs that too ([`decode_beside`]).
+pub(crate) fn is_matched(coded: &[u8]) -> bool {
+    coded.first() == Some(&QUAL_METHOD_MATCHED)
+}
+
+/// Put N for the bases that are not the reference's, which is how a table fitted by
+/// [`fit_matched`] sees them. Returns what they were.
+pub(crate) fn mask(bases: &mut [u8], matches: &Matches) -> Vec<u8> {
+    let own = matches.mismatches.iter().map(|&p| {
+        let b = bases.get_mut(p as usize);
+        b.map_or(b'N', |b| std::mem::replace(b, b'N'))
+    });
+    own.collect()
+}
+
+/// [`decode_static`] for a block whose sequence is coded against the shared reference.
+/// `matches` says where its reads match it, and is only looked at if the stream
+/// [needs it](is_matched). Leaves `bases` as they are.
+pub(crate) fn decode_beside(
+    coded: &[u8],
+    table: Option<&QualityTable>,
+    lens: &[u32],
+    bases: &mut [u8],
+    matches: &Matches,
+) -> Result<Vec<u8>> {
+    if !is_matched(coded) {
+        return decode_static(coded, table, lens, bases);
+    }
+    let own = mask(bases, matches);
+    let quals = decode_any(coded, table, lens, bases, Some(&matches.classes));
+    for (&p, b) in matches.mismatches.iter().zip(own) {
+        if let Some(to) = bases.get_mut(p as usize) {
+            *to = b;
+        }
+    }
+    quals
 }
 
 /// Decode a quality stream coded from `table` ([`is_static`]), given the lengths and
@@ -222,14 +311,35 @@ pub(crate) fn is_static(coded: &[u8]) -> bool {
 /// is an error here, before a quality is produced. `table` is `None` when the archive
 /// has no table: such a block cannot be decoded at all. The stream's reads-per-spot
 /// byte has to be the archive's group size, which the table carries from the header.
+///
+/// If the stream is one that depends on matches, the sequence is taken to be stored
+/// without the reference: no read is on it. [`decode_beside`] is for the others.
 pub(crate) fn decode_static(
     coded: &[u8],
     table: Option<&QualityTable>,
     lens: &[u32],
     bases: &[u8],
 ) -> Result<Vec<u8>> {
+    let off = is_matched(coded).then(|| Matches::none(lens.len()));
+    decode_any(
+        coded,
+        table,
+        lens,
+        bases,
+        off.as_ref().map(|m| &m.classes[..]),
+    )
+}
+
+fn decode_any(
+    coded: &[u8],
+    table: Option<&QualityTable>,
+    lens: &[u32],
+    bases: &[u8],
+    classes: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let mut c = Cursor::new(coded);
-    if c.u8()? != QUAL_METHOD_STATIC {
+    c.u8()?;
+    if !is_static(coded) {
         return Err(Error::Malformed("not a static-table quality stream"));
     }
     let digest = c.u64()?;
@@ -247,13 +357,11 @@ pub(crate) fn decode_static(
             "static-table quality stream's reads per spot differ from the archive's",
         ));
     }
-    Ok(fqxv_qtable::decode(
-        &table.table,
-        c.rest(),
-        bases,
-        lens,
-        group,
-    )?)
+    let (table, coded) = (&table.table, c.rest());
+    Ok(match classes {
+        Some(c) => fqxv_qtable::decode_classed(table, coded, bases, lens, group, c),
+        None => fqxv_qtable::decode(table, coded, bases, lens, group),
+    }?)
 }
 
 /// The table's place in a header: its length and digest, both of the bytes as stored
@@ -375,6 +483,32 @@ pub(crate) fn fit(
     };
     match Table::fit(&reads) {
         Ok(table) => Ok(Some(QualityTable::new(table).for_group(group as u8))),
+        Err(fqxv_qtable::Error::TooManyValues) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Fit a table to reads and where they match the shared reference. `bases` are
+/// [masked](mask), `quals` binned, and `classes` is [`Matches::classes`]. Otherwise as
+/// [`fit`].
+pub(crate) fn fit_matched(
+    lens: &[u32],
+    bases: &[u8],
+    quals: &[u8],
+    group: usize,
+    classes: &[u8],
+) -> Result<Option<QualityTable>> {
+    let reads = Reads {
+        quals,
+        bases,
+        lens,
+        group,
+    };
+    match Table::fit_classed(&reads, classes) {
+        Ok(table) => Ok(Some(QualityTable {
+            matched: true,
+            ..QualityTable::new(table).for_group(group as u8)
+        })),
         Err(fqxv_qtable::Error::TooManyValues) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -507,6 +641,11 @@ pub(crate) struct EitherQuality {
     pub(crate) coded: Vec<u8>,
     /// Set if `coded` is from a table: what the block has without the table.
     pub(crate) adaptive: Option<Vec<u8>>,
+    /// How long that is, also once it is gone.
+    pub(crate) adaptive_len: usize,
+    /// What the table gave where that is not smaller. A table that knows more may yet be
+    /// ([`Recoder`]), and this is quicker to decode.
+    pub(crate) passed_over: Option<Vec<u8>>,
 }
 
 /// How [`code_either`] codes a block.
@@ -523,14 +662,18 @@ pub(crate) struct EitherWay<'a> {
 impl EitherQuality {
     /// The smaller is the block's, and a tie keeps today's.
     pub(crate) fn new(adaptive: Vec<u8>, from_table: Option<Vec<u8>>) -> Self {
-        match from_table.filter(|c| c.len() < adaptive.len()) {
-            Some(coded) => EitherQuality {
+        match from_table {
+            Some(coded) if coded.len() < adaptive.len() => EitherQuality {
                 coded,
+                adaptive_len: adaptive.len(),
                 adaptive: Some(adaptive),
+                passed_over: None,
             },
-            None => EitherQuality {
+            passed_over => EitherQuality {
+                adaptive_len: adaptive.len(),
                 coded: adaptive,
                 adaptive: None,
+                passed_over,
             },
         }
     }

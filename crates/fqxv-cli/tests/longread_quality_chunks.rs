@@ -2,26 +2,9 @@
 //! changing what comes out or letting the thread count change the archive.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
 
-/// The fqxv binary under test (set by Cargo for integration tests).
-const FQXV: &str = env!("CARGO_BIN_EXE_fqxv");
-
-fn tmp(name: &str) -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    p.push(name);
-    p
-}
-
-fn run(args: &[&str]) {
-    let out = Command::new(FQXV).args(args).output().expect("spawn fqxv");
-    assert!(
-        out.status.success(),
-        "fqxv {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
+mod common;
+use common::{run, tmp};
 
 /// PacBio-named long reads with Revio's seven quality values, just over the 16 MiB of
 /// bases a block needs for its quality to be segmented.

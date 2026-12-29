@@ -1,10 +1,10 @@
 //! Random access to the sequence of a shared-reference archive.
 
 use super::*;
-use fqxv_shortref::ChunkLiterals;
+use fqxv_shortref::{ChunkLiterals, Matches};
 use std::ops::Range;
 
-/// Reads the sequence of single row groups, also where that needs the archive's shared
+/// Reads the sequence and quality of single row groups, also where that needs the archive's shared
 /// reference ([`crate::feature::SHARED_REFERENCE`]). It works for any archive that has an
 /// [`Index`], except that long reads coded against a whole-file reference are refused,
 /// as by [`decode_sequence`].
@@ -88,17 +88,80 @@ impl SequenceReader {
         group: usize,
         mut fetch: impl FnMut(Range<u64>) -> io::Result<Vec<u8>>,
     ) -> Result<(Vec<u32>, Vec<u8>)> {
+        let (lens, bases, _) = self.sequence_half(group, &mut fetch, false)?;
+        Ok((lens, bases))
+    }
+
+    /// The qualities of a row group, as [`decode_quality`] returns them, however they are
+    /// coded. Fetches the group's sequence and the quality table too if they are needed.
+    pub fn quality(
+        &mut self,
+        group: usize,
+        mut fetch: impl FnMut(Range<u64>) -> io::Result<Vec<u8>>,
+    ) -> Result<(Vec<u32>, Vec<u8>)> {
+        let coded = fetch(self.loc(group)?.stream_range(Stream::Quality))?;
+        self.index.verify_stream(group, Stream::Quality, &coded)?;
+        if !quality_needs_sequence(&coded) {
+            return decode_quality(&coded);
+        }
+        let (lens, _, quals) = self.beside(group, &coded, &mut fetch)?;
+        Ok((lens, quals))
+    }
+
+    /// The read lengths, bases and qualities of a row group: [`sequence`](Self::sequence)
+    /// and [`quality`](Self::quality) for the work of one of them, where quality depends on
+    /// sequence.
+    #[allow(clippy::type_complexity)]
+    pub fn sequence_and_quality(
+        &mut self,
+        group: usize,
+        mut fetch: impl FnMut(Range<u64>) -> io::Result<Vec<u8>>,
+    ) -> Result<(Vec<u32>, Vec<u8>, Vec<u8>)> {
+        let coded = fetch(self.loc(group)?.stream_range(Stream::Quality))?;
+        self.index.verify_stream(group, Stream::Quality, &coded)?;
+        self.beside(group, &coded, &mut fetch)
+    }
+
+    /// The sequence of a row group, and its qualities, which are `coded`.
+    #[allow(clippy::type_complexity)]
+    fn beside(
+        &mut self,
+        group: usize,
+        coded: &[u8],
+        fetch: &mut impl FnMut(Range<u64>) -> io::Result<Vec<u8>>,
+    ) -> Result<(Vec<u32>, Vec<u8>, Vec<u8>)> {
+        let half = self.sequence_half(group, fetch, is_matched(coded))?;
+        let (lens, mut bases, matches) = half;
+        if !is_static(coded) {
+            let quals = decode_quality_with_seq(coded, &bases)?.1;
+            return Ok((lens, bases, quals));
+        }
+        if self.table.is_none() {
+            self.table = Some(self.fetch_table(fetch)?);
+        }
+        let quals = decode_beside(coded, self.table.as_ref(), &lens, &mut bases, &matches)?;
+        Ok((lens, bases, quals))
+    }
+
+    fn sequence_half(
+        &mut self,
+        group: usize,
+        fetch: &mut impl FnMut(Range<u64>) -> io::Result<Vec<u8>>,
+        matched: bool,
+    ) -> SequenceHalf {
         let loc = self.loc(group)?;
         let coded = fetch(loc.stream_range(Stream::Sequence))?;
         self.index.verify_stream(group, Stream::Sequence, &coded)?;
         if coded.first() != Some(&SEQ_METHOD_SHARED) {
-            return decode_sequence(&coded);
+            let (lens, bases) = decode_sequence(&coded)?;
+            let none = Matches::none(lens.len());
+            return Ok((lens, bases, none));
         }
         let refs = BlockRefs::parse(&coded)?.0;
-        self.prepare(loc.block_offset, &refs, &mut fetch)?;
+        self.prepare(loc.block_offset, &refs, fetch)?;
         let (rf, hist, literals) = self.at(&refs)?;
         let n = loc.read_count as usize;
-        decode_slices(&coded, n, rf, hist, literals, self.group)
+        decode_slices(&coded, n, (rf, hist), literals, self.group, matched)
     }
 
     /// A whole row group, as [`decode_block_contents`] returns it, checked against the

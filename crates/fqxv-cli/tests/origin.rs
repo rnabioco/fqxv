@@ -2,21 +2,17 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
 
-fn dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("origin-{name}"));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
+mod common;
+use common::{FQXV, dir};
 
 fn fqxv(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fqxv"))
+    Command::new(FQXV)
         .args(args)
         .current_dir(dir)
         .env_remove("FQXV_PASSWORD")
@@ -129,7 +125,7 @@ fn less_is_recorded_on_request() {
 fn a_stream_has_checksums_and_no_name() {
     let d = dir("stream");
     for how in [&[][..], &["--max-lossy"]] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fqxv"))
+        let mut child = Command::new(FQXV)
             .args([&["compress", "-", "-f", "-o", "x.fqxv"], how].concat())
             .current_dir(&d)
             .stdin(Stdio::piped())

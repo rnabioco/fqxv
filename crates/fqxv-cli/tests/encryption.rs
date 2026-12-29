@@ -1,18 +1,10 @@
 //! End-to-end CLI tests for `--encrypt` / `--password-file` / `$FQXV_PASSWORD`.
 
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
-/// The fqxv binary under test (set by Cargo for integration tests).
-const FQXV: &str = env!("CARGO_BIN_EXE_fqxv");
-
-/// A private temp dir Cargo manages for this test binary.
-fn tmp(name: &str) -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    p.push(name);
-    p
-}
+mod common;
+use common::{FQXV, run, tmp};
 
 const SAMPLE: &[u8] = b"\
 @read.1 lane\n\
@@ -23,16 +15,6 @@ IIIIFFFF####\n\
 NNGGCCTAGGCC\n\
 +\n\
 0:F,+.HHHIII\n";
-
-fn run(args: &[&str]) -> std::process::Output {
-    let out = Command::new(FQXV).args(args).output().expect("spawn fqxv");
-    assert!(
-        out.status.success(),
-        "fqxv {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
 
 /// A TSV `info` column's value by header name (single-archive, no `file` column).
 fn tsv_col(stdout: &str, name: &str) -> String {

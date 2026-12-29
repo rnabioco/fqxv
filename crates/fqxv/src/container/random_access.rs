@@ -389,17 +389,31 @@ pub fn quality_needs_table(coded: &[u8]) -> bool {
     is_static(coded)
 }
 
+/// Whether a projected quality stream was coded beside where the reads match the archive's
+/// shared reference ([`crate::feature::QUALITY_MATCH`]). Only a [`crate::SequenceReader`]
+/// can decode it. Such a stream also reports [`quality_needs_table`].
+pub fn quality_needs_matches(coded: &[u8]) -> bool {
+    is_matched(coded)
+}
+
 /// Decode a projected **quality** stream given the archive's quality table and the
 /// block's decoded sequence stream: `lens` and `seq` as [`decode_sequence`] returns
 /// them. Takes any quality stream; only one that [`quality_needs_table`] uses the
 /// table. One coded from another table than `table` is an error, and so is one whose
-/// reads-per-spot byte is not the archive's ([`Index::decode_quality_table`]).
+/// reads-per-spot byte is not the archive's ([`Index::decode_quality_table`]). One that
+/// [`quality_needs_matches`] is refused.
 pub fn decode_quality_with_table(
     coded: &[u8],
     lens: &[u32],
     seq: &[u8],
     table: &QualityTable,
 ) -> Result<(Vec<u32>, Vec<u8>)> {
+    if is_matched(coded) {
+        return Err(Error::Malformed(
+            "this quality stream is coded beside matches to the shared reference; \
+             decode it with SequenceReader::quality",
+        ));
+    }
     if is_static(coded) {
         return Ok((lens.to_vec(), decode_static(coded, Some(table), lens, seq)?));
     }

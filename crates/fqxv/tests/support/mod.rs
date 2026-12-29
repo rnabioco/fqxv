@@ -141,6 +141,22 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
             "multiblock",
         ],
     ),
+    // And quality that also goes by where the reads match it.
+    (
+        "shared_matched",
+        &[
+            "group:2",
+            "seq:6",
+            "frame:1",
+            "extended_again",
+            "ext:0x82",
+            "quality_table",
+            "matched_feature",
+            "qual:matched",
+            "qual:0",
+            "multiblock",
+        ],
+    ),
     // The same with its spots in order of position.
     (
         "shared_unordered",
@@ -254,6 +270,8 @@ pub(crate) const ABSENT: &[(&str, &[&str])] = &[
     ),
     ("shared_paired", &["parity"]),
     ("shared_single", &["parity"]),
+    ("shared_static", &["matched_feature", "qual:matched"]),
+    ("shared_matched", &["qual:static"]),
     ("releases/v0.5.0-paired", &["ext:0x01"]),
 ];
 
@@ -313,6 +331,11 @@ fn quality_traits(q: &[u8], out: &mut BTreeSet<String>) {
     // Coded from the archive's quality table: `[0x40][8 table digest][1 group]`.
     if q[0] == 0x40 {
         out.insert("qual:static".to_string());
+        return;
+    }
+    // The same beside matches to the shared reference.
+    if q[0] == 0x41 {
+        out.insert("qual:matched".to_string());
         return;
     }
     let (mode, k) = (q[2], usize::from(q[3]));
@@ -441,6 +464,9 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
     }
     if features & 256 != 0 {
         out.insert("units_feature".to_string());
+    }
+    if features & 512 != 0 {
+        out.insert("matched_feature".to_string());
     }
     if features & 8 != 0 {
         out.insert("shared_reference".to_string());

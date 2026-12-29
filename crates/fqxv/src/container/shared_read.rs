@@ -17,7 +17,7 @@
 
 use super::*;
 use fqxv_shortref::{
-    Added, Ahead, ChunkLiterals, Histogram, Literals, PAD, ReferenceDecoder, SLICE_SPOTS,
+    Added, Ahead, ChunkLiterals, Histogram, Literals, Matches, PAD, ReferenceDecoder, SLICE_SPOTS,
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
@@ -450,7 +450,8 @@ pub(crate) fn failed_frames<R: Read + Seek>(r: &mut R, frames: &[FrameLoc]) -> V
 
 // --- decoding ---------------------------------------------------------------------
 
-pub(crate) type SequenceHalf = Result<(Vec<u32>, Vec<u8>)>;
+/// Read lengths, bases, and where the reads match the reference, if that was asked for.
+pub(crate) type SequenceHalf = Result<(Vec<u32>, Vec<u8>, Matches)>;
 
 /// A block being decoded a stream at a time.
 struct Job<P, T> {
@@ -495,13 +496,13 @@ impl<F: Sync> Task<'_, F> {
             };
             (prep, s, n, q)
         };
-        let out = sequence.and_then(|sequence| {
+        let out = sequence.and_then(|(lens, mut seq, matches)| {
             let (names, mut quality) = (names?, quality?);
             let view = BlockView::parse(&job.payload)?;
             if self.sel.quality && is_static(view.qual) {
-                quality.1 = decode_static(view.qual, self.table, &sequence.0, &sequence.1)?;
+                quality.1 = decode_beside(view.qual, self.table, &lens, &mut seq, &matches)?;
             }
-            let parts = view.finish(self.sel, self.sequence, names, sequence, quality)?;
+            let parts = view.finish(self.sel, self.sequence, names, (lens, seq), quality)?;
             (self.finish)(prep, parts)
         });
         // The receiver is gone if decoding has already failed.
@@ -625,9 +626,15 @@ impl<F: Sync> Task<'_, F> {
                                 let literals = Arc::clone(&literals);
                                 scope.spawn(move |_| {
                                     let rf = (state.reference.reference(), hist);
-                                    let part = BlockView::parse(&job.payload)
-                                        .and_then(|v| Slices::parse(v.seq, v.n_reads, self.group))
-                                        .and_then(|s| s.decode(i, rf, &literals.0));
+                                    let part = BlockView::parse(&job.payload).and_then(|v| {
+                                        let matched = self.sel.quality && is_matched(v.qual);
+                                        Slices::parse(v.seq, v.n_reads, self.group)?.decode(
+                                            i,
+                                            rf,
+                                            &literals.0,
+                                            matched,
+                                        )
+                                    });
                                     drop(literals);
                                     if let Some(parts) = parts.put(i, part) {
                                         hand_in(job, parts);
@@ -866,7 +873,11 @@ pub(crate) fn decode_block_against(
 ) -> Result<BlockParts> {
     let from_table = is_static(view.qual);
     let (seq, (names, qual)) = rayon::join(
-        || decode_slices(view.seq, view.n_reads, reference, coverage, literals, group),
+        || {
+            let rf = (reference, coverage);
+            let matched = is_matched(view.qual);
+            decode_slices(view.seq, view.n_reads, rf, literals, group, matched)
+        },
         || {
             rayon::join(
                 || fqxv_tokenizer::decode(view.names),
@@ -877,15 +888,15 @@ pub(crate) fn decode_block_against(
             )
         },
     );
-    let (seq, mut qual) = (seq?, qual?);
+    let ((lens, mut seq, matches), mut qual) = (seq?, qual?);
     if from_table {
-        qual.1 = decode_static(view.qual, table, &seq.0, &seq.1)?;
+        qual.1 = decode_beside(view.qual, table, &lens, &mut seq, &matches)?;
     }
-    view.finish(StreamSelection::ALL, true, names?, seq, qual)
+    view.finish(StreamSelection::ALL, true, names?, (lens, seq), qual)
 }
 
-/// Read lengths and bases of a slice.
-type Part = (Vec<u32>, Vec<u8>);
+/// Read lengths and bases of a slice, and where its reads match the reference.
+type Part = (Vec<u32>, Vec<u8>, Matches);
 
 /// The slices of a block, checked against its reads.
 struct Slices<'a> {
@@ -918,12 +929,14 @@ impl<'a> Slices<'a> {
         i: usize,
         (reference, coverage): (&fqxv_shortref::Reference, &Histogram),
         literals: &ChunkLiterals,
+        matched: bool,
     ) -> Result<Part> {
         let (src, bases) = self.list[i];
         let own: Literals<'_> = literals.slice(self.refs.first_slice as usize + i)?;
         let n = SLICE_SPOTS.min(self.spots - i * SLICE_SPOTS);
-        let part =
-            fqxv_shortref::decode_slice(reference, coverage, own, src, self.group, n, bases)?;
+        let part = fqxv_shortref::decode_slice_matched(
+            reference, coverage, own, src, self.group, n, bases, matched,
+        )?;
         if part.1.len() != bases {
             return Err(Error::Malformed("slice holds fewer bases than stated"));
         }
@@ -953,26 +966,29 @@ fn joined(parts: Vec<Result<Part>>) -> SequenceHalf {
     let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
     let mut lens = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
     let mut seq = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
-    for (l, s) in parts {
+    let mut matches = Matches::default();
+    for (l, s, m) in parts {
         lens.extend(l);
         seq.extend(s);
+        matches.append(&m);
     }
-    Ok((lens, seq))
+    Ok((lens, seq, matches))
 }
 
-/// Decode a block's sequence against the reference.
+/// Decode a block's sequence against the reference, and note where they match if
+/// `matched`.
 pub(crate) fn decode_slices(
     seq: &[u8],
     n_reads: usize,
-    reference: &fqxv_shortref::Reference,
-    coverage: &Histogram,
+    rf: (&fqxv_shortref::Reference, &Histogram),
     literals: &ChunkLiterals,
     group: usize,
+    matched: bool,
 ) -> SequenceHalf {
     let slices = Slices::parse(seq, n_reads, group)?;
     let parts = (0..slices.list.len())
         .into_par_iter()
-        .map(|i| slices.decode(i, (reference, coverage), literals))
+        .map(|i| slices.decode(i, rf, literals, matched))
         .collect();
     joined(parts)
 }
@@ -1089,7 +1105,7 @@ where
                     payload,
                     wait: Mutex::new(Waiting {
                         prep: Some(prep),
-                        sequence: skip.then(|| Ok((Vec::new(), Vec::new()))),
+                        sequence: skip.then(|| Ok(Default::default())),
                         names: None,
                         quality: None,
                     }),
@@ -1102,7 +1118,11 @@ where
                     let job = Arc::clone(&job);
                     scope.spawn(move |_| {
                         let seq = BlockView::parse(&job.payload)
-                            .and_then(|v| decode_sequence_stream(v.seq, None));
+                            .and_then(|v| decode_sequence_stream(v.seq, None))
+                            .map(|(lens, seq)| {
+                                let none = Matches::none(lens.len());
+                                (lens, seq, none)
+                            });
                         task.hand_in(&job, |w| w.sequence = Some(seq));
                     });
                 }

@@ -124,6 +124,56 @@ impl Sorted {
     }
 }
 
+/// Where a slice's reads differ from the reference, which both directions know once the
+/// slice is coded. Sequence does not need it; it is there for what may be coded beside
+/// sequence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Matches {
+    /// Bases that are not the one the reference has there, in increasing order, counted
+    /// through the reads laid end to end. N counts as no difference.
+    pub mismatches: Vec<u32>,
+    /// How far each read differs altogether: [`Matches::class`] of its number of
+    /// mismatches, or [`Matches::LITERAL`].
+    pub classes: Vec<u8>,
+    /// Bases of all the reads.
+    bases: usize,
+}
+
+impl Matches {
+    /// The class of a read that is not placed on the reference.
+    pub const LITERAL: u8 = 5;
+
+    /// The class of a placed read with this many mismatches: 0, 1, 2, 3 for 3 or 4, and
+    /// 4 for more.
+    #[must_use]
+    pub fn class(mismatches: usize) -> u8 {
+        match mismatches {
+            0..=2 => mismatches as u8,
+            3 | 4 => 3,
+            _ => 4,
+        }
+    }
+
+    /// Reads none of which is on the reference.
+    #[must_use]
+    pub fn none(reads: usize) -> Self {
+        Matches {
+            mismatches: Vec::new(),
+            classes: vec![Self::LITERAL; reads],
+            bases: 0,
+        }
+    }
+
+    /// Append those of the slice that follows.
+    pub fn append(&mut self, next: &Matches) {
+        // A block has far fewer than 2^32 bases.
+        let moved = next.mismatches.iter().map(|&p| self.bases as u32 + p);
+        self.mismatches.extend(moved);
+        self.bases += next.bases;
+        self.classes.extend_from_slice(&next.classes);
+    }
+}
+
 struct Models {
     repeat: Flag,
     repeat_distance: Tree,
@@ -227,6 +277,8 @@ struct Slice<'a, C> {
     leads: bool,
     /// Scratch: the bases expected from the reference.
     expected: Vec<u8>,
+    /// Where the reads so far match the reference, if anybody asks.
+    matches: Option<Matches>,
 }
 
 impl<C: Coder> Slice<'_, C> {
@@ -359,6 +411,14 @@ impl<C: Coder> Slice<'_, C> {
             imperfect: false,
         };
         self.expected.clear();
+        if let Some(m) = &mut self.matches {
+            m.bases += len;
+            // Until a mismatch is found.
+            m.classes.push(match at.placements() {
+                0 => Matches::LITERAL,
+                _ => Matches::class(0),
+            });
+        }
         if at.placements() == 0 {
             if let Some(l) = &mut self.literals {
                 l.take(len, &mut self.expected)?;
@@ -402,6 +462,9 @@ impl<C: Coder> Slice<'_, C> {
                 continue;
             }
             so_far += 1;
+            if let Some(m) = &mut self.matches {
+                m.mismatches.push((m.bases - len + i) as u32);
+            }
             // Which of the other three bases, counting on from the expected one.
             let e = usize::from(code_strict(expected[i]) & 3);
             let before = if i > 0 {
@@ -417,6 +480,9 @@ impl<C: Coder> Slice<'_, C> {
                 2 + usize::from(f[1].code(c, step == 3))
             };
             s[i] = SYM2BASE[(e + step) & 3];
+        }
+        if let Some(class) = self.matches.as_mut().and_then(|m| m.classes.last_mut()) {
+            *class = Matches::class(so_far);
         }
         Ok(done)
     }
@@ -554,6 +620,18 @@ pub fn encode_slice(
     alignments: &[Alignment],
     spots: Range<usize>,
 ) -> Result<Vec<u8>> {
+    Ok(encode_slice_matched(rf, hist, reads, alignments, spots, false)?.0)
+}
+
+/// [`encode_slice`], also saying where the reads match if `matched`.
+pub(crate) fn encode_slice_matched(
+    rf: &Reference,
+    hist: &Histogram,
+    reads: &Reads,
+    alignments: &[Alignment],
+    spots: Range<usize>,
+    matched: bool,
+) -> Result<(Vec<u8>, Matches)> {
     if alignments.len() != reads.len() || spots.end > reads.spots() || !hist.fits(rf) {
         return Err(Error::Input("alignments do not match the reads"));
     }
@@ -567,6 +645,7 @@ pub fn encode_slice(
         sorted: hist.sorted().then(Sorted::new),
         leads: false,
         expected: Vec::new(),
+        matches: matched.then(Matches::default),
     };
     let mut seen: HashMap<[Alignment; MAX_GROUP], usize> = HashMap::new();
     let mut last = [0u32; MAX_GROUP];
@@ -619,7 +698,7 @@ pub fn encode_slice(
     write_varint(&mut out, odd.len() as u64);
     out.extend_from_slice(&odd);
     out.extend_from_slice(&x.coder.finish());
-    Ok(out)
+    Ok((out, x.matches.unwrap_or_default()))
 }
 
 /// Decode a slice of `spots` spots of `group` reads, returning the read lengths and
@@ -639,6 +718,26 @@ pub fn decode_slice(
     spots: usize,
     max_bases: usize,
 ) -> Result<(Vec<u32>, Vec<u8>)> {
+    let slice = decode_slice_matched(rf, hist, literals, src, group, spots, max_bases, false)?;
+    Ok((slice.0, slice.1))
+}
+
+/// [`decode_slice`], also saying where the reads match the reference if `matched`. What it
+/// says is what the encoder saw.
+///
+/// # Errors
+/// As [`decode_slice`].
+#[allow(clippy::too_many_arguments)]
+pub fn decode_slice_matched(
+    rf: &Reference,
+    hist: &Histogram,
+    literals: Literals<'_>,
+    src: &[u8],
+    group: usize,
+    spots: usize,
+    max_bases: usize,
+    matched: bool,
+) -> Result<(Vec<u32>, Vec<u8>, Matches)> {
     if !(1..=MAX_GROUP).contains(&group) || !hist.fits(rf) {
         return Err(Error::Malformed("slice does not fit the reference"));
     }
@@ -658,6 +757,7 @@ pub fn decode_slice(
         sorted: hist.sorted().then(Sorted::new),
         leads: false,
         expected: Vec::new(),
+        matches: matched.then(Matches::default),
     };
     // The last spots, for repeats. Grows as they are decoded, never from `spots`.
     let mut window: Vec<[Alignment; MAX_GROUP]> = Vec::new();
@@ -702,5 +802,5 @@ pub fn decode_slice(
         return Err(Error::Malformed("slice holds more than its spots"));
     }
     apply_odd(odd, &mut seq)?;
-    Ok((lens, seq))
+    Ok((lens, seq, x.matches.unwrap_or_default()))
 }

@@ -3,18 +3,9 @@
 //! names/bases exact, and be reported by `info`.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
 
-/// The fqxv binary under test (set by Cargo for integration tests).
-const FQXV: &str = env!("CARGO_BIN_EXE_fqxv");
-
-/// A private temp dir Cargo manages for this test binary.
-fn tmp(name: &str) -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    p.push(name);
-    p
-}
+mod common;
+use common::{run, tmp};
 
 /// NovaSeq X / RTA4 v1.2 4-bin table, replicated here so the test pins the
 /// expected mapping independently of the library.
@@ -27,16 +18,6 @@ fn bin4(byte: u8) -> u8 {
         _ => 40,
     };
     33 + b
-}
-
-fn run(args: &[&str]) -> std::process::Output {
-    let out = Command::new(FQXV).args(args).output().expect("spawn fqxv");
-    assert!(
-        out.status.success(),
-        "fqxv {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
 }
 
 /// Every 4th FASTQ line starting at `which` (1 = sequence, 3 = quality),

@@ -13,9 +13,11 @@ import fqxv.remote as remote
 from test_remote import _RangeHandler
 
 FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "fqxv/tests/fixtures"
-# The first was written before frames had parity. The last has a quality table, which one
-# of its blocks does without.
-ARCHIVES = [FIXTURES / f"shared_{name}.fqxv" for name in ("paired", "parity", "static")]
+# The first was written before frames had parity. The last two have a quality table, which
+# one of their blocks does without, and which in the last goes by matches to the reference.
+ARCHIVES = [
+    FIXTURES / f"shared_{name}.fqxv" for name in ("paired", "parity", "static", "matched")
+]
 
 
 def fields(records):
@@ -83,6 +85,37 @@ def test_quality_table_beside_the_reference():
     assert got == want[: len(got)] and len(got) == index.groups()[0].read_count
     with pytest.raises(fqxv.FqxvError):
         index.decode_qualities_with_table(data[start:end], bases[1:], table)
+
+
+def test_quality_beside_matches():
+    path = ARCHIVES[3]
+    data = path.read_bytes()
+    index = fqxv.open_index(path)
+    want = fqxv.read_qualities(path)
+    first = index.groups()[0].read_count
+    start, end = index.stream_range(0, "quality")
+    coded = data[start:end]
+    assert fqxv.quality_needs_matches_bytes(coded) and fqxv.quality_needs_table_bytes(coded)
+    other = slice(*index.stream_range(0, "names"))
+    assert not fqxv.quality_needs_matches_bytes(data[other])
+    reader = fqxv.SequenceReader(index, data[: fqxv.SequenceReader.MAX_HEADER])
+
+    def fetch(a, b):
+        return data[a:b]
+
+    assert reader.qualities(0, fetch) == want[:first]
+    seqs, quals = reader.sequences_and_qualities(0, fetch)
+    assert quals == want[:first] and seqs == fqxv.read_sequences(path, groups=[0])
+    # The bases alone are not enough, and would give wrong qualities.
+    table = data[slice(*index.quality_table_ranges()[0])]
+    with pytest.raises(fqxv.FqxvError, match="SequenceReader"):
+        index.decode_qualities_with_table(coded, seqs, table)
+
+    def broken(a, b):
+        raise KeyError("no network")
+
+    with pytest.raises(KeyError):
+        reader.qualities(0, broken)
 
 
 @pytest.mark.parametrize("archive", ARCHIVES[1:], ids=lambda p: p.stem)

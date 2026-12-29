@@ -25,8 +25,8 @@ pub use container::{
     decode_quality_with_table, decode_read_order, decode_sequence, decompress, decompress_fasta,
     decompress_records, decompress_records_par, decompress_records_par_select,
     decompress_records_select, decompress_recover, decompress_split, estimate, expected_reads,
-    inspect, peek, quality_needs_sequence, quality_needs_table, read_metadata, verify,
-    verify_quick, verify_report, verify_roundtrip,
+    inspect, peek, quality_needs_matches, quality_needs_sequence, quality_needs_table,
+    read_metadata, verify, verify_quick, verify_report, verify_roundtrip,
 };
 pub use fqxv_crypt::KdfParams;
 pub use fqxv_fqzcomp::QualityBinning;
@@ -158,6 +158,11 @@ pub mod feature {
     /// names, which themselves are in either of the older forms. The bit is there for the
     /// same reason as [`COMPACT_NAMES`].
     pub const NAME_UNITS: u64 = 1 << 8;
+    /// Together with [`SHARED_REFERENCE`] and [`STATIC_QUALITY`]: quality streams may be
+    /// coded beside where the reads match the reference, and the quality table is fitted
+    /// for that. A reader without this would refuse such a stream as damaged; the bit has
+    /// it ask for an upgrade.
+    pub const QUALITY_MATCH: u64 = 1 << 9;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
@@ -171,7 +176,8 @@ pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE
     | feature::STATIC_QUALITY
     | feature::COMPACT_NAMES
     | feature::UNORDERED
-    | feature::NAME_UNITS;
+    | feature::NAME_UNITS
+    | feature::QUALITY_MATCH;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]

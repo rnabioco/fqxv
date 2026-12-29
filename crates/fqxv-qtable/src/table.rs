@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-use crate::coder::{Lane, bucket, mate_bucket, rows};
+use crate::coder::{Lane, bucket, check_classes, mate_bucket, rows};
 use crate::{Error, LEVELS, OFFSETS, ROWS, Reads, Result, SIG, SIZES, starts};
 
 /// Spots the fit looks at, evenly spaced through the block it is given.
@@ -128,6 +128,26 @@ impl Table {
     /// [`Error::TooManyValues`] if the qualities take more than four values, or a
     /// shape error if the lengths do not describe the data.
     pub fn fit(reads: &Reads<'_>) -> Result<Self> {
+        Self::fit_any(reads, None)
+    }
+
+    /// [`Table::fit`] for reads that each have a class: any number below [`CLASSES`]
+    /// that whoever decodes the qualities knows too. In the table that goes by the bases,
+    /// the class takes the place of the base after the position. Use the table with
+    /// [`encode_classed`](crate::encode_classed) and
+    /// [`decode_classed`](crate::decode_classed), which know of nothing in its bytes that
+    /// says so.
+    ///
+    /// # Errors
+    /// As [`Table::fit`], and if `classes` is not one class for each read.
+    ///
+    /// [`CLASSES`]: crate::CLASSES
+    pub fn fit_classed(reads: &Reads<'_>, classes: &[u8]) -> Result<Self> {
+        Self::fit_any(reads, Some(classes))
+    }
+
+    fn fit_any(reads: &Reads<'_>, classes: Option<&[u8]>) -> Result<Self> {
+        check_classes(classes, reads.lens)?;
         let st = starts(
             reads.lens,
             reads.group,
@@ -167,6 +187,7 @@ impl Table {
                         mate_q: (mate == 1).then_some(first.as_slice()),
                         bases: &reads.bases[st[ri]..st[ri + 1]],
                         mate_bucket: if mate == 1 { mate_bucket(mate_nt) } else { 0 },
+                        class: classes.map(|c| c[ri]),
                     };
                     let mut known = 0usize;
                     for (lv, &(start, stride)) in LEVELS.iter().enumerate() {
