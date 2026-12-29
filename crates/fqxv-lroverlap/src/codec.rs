@@ -39,7 +39,7 @@ use std::ops::Range;
 use rayon::prelude::*;
 
 use fqxv_bytes::{read_varint, write_varint};
-use fqxv_dna::revcomp_acgt;
+use fqxv_dna::{code_strict, revcomp_acgt};
 
 use crate::anchorgap::{coding_script, gap_chainer};
 use crate::edits::{EditReader, EditStreams, read_header, write_header};
@@ -301,13 +301,7 @@ pub(crate) fn stream_cap(n: usize, total_bases: usize) -> usize {
 /// case-folding — a lowercase base is preserved verbatim through the exceptions.
 #[inline]
 pub(crate) fn base_code(b: u8) -> u8 {
-    match b {
-        b'A' => 0,
-        b'C' => 1,
-        b'G' => 2,
-        b'T' => 3,
-        _ => 4,
-    }
+    code_strict(b).min(4)
 }
 
 /// Entropy-code `raw` with the smaller of order-0 / order-1 rANS and frame it as

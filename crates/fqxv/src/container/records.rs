@@ -37,7 +37,7 @@ pub struct Record {
 const CHANNEL_CAP: usize = 1024;
 
 /// Bytes of a FASTQ record besides its three fields: `@`, `+` and four newlines.
-const RECORD_FRAMING: u64 = 6;
+pub(crate) const RECORD_FRAMING: usize = 6;
 
 /// Decode every record into `emit`, counting the bytes [`decompress`] would write.
 fn decode_records<R: Read>(
@@ -46,7 +46,7 @@ fn decode_records<R: Read>(
     emit: impl FnMut(Record) -> io::Result<()>,
 ) -> Result<Stats> {
     let mut stats = decompress_select(reader, opts, StreamSelection::ALL, emit)?;
-    stats.out_bytes += RECORD_FRAMING * stats.reads;
+    stats.out_bytes += RECORD_FRAMING as u64 * stats.reads;
     Ok(stats)
 }
 

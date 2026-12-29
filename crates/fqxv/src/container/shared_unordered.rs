@@ -905,8 +905,8 @@ fn write_unordered<W: Write>(
     };
     drop(sorted);
     let features = crate::feature::SHARED_REFERENCE | crate::feature::UNORDERED;
-    let table = table.get().cloned().flatten();
-    let mut ar = Archive::new(writer, params, group_size, platform, Some(features), table)?;
+    let table = table.get().and_then(Option::as_ref);
+    let mut ar = Archive::new(writer, params, group_size, platform, features, None, table)?;
     coded.write(&mut ar, &parts)?;
     drop((coded, parts));
     // As in `compress_shared`: each chunk is finished and written while the next is
@@ -928,7 +928,7 @@ fn write_unordered<W: Write>(
         let written = (|| -> Result<()> {
             for (rewrite, pending, sorted) in rx {
                 if let Some(body) = rewrite {
-                    ar.frame(FrameKind::Rewrite, &body)?;
+                    ar.reference_frame(FrameKind::Rewrite, &body)?;
                 }
                 let (coded, parts) = setup.both(pool, pending, &sorted)?;
                 drop(sorted);

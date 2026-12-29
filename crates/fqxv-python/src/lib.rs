@@ -1227,6 +1227,19 @@ fn quality_needs_matches_bytes(coded: &[u8]) -> bool {
     quality_needs_matches(coded)
 }
 
+fn read_column<'py>(
+    py: Python<'py>,
+    source: &Bound<'_, PyAny>,
+    stream: Stream,
+    groups: Option<Vec<usize>>,
+) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+    let reader = open_source(source)?;
+    let data = py
+        .detach(move || project(reader, stream, groups))
+        .map_err(map_err)?;
+    Ok(to_bytes_list(py, data))
+}
+
 /// Decode just the read names for the given row groups (or all). `list[bytes]`.
 #[pyfunction]
 #[pyo3(signature = (source, groups = None))]
@@ -1235,11 +1248,7 @@ fn read_names<'py>(
     source: &Bound<'_, PyAny>,
     groups: Option<Vec<usize>>,
 ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
-    let reader = open_source(source)?;
-    let data = py
-        .detach(move || project(reader, Stream::Names, groups))
-        .map_err(map_err)?;
-    Ok(to_bytes_list(py, data))
+    read_column(py, source, Stream::Names, groups)
 }
 
 /// Decode just the sequences for the given row groups (or all). `list[bytes]`.
@@ -1250,11 +1259,7 @@ fn read_sequences<'py>(
     source: &Bound<'_, PyAny>,
     groups: Option<Vec<usize>>,
 ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
-    let reader = open_source(source)?;
-    let data = py
-        .detach(move || project(reader, Stream::Sequence, groups))
-        .map_err(map_err)?;
-    Ok(to_bytes_list(py, data))
+    read_column(py, source, Stream::Sequence, groups)
 }
 
 /// Decode just the qualities for the given row groups (or all). `list[bytes]`.
@@ -1265,11 +1270,7 @@ fn read_qualities<'py>(
     source: &Bound<'_, PyAny>,
     groups: Option<Vec<usize>>,
 ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
-    let reader = open_source(source)?;
-    let data = py
-        .detach(move || project(reader, Stream::Quality, groups))
-        .map_err(map_err)?;
-    Ok(to_bytes_list(py, data))
+    read_column(py, source, Stream::Quality, groups)
 }
 
 /// Random access: decode one whole row group into a `list[Record]`.
@@ -1334,34 +1335,6 @@ fn parse_binning(s: &str) -> PyResult<QualityBinning> {
             )));
         }
     })
-}
-
-// The 1-9 effort level → sequence-coding knobs. These mirror fqxv-cli's
-// `level_to_*` (crates/fqxv-cli/src/main.rs) and must stay in sync so
-// `estimate(level=N)` matches `fqxv compress --level N --estimate`. The reorder /
-// platform knobs `estimate` ignores are left at `Params::default()`.
-fn level_to_order(level: u8) -> u8 {
-    (level as usize + 6).clamp(1, 11) as u8
-}
-fn level_to_hash(level: u8) -> (u8, u8) {
-    if level >= 8 { (13, 25) } else { (0, 0) }
-}
-fn level_to_block(level: u8) -> usize {
-    match level {
-        0..=2 => 128 << 10,
-        3..=4 => 256 << 10,
-        5..=6 => 1 << 20,
-        7..=8 => 2 << 20,
-        _ => 4 << 20,
-    }
-}
-fn level_to_tile(level: u8) -> (usize, usize) {
-    match level {
-        0..=6 => (256, 1),
-        7 => (256, 2),
-        8 => (256, 4),
-        _ => (768, 4),
-    }
 }
 
 /// Projected compression of a FASTQ, from a bounded leading sample — the result of
@@ -1455,18 +1428,10 @@ fn estimate(
     threads: usize,
 ) -> PyResult<PyEstimate> {
     let binning = parse_binning(quality_binning)?;
-    let (seq_hash_order, seq_hash_bits) = level_to_hash(level);
-    let (tile_band, tile_max_refs) = level_to_tile(level);
     let params = Params {
-        seq_order: level_to_order(level),
-        seq_hash_order,
-        seq_hash_bits,
-        block_reads: level_to_block(level),
         quality_binning: binning,
         threads,
-        tile_band,
-        tile_max_refs,
-        ..Params::default()
+        ..Params::for_level(level)
     };
 
     // A list/tuple is a group of inputs feeding one archive (paired mates, etc.);

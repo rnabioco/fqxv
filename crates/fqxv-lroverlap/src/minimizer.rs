@@ -15,6 +15,8 @@
 //! from opposite strands of the same locus therefore select the same
 //! minimizers.
 
+use fqxv_dna::{NON_ACGT, code_fold};
+
 /// One selected minimizer occurrence within a sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Minimizer {
@@ -30,12 +32,9 @@ pub struct Minimizer {
 /// breaks the k-mer run rather than silently coding as `A`.
 #[inline]
 fn code(b: u8) -> Option<u64> {
-    match b {
-        b'A' | b'a' => Some(0),
-        b'C' | b'c' => Some(1),
-        b'G' | b'g' => Some(2),
-        b'T' | b't' => Some(3),
-        _ => None,
+    match code_fold(b) {
+        NON_ACGT => None,
+        c => Some(u64::from(c)),
     }
 }
 

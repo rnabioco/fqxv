@@ -354,7 +354,7 @@ struct RecordAt {
 impl RecordAt {
     /// `@name\nseq\n+\nqual\n`
     fn text_len(self) -> usize {
-        self.name as usize + 2 * self.seq as usize + 6
+        self.name as usize + 2 * self.seq as usize + RECORD_FRAMING
     }
 }
 
@@ -768,7 +768,7 @@ fn write_grouped<W: Write>(
         features |= crate::feature::GROUPED;
     }
     let seal = seal.as_ref();
-    let mut ar = PlainArchive::new(writer, params, 1, platform, features, seal, None)?;
+    let mut ar = Archive::new(writer, params, 1, platform, features, seal, None)?;
     if let Some(order) = order {
         ar.index.order = Some(match seal {
             Some((cipher, _)) => ar.frame(&cipher.seal_order_frame(order))?,

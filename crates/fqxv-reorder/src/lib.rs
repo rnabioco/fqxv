@@ -98,6 +98,7 @@ pub enum Error {
 /// The result type for this crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
+mod block;
 mod clustered;
 mod column;
 mod global;
@@ -105,6 +106,7 @@ mod merge;
 mod plan;
 mod rescue;
 
+pub(crate) use block::*;
 pub use clustered::*;
 pub(crate) use column::*;
 pub use global::*;

@@ -235,7 +235,7 @@ where
     // exactly the per-record framing — `@`, the `+` line, and three newlines: 6
     // bytes — since `qual` and `seq` are equal length, so
     // `6 + name + 2*seq == 6 + name + seq + qual` per record.
-    stats.out_bytes += 6 * stats.reads;
+    stats.out_bytes += RECORD_FRAMING as u64 * stats.reads;
     Ok((state, stats))
 }
 

@@ -6472,3 +6472,29 @@ fn content_stats_match_the_decompressed_text_in_every_layout() {
         stats_of_text(&input)
     );
 }
+
+#[test]
+fn levels_keep_their_settings() {
+    let of = |level| {
+        let p = Params::for_level(level);
+        let hash = (p.seq_hash_order, p.seq_hash_bits);
+        let tile = (p.tile_band, p.tile_max_refs);
+        (p.seq_order, hash, p.block_reads >> 10, tile)
+    };
+    let expected = [
+        (6, (0, 0), 128, (256, 1)),
+        (7, (0, 0), 128, (256, 1)),
+        (8, (0, 0), 128, (256, 1)),
+        (9, (0, 0), 256, (256, 1)),
+        (10, (0, 0), 256, (256, 1)),
+        (11, (0, 0), 1024, (256, 1)),
+        (11, (0, 0), 1024, (256, 1)),
+        (11, (0, 0), 2048, (256, 2)),
+        (11, (13, 25), 2048, (256, 4)),
+        (11, (13, 25), 4096, (768, 4)),
+        (11, (13, 25), 4096, (768, 4)),
+    ];
+    for (level, expected) in expected.into_iter().enumerate() {
+        assert_eq!(of(level as u8), expected, "level {level}");
+    }
+}

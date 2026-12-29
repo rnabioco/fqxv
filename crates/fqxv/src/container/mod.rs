@@ -253,6 +253,7 @@ pub(crate) use packed_bases::*;
 pub(crate) use packed_quality::*;
 pub(crate) use parity::*;
 pub(crate) use parse::*;
+pub(crate) use records::RECORD_FRAMING;
 pub(crate) use reorder::*;
 pub(crate) use select::*;
 use shared_ahead::*;

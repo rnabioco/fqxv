@@ -314,7 +314,7 @@ impl TextBlock {
         b.lens.reserve_exact(self.reads);
         b.header_ends.reserve_exact(self.reads);
         // All that is not bases, qualities, line ends or the two marks.
-        let headers = text.saturating_sub(2 * self.bases + 6 * self.reads);
+        let headers = text.saturating_sub(2 * self.bases + RECORD_FRAMING * self.reads);
         b.header_buf.reserve_exact(headers);
         let mut cohere = SpotCoherence::default();
         let mut at = vec![0; self.texts.len()];

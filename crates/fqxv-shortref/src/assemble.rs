@@ -221,7 +221,7 @@ fn overlap(a: &[u8], b: &[u8], s: Shift) -> Option<i64> {
 
 /// [`complement`], passing N through.
 #[inline]
-fn complement_any(b: u8) -> u8 {
+pub(crate) fn complement_any(b: u8) -> u8 {
     b ^ if b == b'N' { 0 } else { complement(b) ^ b }
 }
 

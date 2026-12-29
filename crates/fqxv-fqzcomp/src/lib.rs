@@ -58,7 +58,7 @@
 pub use copies::CopyRoom;
 use std::borrow::Cow;
 
-use fqxv_bytes::{ReaderError, read_lens_bounded, sum_lens, write_lens, write_varint};
+use fqxv_bytes::{ReaderError, read_lens_bounded, sum_lens, varint_len, write_lens, write_varint};
 use fqxv_range::{Decoder, Encoder, SimpleModel};
 use thiserror::Error;
 
@@ -1563,16 +1563,6 @@ fn next_diag_blk() -> u64 {
     DIAG_QCHUNK_BLK.fetch_add(1, Ordering::Relaxed)
 }
 
-/// LEB128 length of `v` — the bytes a varint of it would occupy on the wire.
-fn varint_len(mut v: u64) -> usize {
-    let mut n = 1;
-    while v >= 0x80 {
-        v >>= 7;
-        n += 1;
-    }
-    n
-}
-
 /// Contiguous whole-read chunk boundaries with ~equal cumulative bases: returns
 /// `n_chunks + 1` read-index boundaries `[0, ..., lens.len()]`, boundary `c`
 /// being the first read at or past `c/n_chunks` of the total bases. A pure
@@ -2652,10 +2642,6 @@ mod tests {
         dispatch_qchunk_probe_pos(&[], &[], &dense, qmin, k, 0);
     }
 
-    // Only the corruption tests hand-build streams; `write_lens` moved to
-    // fqxv-bytes, so this varint helper is no longer used outside tests.
-    use fqxv_bytes::write_varint;
-
     fn roundtrip(lens: &[u32], quals: &[u8], binning: QualityBinning) {
         let enc = encode(lens, quals, binning).expect("encode");
         let (out_lens, out_quals) = decode(&enc).expect("decode");
@@ -3059,36 +3045,24 @@ mod tests {
         ));
     }
 
-    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
-        loop {
-            let b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v == 0 {
-                out.push(b);
-                break;
-            }
-            out.push(b | 0x80);
-        }
-    }
-
     // A hostile length header must produce a clean `Err`, never abort the
     // process on an impossible allocation. Regression for the DoS where a
     // ~13-byte stream requested hundreds of petabytes via `Vec::with_capacity`.
     #[test]
     fn rejects_huge_length_count() {
         let mut buf = vec![FORMAT_VERSION, 0, MODE_POS, 1, 0]; // version, binning, mode, k=1, syms=[0]
-        push_varint(&mut buf, u64::MAX >> 8); // n: absurd length count
+        write_varint(&mut buf, u64::MAX >> 8); // n: absurd length count
         buf.push(1); // fixed = true -> resize(n, f) path
-        push_varint(&mut buf, 100); // f
+        write_varint(&mut buf, 100); // f
         assert!(matches!(decode(&buf), Err(Error::Malformed(_))));
     }
 
     #[test]
     fn rejects_huge_total_length() {
         let mut buf = vec![FORMAT_VERSION, 0, MODE_POS, 1, 0]; // version, binning, mode, k=1, syms=[0]
-        push_varint(&mut buf, 1000); // n reads
+        write_varint(&mut buf, 1000); // n reads
         buf.push(1); // fixed = true
-        push_varint(&mut buf, u32::MAX as u64); // each read u32::MAX long
+        write_varint(&mut buf, u32::MAX as u64); // each read u32::MAX long
         assert!(matches!(decode(&buf), Err(Error::Malformed(_))));
     }
 
@@ -3339,9 +3313,9 @@ mod tests {
     fn chunked_stream_with_table(table: &[u8], n_reads: u64, payload: &[u8]) -> Vec<u8> {
         let mut s = vec![FORMAT_VERSION, 0, MODE_SEQ_BINMIX_CHUNKED, 1, b'I'];
         s.extend_from_slice(table);
-        push_varint(&mut s, n_reads); // n reads...
+        write_varint(&mut s, n_reads); // n reads...
         s.push(1); // ...fixed-length...
-        push_varint(&mut s, 1); // ...of 1 base each
+        write_varint(&mut s, 1); // ...of 1 base each
         s.extend_from_slice(payload);
         s
     }
@@ -3352,10 +3326,10 @@ mod tests {
         let seq = vec![b'A'; 64];
         let table = |variant: u8, k: u64, warm_bases: u64, seg_lens: &[u64]| {
             let mut t = vec![variant];
-            push_varint(&mut t, k);
-            push_varint(&mut t, warm_bases);
+            write_varint(&mut t, k);
+            write_varint(&mut t, warm_bases);
             for &l in seg_lens {
-                push_varint(&mut t, l);
+                write_varint(&mut t, l);
             }
             t
         };
@@ -3377,9 +3351,9 @@ mod tests {
         }
         // A table truncated mid-list (declares 4 segments, carries 1 length).
         let mut t = vec![1u8];
-        push_varint(&mut t, 4);
-        push_varint(&mut t, 8);
-        push_varint(&mut t, 4);
+        write_varint(&mut t, 4);
+        write_varint(&mut t, 8);
+        write_varint(&mut t, 4);
         let mut s = vec![FORMAT_VERSION, 0, MODE_SEQ_BINMIX_CHUNKED, 1, b'I'];
         s.extend_from_slice(&t);
         assert!(matches!(decode_seq(&s, &seq), Err(Error::Malformed(_))));
@@ -3406,13 +3380,13 @@ mod tests {
         let seq = vec![b'A'; 192];
         let mut s = vec![FORMAT_VERSION, 0, MODE_SEQ_BINMIX_CHUNKED, 1, b'I'];
         s.push(1); // warm-clone
-        push_varint(&mut s, 2); // K = 2
-        push_varint(&mut s, 4); // warm boundary: not a multiple of 3
-        push_varint(&mut s, 4); // warm segment length
-        push_varint(&mut s, 4); // chunk length
-        push_varint(&mut s, 64); // 64 reads...
+        write_varint(&mut s, 2); // K = 2
+        write_varint(&mut s, 4); // warm boundary: not a multiple of 3
+        write_varint(&mut s, 4); // warm segment length
+        write_varint(&mut s, 4); // chunk length
+        write_varint(&mut s, 64); // 64 reads...
         s.push(1); // ...fixed-length...
-        push_varint(&mut s, 3); // ...of 3 bases
+        write_varint(&mut s, 3); // ...of 3 bases
         s.extend_from_slice(&[0; 8]);
         match decode_seq(&s, &seq) {
             Err(Error::Malformed(m)) => assert!(m.contains("read boundary"), "{m}"),

@@ -22,7 +22,7 @@
 use fqxv_range::{Decoder, Encoder, prefetch};
 
 use crate::binmix::QCtx;
-use crate::{Error, Result};
+use crate::{Error, Result, base_code};
 
 /// Number of context tables.
 const TIERS: usize = 4;
@@ -416,17 +416,6 @@ impl Model {
     }
 }
 
-/// 2-bit base code; anything but ACGT folds to 0.
-#[inline(always)]
-fn base_code(b: u8) -> u32 {
-    match b {
-        b'C' | b'c' => 1,
-        b'G' | b'g' => 2,
-        b'T' | b't' => 3,
-        _ => 0,
-    }
-}
-
 /// The alphabet of a stream and what both directions derive from it.
 pub(crate) struct Alphabet<'a> {
     /// Quality byte of each coded symbol (of each rank under [`Tree::Ranked`]).
@@ -485,7 +474,7 @@ impl<'a> Features<'a> {
             .iter()
             .take(7)
             .enumerate()
-            .fold(0, |w, (i, &b)| w | (base_code(b) << (10 + 2 * i)));
+            .fold(0, |w, (i, &b)| w | ((base_code(b) as u32) << (10 + 2 * i)));
         let mut f = Features {
             seq,
             quant,
@@ -525,7 +514,10 @@ impl<'a> Features<'a> {
         self.q2 = self.q1;
         self.q1 = usize::from(q);
         self.pos += 1;
-        let incoming = self.seq.get(self.pos + 6).map_or(0, |&b| base_code(b));
+        let incoming = self
+            .seq
+            .get(self.pos + 6)
+            .map_or(0, |&b| base_code(b) as u32);
         self.window = (self.window >> 2) | (incoming << 22);
         if self.left > 0 {
             self.left -= 1;

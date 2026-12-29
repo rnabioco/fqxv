@@ -985,35 +985,23 @@ mod tests {
         assert_eq!(decode(&enc).unwrap().1, seq);
     }
 
-    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
-        loop {
-            let b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v == 0 {
-                out.push(b);
-                break;
-            }
-            out.push(b | 0x80);
-        }
-    }
-
     // A hostile length header must produce a clean `Err`, never abort the
     // process on an impossible allocation.
     #[test]
     fn rejects_huge_length_count() {
         let mut buf = vec![FORMAT_VERSION, 1, 0, 0]; // version, order k=1, no hash tier
-        push_varint(&mut buf, u64::MAX >> 8); // n: absurd length count
+        write_varint(&mut buf, u64::MAX >> 8); // n: absurd length count
         buf.push(1); // fixed = true -> resize(n, f) path
-        push_varint(&mut buf, 100); // f
+        write_varint(&mut buf, 100); // f
         assert!(matches!(decode(&buf), Err(Error::Malformed(_))));
     }
 
     #[test]
     fn rejects_huge_total_length() {
         let mut buf = vec![FORMAT_VERSION, 1, 0, 0];
-        push_varint(&mut buf, 1000); // n reads
+        write_varint(&mut buf, 1000); // n reads
         buf.push(1); // fixed = true
-        push_varint(&mut buf, u32::MAX as u64); // each read u32::MAX long
+        write_varint(&mut buf, u32::MAX as u64); // each read u32::MAX long
         assert!(matches!(decode(&buf), Err(Error::Malformed(_))));
     }
 
