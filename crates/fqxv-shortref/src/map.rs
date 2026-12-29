@@ -6,9 +6,8 @@
 use fqxv_dna::code_strict;
 use rayon::prelude::*;
 
-use crate::align::{
-    Alignment, MAX_PLACED, MAX_TEMPLATE, Placement, complement, mates, template_length,
-};
+use crate::align::{Alignment, MAX_PLACED, MAX_TEMPLATE, Placement, mates, template_length};
+use crate::assemble::complement_any;
 use crate::index::Index;
 use crate::kmer::{K, sampled_kmers};
 use crate::packed::{WORD, revcomp_word};
@@ -261,7 +260,7 @@ impl Mapper {
         let (mut x, mut run) = (0u32, 0usize);
         for i in 0..len {
             let b = if rc {
-                complement_or_n(read[len - 1 - i])
+                complement_any(read[len - 1 - i])
             } else {
                 read[i]
             };
@@ -487,12 +486,6 @@ impl Mapper {
     }
 }
 
-/// [`complement`], passing N through.
-#[inline]
-fn complement_or_n(b: u8) -> u8 {
-    if b == b'N' { b } else { complement(b) }
-}
-
 /// How each read of a batch is best described against `rf`. `ix` must index `rf`.
 ///
 /// # Errors
@@ -536,6 +529,7 @@ pub(crate) fn remap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::align::complement;
     use crate::reference::PAD;
     use crate::testutil::{mutate, random_bases};
     use fqxv_dna::revcomp;

@@ -13,7 +13,7 @@
 
 use fqxv_range::{Decoder, Encoder, prefetch};
 
-use crate::{Error, Result};
+use crate::{Error, Result, base_code};
 
 /// Probability precision: 12-bit, `PONE` = 1.0. Also the range-coder total (< 2^16).
 const PBITS: u32 = 12;
@@ -323,18 +323,6 @@ impl DecodeState for Frozen<'_> {
     }
 }
 
-/// 2-bit base code, matching [`crate::base_code`].
-#[inline]
-fn bcode(b: u8) -> usize {
-    match b {
-        b'A' | b'a' => 0,
-        b'C' | b'c' => 1,
-        b'G' | b'g' => 2,
-        b'T' | b't' => 3,
-        _ => 0,
-    }
-}
-
 /// Per-block quantizer for the three recent-quality context fields, indexed by the
 /// quality value on the encoder's `cv = byte - qmin` scale.
 ///
@@ -442,10 +430,10 @@ fn encode_reads<const ADAPT: bool>(
                 qc.g1[q[0] as usize] as u32,
                 qc.g2[q[1] as usize] as u32,
                 qc.g3[q[2] as usize] as u32,
-                bcode(base_at(pos)),
-                bcode(base_at(pos + 1)),
-                bcode(base_at(pos + 2)),
-                bcode(if pos == 0 { u8::MAX } else { base_at(pos - 1) }),
+                base_code(base_at(pos)),
+                base_code(base_at(pos + 1)),
+                base_code(base_at(pos + 2)),
+                base_code(if pos == 0 { u8::MAX } else { base_at(pos - 1) }),
                 run,
             )
         };
@@ -579,10 +567,10 @@ pub(crate) fn decode_into<S: DecodeState>(
                 qc.g1[q1 as usize] as u32,
                 qc.g2[q2 as usize] as u32,
                 qc.g3[q3 as usize] as u32,
-                bcode(base),
-                bcode(next),
-                bcode(next2),
-                bcode(prev_base),
+                base_code(base),
+                base_code(next),
+                base_code(next2),
+                base_code(prev_base),
                 run,
             );
             prev_base = base;
@@ -656,7 +644,7 @@ mod tests {
             for i in 0..l {
                 let bb = bases[(r as usize * 5 + i) % bases.len()];
                 seq.push(bb);
-                quals.push(33 + ((bcode(bb) * 9 + i * 2 + r as usize) % 42) as u8);
+                quals.push(33 + ((base_code(bb) * 9 + i * 2 + r as usize) % 42) as u8);
             }
             lens.push(l as u32);
         }
@@ -843,7 +831,7 @@ mod tests {
             for i in 0..l {
                 let bb = bases[(r as usize * 5 + i) % bases.len()];
                 seq.push(bb);
-                quals.push(33 + ((bcode(bb) * 9 + i * 2 + r as usize) % 42) as u8);
+                quals.push(33 + ((base_code(bb) * 9 + i * 2 + r as usize) % 42) as u8);
             }
             lens.push(l as u32);
         }

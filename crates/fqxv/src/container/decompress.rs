@@ -138,7 +138,7 @@ pub(crate) fn write_fastq<W: Write>(
     w.write_all(b"\n+\n")?;
     w.write_all(qual)?;
     w.write_all(b"\n")?;
-    Ok((name.len() + seq.len() + qual.len() + 6) as u64)
+    Ok((name.len() + seq.len() + qual.len() + RECORD_FRAMING) as u64)
 }
 
 /// Decompress a `.fqxv` stream into interleaved FASTQ on `writer`.
