@@ -959,7 +959,7 @@ impl Pending {
     ) -> Result<Chunk> {
         let Pending {
             reads,
-            coded,
+            mut coded,
             spots,
         } = self;
         // Bytes each block takes against the reference, literals at two bits each.
@@ -1000,34 +1000,23 @@ impl Pending {
         for (p, &limit) in parts.iter().zip(&limits) {
             p.limit_trial(limit);
         }
-        // What is left takes a while. If trials are under way, it is done beside them, and
-        // otherwise once the reads are gone, as it needs memory of its own.
-        let (mut placed, mut done) = (Some(coded), None);
-        if both {
-            done = placed.take().map(PendingChunk::finish).transpose()?;
-        }
-        for p in parts.iter_mut() {
-            p.finish_trial()?;
-        }
-        let order = match (&placed, &done) {
-            (Some(c), _) => c.order(),
-            (_, Some(c)) => c.order.as_deref(),
-            _ => None,
-        };
         let mut starts = vec![0];
         for (i, n) in spots.iter().enumerate() {
             starts.push(starts[i] + n);
         }
-        let alone: Vec<Alone> = parts
-            .par_iter_mut()
-            .enumerate()
-            .map(|(i, p)| {
+        let (literals, order) = coded.detach();
+        // The blocks without the reference, and which of them are stored that way.
+        let try_alone = || -> Result<(Vec<Alone>, Vec<bool>)> {
+            for p in parts.iter_mut() {
+                p.finish_trial()?;
+            }
+            let tried = parts.par_iter_mut().enumerate().map(|(i, p)| {
                 if both || barred[i] || taken[i] * 80 > bases_of(p) * TRY_ALONE_ABOVE {
                     if p.over || p.coded.is_some() {
                         return Ok(Alone::new(p.coded.take(), limits[i]));
                     }
                     let spots = starts[i]..starts[i + 1];
-                    let seq = match order {
+                    let seq = match &order {
                         Some(order) => reads.gather(&order[spots]).0,
                         None => reads.original(spots),
                     };
@@ -1035,22 +1024,34 @@ impl Pending {
                     return Ok(Alone::new(coded, limits[i]));
                 }
                 Ok(Alone::Untried)
-            })
-            .collect::<Result<_>>()?;
-        drop(reads);
-        let coded = match placed {
-            Some(c) => c.finish()?,
-            None => done.unwrap_or_default(),
-        };
-        let omit: Vec<bool> = alone
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
+            });
+            let tried: Vec<Alone> = tried.collect::<Result<_>>()?;
+            drop(reads);
+            let omit = tried.iter().enumerate().map(|(i, a)| {
                 a.stream()
                     .is_some_and(|a| barred[i] || (a.len() as u64) < taken[i])
-            })
-            .collect();
-        let literals = coded.literals.encode(|i| omit[i])?;
+            });
+            let omit = omit.collect();
+            Ok((tried, omit))
+        };
+        // The literals wait for that. What is added to the reference does not. If trials
+        // are under way, it is coded beside them, and otherwise once the reads are gone,
+        // as it needs memory of its own.
+        let (coded, (alone, omit, literals)) = if both {
+            let (coded, rest) = rayon::join(
+                || coded.finish(),
+                || {
+                    let (alone, omit) = try_alone()?;
+                    let literals = literals.encode(|i| omit[i])?;
+                    Ok::<_, Error>((alone, omit, literals))
+                },
+            );
+            (coded?, rest?)
+        } else {
+            let (alone, omit) = try_alone()?;
+            let (coded, literals) = rayon::join(|| coded.finish(), || literals.encode(|i| omit[i]));
+            (coded?, (alone, omit, literals?))
+        };
         let slices = coded
             .blocks
             .into_iter()
