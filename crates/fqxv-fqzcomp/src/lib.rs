@@ -57,7 +57,7 @@
 
 use std::borrow::Cow;
 
-use fqxv_bytes::{ReaderError, read_lens, read_lens_bounded, write_lens, write_varint};
+use fqxv_bytes::{ReaderError, read_lens_bounded, sum_lens, write_lens, write_varint};
 use fqxv_range::{Decoder, Encoder, SimpleModel};
 use thiserror::Error;
 
@@ -2165,10 +2165,8 @@ pub fn decode_memory(src: &[u8]) -> Option<DecodeMemory> {
             }
         }
     };
-    let lens = read_lens(&mut r).ok()?;
-    let bases = lens
-        .iter()
-        .try_fold(0usize, |n, &l| n.checked_add(l as usize))?;
+    // Summed, not collected: a few bytes can declare 2^28 reads.
+    let bases = usize::try_from(sum_lens(&mut r).ok()?).ok()?;
     Some(DecodeMemory {
         bases,
         model: match tree {
@@ -3562,6 +3560,16 @@ mod tests {
             let (l, q) = p.install(|| decode_seq(&a, &seq).expect("decode"));
             assert!(l == lens && q == quals);
         }
+    }
+
+    #[test]
+    fn decode_memory_sums_any_number_of_reads() {
+        // As many empty reads as a length array may declare, in a few bytes.
+        let mut s = vec![FORMAT_VERSION, 0, MODE_SEQ_BINMIX, 1, b'I'];
+        write_varint(&mut s, 1 << 28);
+        s.push(1);
+        write_varint(&mut s, 0);
+        assert_eq!(decode_memory(&s).map(|m| m.bases), Some(0));
     }
 
     #[test]

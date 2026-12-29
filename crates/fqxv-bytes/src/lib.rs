@@ -261,6 +261,36 @@ pub fn read_lens_bounded<E: ReaderError>(
     Ok(lens)
 }
 
+/// The sum of the lengths in an array written by [`write_lens`], read without
+/// building the array, for a caller that only needs to know how big an output is.
+///
+/// Refuses what [`read_lens`] refuses, and allocates nothing however many reads
+/// the array declares. A sum past `u64` is refused too.
+pub fn sum_lens<E: ReaderError>(r: &mut Reader<'_, E>) -> Result<u64, E> {
+    let n = r.varint()? as usize;
+    if r.u8()? != 0 {
+        if n > MAX_LENS {
+            return Err(E::oversized());
+        }
+        if n == 0 {
+            return Ok(0);
+        }
+        let f = r.varint()? as u32;
+        (n as u64)
+            .checked_mul(u64::from(f))
+            .ok_or_else(E::oversized)
+    } else {
+        // Each length takes at least one byte, so the input bounds the loop.
+        let mut sum = 0u64;
+        for _ in 0..n {
+            sum = sum
+                .checked_add(u64::from(r.varint()? as u32))
+                .ok_or_else(E::oversized)?;
+        }
+        Ok(sum)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +326,16 @@ mod tests {
             let mut r: Reader<'_, TestErr> = Reader::new(&out);
             assert!(read_lens_bounded(&mut r, 4).is_err());
         }
+    }
+
+    #[test]
+    fn sum_lens_refuses_an_oversized_fixed_array() {
+        let mut out = Vec::new();
+        write_varint(&mut out, MAX_LENS as u64 + 1);
+        out.push(1);
+        write_varint(&mut out, 0);
+        let mut r: Reader<'_, TestErr> = Reader::new(&out);
+        assert_eq!(sum_lens(&mut r), Err(TestErr::Oversized));
     }
 
     #[test]
@@ -357,6 +397,27 @@ mod tests {
             write_lens(&mut out, &lens);
             let mut r = Reader::<TestErr>::new(&out);
             prop_assert_eq!(read_lens(&mut r), Ok(lens));
+        }
+
+        #[test]
+        fn sum_lens_agrees_with_read_lens(src: Vec<u8>, lens: Vec<u32>, len: u32, n in 0..100usize) {
+            let mut variable = Vec::new();
+            write_lens(&mut variable, &lens);
+            let mut fixed = Vec::new();
+            write_lens(&mut fixed, &vec![len; n]);
+            // Arbitrary bytes too, so both refuse the same damage.
+            for bytes in [src, variable, fixed] {
+                let mut a = Reader::<TestErr>::new(&bytes);
+                let mut b = Reader::<TestErr>::new(&bytes);
+                let count = Reader::<TestErr>::new(&bytes).varint().unwrap_or(0);
+                // A damaged fixed array may declare too many reads to build here.
+                if count > 1 << 16 {
+                    continue;
+                }
+                let built = read_lens(&mut a).map(|l| l.iter().map(|&l| u64::from(l)).sum::<u64>());
+                prop_assert_eq!(sum_lens(&mut b), built);
+                prop_assert_eq!(a.pos(), b.pos());
+            }
         }
     }
 
