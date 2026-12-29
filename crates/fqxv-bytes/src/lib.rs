@@ -208,7 +208,23 @@ pub const MAX_LENS: usize = 1 << 28;
 /// Rejects a count above [`MAX_LENS`]: the fixed path allocates from `n` alone,
 /// so an untrusted `n` is an allocation primitive if it is not checked first.
 pub fn read_lens<E: ReaderError>(r: &mut Reader<'_, E>) -> Result<Vec<u32>, E> {
+    read_lens_bounded(r, usize::MAX)
+}
+
+/// [`read_lens`] for a caller that knows how many reads its output can hold: an
+/// array of more than `max_reads` is refused before anything is sized by it.
+///
+/// An array of equal lengths takes a few bytes however many reads it declares, so
+/// its cost is set by the count alone. A fixed array still cannot exceed
+/// [`MAX_LENS`], whatever `max_reads` is.
+pub fn read_lens_bounded<E: ReaderError>(
+    r: &mut Reader<'_, E>,
+    max_reads: usize,
+) -> Result<Vec<u32>, E> {
     let n = r.varint()? as usize;
+    if n > max_reads {
+        return Err(E::oversized());
+    }
     let fixed = r.u8()? != 0;
     let mut lens = Vec::new();
     if fixed {
@@ -267,6 +283,18 @@ mod tests {
         }
         fn oversized() -> Self {
             TestErr::Oversized
+        }
+    }
+
+    #[test]
+    fn read_lens_bounded_refuses_more_reads_than_the_caller_allows() {
+        for lens in [vec![0u32; 5], vec![1, 2, 3, 4, 5]] {
+            let mut out = Vec::new();
+            write_lens(&mut out, &lens);
+            let mut r: Reader<'_, TestErr> = Reader::new(&out);
+            assert_eq!(read_lens_bounded(&mut r, 5), Ok(lens));
+            let mut r: Reader<'_, TestErr> = Reader::new(&out);
+            assert!(read_lens_bounded(&mut r, 4).is_err());
         }
     }
 
