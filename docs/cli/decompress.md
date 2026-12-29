@@ -199,6 +199,9 @@ Notes and limits:
 
 - Output is interleaved FASTQ, exactly like a normal `decompress`; `--recover`
   cannot be combined with `--split`.
+- The exit status is `0` when anything was recovered, so look at the warnings. It is
+  `1`, and no output file is written, when the archive is damaged and no reads could be
+  recovered.
 - Recovery applies to the **plain** layout only. A globally-clustered
   [reordered](../design/container.md#reordered-archives) archive is all-or-nothing
   (its streams are mutually dependent) and returns an error directing you to a
@@ -206,9 +209,9 @@ Notes and limits:
 - **A lost footer is handled.** When the footer index is unreadable — the common
   truncated-download case, which also takes the trailing blocks with it — recovery
   falls back to scanning for each block's sync marker, so it resynchronizes past a
-  corrupt length prefix or a bad block and still recovers every intact block. (In
-  that mode the per-block read counts are gone, so the "reads lost" tally is
-  unavailable, but the recovered reads are all emitted.) **Not for an [encrypted](#encryption)
+  corrupt length prefix or a bad block and still recovers every intact block. The
+  per-block read counts are gone with the footer, so how many reads are missing cannot
+  be known, and a warning says so. **Not for an [encrypted](#encryption)
   archive**, though: an encrypted block's decryption key is derived from its
   position in the archive, and marker-scanning cannot reliably recover that position
   once the footer (which records it directly) is gone — recovery on an encrypted

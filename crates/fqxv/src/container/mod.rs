@@ -300,7 +300,7 @@ pub use static_quality::QualityTable;
 pub use stream_select::{StreamSelection, decompress_fasta, decompress_records_select};
 pub(crate) use verify::verify_footer_tag;
 pub use verify::{
-    VerifyCheck, VerifyReport, expected_reads, verify, verify_quick, verify_report,
+    Verdict, VerifyCheck, VerifyReport, expected_reads, verify, verify_quick, verify_report,
     verify_roundtrip,
 };
 

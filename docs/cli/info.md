@@ -106,6 +106,7 @@ fqxv info sample.fqxv --json
   "file_size": 1058497,
   "file_size_human": "1.01 MB",
   "platform": "illumina",
+  "complete": true,
   "reads": 20000,
   "spots": 10000,
   "blocks": 1,
@@ -209,6 +210,18 @@ archives/sample.fqxv	79192	800	1	2	11	0	0	7488	20669	50840	illumina	256	249666e0
 ```
 
 `--json` emits an array of the same per-file objects.
+
+An input that cannot be read is named on stderr and left out of the report. The others are
+still reported, and the exit status is then `1`.
+
+## Incomplete archives
+
+An archive whose end is missing, after a broken download for example, or damaged is still
+reported, but the counts and sizes are only of the blocks that were found. The human
+report then starts with an `INCOMPLETE` row, `--json` has `"complete": false`, and `--tsv`,
+whose columns are fixed, comes with a warning on stderr. The exit status is `0` all the
+same. `"complete": true` does not mean that the archive is intact: use
+[`verify`](verify.md) for that.
 
 ## Fields
 
