@@ -293,7 +293,7 @@ fn fetch_frame(
 ) -> Result<Frame> {
     let start = f.offset + FRAME_HEAD as u64;
     let payload = fetch(start..start + f.len)?;
-    if payload.len() as u64 != f.len || crc32c(&payload) != f.crc {
+    if payload.len() as u64 != f.len || !crc_holds(crc32c(&payload), f.crc) {
         return Err(Error::Corrupt {
             what: format!("reference frame {i}"),
         });

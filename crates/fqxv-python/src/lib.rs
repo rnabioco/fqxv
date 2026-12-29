@@ -28,9 +28,9 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use fqxv_core::{
     Index, Params, Platform, QualityBinning, QualityTable, SequenceReader, Stream, StreamSelection,
-    SuffixParse, decode_block_contents_with_table, decode_names, decode_quality,
-    decode_quality_with_seq, decode_quality_with_table, decode_read_order, decode_sequence,
-    quality_needs_matches, quality_needs_sequence, quality_needs_table,
+    SuffixParse, decode_names, decode_quality, decode_quality_with_seq, decode_quality_with_table,
+    decode_read_order, decode_sequence, quality_needs_matches, quality_needs_sequence,
+    quality_needs_table,
 };
 
 /// Map a stream name (`"names"`, `"sequence"`, `"quality"`, plus the obvious
@@ -890,46 +890,16 @@ fn restore_order(
         ))
 }
 
-/// Fetch and decode one whole block into records.
+/// Fetch and decode one whole block into records. How long the block is comes from the
+/// index, which is checked against the file.
 fn read_one_block(
     mut r: SeekReader,
     group: usize,
 ) -> Result<Vec<fqxv_core::Record>, fqxv_core::Error> {
     let index = Index::read(&mut r)?;
-    if index.needs_reference() {
-        r.seek(SeekFrom::Start(0))?;
-        let mut reader = SequenceReader::new(&mut r, index, None)?;
-        return Ok(records_of(reader.block(group, fetch_from(&mut r))?));
-    }
-    let loc = *index
-        .groups()
-        .get(group)
-        .ok_or(fqxv_core::Error::Malformed("row-group index out of range"))?;
-    r.seek(SeekFrom::Start(loc.block_offset))?;
-    // Block frame head: [4 BLOCK_MAGIC][8 payload_len][4 crc]. decode_block_contents
-    // runs its own content-digest check, so we only need the payload length here.
-    let mut head = [0u8; 16];
-    r.read_exact(&mut head)?;
-    let len = u64::from_le_bytes(head[4..12].try_into().unwrap()) as usize;
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)?;
-    // The quality table is read only for a block whose quality is coded from it,
-    // so a block that is not stays readable whatever has happened to the table.
-    // The payload follows the 16-byte frame head, and the index says where in the
-    // archive the quality stream starts.
-    let quality_at = loc
-        .stream_range(Stream::Quality)
-        .start
-        .checked_sub(loc.block_offset + head.len() as u64)
-        .and_then(|at| payload.get(at as usize..));
-    let table = match quality_at {
-        Some(coded) if quality_needs_table(coded) => read_quality_table(&mut r, &index)?,
-        _ => None,
-    };
-    Ok(records_of(decode_block_contents_with_table(
-        &payload,
-        table.as_ref(),
-    )?))
+    r.seek(SeekFrom::Start(0))?;
+    let mut reader = SequenceReader::new(&mut r, index, None)?;
+    Ok(records_of(reader.block(group, fetch_from(&mut r))?))
 }
 
 /// The records of a decoded block.

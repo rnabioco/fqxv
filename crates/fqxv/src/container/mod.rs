@@ -196,7 +196,7 @@
 //! slot with gaps (`_2` and `_4`, no `_1`/`_3`), and positional naming alone would
 //! silently renumber them on the way back out.
 
-pub(crate) use crate::crc::{CrcWriter, Hasher, crc32c, crc32c_combine};
+pub(crate) use crate::crc::{CrcWriter, Hasher, crc_holds, crc32c, crc32c_combine};
 pub(crate) use crate::{Error, FORMAT_MAJOR, FORMAT_MINOR, KNOWN_FEATURES, MAGIC, Result};
 pub(crate) use fqxv_fqzcomp::QualityBinning;
 pub(crate) use std::borrow::Cow;

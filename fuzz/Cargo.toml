@@ -38,6 +38,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "container_records"
+path = "fuzz_targets/container_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "rans"
 path = "fuzz_targets/rans.rs"
 test = false

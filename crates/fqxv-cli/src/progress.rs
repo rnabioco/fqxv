@@ -97,7 +97,7 @@ impl Drop for Spinner {
 }
 
 /// What a [`Bar`]'s counter is measuring, which picks how the numbers are
-/// formatted — `1.2 GiB` for bytes, `4,500,000` for reads.
+/// formatted — `1.2 GB` for bytes, `4,500,000` for reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Unit {
     /// Bytes pulled from the input, for compress.
@@ -149,7 +149,7 @@ impl Bar {
                 // "how much longer" is the question a percentage alone leaves open.
                 let template = match unit {
                     Unit::Bytes => {
-                        "{spinner:.cyan} {msg} [{bar:24.cyan/blue}] {bytes}/{total_bytes} ({percent}%, {eta} left)"
+                        "{spinner:.cyan} {msg} [{bar:24.cyan/blue}] {decimal_bytes}/{decimal_total_bytes} ({percent}%, {eta} left)"
                     }
                     Unit::Reads => {
                         "{spinner:.cyan} {msg} [{bar:24.cyan/blue}] {human_pos}/{human_len} reads ({percent}%, {eta} left)"
@@ -166,7 +166,9 @@ impl Bar {
             None => {
                 let pb = ProgressBar::new_spinner();
                 let template = match unit {
-                    Unit::Bytes => "{spinner:.cyan} {msg} {bytes} in ({bytes_per_sec})",
+                    Unit::Bytes => {
+                        "{spinner:.cyan} {msg} {decimal_bytes} in ({decimal_bytes_per_sec})"
+                    }
                     Unit::Reads => "{spinner:.cyan} {msg} {human_pos} reads",
                 };
                 pb.set_style(

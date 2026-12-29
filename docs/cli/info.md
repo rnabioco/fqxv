@@ -51,7 +51,7 @@ sample.fqxv
 │ platform       │ Illumina                     │
 │ quality        │ lossless                     │
 │ reordered      │ no                           │
-│ file size      │ 1.01 MB (1,058,497 bytes)    │
+│ file size      │ 1.06 MB (1,058,497 bytes)    │
 │ encrypted      │ no                           │
 │ blocks         │ 1 (avg 20,000 reads)         │
 │ sequence order │ 11                           │
@@ -104,7 +104,7 @@ fqxv info sample.fqxv --json
 {
   "file": "sample.fqxv",
   "file_size": 1058497,
-  "file_size_human": "1.01 MB",
+  "file_size_human": "1.06 MB",
   "platform": "illumina",
   "reads": 20000,
   "spots": 10000,

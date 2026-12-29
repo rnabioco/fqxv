@@ -14,7 +14,8 @@ explore the raw byte space with coverage feedback (finding cases mutation won't)
 
 | Target | Entry point(s) |
 | --- | --- |
-| `container` | `fqxv::{decompress, decompress_recover, inspect, expected_reads}` |
+| `container` | `fqxv::{decompress, decompress_recover, inspect, expected_reads, verify, Index, SequenceReader}` |
+| `container_records` | `fqxv::{decompress_records_select, decompress_records_par_select, decompress_split}`, with a `StreamSelection` taken from the input |
 | `rans` | `fqxv_rans::decode` |
 | `tokenizer` | `fqxv_tokenizer::decode`, and the round trip of `encode`, `encode_compact` and `encode_units` |
 | `seq` | `fqxv_seq::decode` |
@@ -62,14 +63,31 @@ A crash writes a reproducer under `fuzz/artifacts/<target>/`; replay it with:
 cargo +nightly fuzz run <target> fuzz/artifacts/<target>/crash-<hash>
 ```
 
+## CRC checks are off
+
+`cargo fuzz` builds with `--cfg fuzzing`, and under it the container takes any stored
+CRC-32C except zero (`crc_holds` in `crates/fqxv/src/crc.rs`). A mutated payload never
+carries its own CRC, so with the check on nearly every case ends there and the decoders
+behind it are not reached. An archive's CRCs detect accidents; anyone can write a valid
+one over hostile bytes, so what is found this way is real. No other build is affected.
+
+So **a `container` reproducer usually does nothing in a normal build**: `fqxv decompress`
+reports a CRC mismatch. Replay it with `cargo fuzz run`, or correct the CRCs first.
+
+Other digests are still checked before what they cover is decoded: the xxh3 of the
+quality table and of the chain of reference frames, whose decoders `qtable` and
+`shortref_reference` drive directly, and the authentication tags of encrypted archives.
+
 ## Seeding the corpus
 
-The `container` target sits behind a per-frame CRC, so raw mutation rarely gets
-past the magic + checksum. Seed it with real archives to make it effective:
+From an empty corpus the `container` targets have to guess the header and framing.
+Seed them with real archives:
 
 ```bash
-mkdir -p fuzz/corpus/container
-cp crates/fqxv/tests/fixtures/*.fqxv fuzz/corpus/container/   # the golden fixtures
+for t in container container_records; do
+  mkdir -p fuzz/corpus/$t
+  cp crates/fqxv/tests/fixtures/*.fqxv fuzz/corpus/$t/   # the golden fixtures
+done
 ```
 
 The codec targets carry no CRC, so coverage feedback reaches their internals from

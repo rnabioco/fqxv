@@ -215,8 +215,10 @@ impl BlockReader {
 
     /// The next placement offset, coded against `prev`.
     pub(crate) fn offset(&mut self, prev: usize) -> Result<usize> {
-        usize::try_from(prev as i64 + unzigzag(self.offdelta.next()?))
-            .map_err(|_| Error::Malformed("bad contig offset"))
+        (prev as i64)
+            .checked_add(unzigzag(self.offdelta.next()?))
+            .and_then(|off| usize::try_from(off).ok())
+            .ok_or(Error::Malformed("bad contig offset"))
     }
 
     /// Rebuild the next placed read from `contig[off..]`, whose bases `base` gives:
@@ -238,11 +240,13 @@ impl BlockReader {
         }
         let mut p = 0usize;
         for _ in 0..self.nmis.next()? {
-            p += self.pos.next()? as usize;
+            let step = self.pos.next()? as usize;
             let b = self.subs.take(1)?[0];
-            *read
-                .get_mut(p)
-                .ok_or(Error::Malformed("mismatch position out of range"))? = b;
+            p = p
+                .checked_add(step)
+                .filter(|&p| p < read.len())
+                .ok_or(Error::Malformed("mismatch position out of range"))?;
+            read[p] = b;
         }
         let novel = &mut read[overlap..];
         novel.copy_from_slice(tail.take(novel.len())?);
@@ -294,4 +298,32 @@ pub(crate) fn alloc_read(len: usize) -> Result<Vec<u8>> {
         .map_err(|_| Error::Malformed("read length too large to allocate"))?;
     read.resize(len, 0);
     Ok(read)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Offsets and mismatch positions are sums of stored steps, which could overflow.
+    #[test]
+    fn steps_that_overflow_are_refused() {
+        let mut w = BlockWriter::default();
+        write_varint(&mut w.offdelta, zigzag(i64::MAX));
+        write_varint(&mut w.slen, 4);
+        write_varint(&mut w.nmis, 2);
+        write_varint(&mut w.pos, 2);
+        write_varint(&mut w.pos, u64::MAX);
+        w.subs.extend_from_slice(b"AC");
+        let src = w.finish(V2, 1, &[]).unwrap();
+        let (mut block, []) = BlockReader::new(&src, V2).unwrap();
+        assert!(matches!(
+            block.offset(1),
+            Err(Error::Malformed("bad contig offset"))
+        ));
+        let mut tail = Bases::new(Vec::new(), "tail underrun");
+        assert!(matches!(
+            block.placed(b"GGGG", |&b| b, 0, &mut tail),
+            Err(Error::Malformed("mismatch position out of range"))
+        ));
+    }
 }

@@ -915,7 +915,7 @@ fn read_frame_at(region: &[u8], m: usize) -> Option<(usize, &[u8])> {
     }
     let len = len as usize;
     let payload = region.get(m + FRAME_HEAD_LEN..m + FRAME_HEAD_LEN + len)?;
-    (crc32c(payload) == expected).then_some((len, payload))
+    crc_holds(crc32c(payload), expected).then_some((len, payload))
 }
 
 #[cfg(test)]

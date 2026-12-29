@@ -2143,7 +2143,7 @@ pub(crate) fn read_block_body<R: Read>(r: &mut R, index: u64) -> Result<Option<V
     if got as u64 != len {
         return Err(Error::Truncated);
     }
-    if crc32c(&buf) != expected {
+    if !crc_holds(crc32c(&buf), expected) {
         return Err(Error::Corrupt {
             what: format!("block {index}"),
         });
