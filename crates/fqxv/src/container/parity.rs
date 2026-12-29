@@ -68,7 +68,7 @@ pub(crate) fn parity_of(head: &[u8], body: &[u8]) -> (Vec<u8>, u32) {
 /// whether it is whole now. If not, it is of no use.
 pub(crate) fn repair(payload: &mut [u8], parity: &[u8], crc: u32) -> bool {
     // Before the segments' checksums, which may themselves be what is damaged.
-    if crc32c(payload) == crc {
+    if crc_holds(crc32c(payload), crc) {
         return true;
     }
     let len = payload.len();
@@ -80,8 +80,9 @@ pub(crate) fn repair(payload: &mut [u8], parity: &[u8], crc: u32) -> bool {
     for half in 0..2 {
         let segments = || (half..SEGMENTS).step_by(2);
         let mut bad = segments().filter(|&i| {
-            let stored = &table[4 * i..4 * i + 4];
-            crc32c(&payload[start(len, i)..start(len, i + 1)]).to_le_bytes() != *stored
+            let stored = table[4 * i..4 * i + 4].try_into().expect("4 bytes");
+            let own = crc32c(&payload[start(len, i)..start(len, i + 1)]);
+            !crc_holds(own, u32::from_le_bytes(stored))
         });
         let Some(lost) = bad.next() else { continue };
         if bad.next().is_some() {
@@ -94,7 +95,7 @@ pub(crate) fn repair(payload: &mut [u8], parity: &[u8], crc: u32) -> bool {
         let own = &mut payload[start(len, lost)..start(len, lost + 1)];
         own.copy_from_slice(&acc[..own.len()]);
     }
-    crc32c(payload) == crc
+    crc_holds(crc32c(payload), crc)
 }
 
 #[cfg(test)]

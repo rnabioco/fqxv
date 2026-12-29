@@ -381,7 +381,7 @@ impl<R: Read + Seek> Scan<'_, R> {
         }
         let body = self.pos + head_len;
         let mut payload = self.read(body, len)?;
-        let whole = crc32c(&payload) == crc;
+        let whole = crc_holds(crc32c(&payload), crc);
         if !is_frame {
             return Ok(whole.then_some((Piece::Block(payload), head_len + len)));
         }

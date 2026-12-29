@@ -163,6 +163,13 @@ impl KdfParams {
         t_cost: 3,
         p_cost: 4,
     };
+
+    /// The most memory a key derivation may take: 4 GiB, twice the largest set that
+    /// RFC 9106 recommends. The parameters come from the archive, and deriving the key is
+    /// what comes before anything in it is authenticated.
+    pub const MAX_M_COST_KIB: u32 = 1 << 22;
+    /// The most memory to fill over all iterations, in kibibytes: 64 GiB.
+    pub const MAX_WORK_KIB: u64 = 1 << 26;
 }
 
 /// A passphrase, held as raw bytes and zeroized on drop.
@@ -217,8 +224,14 @@ pub fn random_bytes32() -> Result<[u8; 32]> {
 ///
 /// # Errors
 /// Returns [`Error::Kdf`] if `kdf` describes an invalid Argon2 parameter
-/// combination (out of range memory/time/parallelism costs).
+/// combination (out of range memory/time/parallelism costs), or one that costs more than
+/// [`KdfParams::MAX_M_COST_KIB`] or [`KdfParams::MAX_WORK_KIB`].
 pub fn derive_key(pass: &Passphrase, salt: &[u8; SALT_LEN], kdf: KdfParams) -> Result<ArchiveKey> {
+    if kdf.m_cost_kib > KdfParams::MAX_M_COST_KIB
+        || u64::from(kdf.m_cost_kib) * u64::from(kdf.t_cost) > KdfParams::MAX_WORK_KIB
+    {
+        return Err(Error::Kdf("memory or time cost is too high".to_string()));
+    }
     let params = Argon2Params::new(
         kdf.m_cost_kib,
         kdf.t_cost,
@@ -593,6 +606,21 @@ mod tests {
         let pass = Passphrase::from(passphrase.to_vec());
         let key = derive_key(&pass, &salt, KdfParams::DEFAULT).unwrap();
         ArchiveCipher::new(key, nonce_id)
+    }
+
+    /// An archive states what its key costs to derive, in up to 4 TiB of memory.
+    #[test]
+    fn a_key_that_costs_too_much_is_refused() {
+        let pass = Passphrase::from(&b"pass"[..]);
+        for (m_cost_kib, t_cost) in [(u32::MAX, 1), ((1 << 22) + 1, 1), (8, u32::MAX)] {
+            let kdf = KdfParams {
+                m_cost_kib,
+                t_cost,
+                p_cost: 1,
+            };
+            let got = derive_key(&pass, &[0; SALT_LEN], kdf);
+            assert!(matches!(got, Err(Error::Kdf(_))), "{kdf:?}");
+        }
     }
 
     /// One `ArchiveCipher`, derived once and reused across every proptest case

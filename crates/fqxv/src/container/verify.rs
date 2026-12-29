@@ -54,7 +54,8 @@ pub fn verify<R: Read + Seek>(reader: R, opts: impl Into<DecodeOptions>) -> Resu
         verify_footer_tag(&cipher, &footer)?;
     }
     r.seek(SeekFrom::Start(0))?;
-    if verify_whole_file_crc(&mut r, footer.covered_len, opts.threads)? != footer.whole_file_crc {
+    let crc = verify_whole_file_crc(&mut r, footer.covered_len, opts.threads)?;
+    if !crc_holds(crc, footer.whole_file_crc) {
         return Err(Error::Corrupt {
             what: "archive (whole-file crc)".to_string(),
         });
@@ -274,7 +275,7 @@ fn check_block_at(file: &File, i: usize, off: u64) -> Result<()> {
     buf.resize(len as usize, 0);
     file.read_exact_at(&mut buf, off + FRAME_HEAD_LEN as u64)
         .map_err(|_| Error::Truncated)?;
-    if crc32c(&buf) != expected {
+    if !crc_holds(crc32c(&buf), expected) {
         return Err(Error::Corrupt {
             what: format!("block {i}"),
         });
@@ -486,8 +487,8 @@ pub fn verify_report(
 
     // Default: parallel whole-file CRC; localize block by block only on failure.
     r.seek(SeekFrom::Start(0))?;
-    let crc_ok =
-        verify_whole_file_crc(&mut r, footer.covered_len, threads)? == footer.whole_file_crc;
+    let crc = verify_whole_file_crc(&mut r, footer.covered_len, threads)?;
+    let crc_ok = crc_holds(crc, footer.whole_file_crc);
     if crc_ok {
         report.push(
             "block CRCs",
