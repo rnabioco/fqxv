@@ -2,7 +2,7 @@
 
 use super::shared_static_tests as statics;
 use super::shared_tests as shared;
-use super::shared_tests::{Rng, interleaved, is_shared};
+use super::shared_tests::{Rng, interleaved, is_shared, pack};
 use super::*;
 use std::io::Cursor as IoCursor;
 
@@ -14,16 +14,6 @@ fn shuffled(p: Params) -> Params {
         regenerate_names: true,
         ..p
     }
-}
-
-/// As [`shared::pack`], without its look at [`Stats::out_bytes`], which is a little off
-/// for the clustered layout.
-fn pack(files: &[Vec<u8>], params: Params) -> Vec<u8> {
-    let mut out = Vec::new();
-    let readers = files.iter();
-    let readers = readers.map(|f| Box::new(&f[..]) as Box<dyn Read + Send>);
-    compress_multi(readers.collect(), &mut out, params).unwrap();
-    out
 }
 
 fn records(archive: &[u8], threads: usize) -> Vec<Record> {

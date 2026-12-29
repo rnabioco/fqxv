@@ -974,6 +974,7 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W
         + (8usize
             + frame(flip_bits.len())
             + frame(perm_c.len())
+            + frame(tmpl_bytes.len())
             + ref_frame
             + 4
             + seq_blocks.iter().map(|p| frame(p.len())).sum::<usize>()
