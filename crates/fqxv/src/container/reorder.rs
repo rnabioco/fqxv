@@ -970,26 +970,6 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W
     })
 }
 
-/// The decoded whole-file reorder streams, before any un-permutation. `cl_reads`
-/// is in clustered order; `names`/`lens`/`quals` are in clustered order without
-/// `keep_order` and in original order with it (see `encode_reordered`).
-pub(crate) struct ReorderStreams {
-    n: usize,
-    n_blocks: usize,
-    flip: Vec<u8>,
-    perm_c: Vec<u8>,
-    cl_reads: Vec<Vec<u8>>,
-    names: Vec<Vec<u8>>,
-    lens: Vec<u32>,
-    quals: Vec<u8>,
-    /// When set (discard-order archives), `names` is empty and each output name
-    /// is regenerated from this template at its output position.
-    template: Option<fqxv_tokenizer::NameTemplate>,
-    /// Whole-output content digest (see [`OutputDigest`]); the decode paths fold
-    /// the reads they emit and compare against this.
-    output_digest: u64,
-}
-
 /// Reference-frame coding method (first byte of the `FLAG_GLOBAL_REFERENCE`
 /// frame). The reference is coded once per file with our own clean-room order-k
 /// [`fqxv_seq`] model; the default splits it into fixed blocks coded in parallel.
@@ -1131,30 +1111,132 @@ pub(crate) fn read_name_template<R: Read>(
     Ok(Some(fqxv_tokenizer::NameTemplate::from_bytes(&bytes)?))
 }
 
-/// Read and entropy-decode the whole-file reorder layout. `r` is positioned just
-/// past the header. Shared by [`decode_reordered_whole`] and
-/// [`decode_reordered_split`]. `has_reference` (the `FLAG_GLOBAL_REFERENCE` bit)
-/// says whether a shared global reference frame precedes the block count; when
-/// set, version-4 sequence blocks are decoded as positions on it.
-pub(crate) fn read_reordered_streams<R: Read>(
+/// Read a frame of the whole-file reorder layout if a selected stream `needed` it, or
+/// pass over it. One passed over comes back empty, its CRC unchecked.
+fn read_framed_if<R: Read>(r: &mut R, needed: bool, what: &str) -> Result<Vec<u8>> {
+    match needed {
+        true => read_framed(r, what),
+        false => skip_framed(r).map(|_| Vec::new()),
+    }
+}
+
+/// Decode the blocks of one stream in parallel. Returns the entries of all of them,
+/// which must be `n`, and how many each block has.
+fn decode_entries(
+    pool: &rayon::ThreadPool,
+    payloads: Vec<Vec<u8>>,
+    n: usize,
+    decode: impl Fn(&[u8]) -> Result<Vec<Vec<u8>>> + Sync,
+) -> Result<(Vec<Vec<u8>>, Vec<usize>)> {
+    let blocks: Vec<Vec<Vec<u8>>> = pool.install(|| {
+        payloads
+            .par_iter()
+            .map(|p| decode(p))
+            .collect::<Result<_>>()
+    })?;
+    let counts = blocks.iter().map(Vec::len).collect();
+    // `n` is as the archive has it, so a corrupt one must be an error here and not an
+    // allocation of terabytes that aborts the process.
+    let mut all = reserve_checked(n)?;
+    all.extend(blocks.into_iter().flatten());
+    if all.len() != n {
+        return Err(Error::Malformed("reordered stream length disagreement"));
+    }
+    Ok((all, counts))
+}
+
+/// The records of a whole-file reorder archive in **output order**: the original one
+/// if the archive keeps it, clustered order otherwise. Sequences and qualities are in
+/// the reads' original orientation.
+///
+/// The vectors of a stream that was not selected are empty, so the number of records
+/// is `n` and never the length of a stream.
+pub(crate) struct ReorderedRecords {
+    pub(crate) n: usize,
+    /// Number of coded blocks in the archive, for [`Stats::blocks`].
+    pub(crate) n_blocks: usize,
+    /// Empty also when the names come from `template`.
+    names: Vec<Vec<u8>>,
+    /// Makes the name of each output position, in an archive that stores none.
+    template: Option<fqxv_tokenizer::NameTemplate>,
+    seqs: Vec<Vec<u8>>,
+    /// The qualities of record `i` are `quals[qoffs[i]..qoffs[i + 1]]`.
+    quals: Vec<u8>,
+    qoffs: Vec<usize>,
+    /// Digest of the whole output (see [`OutputDigest`]). It spans all three streams,
+    /// so it is `None` unless all are selected.
+    digest: Option<u64>,
+}
+
+impl ReorderedRecords {
+    pub(crate) fn name(&self, i: usize) -> &[u8] {
+        self.names.get(i).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn seq(&self, i: usize) -> &[u8] {
+        self.seqs.get(i).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn qual(&self, i: usize) -> &[u8] {
+        let at = self.qoffs.get(i..i + 2);
+        at.map_or(&[], |at| &self.quals[at[0]..at[1]])
+    }
+
+    /// Make every name that comes from the template, and check the digest if all
+    /// streams are here: for a caller that needs any record at any time.
+    pub(crate) fn complete(mut self, pool: &rayon::ThreadPool) -> Result<Self> {
+        if let Some(t) = self.template.take() {
+            let names = (0..self.n).into_par_iter().map(|j| t.regenerate(j));
+            self.names = pool.install(|| names.collect());
+        }
+        if self.digest.is_some() {
+            let mut od = OutputDigest::new();
+            for i in 0..self.n {
+                od.push(self.name(i), self.seq(i), self.qual(i));
+            }
+            od.check(self.digest)?;
+        }
+        Ok(self)
+    }
+}
+
+/// Read a whole-file reorder archive and decode the streams `sel` asks for, passing
+/// over the frames of the rest. `r` is just past the header.
+///
+/// The entropy decoding is parallel by block, and undoing the flips by read. Every
+/// frame that is read has its CRC checked; the digest of the whole output is left to
+/// the caller, who may want to have written some of it by then.
+pub(crate) fn decode_reordered_records<R: Read>(
     mut r: R,
     pool: &rayon::ThreadPool,
-    has_reference: bool,
-    keep_order: bool,
-    qtable: Option<&QualityTable>,
-) -> Result<ReorderStreams> {
+    header: &Header,
+    sel: StreamSelection,
+) -> Result<ReorderedRecords> {
+    let r = &mut r;
+    let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
+    let qtable = read_quality_table(r, header, None)?;
+    // In an archive with a quality table, a quality block may need its reads' lengths
+    // and bases. Whether one does is only seen once the sequence frames are behind, so
+    // there the sequence is decoded for the quality's sake, and handed over only if it
+    // was asked for.
+    let need_seq = sel.sequence || (sel.quality && qtable.is_some());
+
     let mut n_buf = [0u8; 8];
     r.read_exact(&mut n_buf)?;
     let n = u64::from_le_bytes(n_buf) as usize;
-    let flip = read_framed(&mut r, "reorder flip bitmap")?;
-    let perm_c = read_framed(&mut r, "reorder permutation")?;
-    let template = read_name_template(&mut r, keep_order)?;
-    let regen = template.is_some();
-    // Shared global reference frame (present iff FLAG_GLOBAL_REFERENCE) — decoded
-    // once, then every version-4 block indexes into it.
-    let reference = if has_reference {
-        let ref_bytes = read_framed(&mut r, "reorder global reference")?;
-        Some(decode_reference_frame(&ref_bytes)?)
+    // Clustered qualities are reversed for a flipped read, like its sequence.
+    let need_flip = need_seq || (sel.quality && !keep_order);
+    let flip = read_framed_if(r, need_flip, "reorder flip bitmap")?;
+    // Only sequences are out of the original order; without `keep_order` this is empty.
+    let perm_c = read_framed_if(r, need_seq && keep_order, "reorder permutation")?;
+    let template = read_name_template(r, keep_order)?;
+    // Decoded once; every version-4 sequence block indexes into it. Those of version 2
+    // and 3 ignore it, so an archive may mix them.
+    let reference = if header.flags & FLAG_GLOBAL_REFERENCE != 0 {
+        let bytes = read_framed_if(r, need_seq, "reorder global reference")?;
+        need_seq
+            .then(|| decode_reference_frame(&bytes))
+            .transpose()?
     } else {
         None
     };
@@ -1162,102 +1244,122 @@ pub(crate) fn read_reordered_streams<R: Read>(
     r.read_exact(&mut nb)?;
     let n_blocks = u32::from_le_bytes(nb) as usize;
 
-    let mut seq_payloads: Vec<Vec<u8>> = Vec::with_capacity(n_blocks.min(1 << 20));
+    let mut seqs: Vec<Vec<u8>> = Vec::with_capacity(n_blocks.min(1 << 20));
     for i in 0..n_blocks {
-        seq_payloads.push(read_framed(&mut r, &format!("reorder sequence block {i}"))?);
+        let what = format!("reorder sequence block {i}");
+        seqs.push(read_framed_if(r, need_seq, &what)?);
     }
-    let mut nq_payloads: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(n_blocks.min(1 << 20));
+    // Names made from the template leave these frames empty.
+    let need_names = sel.names && template.is_none();
+    let mut names: Vec<Vec<u8>> = Vec::with_capacity(n_blocks.min(1 << 20));
+    let mut quals: Vec<Vec<u8>> = Vec::with_capacity(n_blocks.min(1 << 20));
     for i in 0..n_blocks {
-        let names = read_framed(&mut r, &format!("reorder name block {i}"))?;
-        let qual = read_framed(&mut r, &format!("reorder quality block {i}"))?;
-        nq_payloads.push((names, qual));
+        let what = format!("reorder name block {i}");
+        names.push(read_framed_if(r, need_names, &what)?);
+        let what = format!("reorder quality block {i}");
+        quals.push(read_framed_if(r, sel.quality, &what)?);
     }
-    // Trailing whole-output content digest frame.
-    let digest_bytes = read_framed(&mut r, "reorder output digest")?;
-    let output_digest = u64::from_le_bytes(
-        digest_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::Malformed("reorder output digest length"))?,
-    );
-
-    // Decode both partitions in parallel. Version-4 blocks index the shared
-    // reference; version-2/3 blocks ignore it (decode dispatches on the version
-    // byte), so an archive may freely mix them.
-    let reference_ref = reference.as_ref();
-    let seq_dec: Vec<Vec<Vec<u8>>> = pool.install(|| {
-        seq_payloads
-            .par_iter()
-            .map(|p| -> Result<Vec<Vec<u8>>> {
-                Ok(fqxv_reorder::decode_clustered_any(p, reference_ref)?)
-            })
-            .collect::<Result<_>>()
-    })?;
-    let (name_payloads, qual_payloads): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
-        nq_payloads.into_iter().unzip();
-    let name_dec: Vec<Vec<Vec<u8>>> = pool.install(|| {
-        name_payloads
-            .par_iter()
-            .map(|nm| -> Result<_> {
-                // Discard-order archives carry empty name blocks; names are
-                // regenerated from the template, so skip name decoding.
-                if regen {
-                    Ok(Vec::new())
-                } else {
-                    Ok(fqxv_tokenizer::decode(nm)?)
-                }
-            })
-            .collect::<Result<_>>()
-    })?;
-
-    // Flatten the per-block vectors into whole-file streams. `n` is untrusted
-    // (read straight from the stream), so size these hints fallibly — a corrupt
-    // count must error, not abort the process on a multi-terabyte allocation.
-    let block_reads: Vec<usize> = seq_dec.iter().map(Vec::len).collect();
-    let mut cl_reads: Vec<Vec<u8>> = reserve_checked(n)?;
-    for blk in seq_dec {
-        cl_reads.extend(blk);
-    }
-    // Per quality block: (per-read lengths, quality bytes). A block coded from the
-    // quality table takes both from the sequence just decoded.
-    let qual_dec = decode_clustered_quality(
-        pool,
-        &qual_payloads,
-        qtable,
-        &cl_reads,
-        &block_reads,
-        &flip,
-        &perm_c,
-        keep_order,
-    )?;
-    let mut names: Vec<Vec<u8>> = reserve_checked(if regen { 0 } else { n })?;
-    let mut lens: Vec<u32> = reserve_checked(n)?;
-    let mut quals: Vec<u8> = Vec::new();
-    for (nm, (ls, qs)) in name_dec.into_iter().zip(qual_dec) {
-        names.extend(nm);
-        lens.extend(ls);
-        quals.extend(qs);
-    }
-    let names_ok = if regen {
-        names.is_empty()
-    } else {
-        names.len() == n
+    let digest = read_framed(r, "reorder output digest")?;
+    let digest = match sel == StreamSelection::ALL {
+        true => {
+            Some(u64::from_le_bytes(digest.try_into().map_err(|_| {
+                Error::Malformed("reorder output digest length")
+            })?))
+        }
+        false => None,
     };
-    if cl_reads.len() != n || !names_ok || lens.len() != n {
-        return Err(Error::Malformed("reordered stream length disagreement"));
+
+    let (mut seqs, block_reads) = if need_seq {
+        decode_entries(pool, seqs, n, |p| {
+            Ok(fqxv_reorder::decode_clustered_any(p, reference.as_ref())?)
+        })?
+    } else {
+        Default::default()
+    };
+    drop(reference);
+    let names = match need_names {
+        true => decode_entries(pool, names, n, |p| Ok(fqxv_tokenizer::decode(p)?))?.0,
+        false => Vec::new(),
+    };
+    let (mut quals, qoffs) = if sel.quality {
+        let blocks = decode_clustered_quality(
+            pool,
+            &quals,
+            qtable.as_ref(),
+            &seqs,
+            &block_reads,
+            &flip,
+            &perm_c,
+            keep_order,
+        )?;
+        drop(quals);
+        join_quality(blocks, n)?
+    } else {
+        Default::default()
+    };
+
+    if !sel.sequence {
+        seqs = Vec::new();
+    } else if keep_order {
+        seqs = unpermute_reads(seqs, &flip, &perm_c, n)?;
+    } else {
+        let flipped = seqs.par_iter_mut().enumerate();
+        let flipped = flipped.filter(|(j, _)| flip_bit(&flip, *j));
+        pool.install(|| flipped.for_each(|(_, seq)| *seq = fqxv_reorder::revcomp(seq)));
     }
-    Ok(ReorderStreams {
+    if sel.sequence && sel.quality {
+        let lens = qoffs.windows(2).map(|at| at[1] - at[0]);
+        if !lens.eq(seqs.iter().map(Vec::len)) {
+            return Err(Error::Malformed("reordered sequence length mismatch"));
+        }
+    }
+    if sel.quality && !keep_order {
+        let mut flipped: Vec<&mut [u8]> = Vec::new();
+        let mut rest = &mut quals[..];
+        for (j, at) in qoffs.windows(2).enumerate() {
+            let (read, tail) = rest.split_at_mut(at[1] - at[0]);
+            rest = tail;
+            if flip_bit(&flip, j) {
+                flipped.push(read);
+            }
+        }
+        pool.install(|| flipped.into_par_iter().for_each(<[u8]>::reverse));
+    }
+    Ok(ReorderedRecords {
         n,
         n_blocks,
-        flip,
-        perm_c,
-        cl_reads,
         names,
-        lens,
+        template: template.filter(|_| sel.names),
+        seqs,
         quals,
-        template,
-        output_digest,
+        qoffs,
+        digest,
     })
+}
+
+/// The qualities of all `n` reads from those of each block, and where each read's
+/// start, with their end after the last.
+fn join_quality(blocks: Vec<(Vec<u32>, Vec<u8>)>, n: usize) -> Result<(Vec<u8>, Vec<usize>)> {
+    let mut quals: Vec<u8> = Vec::new();
+    let mut qoffs = reserve_checked(n.saturating_add(1))?;
+    let mut end = 0usize;
+    qoffs.push(end);
+    for (lens, block) in blocks {
+        for l in lens {
+            end = end
+                .checked_add(l as usize)
+                .ok_or(Error::Malformed("read length overflow"))?;
+            qoffs.push(end);
+        }
+        quals.extend(block);
+    }
+    if qoffs.len() - 1 != n {
+        return Err(Error::Malformed("reordered stream length disagreement"));
+    }
+    if end > quals.len() {
+        return Err(Error::Malformed("quality underrun"));
+    }
+    Ok((quals, qoffs))
 }
 
 /// Decode the stored global permutation (four rANS-coded byte planes of `n`
@@ -1286,9 +1388,8 @@ pub(crate) fn flip_bit(flip: &[u8], j: usize) -> bool {
 }
 
 /// Place each clustered read (un-flipped) at its original position via the
-/// stored permutation, yielding the reads in original order. The core of
-/// [`unpermute_sequences`], shared with the stream-selective decode path.
-pub(crate) fn unpermute_reads(
+/// stored permutation, yielding the reads in original order.
+fn unpermute_reads(
     cl_reads: Vec<Vec<u8>>,
     flip: &[u8],
     perm_c: &[u8],
@@ -1311,473 +1412,65 @@ pub(crate) fn unpermute_reads(
     Ok(seq_orig)
 }
 
-/// Un-permute a `keep_order` reorder archive: place each clustered sequence
-/// (un-flipped) at its original position via the stored permutation, yielding the
-/// sequences in original order. Consumes `s.cl_reads`.
-pub(crate) fn unpermute_sequences(s: &mut ReorderStreams) -> Result<Vec<Vec<u8>>> {
-    unpermute_reads(std::mem::take(&mut s.cl_reads), &s.flip, &s.perm_c, s.n)
-}
-
-/// Decode a whole-file globally-clustered reorder archive to interleaved FASTQ on
-/// a single writer (see [`compress_reordered_whole`]). `r` is positioned just past
-/// the header. `keep_order` (from `FLAG_KEEP_ORDER`) selects the mode: un-permute
-/// into original order, or emit in clustered order. `group_size` is recorded in
-/// the returned [`Stats`]; grouped archives are always `keep_order`, so their
-/// records emerge in original spot-interleaved order. `has_reference` (the
-/// `FLAG_GLOBAL_REFERENCE` bit) says whether a shared reference frame is present.
-pub(crate) fn decode_reordered_whole<R: Read, W: Write>(
+/// Decode a whole-file reorder archive as FASTQ, dealing the records out to `writers` in
+/// turn: to one writer all of them, interleaved if the archive is of spots, or to as
+/// many as a spot has reads, one member each. The latter takes an archive that keeps the
+/// order, which the caller sees to. `r` is just past the header.
+pub(crate) fn decode_reordered_fastq<R: Read, W: Write>(
     r: R,
-    writer: W,
-    threads: usize,
-    keep_order: bool,
-    group_size: u8,
-    has_reference: bool,
-    qtable: Option<&QualityTable>,
+    writers: &mut [W],
+    pool: &rayon::ThreadPool,
+    header: &Header,
 ) -> Result<Stats> {
-    let pool = build_pool(threads)?;
-    let mut w = BufWriter::new(writer);
+    let mut outs: Vec<BufWriter<&mut W>> = writers.iter_mut().map(BufWriter::new).collect();
+    let members = outs.len();
     let mut out_bytes = 0;
-    let decoded = decode_reordered_each(
-        r,
-        &pool,
-        keep_order,
-        group_size,
-        has_reference,
-        qtable,
-        |name, seq, qual| {
-            out_bytes += write_fastq(&mut w, name, seq, qual)?;
-            Ok(())
-        },
-    );
-    w.flush()?;
+    let all = StreamSelection::ALL;
+    let decoded = decode_reordered_each(r, pool, header, all, |i, name, seq, qual| {
+        out_bytes += write_fastq(&mut outs[i % members], &name, &seq, qual)?;
+        Ok(())
+    });
+    for w in &mut outs {
+        w.flush()?;
+    }
     Ok(Stats {
         out_bytes,
         ..decoded?
     })
 }
 
-/// [`decode_reordered_whole`], handing each record's `(name, seq, qual)` to `emit`
-/// instead of writing it. The whole-output digest is checked after the last record.
-/// [`Stats::out_bytes`] is left at 0 for the caller, who knows what it writes.
+/// Decode the streams `sel` of a whole-file reorder archive and hand each record's
+/// `(index, name, sequence, quality)` to `emit` in output order; fields not selected
+/// are empty. The digest of the whole output is checked after the last record, if all
+/// streams are selected. [`Stats::out_bytes`] is left at 0 for the caller, who knows
+/// what it writes.
 pub(crate) fn decode_reordered_each<R: Read>(
     r: R,
     pool: &rayon::ThreadPool,
-    keep_order: bool,
-    group_size: u8,
-    has_reference: bool,
-    qtable: Option<&QualityTable>,
-    mut emit: impl FnMut(&[u8], &[u8], &[u8]) -> Result<()>,
-) -> Result<Stats> {
-    let mut s = read_reordered_streams(r, pool, has_reference, keep_order, qtable)?;
-    let n = s.n;
-    let n_blocks = s.n_blocks;
-    let expected_digest = s.output_digest;
-    let mut od = OutputDigest::new();
-    if keep_order {
-        // Un-permute, then emit in original order against the original-order
-        // names/quality.
-        let seq_orig = unpermute_sequences(&mut s)?;
-        let mut qoff = 0usize;
-        for i in 0..n {
-            let l = s.lens[i] as usize;
-            let qual = s
-                .quals
-                .get(qoff..qoff + l)
-                .ok_or(Error::Malformed("quality underrun"))?;
-            qoff += l;
-            if seq_orig[i].len() != l {
-                return Err(Error::Malformed("reordered sequence length mismatch"));
-            }
-            od.push(&s.names[i], &seq_orig[i], qual);
-            emit(&s.names[i], &seq_orig[i], qual)?;
-        }
-    } else {
-        // Reads emerge in clustered order; names/quality were coded clustered too.
-        // Un-flip the reverse-complemented reads (sequence and quality) to restore
-        // each record's original content, then emit in clustered order.
-        let template = s.template.take();
-        let cl_reads = std::mem::take(&mut s.cl_reads);
-        let mut qoff = 0usize;
-        for (j, mut seq) in cl_reads.into_iter().enumerate() {
-            let l = s.lens[j] as usize;
-            let mut qual = s
-                .quals
-                .get(qoff..qoff + l)
-                .ok_or(Error::Malformed("quality underrun"))?
-                .to_vec();
-            qoff += l;
-            if seq.len() != l {
-                return Err(Error::Malformed("reordered sequence length mismatch"));
-            }
-            if s.flip.get(j / 8).copied().unwrap_or(0) >> (j % 8) & 1 == 1 {
-                seq = fqxv_reorder::revcomp(&seq);
-                qual.reverse();
-            }
-            // Discard-order archives regenerate the name from the template at the
-            // output position; otherwise use the clustered-order decoded name.
-            let regen_name;
-            let name: &[u8] = if let Some(t) = &template {
-                regen_name = t.regenerate(j);
-                &regen_name
-            } else {
-                &s.names[j]
-            };
-            od.push(name, &seq, &qual);
-            emit(name, &seq, &qual)?;
-        }
-    }
-    if od.finish() != expected_digest {
-        return Err(Error::Corrupt {
-            what: "reorder output digest".to_string(),
-        });
-    }
-    Ok(Stats {
-        reads: n as u64,
-        blocks: n_blocks as u64,
-        out_bytes: 0,
-        group_size: group_size.max(1),
-    })
-}
-
-/// Decode a grouped whole-file reorder archive, splitting the reads back into `g`
-/// writers by their per-spot member. Only valid for `keep_order` archives (the
-/// permutation reconstructs the mate interleaving); the caller guarantees this.
-/// Record `i` in restored original order belongs to member `i % g`.
-/// `has_reference` (the `FLAG_GLOBAL_REFERENCE` bit) says whether a shared
-/// reference frame is present.
-pub(crate) fn decode_reordered_split<R: Read, W: Write>(
-    r: R,
-    writers: &mut [W],
-    threads: usize,
-    g: usize,
-    has_reference: bool,
-    qtable: Option<&QualityTable>,
-) -> Result<Stats> {
-    let pool = build_pool(threads)?;
-    let mut s = read_reordered_streams(r, &pool, has_reference, true, qtable)?;
-    let n = s.n;
-    let n_blocks = s.n_blocks;
-    let expected_digest = s.output_digest;
-    let seq_orig = unpermute_sequences(&mut s)?;
-    let mut bufs: Vec<BufWriter<&mut W>> = writers.iter_mut().map(BufWriter::new).collect();
-    let mut stats = Stats {
-        reads: n as u64,
-        blocks: n_blocks as u64,
-        group_size: g as u8,
-        ..Stats::default()
-    };
-    let mut od = OutputDigest::new();
-    let mut qoff = 0usize;
-    for i in 0..n {
-        let l = s.lens[i] as usize;
-        let qual = s
-            .quals
-            .get(qoff..qoff + l)
-            .ok_or(Error::Malformed("quality underrun"))?;
-        qoff += l;
-        if seq_orig[i].len() != l {
-            return Err(Error::Malformed("reordered sequence length mismatch"));
-        }
-        od.push(&s.names[i], &seq_orig[i], qual);
-        let mut rec = Vec::with_capacity(l * 2 + s.names[i].len() + 8);
-        write_record(&mut rec, &s.names[i], &seq_orig[i], qual);
-        bufs[i % g].write_all(&rec)?;
-        stats.out_bytes += rec.len() as u64;
-    }
-    for b in &mut bufs {
-        b.flush()?;
-    }
-    // Split emits reads in original (i) order across the g writers, matching the
-    // keep-order digest folded above.
-    if od.finish() != expected_digest {
-        return Err(Error::Corrupt {
-            what: "reorder output digest".to_string(),
-        });
-    }
-    Ok(stats)
-}
-
-/// Whole-file reorder records fully decoded into **output order** — the order
-/// [`decompress`](super::decompress) emits them: original input order for
-/// keep-order archives, clustered order otherwise. Sequences are in original
-/// orientation (flips undone), quality bytes are un-reversed to match, and names
-/// are template-regenerated where the archive carries one. Produced by
-/// [`decode_reordered_records`] (full decode) and
-/// [`decode_reordered_records_select`] (stream-selective) for the parallel
-/// record visitor, which needs random access to every record at once rather
-/// than a serial emission loop.
-///
-/// Under a partial [`StreamSelection`] a deselected stream's vectors are
-/// **empty** (`names`/`seqs` length 0, `quals`+`qoffs` length 0) rather than
-/// per-record-empty — record count comes from `n`, never from a stream length.
-pub(crate) struct ReorderedRecords {
-    /// Record count. Every populated stream below has exactly this many records.
-    pub(crate) n: usize,
-    /// Per-record name, output order; empty when names were deselected.
-    pub(crate) names: Vec<Vec<u8>>,
-    /// Per-record sequence (original orientation), output order; empty when
-    /// sequence was deselected.
-    pub(crate) seqs: Vec<Vec<u8>>,
-    /// Flat quality bytes in output order/orientation; record `i` is
-    /// `quals[qoffs[i]..qoffs[i + 1]]`. Empty when quality was deselected.
-    pub(crate) quals: Vec<u8>,
-    /// Cumulative per-record quality offsets (`n + 1` entries; empty when
-    /// quality was deselected).
-    pub(crate) qoffs: Vec<usize>,
-    /// Number of coded blocks in the archive (for `Stats::blocks`).
-    pub(crate) n_blocks: usize,
-}
-
-/// Decode a whole-file reorder archive into visit-ready [`ReorderedRecords`].
-///
-/// The entropy decode is block-parallel ([`read_reordered_streams`]); the
-/// per-record normalization here (un-permuting, un-flipping sequence and
-/// quality, template name regeneration) fans out on `pool` as well. The
-/// archive's trailing output digest is verified — a serial but hash-only pass —
-/// **before** returning, so a caller hands records to a visitor only after the
-/// same end-to-end check the serial decode paths enforce. `r` is positioned
-/// just past the header; `keep_order`/`has_reference` are the header's
-/// `FLAG_KEEP_ORDER`/`FLAG_GLOBAL_REFERENCE` bits.
-pub(crate) fn decode_reordered_records<R: Read>(
-    r: R,
-    pool: &rayon::ThreadPool,
-    keep_order: bool,
-    has_reference: bool,
-    qtable: Option<&QualityTable>,
-) -> Result<ReorderedRecords> {
-    let mut s = read_reordered_streams(r, pool, has_reference, keep_order, qtable)?;
-    let n = s.n;
-    let n_blocks = s.n_blocks;
-    let expected_digest = s.output_digest;
-
-    let (names, seqs, quals) = if keep_order {
-        // Un-permute into original order; names/lens/quals were coded in
-        // original order already.
-        let seqs = unpermute_sequences(&mut s)?;
-        for i in 0..n {
-            if seqs[i].len() != s.lens[i] as usize {
-                return Err(Error::Malformed("reordered sequence length mismatch"));
-            }
-        }
-        (
-            std::mem::take(&mut s.names),
-            seqs,
-            std::mem::take(&mut s.quals),
-        )
-    } else {
-        // Clustered order throughout: un-flip the reverse-complemented reads
-        // (sequence and quality) to restore each record's original content.
-        let template = s.template.take();
-        let flip = std::mem::take(&mut s.flip);
-        let mut seqs = std::mem::take(&mut s.cl_reads);
-        let mut quals = std::mem::take(&mut s.quals);
-        for j in 0..n {
-            if seqs[j].len() != s.lens[j] as usize {
-                return Err(Error::Malformed("reordered sequence length mismatch"));
-            }
-        }
-        let total: usize = s.lens.iter().map(|&l| l as usize).sum();
-        if total > quals.len() {
-            return Err(Error::Malformed("quality underrun"));
-        }
-        pool.install(|| {
-            seqs.par_iter_mut().enumerate().for_each(|(j, sq)| {
-                if flip_bit(&flip, j) {
-                    *sq = fqxv_reorder::revcomp(sq);
-                }
-            });
-        });
-        {
-            // Disjoint per-read destinations split off the flat buffer up front
-            // (a few pointer moves), so the parallel un-reversal needs no
-            // `unsafe` and each worker touches only its own slice — the same
-            // pattern the clustered-sequence fill uses on the encode side.
-            let mut dsts: Vec<&mut [u8]> = Vec::with_capacity(n);
-            let mut rest: &mut [u8] = &mut quals;
-            for j in 0..n {
-                let (head, tail) = rest.split_at_mut(s.lens[j] as usize);
-                dsts.push(head);
-                rest = tail;
-            }
-            pool.install(|| {
-                dsts.par_iter_mut().enumerate().for_each(|(j, q)| {
-                    if flip_bit(&flip, j) {
-                        q.reverse();
-                    }
-                });
-            });
-        }
-        // Discard-order archives with a template carry no name stream; each
-        // output name is regenerated at its position. Pure, so it fans out.
-        let names = match &template {
-            Some(t) => pool.install(|| (0..n).into_par_iter().map(|j| t.regenerate(j)).collect()),
-            None => std::mem::take(&mut s.names),
-        };
-        (names, seqs, quals)
-    };
-
-    // Everything below indexes these by record.
-    if names.len() != n || seqs.len() != n {
-        return Err(Error::Malformed("reordered stream length disagreement"));
-    }
-
-    // Cumulative quality offsets; every slice below is in range once the total
-    // fits (the serial paths tolerate trailing extra bytes, so only underrun is
-    // an error — mirrored here).
-    let mut qoffs = Vec::with_capacity(n + 1);
-    let mut acc = 0usize;
-    for sq in &seqs {
-        qoffs.push(acc);
-        acc += sq.len();
-    }
-    qoffs.push(acc);
-    if acc > quals.len() {
-        return Err(Error::Malformed("quality underrun"));
-    }
-
-    // Whole-output content digest, folded in output order exactly as the serial
-    // decode paths do. The fold itself is inherently serial (a rolling xxh3),
-    // but it is hash-only — all per-record materialization already happened in
-    // parallel above.
-    let mut od = OutputDigest::new();
-    for i in 0..n {
-        od.push(&names[i], &seqs[i], &quals[qoffs[i]..qoffs[i + 1]]);
-    }
-    if od.finish() != expected_digest {
-        return Err(Error::Corrupt {
-            what: "reorder output digest".to_string(),
-        });
-    }
-
-    Ok(ReorderedRecords {
-        n,
-        names,
-        seqs,
-        quals,
-        qoffs,
-        n_blocks,
-    })
-}
-
-/// Selection-aware [`decode_reordered_records`]: materialize only the streams
-/// `sel` asks for, *skipping* — never entropy-decoding — the rest (via
-/// [`read_reordered_streams_select`]), for the parallel record visitor.
-/// Deselected streams come back as empty vectors in the returned
-/// [`ReorderedRecords`].
-///
-/// A full selection delegates to [`decode_reordered_records`], keeping the
-/// whole-output digest check bit-for-bit. Any *partial* selection skips that
-/// digest fold: it spans all three streams jointly, so it cannot be recomputed
-/// unless everything was decoded — the same contract as the serial
-/// [`decompress_records_select`](super::decompress_records_select) path (each
-/// stream that *is* decoded still went through its frame CRC).
-pub(crate) fn decode_reordered_records_select<R: Read>(
-    r: R,
-    pool: &rayon::ThreadPool,
-    keep_order: bool,
-    has_reference: bool,
-    qtable: Option<&QualityTable>,
+    header: &Header,
     sel: StreamSelection,
-) -> Result<ReorderedRecords> {
-    if sel == StreamSelection::ALL {
-        return decode_reordered_records(r, pool, keep_order, has_reference, qtable);
+    mut emit: impl FnMut(usize, Vec<u8>, Vec<u8>, &[u8]) -> Result<()>,
+) -> Result<Stats> {
+    let mut s = decode_reordered_records(r, pool, header, sel)?;
+    let mut od = OutputDigest::new();
+    for i in 0..s.n {
+        let name = match &s.template {
+            Some(t) => t.regenerate(i),
+            None => s.names.get_mut(i).map(std::mem::take).unwrap_or_default(),
+        };
+        let seq = s.seqs.get_mut(i).map(std::mem::take).unwrap_or_default();
+        let qual = s.qual(i);
+        if s.digest.is_some() {
+            od.push(&name, &seq, qual);
+        }
+        emit(i, name, seq, qual)?;
     }
-    let mut s = read_reordered_streams_select(r, pool, keep_order, has_reference, qtable, sel)?;
-    let n = s.n;
-    let n_blocks = s.n_blocks;
-    let regen = s.template.is_some();
-
-    // Sequences into output order: un-permute (keep-order) or un-flip in place
-    // (discard-order), exactly as the full decode does — in parallel.
-    let seqs: Vec<Vec<u8>> = if sel.sequence {
-        if keep_order {
-            unpermute_reads(std::mem::take(&mut s.cl_reads), &s.flip, &s.perm_c, n)?
-        } else {
-            let mut seqs = std::mem::take(&mut s.cl_reads);
-            let flip = &s.flip;
-            pool.install(|| {
-                seqs.par_iter_mut().enumerate().for_each(|(j, sq)| {
-                    if flip_bit(flip, j) {
-                        *sq = fqxv_reorder::revcomp(sq);
-                    }
-                });
-            });
-            seqs
-        }
-    } else {
-        Vec::new()
-    };
-
-    // Quality into output order/orientation with cumulative offsets. Keep-order
-    // quality is stored in original order already; discard-order un-reverses
-    // flipped reads over disjoint slices split off up front (no `unsafe`), the
-    // same pattern as the full decode.
-    let (quals, qoffs) = if sel.quality {
-        let mut quals = std::mem::take(&mut s.quals);
-        let mut qoffs = Vec::with_capacity(n + 1);
-        let mut acc = 0usize;
-        for &l in &s.lens {
-            qoffs.push(acc);
-            acc = acc
-                .checked_add(l as usize)
-                .ok_or(Error::Malformed("read length overflow"))?;
-        }
-        qoffs.push(acc);
-        if acc > quals.len() {
-            return Err(Error::Malformed("quality underrun"));
-        }
-        if !keep_order {
-            let mut dsts: Vec<&mut [u8]> = Vec::with_capacity(n);
-            let mut rest: &mut [u8] = &mut quals;
-            for j in 0..n {
-                let (head, tail) = rest.split_at_mut(s.lens[j] as usize);
-                dsts.push(head);
-                rest = tail;
-            }
-            let flip = &s.flip;
-            pool.install(|| {
-                dsts.par_iter_mut().enumerate().for_each(|(j, q)| {
-                    if flip_bit(flip, j) {
-                        q.reverse();
-                    }
-                });
-            });
-        }
-        (quals, qoffs)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-
-    // When both sequence and quality were decoded their per-read lengths must
-    // agree — the same cross-check the serial selective path applies.
-    if sel.sequence && sel.quality {
-        for i in 0..n {
-            if seqs[i].len() != s.lens[i] as usize {
-                return Err(Error::Malformed("reordered sequence length mismatch"));
-            }
-        }
-    }
-
-    // Names into output order. A keep-order archive has no name template
-    // (`read_name_template` refuses one).
-    let names: Vec<Vec<u8>> = if sel.names && !regen {
-        std::mem::take(&mut s.names)
-    } else if sel.names && !keep_order {
-        match &s.template {
-            Some(t) => pool.install(|| (0..n).into_par_iter().map(|j| t.regenerate(j)).collect()),
-            None => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-
-    Ok(ReorderedRecords {
-        n,
-        names,
-        seqs,
-        quals,
-        qoffs,
-        n_blocks,
+    od.check(s.digest)?;
+    Ok(Stats {
+        reads: s.n as u64,
+        blocks: s.n_blocks as u64,
+        out_bytes: 0,
+        group_size: header.group_size.max(1),
     })
 }
 
@@ -1815,6 +1508,15 @@ impl OutputDigest {
     fn finish(mut self) -> u64 {
         self.h.update(&self.n.to_le_bytes());
         self.h.digest()
+    }
+    /// Compare with the digest `stored` in the archive, if there is one to compare with.
+    fn check(self, stored: Option<u64>) -> Result<()> {
+        if stored.is_some_and(|d| d != self.finish()) {
+            return Err(Error::Corrupt {
+                what: "reorder output digest".to_string(),
+            });
+        }
+        Ok(())
     }
 }
 
