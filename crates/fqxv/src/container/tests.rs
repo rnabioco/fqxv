@@ -354,6 +354,23 @@ fn classify_header_reads_platform_from_name_grammar() {
         classify_header(b"V300026399L1C001R0010000001/1"),
         Platform::MgiBgi
     );
+    // Every mate suffix is dropped, not only `/1` and `/2` (#439).
+    for m in 1..=4 {
+        for (name, want) in [
+            ("M01234:12:000-ABC:1:1101:1234:5678", Platform::Illumina),
+            ("HWUSI:2:3:4:5", Platform::Illumina),
+            ("HWUSI:2:3:4:5#ATCACG", Platform::Illumina),
+            ("V300026399L1C001R0010000001", Platform::MgiBgi),
+        ] {
+            let name = format!("{name}/{m}");
+            assert_eq!(classify_header(name.as_bytes()), want, "{name}");
+        }
+    }
+    // `/0` and `/5` mark no mate.
+    for m in [0, 5] {
+        let name = format!("HWUSI:2:3:4:5/{m}");
+        assert_eq!(classify_header(name.as_bytes()), Platform::Unknown);
+    }
     // Bare names match nothing.
     assert_eq!(classify_header(b"read_42"), Platform::Unknown);
     assert_eq!(classify_header(b"SRR1.1"), Platform::Unknown);
@@ -371,6 +388,37 @@ ACGTACGT\n+\nIIIIFFF#\n";
     );
     // peek reads it from the header flags too.
     assert_eq!(peek(&archive[..]).unwrap().platform, Platform::Nanopore);
+}
+
+/// A file holding only the third or fourth member of each spot is recorded as
+/// Illumina, as one holding only the first or second is (#439).
+#[test]
+fn illumina_is_detected_from_every_mate_suffix() {
+    for m in 1..=4 {
+        for reorder in [false, true] {
+            let mut input = Vec::new();
+            for i in 0..20 {
+                input.extend_from_slice(
+                    format!("@M01234:12:000-ABC:1:1101:{i}:2000/{m}\nACGTACGT\n+\nIIIIFFF#\n")
+                        .as_bytes(),
+                );
+            }
+            let params = Params {
+                reorder,
+                keep_order: true,
+                ..Params::default()
+            };
+            let archive = compress_bytes(&input, params);
+            assert_eq!(
+                peek(&archive[..]).unwrap().platform,
+                Platform::Illumina,
+                "/{m} reorder={reorder}"
+            );
+            let mut out = Vec::new();
+            decompress(&archive[..], &mut out, 1).unwrap();
+            assert_eq!(out, input, "/{m} reorder={reorder}");
+        }
+    }
 }
 
 #[test]

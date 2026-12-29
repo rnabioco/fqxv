@@ -199,14 +199,6 @@ pub(crate) fn classify_header(header: &[u8]) -> Platform {
     Platform::Unknown
 }
 
-/// Strip a trailing `/1` or `/2` mate marker from a read name.
-pub(crate) fn strip_mate(name: &[u8]) -> &[u8] {
-    match name {
-        [base @ .., b'/', b'1' | b'2'] => base,
-        _ => name,
-    }
-}
-
 /// True if `needle` occurs in `hay` (small-slice substring search).
 pub(crate) fn contains_sub(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
@@ -246,7 +238,7 @@ pub(crate) fn is_pacbio_name(name: &[u8]) -> bool {
 /// True for MGI/BGI names: a 1-3 letter prefix (`V`, `E`, `CL`, `DP`), a digit
 /// flowcell id, then the `L<lane>…C…R…` tile layout.
 pub(crate) fn is_mgi_name(name: &[u8]) -> bool {
-    let base = strip_mate(name);
+    let (base, _) = split_mate(name);
     let letters = base.iter().take_while(|b| b.is_ascii_uppercase()).count();
     if !(1..=3).contains(&letters) {
         return false;
@@ -269,7 +261,7 @@ pub(crate) fn is_mgi_name(name: &[u8]) -> bool {
 /// True for Illumina names: 5+ colon-delimited fields (7 in Casava 1.8+, 5 in
 /// older machines) ending in numeric x/y coordinates.
 pub(crate) fn is_illumina_name(name: &[u8]) -> bool {
-    let base = strip_mate(name);
+    let (base, _) = split_mate(name);
     // Older `…#index/mate` names carry an index after a `#`; drop it.
     let base = match base.iter().position(|&b| b == b'#') {
         Some(i) => &base[..i],
