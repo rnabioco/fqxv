@@ -778,10 +778,9 @@ pub(crate) fn scan_blocks_sequentially<R: Read + Seek>(
         if r.read_exact(&mut head).is_err() {
             break; // clean EOF (or a partial marker) at a frame boundary
         }
-        if head[..BLOCK_MAGIC.len()] != BLOCK_MAGIC {
+        let Some((plen, _)) = parse_frame_head(&head) else {
             break; // not a block boundary — corrupt, or past the block region
-        }
-        let plen = u64::from_le_bytes(head[4..12].try_into().unwrap());
+        };
         if plen == 0 || plen > MAX_BLOCK_PAYLOAD {
             break; // terminator, or a length too large to be a real frame
         }
