@@ -24,7 +24,7 @@ use std::path::Path;
 const DEFAULT_COPY_ROOM: u64 = 8 << 30;
 
 /// The share of a budget that may go to copies of quality models.
-const COPY_SHARE: u64 = 4;
+const COPY_SHARE: u64 = 2;
 
 /// Memory one block and its copies of the quality model take, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(room(None, Some(1000 * GIB)), DEFAULT_COPY_ROOM);
         assert_eq!(room(None, None), DEFAULT_COPY_ROOM);
         // A small machine, or control group, gets less.
-        assert_eq!(room(None, Some(8 * GIB)), 8 * GIB / 4 * 3 / 4);
+        assert_eq!(room(None, Some(8 * GIB)), 8 * GIB / 4 * 3 / 2);
         let group = Root::new(
             "derive",
             &[
@@ -324,10 +324,10 @@ mod tests {
         );
         assert_eq!(
             room(None, available(&group.0)),
-            (12 * GIB - (1 << 20)) / 4 * 3 / 4
+            (12 * GIB - (1 << 20)) / 4 * 3 / 2
         );
         // Asking for a budget sets the room with it.
-        assert_eq!(room(Some(64 * GIB), Some(8 * GIB)), 16 * GIB);
+        assert_eq!(room(Some(64 * GIB), Some(8 * GIB)), 32 * GIB);
         assert_eq!(room(Some(0), None), 0);
     }
 
