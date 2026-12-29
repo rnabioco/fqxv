@@ -519,12 +519,12 @@ where
 }
 
 /// Whole-file reorder parallel visit: decode the archive into output-order
-/// records ([`decode_reordered_records_select`] — block-parallel; under a full
+/// records ([`decode_reordered_records`] — block-parallel; under a full
 /// selection the joint output digest is verified first, under a partial one it
 /// is unverifiable and skipped), then visit contiguous index ranges in
 /// parallel. `r` is positioned just past the header.
 fn par_visit_reordered<R, S, I, V>(
-    mut r: BufReader<R>,
+    r: BufReader<R>,
     pool: &rayon::ThreadPool,
     header: &Header,
     sel: StreamSelection,
@@ -537,11 +537,7 @@ where
     I: Fn() -> S + Sync,
     V: Fn(&mut S, u64, RecordRef<'_>) -> Result<()> + Sync,
 {
-    let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
-    let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-    let qtable = read_quality_table(&mut r, header, None)?;
-    let rr =
-        decode_reordered_records_select(r, pool, keep_order, has_reference, qtable.as_ref(), sel)?;
+    let rr = decode_reordered_records(r, pool, header, sel)?.complete(pool)?;
     let n = rr.n;
     let chunk = n
         .div_ceil(pool.current_num_threads().max(1) * 8)
@@ -557,19 +553,7 @@ where
                 let mut st = states.take();
                 let mut bytes = 0u64;
                 for i in a..b {
-                    // A deselected stream's vectors are empty (not
-                    // per-record-empty) — deliver empty slices for it.
-                    let name: &[u8] = if rr.names.is_empty() {
-                        &[]
-                    } else {
-                        &rr.names[i]
-                    };
-                    let seq: &[u8] = if rr.seqs.is_empty() { &[] } else { &rr.seqs[i] };
-                    let qual: &[u8] = if rr.qoffs.is_empty() {
-                        &[]
-                    } else {
-                        &rr.quals[rr.qoffs[i]..rr.qoffs[i + 1]]
-                    };
+                    let (name, seq, qual) = (rr.name(i), rr.seq(i), rr.qual(i));
                     bytes += (name.len() + seq.len() + qual.len()) as u64;
                     visit(&mut st, i as u64, RecordRef { name, seq, qual })?;
                 }

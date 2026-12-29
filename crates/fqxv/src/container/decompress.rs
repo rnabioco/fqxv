@@ -182,18 +182,7 @@ fn decompress_blocks<R: Read, W: Write>(
     // permutation — not the per-block loop below. Encryption is not supported on
     // this layout (rejected at compress time), so no cipher is needed here.
     if header.flags & FLAG_GLOBAL_REORDER != 0 {
-        let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
-        let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-        let qtable = read_quality_table(&mut r, &header, None)?;
-        return decode_reordered_whole(
-            r,
-            writer,
-            opts.threads,
-            keep_order,
-            header.group_size,
-            has_reference,
-            qtable.as_ref(),
-        );
+        return decode_reordered_fastq(r, &mut [writer], &pool, &header);
     }
     let cipher = cipher_for_header(&header, &opts)?;
     // Whole-file shared reference frame (plain layout, issue #168): read it once,
@@ -493,16 +482,7 @@ pub fn decompress_split<R: Read, W: Write>(
         let global = header.flags & FLAG_GLOBAL_REORDER != 0;
         let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
         if global && keep_order {
-            let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
-            let qtable = read_quality_table(&mut r, &header, None)?;
-            return decode_reordered_split(
-                r,
-                writers,
-                opts.threads,
-                g,
-                has_reference,
-                qtable.as_ref(),
-            );
+            return decode_reordered_fastq(r, writers, &pool, &header);
         }
         return Err(Error::Malformed(
             "reordered archive without preserved order: use decompress, not split",
