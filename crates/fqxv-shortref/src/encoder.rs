@@ -143,6 +143,14 @@ impl PendingChunk {
         slices + self.copies.size_hint() + self.histogram.len() + self.literals.seq.len() / 4
     }
 
+    /// Take out the literal bases, which need nothing else to be coded, and the
+    /// [order](Self::order). What [`PendingChunk::finish`] gives is without them then,
+    /// and can be made at the same time.
+    #[must_use]
+    pub fn detach(&mut self) -> (ChunkBases, Option<Vec<u32>>) {
+        (std::mem::take(&mut self.literals), self.order.take())
+    }
+
     /// Code what is left.
     ///
     /// # Errors

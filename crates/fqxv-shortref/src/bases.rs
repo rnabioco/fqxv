@@ -37,11 +37,11 @@ fn encode_part(bases: &[u8]) -> fqxv_seq::Result<Vec<u8>> {
     let code = |(order, longer)| {
         fqxv_seq::encode_hashed(&[bases.len() as u32], bases, order, longer, HASH_BITS)
     };
-    let coded = code(ORDERS)?;
     if bases.len() > SMALLEST_PART {
-        return Ok(coded);
+        return code(ORDERS);
     }
-    let other = code(REPEATS)?;
+    let (coded, other) = rayon::join(|| code(ORDERS), || code(REPEATS));
+    let (coded, other) = (coded?, other?);
     Ok(if other.len() < coded.len() {
         other
     } else {
