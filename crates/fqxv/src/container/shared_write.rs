@@ -356,7 +356,7 @@ where
         params.reorder = false;
     }
 
-    let pool = &build_pool(params.threads)?;
+    let pool = &build_pool_within(params.threads, params.memory)?;
     let threads = pool.current_num_threads();
     let (plain, table) = (&AtomicBool::new(false), &OnceLock::new());
     let (queue, room) = (&ahead_queue(threads), &Room::new(&settings, threads));

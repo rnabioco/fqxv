@@ -3,16 +3,28 @@
 //! A block of long reads needs up to a few gigabytes while it is coded: its reads, the
 //! indexes of the sequence codecs, and a quality model of up to 500 MiB, of which every
 //! parallel segment takes a copy. One block a thread is therefore more than many
-//! machines have. The limit here is on whole blocks, because that bounds the model
-//! copies too (a block has at most `segments - 1` of them) and because blocks already
-//! wait for each other in order: no task ever waits for memory inside the pool, where
-//! it could wait for a task it is keeping from running.
+//! machines have, and one copy a thread is more than is worth having.
 //!
-//! The limit decides when a block is coded, never how, so the output does not depend
-//! on it. With enough memory it does nothing.
+//! Two limits follow. Whole blocks in flight are limited by the memory available,
+//! because blocks already wait for each other in order. Copies of the quality model come
+//! out of a [`fqxv_fqzcomp::CopyRoom`] that the whole pool shares, of a size that does
+//! not grow with the threads. Neither has a task wait for memory inside the pool, where
+//! it could wait for a task it is keeping from running: a block always has one copy,
+//! and one that finds no more room codes its segments one after another.
+//!
+//! The limits decide when a block and its segments are coded, never how, so the output
+//! does not depend on them.
 
 use super::*;
 use std::path::Path;
+
+/// Memory for copies of quality models when no budget is asked for, in bytes: a little
+/// over sixteen copies of the largest model, so that up to 16 threads are not held back.
+/// More threads get no more.
+const DEFAULT_COPY_ROOM: u64 = 8 << 30;
+
+/// The share of a budget that may go to copies of quality models.
+const COPY_SHARE: u64 = 4;
 
 /// Memory one block and its copies of the quality model take, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +33,7 @@ pub(crate) struct BlockCost {
     block: u64,
     /// One copy of the quality model.
     copy: u64,
-    /// Copies the block can use at once, given enough threads.
+    /// Copies the block can use at once, given enough threads and room.
     copies: u64,
 }
 
@@ -44,12 +56,23 @@ impl BlockCost {
         let mut seen = [false; 256];
         block.qual.iter().for_each(|&q| seen[usize::from(q)] = true);
         let copy = fqxv_fqzcomp::long_read_model_bytes(seen.iter().filter(|&&s| s).count());
-        Some(BlockCost {
-            block: 2 * bases + hashed.max(6 * bases) + copy,
+        let segments = resolve_quality_chunking(params, platform)
+            .map_or(0, |c| c.segments.saturating_sub(1) as u64);
+        Some(BlockCost::new(
+            2 * bases + hashed.max(6 * bases),
             copy,
-            copies: resolve_quality_chunking(params, platform)
-                .map_or(0, |c| c.segments.saturating_sub(1) as u64),
-        })
+            segments,
+        ))
+    }
+
+    /// A block that takes `data` bytes and a model of `model` bytes, with `segments`
+    /// parallel segments that each code on a copy of the model.
+    fn new(data: u64, model: u64, segments: u64) -> Self {
+        BlockCost {
+            block: data + model,
+            copy: model,
+            copies: segments,
+        }
     }
 
     /// What decoding a block takes, from its payload. `None` if its quality stream is
@@ -61,37 +84,75 @@ impl BlockCost {
         let [.., qual] = payload_stream_locs(payload, 0).ok()?;
         let at = usize::try_from(qual.offset).ok()? - FRAME_HEAD_LEN;
         let m = fqxv_fqzcomp::decode_memory(payload.get(at..at + qual.len as usize)?)?;
-        Some(BlockCost {
-            block: payload.len() as u64 + 5 * m.bases as u64 + m.model,
-            copy: m.model,
-            copies: m.copies as u64,
-        })
+        Some(BlockCost::new(
+            payload.len() as u64 + 5 * m.bases as u64,
+            m.model,
+            m.copies as u64,
+        ))
     }
 
-    /// What `n` such blocks take at once on `threads` threads.
-    pub(crate) fn total(&self, n: usize, threads: usize) -> u64 {
-        let copies = (n as u64 * self.copies).min(threads as u64);
-        n as u64 * self.block + copies * self.copy
+    /// The size of a copy of the quality model.
+    pub(crate) fn model(&self) -> u64 {
+        self.copy
+    }
+
+    /// What `n` such blocks take at once on `threads` threads, with `room` bytes for
+    /// copies of the model.
+    pub(crate) fn total(&self, n: usize, threads: usize, room: u64) -> u64 {
+        let n = n as u64;
+        // A block has one copy even where there is no room.
+        let copies = (n * self.copies)
+            .min(threads as u64)
+            .min(room / self.copy.max(1))
+            .max(n * self.copies.min(1));
+        n * self.block + copies * self.copy
     }
 
     /// The most blocks, from 1 to `max`, that stay within `budget` on `threads` threads.
-    fn blocks_within(&self, budget: u64, max: usize, threads: usize) -> usize {
-        let fits = |n: usize| self.total(n, threads) <= budget;
+    fn blocks_within(&self, budget: u64, room: u64, max: usize, threads: usize) -> usize {
+        let fits = |n: usize| self.total(n, threads, room) <= budget;
         (1..=max).rev().find(|&n| fits(n)).unwrap_or(1)
     }
 }
 
-/// The memory blocks of long reads may take, or `None` for no limit.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Budget(Option<u64>);
+/// The memory blocks of long reads may take.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    /// `None` for no limit.
+    total: Option<u64>,
+    /// How much of it copies of quality models may take.
+    room: u64,
+}
 
 impl Budget {
-    pub(crate) const UNLIMITED: Budget = Budget(None);
+    pub(crate) const UNLIMITED: Budget = Budget {
+        total: None,
+        room: u64::MAX,
+    };
 
     /// `asked`, or else three quarters of what the process can still get. The rest is
     /// for what is not counted per block, and for costs above the estimate.
     pub(crate) fn new(asked: Option<u64>) -> Self {
-        Budget(asked.or_else(|| Some(available(Path::new("/"))? / 4 * 3)))
+        Budget::of(asked, || available(Path::new("/")))
+    }
+
+    /// [`Budget::new`], with `available` to say what the process can still get.
+    fn of(asked: Option<u64>, available: impl FnOnce() -> Option<u64>) -> Self {
+        let total = asked.or_else(|| Some(available()? / 4 * 3));
+        let share = total.map(|t| t / COPY_SHARE);
+        Budget {
+            total,
+            // A budget that is asked for says how much the copies may take, too.
+            room: match (asked, share) {
+                (Some(_), Some(share)) => share,
+                (_, share) => share.map_or(DEFAULT_COPY_ROOM, |s| s.min(DEFAULT_COPY_ROOM)),
+            },
+        }
+    }
+
+    /// Memory for the copies of quality models that the threads of a pool share.
+    pub(crate) fn copy_room(self) -> u64 {
+        self.room
     }
 
     /// Divide the budget between two jobs that would take `first` and `second` bytes at
@@ -101,23 +162,26 @@ impl Budget {
     /// `None` too where there is no limit, which means that what is available is not
     /// known.
     pub(crate) fn share(self, first: u64, second: u64) -> Option<(u64, u64)> {
-        let budget = self.0?;
+        let budget = self.total?;
         (first.checked_add(second)? <= budget).then(|| (first, budget - first))
     }
 
     /// Set `bytes` aside for something else.
     pub(crate) fn less(self, bytes: u64) -> Self {
-        Budget(self.0.map(|b| b.saturating_sub(bytes)))
+        Budget {
+            total: self.total.map(|b| b.saturating_sub(bytes)),
+            ..self
+        }
     }
 
     /// How many blocks like the one that costs `cost` to have in memory: `max` if they
     /// fit, and never none.
     pub(crate) fn blocks(self, cost: Option<BlockCost>, max: usize, threads: usize) -> usize {
         let max = max.max(1);
-        let (Some(budget), Some(cost)) = (self.0, cost) else {
+        let (Some(budget), Some(cost)) = (self.total, cost) else {
             return max;
         };
-        let n = cost.blocks_within(budget, max, threads);
+        let n = cost.blocks_within(budget, self.room, max, threads);
         if n < max {
             tracing::debug!(
                 blocks = n,
@@ -131,7 +195,7 @@ impl Budget {
 
     /// [`Budget::blocks`] for a block about to be decoded.
     pub(crate) fn blocks_to_decode(self, payload: &[u8], max: usize, threads: usize) -> usize {
-        match self.0 {
+        match self.total {
             Some(_) => self.blocks(BlockCost::to_decode(payload), max, threads),
             None => max,
         }
@@ -191,12 +255,16 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    fn of(asked: u64) -> Budget {
+        Budget::new(Some(asked))
+    }
+
     #[test]
     fn a_budget_is_shared_only_when_both_jobs_fit() {
-        assert_eq!(Budget(Some(10)).share(4, 6), Some((4, 6)));
-        assert_eq!(Budget(Some(20)).share(4, 6), Some((4, 16)));
-        assert_eq!(Budget(Some(9)).share(4, 6), None);
-        assert_eq!(Budget(Some(9)).share(u64::MAX, 6), None);
+        assert_eq!(of(10).share(4, 6), Some((4, 6)));
+        assert_eq!(of(20).share(4, 6), Some((4, 16)));
+        assert_eq!(of(9).share(4, 6), None);
+        assert_eq!(of(9).share(u64::MAX, 6), None);
         // Nothing is known about the memory.
         assert_eq!(Budget::UNLIMITED.share(4, 6), None);
     }
@@ -208,19 +276,59 @@ mod tests {
             copy: GIB / 2,
             copies: 7,
         };
+        let any = u64::MAX;
         // Two blocks have 14 copies, more than eight threads can use at once.
-        assert_eq!(cost.blocks_within(6 * GIB, 32, 8), 2);
-        assert_eq!(cost.blocks_within(6 * GIB, 32, 32), 1);
-        assert_eq!(cost.blocks_within(9 * GIB, 32, 32), 2);
+        assert_eq!(cost.blocks_within(6 * GIB, any, 32, 8), 2);
+        assert_eq!(cost.blocks_within(6 * GIB, any, 32, 32), 1);
+        assert_eq!(cost.blocks_within(9 * GIB, any, 32, 32), 2);
         // 32 blocks and 32 copies need 48 GiB.
-        assert_eq!(cost.blocks_within(48 * GIB, 32, 32), 32);
-        assert_eq!(cost.blocks_within(48 * GIB - 1, 32, 32), 31);
+        assert_eq!(cost.blocks_within(48 * GIB, any, 32, 32), 32);
+        assert_eq!(cost.blocks_within(48 * GIB - 1, any, 32, 32), 31);
+        // With room for eight copies, the threads no longer count.
+        assert_eq!(cost.total(4, 32, 4 * GIB), 8 * GIB);
+        assert_eq!(cost.total(4, 256, 4 * GIB), 8 * GIB);
+        // A block's own copy is there with no room at all.
+        assert_eq!(cost.total(4, 32, 0), 6 * GIB);
         // One block always goes ahead.
-        assert_eq!(cost.blocks_within(0, 32, 32), 1);
-        assert_eq!(Budget(Some(0)).blocks(Some(cost), 0, 0), 1);
+        assert_eq!(cost.blocks_within(0, any, 32, 32), 1);
+        assert_eq!(of(0).blocks(Some(cost), 0, 0), 1);
         // No budget or no cost: no limit.
         assert_eq!(Budget::UNLIMITED.blocks(Some(cost), 9, 8), 9);
-        assert_eq!(Budget(Some(0)).blocks(None, 9, 8), 9);
+        assert_eq!(of(0).blocks(None, 9, 8), 9);
+    }
+
+    #[test]
+    fn chunk_budget_derivation() {
+        // A block with parallel segments always has one copy; a serial one has none.
+        let parallel = BlockCost::new(100, 10, 7);
+        assert_eq!(parallel.total(2, 32, 0), 2 * 110 + 2 * 10);
+        assert_eq!(parallel.total(2, 32, 50), 2 * 110 + 5 * 10);
+        assert_eq!(parallel.total(2, 4, 1000), 2 * 110 + 4 * 10);
+        assert_eq!(BlockCost::new(100, 10, 0).total(2, 32, 1000), 2 * 110);
+
+        // By default the room does not grow with the machine.
+        let room = |asked, available| Budget::of(asked, || available).copy_room();
+        assert_eq!(room(None, Some(100 * GIB)), DEFAULT_COPY_ROOM);
+        assert_eq!(room(None, Some(1000 * GIB)), DEFAULT_COPY_ROOM);
+        assert_eq!(room(None, None), DEFAULT_COPY_ROOM);
+        // A small machine, or control group, gets less.
+        assert_eq!(room(None, Some(8 * GIB)), 8 * GIB / 4 * 3 / 4);
+        let group = Root::new(
+            "derive",
+            &[
+                MEMINFO,
+                STATUS,
+                ("proc/self/cgroup", "0::/job\n"),
+                ("sys/fs/cgroup/job/memory.max", "12884901888\n"),
+            ],
+        );
+        assert_eq!(
+            room(None, available(&group.0)),
+            (12 * GIB - (1 << 20)) / 4 * 3 / 4
+        );
+        // Asking for a budget sets the room with it.
+        assert_eq!(room(Some(64 * GIB), Some(8 * GIB)), 16 * GIB);
+        assert_eq!(room(Some(0), None), 0);
     }
 
     /// A directory standing in for `/`, removed when dropped.

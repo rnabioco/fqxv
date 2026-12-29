@@ -55,6 +55,7 @@
 //! assert_eq!(out_quals, quals);
 //! ```
 
+pub use copies::CopyRoom;
 use std::borrow::Cow;
 
 use fqxv_bytes::{ReaderError, read_lens_bounded, sum_lens, write_lens, write_varint};
@@ -62,6 +63,7 @@ use fqxv_range::{Decoder, Encoder, SimpleModel};
 use thiserror::Error;
 
 mod binmix;
+mod copies;
 mod ctxmix;
 
 /// Optional lossy quantization applied to quality scores before modeling.
@@ -973,10 +975,10 @@ struct LongReads<'a> {
 /// (already checked for eligibility) or serially.
 ///
 /// The bytes depend only on the reads and `chunking`: parallel segments start from
-/// copies of the same state and are concatenated in order. At most one model per
-/// worker thread, plus the one they are copied from, is alive at a time.
+/// copies of the same state and are concatenated in order. At most one copy per
+/// worker thread, and no more than a [`CopyRoom`] allows, plus the model they are
+/// copied from, is alive at a time.
 fn encode_ctxmix(r: &LongReads<'_>, chunking: Option<QualityChunking>) -> Vec<u8> {
-    use rayon::prelude::*;
     let (qmin, qmax) = (r.syms[0], r.syms[r.syms.len() - 1]);
     let (quant, _) = build_quant_ctx(r.quals, r.syms, qmin);
     let mut symbols = r.syms.to_vec();
@@ -1000,10 +1002,10 @@ fn encode_ctxmix(r: &LongReads<'_>, chunking: Option<QualityChunking>) -> Vec<u8
     };
 
     let offs = prefix_offsets(r.lens);
-    let code = |model: &mut ctxmix::Model, from: usize, to: usize| {
+    let code = |model: &mut ctxmix::Model, from: usize, to: usize, between: &dyn Fn()| {
         let bases = offs[from]..offs[to];
         let (quals, seq) = (&r.quals[bases.clone()], &r.seq[bases]);
-        ctxmix::encode(model, &alphabet, &r.lens[from..to], quals, seq)
+        ctxmix::encode(model, &alphabet, &r.lens[from..to], quals, seq, between)
     };
     let mut model = alphabet.model();
     let (warm_reads, chunks) = match &chunking {
@@ -1013,13 +1015,15 @@ fn encode_ctxmix(r: &LongReads<'_>, chunking: Option<QualityChunking>) -> Vec<u8
         ),
         None => (r.lens.len(), 0),
     };
-    let mut segments = vec![code(&mut model, 0, warm_reads)];
+    let mut segments = vec![code(&mut model, 0, warm_reads, &|| ())];
     if chunks > 0 {
         let bounds = chunk_boundaries(&r.lens[warm_reads..], chunks);
-        segments.par_extend(bounds.par_windows(2).map(|w| {
-            let (from, to) = (warm_reads + w[0], warm_reads + w[1]);
-            code(&mut model.clone(), from, to)
-        }));
+        segments.extend(copies::from_snapshot(
+            &model,
+            ctxmix::model_bytes(symbols.len(), tree),
+            bounds.windows(2).collect(),
+            |model, w, between| code(model, warm_reads + w[0], warm_reads + w[1], between),
+        ));
     }
 
     let mut table = vec![match tree {
@@ -1326,7 +1330,7 @@ fn encode_binmix_chunked(
 /// results are concatenated by chunk index — so the emitted bytes are
 /// identical whether the chunks are coded serially or by any number of rayon
 /// workers. Encode memory: one model clone per *running* chunk task, bounded
-/// by the rayon pool's thread count, never by `segments`.
+/// by the rayon pool's thread count and its [`CopyRoom`], never by `segments`.
 #[allow(clippy::too_many_arguments)] // mirrors the coder's input list
 fn encode_chunked_payload(
     lens: &[u32],
@@ -1338,7 +1342,6 @@ fn encode_chunked_payload(
     qc: &binmix::QCtx,
     c: QualityChunking,
 ) -> (Vec<u8>, Vec<u8>) {
-    use rayon::prelude::*;
     let total = binned.len();
     let wreads = warmup_reads(lens, chunk_warm_target(total, &c));
     let offs = prefix_offsets(lens);
@@ -1355,12 +1358,14 @@ fn encode_chunked_payload(
     let n_chunks = c.segments - 1;
     let bounds = chunk_boundaries(&lens[wreads..], n_chunks);
     let chunks: Vec<Vec<u8>> = match c.variant {
-        ChunkVariant::WarmClone => (0..n_chunks)
-            .into_par_iter()
-            .map(|i| {
+        ChunkVariant::WarmClone => copies::from_snapshot(
+            &warm,
+            binmix::model_bytes(k),
+            (0..n_chunks).collect(),
+            |mx, i, _| {
                 let (a, b) = (wreads + bounds[i], wreads + bounds[i + 1]);
                 binmix::encode_chunk::<true>(
-                    &mut warm.clone(),
+                    mx,
                     &lens[a..b],
                     &binned[offs[a]..offs[b]],
                     &seq[offs[a]..offs[b]],
@@ -1368,8 +1373,8 @@ fn encode_chunked_payload(
                     qmin,
                     qc,
                 )
-            })
-            .collect(),
+            },
+        ),
         ChunkVariant::WarmFrozen => {
             // Frozen never adapts (`ADAPT = false` provably leaves the mixer
             // untouched), so one serial pass over the shared snapshot codes
@@ -2258,19 +2263,22 @@ fn decode_chunked(
         warm.out,
     )?;
     match t.variant {
-        CHUNK_VARIANT_WARM_CLONE => tasks.into_par_iter().try_for_each(|s| {
-            let mut clone = mx.clone();
-            binmix::decode_into(
-                &mut binmix::Adapting(&mut clone),
-                s.lens,
-                s.payload,
-                s.seq,
-                syms,
-                qmin,
-                qc,
-                s.out,
-            )
-        }),
+        CHUNK_VARIANT_WARM_CLONE => {
+            copies::from_snapshot(&mx, binmix::model_bytes(k), tasks, |clone, s, _| {
+                binmix::decode_into(
+                    &mut binmix::Adapting(clone),
+                    s.lens,
+                    s.payload,
+                    s.seq,
+                    syms,
+                    qmin,
+                    qc,
+                    s.out,
+                )
+            })
+            .into_iter()
+            .collect()
+        }
         CHUNK_VARIANT_WARM_FROZEN => {
             let shared = &mx;
             tasks.into_par_iter().try_for_each(|s| {
@@ -2417,8 +2425,8 @@ impl CtxmixTable {
 }
 
 /// Decode a [`MODE_SEQ_CTXMIX`] payload into `quals`: the first segment serially,
-/// then the others in parallel from copies of the model it trained. The pool bounds
-/// the copies alive at once, not the segment count.
+/// then the others in parallel from copies of the model it trained. The pool and its
+/// [`CopyRoom`] bound the copies alive at once, not the segment count.
 fn decode_ctxmix(
     alphabet: &ctxmix::Alphabet<'_>,
     t: &ChunkTable,
@@ -2427,19 +2435,20 @@ fn decode_ctxmix(
     seq: &[u8],
     quals: &mut [u8],
 ) -> Result<()> {
-    use rayon::prelude::*;
     // Only the binmix coder has a read-only decoder.
     if t.variant != CHUNK_VARIANT_WARM_CLONE {
         return Err(Error::UnsupportedChunkVariant(t.variant));
     }
     let (first, rest) = split_segments(t, lens, payload, seq, quals)?;
     let mut model = alphabet.model();
-    let decode = |model: &mut ctxmix::Model, s: Segment<'_>| {
-        ctxmix::decode(model, alphabet, s.lens, s.payload, s.seq, s.out)
+    let decode = |model: &mut ctxmix::Model, s: Segment<'_>, between: &dyn Fn()| {
+        ctxmix::decode(model, alphabet, s.lens, s.payload, s.seq, s.out, between)
     };
-    decode(&mut model, first)?;
-    rest.into_par_iter()
-        .try_for_each(|s| decode(&mut model.clone(), s))
+    decode(&mut model, first, &|| ())?;
+    let bytes = ctxmix::model_bytes(alphabet.symbols.len(), alphabet.tree);
+    copies::from_snapshot(&model, bytes, rest, decode)
+        .into_iter()
+        .collect()
 }
 
 /// The set of quality values actually present, as a compact coding alphabet.
@@ -3524,6 +3533,40 @@ mod tests {
         let stream = encode_ctxmix(&long_reads(lens, quals, seq, &syms, &dense), c);
         assert_eq!(stream.get(2), Some(&MODE_SEQ_CTXMIX));
         stream
+    }
+
+    #[test]
+    fn chunk_task_cap_output_identical() {
+        // The room for model copies bounds how many segments are coded at once,
+        // never what they come out as, in either coder and either direction.
+        let (lens, seq, quals) = longread_fixture(48, 1100);
+        let c = chunking(8, ChunkWarmup::Bases(12_000), ChunkVariant::WarmClone);
+        let symbols = dense_alphabet(&quals).expect("alphabet").0.len();
+        let code = || {
+            [
+                encode_ctxmix_fixture(&lens, &seq, &quals, Some(c)),
+                encode_chunked_fixture(&lens, &seq, &quals, false, c),
+            ]
+        };
+        let pool = |room: Option<u64>| {
+            let mut pool = rayon::ThreadPoolBuilder::new().num_threads(8);
+            if let Some(room) = room {
+                let room = CopyRoom::new(room);
+                pool = pool.start_handler(move |_| std::sync::Arc::clone(&room).install());
+            }
+            pool.build().expect("pool")
+        };
+        let unbounded = pool(None).install(code);
+        // Room for no copy beyond the block's own, for one and for two.
+        let copy = long_read_model_bytes(symbols).max(binmix::model_bytes(symbols));
+        for room in [0, copy, 2 * copy, u64::MAX] {
+            let capped = pool(Some(room));
+            assert!(capped.install(code) == unbounded, "room {room}");
+            for stream in &unbounded {
+                let (l, q) = capped.install(|| decode_seq(stream, &seq)).expect("decode");
+                assert!(l == lens && q == quals, "room {room}");
+            }
+        }
     }
 
     #[test]

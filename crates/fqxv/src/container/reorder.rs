@@ -206,7 +206,7 @@ pub(crate) fn encode_reordered<W: Write>(
     //
     // The two need nothing of each other, so they are coded side by side, on one pool.
     // Long stretches of the reorder candidate keep only a thread or two busy.
-    let pool = &build_pool(params.threads)?;
+    let pool = &build_pool_within(params.threads, params.memory)?;
     check_lens(&all)?;
     let all = &all;
     let offs = &offsets(&all.lens);
@@ -323,7 +323,7 @@ fn encode_reordered_clustered<W: Write>(
 ) -> Result<Stats> {
     params.settle_names_of(&all)?;
     check_lens(&all)?;
-    let pool = build_pool(params.threads)?;
+    let pool = build_pool_within(params.threads, params.memory)?;
     let offs = offsets(&all.lens);
     let prepared = prepare_reordered_clustered(&all, &offs, params, group_size, &pool)?;
     finish_reordered_clustered(prepared, writer)
