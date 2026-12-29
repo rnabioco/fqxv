@@ -1134,6 +1134,25 @@ pub(crate) fn reserve_checked<T>(cap: usize) -> Result<Vec<T>> {
     Ok(v)
 }
 
+/// Read the name-template frame of the whole-file reorder layout; empty means none.
+///
+/// Names are regenerated only where the order was discarded, so no writer stores a
+/// template in a `keep_order` archive. A crafted one that has it would have no names
+/// to emit, and is refused here for every decoder.
+pub(crate) fn read_name_template<R: Read>(
+    r: &mut R,
+    keep_order: bool,
+) -> Result<Option<fqxv_tokenizer::NameTemplate>> {
+    let bytes = read_framed(r, "reorder name template")?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if keep_order {
+        return Err(Error::Malformed("name template in a keep-order archive"));
+    }
+    Ok(Some(fqxv_tokenizer::NameTemplate::from_bytes(&bytes)?))
+}
+
 /// Read and entropy-decode the whole-file reorder layout. `r` is positioned just
 /// past the header. Shared by [`decode_reordered_whole`] and
 /// [`decode_reordered_split`]. `has_reference` (the `FLAG_GLOBAL_REFERENCE` bit)
@@ -1151,12 +1170,7 @@ pub(crate) fn read_reordered_streams<R: Read>(
     let n = u64::from_le_bytes(n_buf) as usize;
     let flip = read_framed(&mut r, "reorder flip bitmap")?;
     let perm_c = read_framed(&mut r, "reorder permutation")?;
-    let tmpl_bytes = read_framed(&mut r, "reorder name template")?;
-    let template = if tmpl_bytes.is_empty() {
-        None
-    } else {
-        Some(fqxv_tokenizer::NameTemplate::from_bytes(&tmpl_bytes)?)
-    };
+    let template = read_name_template(&mut r, keep_order)?;
     let regen = template.is_some();
     // Shared global reference frame (present iff FLAG_GLOBAL_REFERENCE) — decoded
     // once, then every version-4 block indexes into it.
@@ -1344,6 +1358,7 @@ pub(crate) fn decode_reordered_whole<R: Read, W: Write>(
 ) -> Result<Stats> {
     let pool = build_pool(threads)?;
     let mut w = BufWriter::new(writer);
+    let mut out_bytes = 0;
     let decoded = decode_reordered_each(
         r,
         &pool,
@@ -1352,16 +1367,20 @@ pub(crate) fn decode_reordered_whole<R: Read, W: Write>(
         has_reference,
         qtable,
         |name, seq, qual| {
-            write_fastq(&mut w, name, seq, qual)?;
+            out_bytes += write_fastq(&mut w, name, seq, qual)?;
             Ok(())
         },
     );
     w.flush()?;
-    decoded
+    Ok(Stats {
+        out_bytes,
+        ..decoded?
+    })
 }
 
 /// [`decode_reordered_whole`], handing each record's `(name, seq, qual)` to `emit`
 /// instead of writing it. The whole-output digest is checked after the last record.
+/// [`Stats::out_bytes`] is left at 0 for the caller, who knows what it writes.
 pub(crate) fn decode_reordered_each<R: Read>(
     r: R,
     pool: &rayon::ThreadPool,
@@ -1619,8 +1638,7 @@ pub(crate) fn decode_reordered_records<R: Read>(
         (names, seqs, quals)
     };
 
-    // A keep-order archive that (invalidly) also carries a name template has an
-    // empty name stream; refuse it rather than index past it below.
+    // Everything below indexes these by record.
     if names.len() != n || seqs.len() != n {
         return Err(Error::Malformed("reordered stream length disagreement"));
     }
@@ -1762,10 +1780,8 @@ pub(crate) fn decode_reordered_records_select<R: Read>(
         }
     }
 
-    // Names into output order. A keep-order archive never (validly) carries a
-    // name template; if one does, the name stream is empty and the serial
-    // selective path emits empty names — mirrored here by leaving `names`
-    // deselected-empty.
+    // Names into output order. A keep-order archive has no name template
+    // (`read_name_template` refuses one).
     let names: Vec<Vec<u8>> = if sel.names && !regen {
         std::mem::take(&mut s.names)
     } else if sel.names && !keep_order {

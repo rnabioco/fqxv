@@ -462,12 +462,7 @@ pub(crate) fn read_reordered_streams_select<R: Read>(
         skip_framed(&mut r)?;
         Vec::new()
     };
-    let tmpl_bytes = read_framed(&mut r, "reorder name template")?;
-    let template = if tmpl_bytes.is_empty() {
-        None
-    } else {
-        Some(fqxv_tokenizer::NameTemplate::from_bytes(&tmpl_bytes)?)
-    };
+    let template = read_name_template(&mut r, keep_order)?;
     let regen = template.is_some();
     // Shared global reference: only the version-4 sequence blocks index it.
     let reference = if has_reference {
@@ -615,8 +610,8 @@ fn decode_reordered_select<R: Read>(
     let mut qoff = 0usize;
     if keep_order {
         // Sequences un-permute into original order; names/quality are already
-        // stored in original order. (A keep-order archive never regenerates
-        // names, so `regen` is always false here; guarded anyway.)
+        // stored in original order. (`read_name_template` refuses a keep-order
+        // archive with a template, so `regen` is always false here.)
         let mut seq_orig = if sel.sequence {
             unpermute_reads(std::mem::take(&mut s.cl_reads), &s.flip, &s.perm_c, n)?
         } else {
