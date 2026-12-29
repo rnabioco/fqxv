@@ -1271,14 +1271,8 @@ pub(crate) fn write_plain_layout<W: Write>(
     pool: &rayon::ThreadPool,
     streams: PlainStreams<'_>,
 ) -> Result<Stats> {
-    let setup = match &params.encrypt {
-        Some(spec) => Some(setup_encryption(&spec.passphrase, spec.kdf)?),
-        None => None,
-    };
-    let (cipher, enc_header) = match &setup {
-        Some((c, h)) => (Some(c), Some(h)),
-        None => (None, None),
-    };
+    let seal = seal_for(params)?;
+    let cipher = seal.as_ref().map(|s| &s.0);
     let mut params = params.clone();
     if let Some(&(gs, ge)) = ranges.first() {
         // Whole spots, as everywhere.
@@ -1322,21 +1316,8 @@ pub(crate) fn write_plain_layout<W: Write>(
         _ => None,
     };
     let table = statics.as_ref().and_then(|s| s.table.as_ref());
-    let mut w = CrcWriter::new(BufWriter::new(writer));
-    let header_len = write_header(
-        &mut w, params, group_size, platform, enc_header, ctxmix, table,
-    )?;
-    let mut stats = Stats {
-        group_size,
-        ..Stats::default()
-    };
-    let mut index = FooterIndex::new_at(header_len);
-    if let Some(t) = table {
-        t.write_frames(&mut w)?;
-        index.quality_table = Some(t.loc(header_len));
-        index.offset += t.frames_len() as u64;
-        stats.out_bytes += t.frames_len() as u64;
-    }
+    let (features, seal) = (quality_feature(ctxmix), seal.as_ref());
+    let mut ar = PlainArchive::new(writer, params, group_size, platform, features, seal, table)?;
     // Materialize and compress blocks one batch at a time so at most `batch`
     // `RawBlock`s (and their compressed payloads) are ever resident — building
     // every block up front would hold a second full copy of the input alongside
@@ -1346,7 +1327,7 @@ pub(crate) fn write_plain_layout<W: Write>(
     let batch = blocks_at_once(source, ranges, params, platform, pool, ctxmix);
     for batch_start in (0..num_blocks).step_by(batch) {
         let batch_end = (batch_start + batch).min(num_blocks);
-        let (blocks, compressed): (Vec<RawBlock>, Vec<Result<Vec<u8>>>) = pool.install(|| {
+        let coded: Vec<(usize, Result<Vec<u8>>)> = pool.install(|| {
             (batch_start..batch_end)
                 .into_par_iter()
                 .map(|bi| {
@@ -1368,23 +1349,16 @@ pub(crate) fn write_plain_layout<W: Write>(
                             &blk, params, &ns[bi].0, &ns[bi].1, quality,
                         ),
                     };
-                    (blk, payload)
+                    (blk.n_reads(), payload)
                 })
-                .unzip()
+                .collect()
         });
-        write_blocks(&mut w, &blocks, compressed, &mut stats, &mut index, cipher)?;
+        for (n_reads, payload) in coded {
+            ar.block(n_reads, payload?)?;
+        }
     }
     log_quality_coders();
-    let footer_bytes = write_footer(
-        &mut w,
-        &index,
-        stats.reads,
-        params.metadata.as_ref(),
-        cipher,
-    )?;
-    w.flush()?;
-    stats.out_bytes += header_len + footer_bytes;
-    Ok(stats)
+    ar.finish()
 }
 
 /// How many of the blocks `ranges` to code at once: one a thread, or as many as fit in
@@ -1796,54 +1770,20 @@ fn compress_longread_shared_ref<W: Write>(
 
     // Pass 2: write header, the reference frame, then blocks (names + quality coded
     // here, reusing the pass-1 sequence) in order.
-    let setup = match &params.encrypt {
-        Some(spec) => Some(setup_encryption(&spec.passphrase, spec.kdf)?),
-        None => None,
-    };
-    let (cipher, enc_header) = match &setup {
-        Some((c, h)) => (Some(c), Some(h)),
-        None => (None, None),
-    };
-    let mut w = CrcWriter::new(BufWriter::new(writer));
-    let flags = FLAG_PLUS_NORMALIZED | FLAG_GLOBAL_REFERENCE;
-    let mut required_features =
-        crate::feature::GLOBAL_REFERENCE | quality_feature(ctxmix) | params.names_feature();
-    let mut ext = params.descriptive_ext(group_size);
-    if let Some(enc) = enc_header {
-        required_features |= crate::feature::ENCRYPTED;
-        ext.extend_from_slice(&encode_encryption_ext(enc));
-    }
-    let header_len = write_header_prefix(
-        &mut w,
-        &HeaderPrefix {
-            seq_order: params.seq_order,
-            binning: binning_tag(params.quality_binning),
-            flags,
-            group_size,
-            platform,
-            required_features,
-        },
-        &ext,
-    )?;
+    let seal = seal_for(&params)?;
+    let features = crate::feature::GLOBAL_REFERENCE | quality_feature(ctxmix);
+    let seal = seal.as_ref();
+    let mut ar = PlainArchive::new(writer, &params, group_size, platform, features, seal, None)?;
     // The reference carries real assembled sequence, so it is sealed whenever the
     // archive is encrypted — the outer [4 len][4 crc] framing covers ciphertext
     // exactly as it covers plaintext, unchanged either way.
-    let ref_frame_on_disk = match cipher {
-        Some(c) => c.seal_reference_frame(&ref_frame),
+    ar.frame(&match seal {
+        Some((cipher, _)) => cipher.seal_reference_frame(&ref_frame),
         None => ref_frame,
-    };
-    write_framed(&mut w, &ref_frame_on_disk)?;
-    // Framed slice on disk is [4 len][4 crc][bytes]; blocks begin past it.
-    let ref_frame_bytes = (4 + CRC_LEN + ref_frame_on_disk.len()) as u64;
-
-    let mut stats = Stats {
-        group_size,
-        ..Stats::default()
-    };
-    let mut index = FooterIndex::new_at(header_len + ref_frame_bytes);
+    })?;
     for batch_start in (0..num_blocks).step_by(batch) {
         let batch_end = (batch_start + batch).min(num_blocks);
-        let (blocks, compressed): (Vec<RawBlock>, Vec<Result<Vec<u8>>>) = pool.install(|| {
+        let coded: Vec<(usize, Result<Vec<u8>>)> = pool.install(|| {
             (batch_start..batch_end)
                 .into_par_iter()
                 .map(|bi| {
@@ -1852,22 +1792,15 @@ fn compress_longread_shared_ref<W: Write>(
                     let seq = &shared_seq[bi];
                     let quality = QualityPlan::adaptive(ctxmix);
                     let payload = compress_block_with_seq(&blk, &params, platform, seq, quality);
-                    (blk, payload)
+                    (blk.n_reads(), payload)
                 })
-                .unzip()
+                .collect()
         });
-        write_blocks(&mut w, &blocks, compressed, &mut stats, &mut index, cipher)?;
+        for (n_reads, payload) in coded {
+            ar.block(n_reads, payload?)?;
+        }
     }
-    let footer_bytes = write_footer(
-        &mut w,
-        &index,
-        stats.reads,
-        params.metadata.as_ref(),
-        cipher,
-    )?;
-    w.flush()?;
-    stats.out_bytes += header_len + ref_frame_bytes + footer_bytes;
-    Ok(Some(stats))
+    ar.finish().map(Some)
 }
 
 /// A block's index, its reads, and its coded payload.
@@ -1999,14 +1932,8 @@ where
         backend = ?fqxv_rans::Backend::detect(),
         "compress pipeline ready"
     );
-    let setup = match &params.encrypt {
-        Some(spec) => Some(setup_encryption(&spec.passphrase, spec.kdf)?),
-        None => None,
-    };
-    let (cipher, enc_header) = match &setup {
-        Some((c, h)) => (Some(c), Some(h)),
-        None => (None, None),
-    };
+    let seal = seal_for(&params)?;
+    let cipher = seal.as_ref().map(|s| &s.0);
     // The header says whether blocks hold quality mode 7, and it goes out before
     // they are read. The first block decides: if its reads are short, long reads
     // that turn up later are coded in the older modes.
@@ -2025,14 +1952,6 @@ where
     // Whether the archive gets the table, and the first block's quality stream,
     // once decided.
     let statics: std::sync::OnceLock<Option<FirstQuality>> = std::sync::OnceLock::new();
-    let mut w = CrcWriter::new(BufWriter::new(writer));
-    let mut header_len = 0u64;
-
-    let mut stats = Stats {
-        group_size,
-        ..Stats::default()
-    };
-    let mut index = FooterIndex::new_at(0);
 
     // A true block-level pipeline, not a batch barrier. The reader parses blocks
     // one at a time (the FASTQ stream is sequential), a dispatcher hands each to
@@ -2084,7 +2003,7 @@ where
     //   gone. A block whose task panics still reports ([`Report`]).
     // - This thread, the drain of `work_rx` after a header error: ends when the
     //   reader goes, and the reader looks at `stop` before each block.
-    std::thread::scope(|scope| -> Result<()> {
+    let ar = std::thread::scope(|scope| -> Result<PlainArchive<'_, W>> {
         // Reader: serial, streaming each block as it is cut, from the
         // second on. The first was read ahead of the header.
         let (more, stop_ref) = (first.is_some(), &stop);
@@ -2104,7 +2023,7 @@ where
         });
 
         // The table decision and the header, on this thread, beside the parse.
-        let header = (|| -> Result<()> {
+        let header = (|| {
             let decided = match &first {
                 Some(b) if static_wanted(&params, g) => pool.install(|| {
                     let started = std::time::Instant::now();
@@ -2128,28 +2047,22 @@ where
                 .get_or_init(|| decided)
                 .as_ref()
                 .and_then(|s| s.table.as_ref());
-            header_len = write_header(
-                &mut w, &params, group_size, platform, enc_header, ctxmix, table,
-            )?;
-            index = FooterIndex::new_at(header_len);
-            if let Some(t) = table {
-                t.write_frames(&mut w)?;
-                index.quality_table = Some(t.loc(header_len));
-                index.offset += t.frames_len() as u64;
-                stats.out_bytes += t.frames_len() as u64;
-            }
-            Ok(())
+            let (features, seal) = (quality_feature(ctxmix), seal.as_ref());
+            PlainArchive::new(writer, &params, group_size, platform, features, seal, table)
         })();
-        if let Err(e) = header {
-            // Nothing will take the reader's blocks: stop it, and let a send that is
-            // waiting for room return.
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            while work_rx.recv().is_ok() {}
-            return match reader.join().expect("reader thread panicked") {
-                Err(parse) => Err(parse),
-                Ok(()) => Err(e),
-            };
-        }
+        let mut ar = match header {
+            Ok(ar) => ar,
+            Err(e) => {
+                // Nothing will take the reader's blocks: stop it, and let a send that is
+                // waiting for room return.
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                while work_rx.recv().is_ok() {}
+                return match reader.join().expect("reader thread panicked") {
+                    Err(parse) => Err(parse),
+                    Ok(()) => Err(e),
+                };
+            }
+        };
 
         let params_ref = &params;
         let decided = statics.get().and_then(Option::as_ref);
@@ -2201,14 +2114,7 @@ where
                 for (idx, blk, payload) in &finished {
                     pending.insert(idx, (blk, payload));
                     while let Some((blk, payload)) = pending.remove(&next) {
-                        write_blocks(
-                            &mut w,
-                            &[blk],
-                            vec![payload],
-                            &mut stats,
-                            &mut index,
-                            cipher,
-                        )?;
+                        ar.block(blk.n_reads(), payload?)?;
                         next += 1;
                         // Let the dispatcher send another block out.
                         let _ = permits.recv();
@@ -2223,19 +2129,10 @@ where
         // matching the buffered path, which sees the parse error first.
         match reader.join().expect("reader thread panicked") {
             Err(e) => Err(e),
-            Ok(()) => result,
+            Ok(()) => result.map(|()| ar),
         }
     })?;
 
     log_quality_coders();
-    let footer_bytes = write_footer(
-        &mut w,
-        &index,
-        stats.reads,
-        params.metadata.as_ref(),
-        cipher,
-    )?;
-    w.flush()?;
-    stats.out_bytes += header_len + footer_bytes;
-    Ok(stats)
+    ar.finish()
 }

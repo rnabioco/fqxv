@@ -217,10 +217,12 @@ pub(crate) fn crc32c_combine(crc_a: u32, crc_b: u32, len_b: u64) -> u32 {
 }
 
 /// A `Write` adapter that tees every byte through a [`Hasher`], so the caller can
-/// read back a whole-stream CRC-32C without a second pass over the output.
+/// read back a whole-stream CRC-32C without a second pass over the output. It counts
+/// them too.
 pub(crate) struct CrcWriter<W> {
     inner: W,
     hasher: Hasher,
+    written: u64,
 }
 
 impl<W: Write> CrcWriter<W> {
@@ -229,12 +231,18 @@ impl<W: Write> CrcWriter<W> {
         CrcWriter {
             inner,
             hasher: Hasher::new(),
+            written: 0,
         }
     }
 
     /// CRC-32C of every byte written through this adapter so far.
     pub(crate) fn crc(&self) -> u32 {
         self.hasher.finalize()
+    }
+
+    /// How many bytes were written through this adapter so far.
+    pub(crate) fn written(&self) -> u64 {
+        self.written
     }
 }
 
@@ -243,6 +251,7 @@ impl<W: Write> Write for CrcWriter<W> {
         let n = self.inner.write(buf)?;
         // Only the bytes the sink actually accepted are part of the stream.
         self.hasher.update(&buf[..n]);
+        self.written += n as u64;
         Ok(n)
     }
 
@@ -277,7 +286,7 @@ mod tests {
         {
             let mut w = CrcWriter::new(&mut sink);
             w.write_all(b"123456789").unwrap();
-            assert_eq!(w.crc(), 0xE306_9283);
+            assert_eq!((w.crc(), w.written()), (0xE306_9283, 9));
         }
         assert_eq!(sink, b"123456789");
     }

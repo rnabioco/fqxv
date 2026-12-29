@@ -759,56 +759,22 @@ fn write_grouped<W: Write>(
     let ctxmix = blocks
         .iter()
         .any(|reads| takes_ctxmix(reads.iter().map(|&i| input.records[i as usize].seq)));
-    let setup = match &params.encrypt {
-        Some(spec) => Some(setup_encryption(&spec.passphrase, spec.kdf)?),
-        None => None,
-    };
-    let mut ext = params.descriptive_ext(1);
-    let mut required_features = quality_feature(ctxmix) | params.names_feature();
-    let cipher = setup.map(|(cipher, header)| {
-        required_features |= crate::feature::ENCRYPTED;
-        ext.extend_from_slice(&encode_encryption_ext(&header));
-        match order {
-            Some(_) => cipher.for_grouped_archive(),
-            None => cipher,
-        }
+    let seal = seal_for(params)?.map(|(cipher, header)| match order {
+        Some(_) => (cipher.for_grouped_archive(), header),
+        None => (cipher, header),
     });
-    let cipher = cipher.as_ref();
+    let mut features = quality_feature(ctxmix);
     if order.is_some() {
-        required_features |= crate::feature::GROUPED;
+        features |= crate::feature::GROUPED;
     }
-    let mut w = CrcWriter::new(BufWriter::new(writer));
-    let header_len = write_header_prefix(
-        &mut w,
-        &HeaderPrefix {
-            seq_order: params.seq_order,
-            binning: binning_tag(params.quality_binning),
-            flags: FLAG_PLUS_NORMALIZED,
-            group_size: 1,
-            platform,
-            required_features,
-        },
-        &ext,
-    )?;
-    let mut index = FooterIndex::new_at(header_len);
+    let seal = seal.as_ref();
+    let mut ar = PlainArchive::new(writer, params, 1, platform, features, seal, None)?;
     if let Some(order) = order {
-        let order = match cipher {
-            Some(c) => Cow::Owned(c.seal_order_frame(order)),
-            None => Cow::Borrowed(order),
-        };
-        write_framed(&mut w, &order)?;
-        index.order = Some(StreamLoc {
-            offset: header_len + 4 + CRC_LEN as u64,
-            len: order.len() as u32,
-            crc: crc32c(&order),
+        ar.index.order = Some(match seal {
+            Some((cipher, _)) => ar.frame(&cipher.seal_order_frame(order))?,
+            None => ar.frame(order)?,
         });
-        index.offset += (4 + CRC_LEN + order.len()) as u64;
     }
-    let mut stats = Stats {
-        group_size: 1,
-        out_bytes: index.offset,
-        ..Stats::default()
-    };
 
     // The first block decides which of the expensive codecs are worth trying on the rest.
     let threads = pool.current_num_threads().max(1);
@@ -836,35 +802,12 @@ fn write_grouped<W: Write>(
                     (blk, payload)
                 }
             };
-            // Only the read count is needed from here on.
-            let counted = RawBlock {
-                header_ends: blk.header_ends,
-                ..RawBlock::default()
-            };
-            Ok((counted, payload))
+            Ok((blk.n_reads(), payload))
         },
-        |(blk, payload)| {
-            write_blocks(
-                &mut w,
-                &[blk],
-                vec![Ok(payload)],
-                &mut stats,
-                &mut index,
-                cipher,
-            )
-        },
+        |(n_reads, payload)| ar.block(n_reads, payload),
     )?;
-    let footer_bytes = write_footer(
-        &mut w,
-        &index,
-        stats.reads,
-        params.metadata.as_ref(),
-        cipher,
-    )?;
-    w.flush()?;
-    stats.out_bytes += footer_bytes;
-    let seq_bytes = index.streams.iter().map(|s| u64::from(s[1].len)).sum();
-    Ok((stats, seq_bytes))
+    let seq_bytes = ar.index.streams.iter().map(|s| u64::from(s[1].len)).sum();
+    Ok((ar.finish()?, seq_bytes))
 }
 
 #[cfg(test)]

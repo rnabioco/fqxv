@@ -204,6 +204,7 @@ pub(crate) use std::fs::File;
 pub(crate) use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 pub(crate) use xxhash_rust::xxh3::Xxh3;
 
+mod archive;
 mod block;
 mod cluster;
 mod compress;
@@ -238,6 +239,7 @@ mod verify;
 
 // Internal flat namespace: every submodule item is `pub(crate)`, re-globbed here
 // so each submodule's `use super::*` sees the whole set.
+pub(crate) use archive::*;
 pub(crate) use block::*;
 pub(crate) use cluster::*;
 pub(crate) use compress::*;

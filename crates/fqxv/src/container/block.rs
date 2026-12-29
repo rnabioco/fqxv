@@ -188,8 +188,8 @@ impl BlockSource<'_> {
     }
 }
 
-/// Write a batch's compressed payloads in order, updating `stats` and recording
-/// each row group in `index` for the footer.
+/// Write one block of `n_reads` reads, updating `stats` and recording the row group in
+/// `index` for the footer.
 ///
 /// `cipher` is `Some` for an encrypted archive: each block's plaintext payload is
 /// sealed with [`fqxv_crypt::ArchiveCipher::seal_block`] before framing, keyed by
@@ -198,21 +198,6 @@ impl BlockSource<'_> {
 /// footer's per-stream index then records the whole ciphertext three times (see
 /// [`whole_block_stream_locs`]) rather than real sub-block offsets, since a
 /// stream cannot be fetched or decrypted independently of its block.
-pub(crate) fn write_blocks<W: Write>(
-    w: &mut W,
-    blocks: &[RawBlock],
-    compressed: Vec<Result<Vec<u8>>>,
-    stats: &mut Stats,
-    index: &mut FooterIndex,
-    cipher: Option<&fqxv_crypt::ArchiveCipher>,
-) -> Result<()> {
-    for (b, payload) in blocks.iter().zip(compressed) {
-        write_block(w, b.n_reads(), payload?, stats, index, cipher)?;
-    }
-    Ok(())
-}
-
-/// Write one block of `n_reads` reads, as [`write_blocks`] does.
 pub(crate) fn write_block<W: Write>(
     w: &mut W,
     n_reads: usize,
@@ -1481,7 +1466,7 @@ pub(crate) fn join_block_payload(
 /// `prep(index, raw)` runs serially on the calling thread, in block order (the
 /// place for anything order-dependent, e.g. record-index bases); `decode` runs on
 /// the pool and is where per-block work (including decryption) belongs. `index`
-/// is the 0-based ordinal [`write_blocks`] sealed the block under.
+/// is the 0-based ordinal [`write_block`] sealed the block under.
 ///
 /// A read error is reported only after every block read before it has been
 /// decoded and delivered to `sink`. A decode or sink error returns immediately;

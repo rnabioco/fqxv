@@ -121,7 +121,7 @@ impl Index {
     /// [`Error::EncryptedArchiveNotSupported`] for an encrypted archive: whole-block
     /// encryption means a single stream can't be decrypted without its whole
     /// block, so the footer's per-stream offsets (all three pointing at the same
-    /// ciphertext, see `block::write_blocks`) would be actively misleading to
+    /// ciphertext, see `block::write_block`) would be actively misleading to
     /// expose as a projection. Decode the whole archive with a passphrase instead.
     pub fn read<R: Read + Seek>(mut reader: R) -> Result<Index> {
         let header = read_header(&mut reader)?;

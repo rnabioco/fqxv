@@ -656,7 +656,7 @@ pub fn inspect<R: Read + Seek>(reader: R) -> Result<Info> {
             if info.encrypted {
                 info.encrypted_bytes += info.reference_bytes + info.order_bytes;
                 // All three StreamLoc entries point at the same whole-block
-                // ciphertext (see `block::write_blocks`) — sum just one of them
+                // ciphertext (see `block::write_block`) — sum just one of them
                 // rather than the per-stream split, which cannot be known
                 // without decrypting every block.
                 for streams in &footer.stream_locs {

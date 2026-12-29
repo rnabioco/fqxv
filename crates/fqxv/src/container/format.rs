@@ -397,7 +397,8 @@ pub(crate) fn quality_feature(quality_ctxmix: bool) -> u64 {
     }
 }
 
-/// Write the container header (plain layout). `encryption`, when present, ORs
+/// Write the container header of a layout that ends in a footer. `features` are the
+/// layout's own feature bits. `encryption`, when present, ORs
 /// [`crate::feature::ENCRYPTED`] into `required_features` and appends its
 /// [`EXT_TAG_ENCRYPTION`] record — see [`setup_encryption`]. `table`, when present,
 /// ORs [`crate::feature::STATIC_QUALITY`] in and appends its
@@ -408,7 +409,7 @@ pub(crate) fn write_header<W: Write>(
     group_size: u8,
     platform: Platform,
     encryption: Option<&EncryptionHeader>,
-    quality_ctxmix: bool,
+    features: u64,
     table: Option<&QualityTable>,
 ) -> Result<u64> {
     // The block layout is always non-reorder — reorder (both keep-order modes)
@@ -419,7 +420,7 @@ pub(crate) fn write_header<W: Write>(
     // recorded by the sequence stream's method byte and rejected per block on
     // decode, not gated here.
     let mut ext = params.descriptive_ext(group_size);
-    let mut required_features = quality_feature(quality_ctxmix) | params.names_feature();
+    let mut required_features = features | params.names_feature();
     if let Some(enc) = encryption {
         required_features |= crate::feature::ENCRYPTED;
         ext.extend_from_slice(&encode_encryption_ext(enc));
@@ -428,12 +429,16 @@ pub(crate) fn write_header<W: Write>(
         required_features |= crate::feature::STATIC_QUALITY;
         ext.extend_from_slice(&encode_quality_table_ext(table));
     }
+    let mut flags = FLAG_PLUS_NORMALIZED;
+    if features & crate::feature::GLOBAL_REFERENCE != 0 {
+        flags |= FLAG_GLOBAL_REFERENCE;
+    }
     write_header_prefix(
         w,
         &HeaderPrefix {
             seq_order: params.seq_order,
             binning: binning_tag(params.quality_binning),
-            flags: FLAG_PLUS_NORMALIZED,
+            flags,
             group_size,
             platform,
             required_features,

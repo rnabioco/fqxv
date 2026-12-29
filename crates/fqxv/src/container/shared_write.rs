@@ -473,7 +473,7 @@ impl<W: Write> Archive<W> {
                 group_size,
                 platform,
                 encryption.as_ref(),
-                false,
+                0,
                 table.as_ref(),
             )?
         };
