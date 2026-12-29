@@ -12,13 +12,13 @@
 //!
 //! Usage: cargo run --release -p fqxv --example refcodec_ab -- <fastq> [order]
 
-use std::fs::File;
-use std::io::BufReader;
+mod common;
+
+use common::REORDER_K;
 use std::time::Instant;
 
 use fqxv_reorder::GlobalReference;
 
-const REORDER_K: usize = 15;
 const SEQ_ORDER: usize = 11;
 const REF_SEQ_BLOCKS: usize = 64; // matches the container's REF_SEQ_BLOCKS
 
@@ -27,49 +27,11 @@ fn main() {
     let path = args.next().expect("usage: refcodec_ab <fastq> [order]");
     let order: usize = args.next().map_or(SEQ_ORDER, |s| s.parse().expect("order"));
 
-    let mut reader =
-        noodles_fastq::io::Reader::new(BufReader::new(File::open(&path).expect("open fastq")));
-    let mut rec = noodles_fastq::Record::default();
-    let mut lens: Vec<u32> = Vec::new();
-    let mut seq: Vec<u8> = Vec::new();
-    while reader.read_record(&mut rec).expect("read record") != 0 {
-        let s: &[u8] = rec.sequence();
-        lens.push(s.len() as u32);
-        seq.extend_from_slice(s);
-    }
+    let (lens, seq) = common::read_seqs(&path);
     let n = lens.len();
     eprintln!("{path}: {n} reads, {} seq bases", seq.len());
 
-    let t = Instant::now();
-    let plan = fqxv_reorder::plan(&lens, &seq, REORDER_K);
-    eprintln!("plan: {:.1}s", t.elapsed().as_secs_f64());
-
-    let mut offs = Vec::with_capacity(n + 1);
-    let mut acc = 0usize;
-    for &l in &lens {
-        offs.push(acc);
-        acc += l as usize;
-    }
-    offs.push(acc);
-
-    let cl_reads: Vec<Vec<u8>> = plan
-        .order
-        .iter()
-        .map(|&oi| {
-            let oi = oi as usize;
-            let s = &seq[offs[oi]..offs[oi + 1]];
-            if plan.flip[oi] {
-                fqxv_reorder::revcomp(s)
-            } else {
-                s.to_vec()
-            }
-        })
-        .collect();
-    let cl_anchors: Vec<u32> = plan
-        .order
-        .iter()
-        .map(|&oi| plan.anchor[oi as usize])
-        .collect();
+    let (cl_reads, cl_anchors) = common::cluster(&lens, &seq, REORDER_K);
     let refs_all: Vec<&[u8]> = cl_reads.iter().map(Vec::as_slice).collect();
 
     let t = Instant::now();

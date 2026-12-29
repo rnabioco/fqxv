@@ -22,14 +22,13 @@
 //!
 //! Usage: cargo run --release -p fqxv --example indel_probe -- <fastq> [band]
 
-use std::fs::File;
-use std::io::BufReader;
+mod common;
+
+use common::REORDER_K;
 use std::time::Instant;
 
 use fqxv_reorder::IndelProbe;
 
-/// Minimizer k for clustering — matches the container's `REORDER_K`.
-const REORDER_K: usize = 15;
 /// Reads per block — matches the container's `REORDER_BLOCK_READS`.
 const REORDER_BLOCK_READS: usize = 1 << 18;
 
@@ -38,55 +37,14 @@ fn main() {
     let path = args.next().expect("usage: indel_probe <fastq> [band]");
     let band: usize = args.next().map_or(4, |s| s.parse().expect("band"));
 
-    let mut reader =
-        noodles_fastq::io::Reader::new(BufReader::new(File::open(&path).expect("open fastq")));
-    let mut rec = noodles_fastq::Record::default();
-    let mut lens: Vec<u32> = Vec::new();
-    let mut seq: Vec<u8> = Vec::new();
-    while reader.read_record(&mut rec).expect("read record") != 0 {
-        let s: &[u8] = rec.sequence();
-        lens.push(s.len() as u32);
-        seq.extend_from_slice(s);
-    }
+    let (lens, seq) = common::read_seqs(&path);
     let n = lens.len();
     eprintln!(
         "{path}: {n} reads, {} seq bases, clustering k={REORDER_K}, band={band}",
         seq.len()
     );
 
-    let t = Instant::now();
-    let plan = fqxv_reorder::plan(&lens, &seq, REORDER_K);
-    eprintln!("plan: {:.1}s", t.elapsed().as_secs_f64());
-
-    let mut offs = Vec::with_capacity(n + 1);
-    let mut acc = 0usize;
-    for &l in &lens {
-        offs.push(acc);
-        acc += l as usize;
-    }
-    offs.push(acc);
-
-    // Clustered, oriented reads + anchors — exactly what the container hands the
-    // codec. The probe has to see the codec's own input or it measures something
-    // else.
-    let cl_reads: Vec<Vec<u8>> = plan
-        .order
-        .iter()
-        .map(|&oi| {
-            let oi = oi as usize;
-            let s = &seq[offs[oi]..offs[oi + 1]];
-            if plan.flip[oi] {
-                fqxv_reorder::revcomp(s)
-            } else {
-                s.to_vec()
-            }
-        })
-        .collect();
-    let cl_anchors: Vec<u32> = plan
-        .order
-        .iter()
-        .map(|&oi| plan.anchor[oi as usize])
-        .collect();
+    let (cl_reads, cl_anchors) = common::cluster(&lens, &seq, REORDER_K);
 
     let t = Instant::now();
     let mut tot = IndelProbe::default();
