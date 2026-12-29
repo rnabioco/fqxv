@@ -155,6 +155,21 @@ pub fn decompress<R: Read, W: Write>(
 ) -> Result<Stats> {
     let opts = opts.into();
     tracing::Span::current().record("threads", opts.threads);
+    decompress_blocks(reader, writer, opts, None)
+}
+
+/// Takes a decoded block's FASTQ text on the worker that decoded it.
+type BlockFold<'a> = &'a (dyn Fn(&[u8]) + Sync);
+
+/// [`decompress`], which can hand each block's text to `fold` instead of writing it,
+/// for a result that does not depend on the order of the blocks. Archives whose text
+/// is not produced a block at a time still go to `writer`.
+fn decompress_blocks<R: Read, W: Write>(
+    reader: R,
+    writer: W,
+    opts: DecodeOptions,
+    fold: Option<BlockFold<'_>>,
+) -> Result<Stats> {
     let pool = build_pool(opts.threads)?;
     let batch = pool.current_num_threads().max(1);
     let mut r = BufReader::new(reader);
@@ -224,8 +239,17 @@ pub fn decompress<R: Read, W: Write>(
         used.give(fastq);
         Ok(())
     };
+    // On the worker: fold the block's text and leave nothing to write. The emptied
+    // buffer still goes on to the sink, which hands it back for a later block.
+    let folded = |(reads, mut fastq): (u64, Vec<u8>)| {
+        if let Some(fold) = fold {
+            fold(&fastq);
+            fastq.clear();
+        }
+        (reads, fastq)
+    };
     if header.is_shared() {
-        let finish = |(), parts| fastq_of(parts, used.take());
+        let finish = |(), parts| fastq_of(parts, used.take()).map(folded);
         let all = StreamSelection::ALL;
         decode_shared(
             &mut r,
@@ -247,7 +271,7 @@ pub fn decompress<R: Read, W: Write>(
             |i, raw| Ok((i, raw)),
             |(i, raw)| {
                 let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
-                decode_block(&buf, shared)
+                decode_block(&buf, shared).map(folded)
             },
             sink,
         )?;
@@ -259,81 +283,143 @@ pub fn decompress<R: Read, W: Write>(
     Ok(stats)
 }
 
-/// A [`Write`] sink that folds a decoded interleaved-FASTQ stream into
-/// [`ContentStats`] on the fly. Fed by [`content_stats`] as the decompressor's
-/// output writer, it parses the four-line records incrementally — buffering only
-/// the current line — so a multi-GB archive is summarized without ever holding
-/// the decoded FASTQ in memory. Record lines cycle name → sequence → `+` →
-/// quality; only sequence and quality are inspected.
+/// Byte counts in four interleaved tables, so that runs of one byte do not wait on
+/// each other's increments.
+#[derive(Clone)]
+struct ByteCounts([[u64; 256]; 4]);
+
+impl Default for ByteCounts {
+    fn default() -> Self {
+        ByteCounts([[0; 256]; 4])
+    }
+}
+
+impl ByteCounts {
+    fn add(&mut self, bytes: &[u8]) {
+        let (fours, rest) = bytes.as_chunks::<4>();
+        for four in fours {
+            for (table, &b) in self.0.iter_mut().zip(four) {
+                table[usize::from(b)] += 1;
+            }
+        }
+        for &b in rest {
+            self.0[0][usize::from(b)] += 1;
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (mine, theirs) in self.0.iter_mut().zip(&other.0) {
+            for (m, t) in mine.iter_mut().zip(theirs) {
+                *m += t;
+            }
+        }
+    }
+
+    fn get(&self, byte: u8) -> u64 {
+        self.0.iter().map(|table| table[usize::from(byte)]).sum()
+    }
+}
+
+/// What [`ContentStats`] is made from. Tallies of parts of an archive add up in any
+/// order.
 #[derive(Default)]
-pub(crate) struct StatsSink {
-    stats: ContentStats,
-    /// Bytes of the current line seen so far (newline excluded).
+struct Tally {
+    reads: u64,
+    bases: u64,
+    min_len: Option<u32>,
+    max_len: u32,
+    seq: ByteCounts,
+    qual: ByteCounts,
+}
+
+impl Tally {
+    fn merge(&mut self, other: &Self) {
+        self.reads += other.reads;
+        self.bases += other.bases;
+        self.min_len = self.min_len.into_iter().chain(other.min_len).min();
+        self.max_len = self.max_len.max(other.max_len);
+        self.seq.merge(&other.seq);
+        self.qual.merge(&other.qual);
+    }
+
+    fn finish(&self) -> ContentStats {
+        let mut stats = ContentStats {
+            reads: self.reads,
+            bases: self.bases,
+            min_len: self.min_len.unwrap_or(0),
+            max_len: self.max_len,
+            a: self.seq.get(b'A'),
+            c: self.seq.get(b'C'),
+            g: self.seq.get(b'G'),
+            t: self.seq.get(b'T'),
+            n: self.seq.get(b'N'),
+            ..ContentStats::default()
+        };
+        stats.other = self.bases - stats.a - stats.c - stats.g - stats.t - stats.n;
+        for byte in 0..=u8::MAX {
+            let count = self.qual.get(byte);
+            let phred = usize::from(byte.saturating_sub(33)).min(QUAL_MAX - 1);
+            stats.qual_sum += phred as u64 * count;
+            stats.qual_hist[phred] += count;
+        }
+        stats
+    }
+}
+
+/// A [`Write`] sink that tallies an interleaved-FASTQ stream. Fed by [`content_stats`]
+/// with the decompressor's output, it reads the four-line records incrementally —
+/// buffering only a line that a write cuts — so a multi-GB archive is summarized
+/// without ever holding the decoded FASTQ in memory. Record lines cycle name →
+/// sequence → `+` → quality; only sequence and quality are counted.
+#[derive(Default)]
+struct StatsSink {
+    tally: Tally,
+    /// Bytes of a cut line seen so far (newline excluded).
     line: Vec<u8>,
     /// Which line of the current record we are on: 0 name, 1 seq, 2 `+`, 3 qual.
     line_no: u8,
-    /// Whether any read has been counted (so `min_len` starts from the first).
-    seen: bool,
 }
 
 impl StatsSink {
-    /// Fold one complete line (a trailing `\r` stripped) at the current record
+    /// Tally one complete line (a trailing `\r` stripped) at the current record
     /// position, then advance to the next record line.
-    fn commit_line(&mut self) {
-        let mut line = &self.line[..];
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
+    fn commit_line(&mut self, line: &[u8]) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let tally = &mut self.tally;
         match self.line_no {
             1 => {
-                // Sequence: length spread + base composition.
                 let len = line.len() as u32;
-                if !self.seen || len < self.stats.min_len {
-                    self.stats.min_len = len;
-                }
-                if !self.seen || len > self.stats.max_len {
-                    self.stats.max_len = len;
-                }
-                self.seen = true;
-                self.stats.reads += 1;
-                self.stats.bases += line.len() as u64;
-                for &b in line {
-                    match b {
-                        b'A' => self.stats.a += 1,
-                        b'C' => self.stats.c += 1,
-                        b'G' => self.stats.g += 1,
-                        b'T' => self.stats.t += 1,
-                        b'N' => self.stats.n += 1,
-                        _ => self.stats.other += 1,
-                    }
-                }
+                tally.min_len = Some(tally.min_len.map_or(len, |m| m.min(len)));
+                tally.max_len = tally.max_len.max(len);
+                tally.reads += 1;
+                tally.bases += line.len() as u64;
+                tally.seq.add(line);
             }
-            3 => {
-                // Quality: mean + per-Phred histogram.
-                for &b in line {
-                    let phred = (b.saturating_sub(33) as usize).min(QUAL_MAX - 1);
-                    self.stats.qual_sum += phred as u64;
-                    self.stats.qual_hist[phred] += 1;
-                }
-            }
+            3 => tally.qual.add(line),
             _ => {} // name / `+` line: ignored
         }
-        self.line.clear();
         self.line_no = (self.line_no + 1) % 4;
     }
 }
 
 impl Write for StatsSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // Decompressor output arrives in arbitrary-sized chunks; reassemble lines
-        // across chunk boundaries by buffering up to each newline.
-        let mut rest = buf;
-        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-            self.line.extend_from_slice(&rest[..nl]);
-            self.commit_line();
-            rest = &rest[nl + 1..];
+        // Text arrives in arbitrary-sized chunks; only a line cut by one is copied.
+        let mut start = 0;
+        for nl in memchr::memchr_iter(b'\n', buf) {
+            let rest = &buf[start..nl];
+            if self.line.is_empty() {
+                self.commit_line(rest);
+            } else {
+                let mut line = std::mem::take(&mut self.line);
+                line.extend_from_slice(rest);
+                self.commit_line(&line);
+                line.clear();
+                self.line = line;
+            }
+            start = nl + 1;
         }
-        self.line.extend_from_slice(rest);
+        self.line.extend_from_slice(&buf[start..]);
         Ok(buf.len())
     }
 
@@ -344,21 +430,35 @@ impl Write for StatsSink {
 
 /// Compute [`ContentStats`] for an archive by decoding it in full.
 ///
-/// This drives the ordinary [`decompress`] path into a folding sink, so it
-/// handles every layout (plain, per-block and whole-file reorder, grouped) with
-/// no codec-specific logic and is guaranteed consistent with what `decompress`
-/// would actually emit. Cost is O(archive) — a real decode — unlike [`inspect`],
-/// which is O(row groups). `opts` matches [`decompress`] (a passphrase is needed
-/// for an encrypted archive).
+/// This drives the ordinary [`decompress`] path, so it handles every layout (plain,
+/// per-block and whole-file reorder, grouped) with no codec-specific logic and is
+/// consistent with what `decompress` would emit. Blocks are tallied on the threads
+/// that decode them, except in the whole-file reorder layout. Cost is O(archive) — a
+/// real decode — unlike [`inspect`], which is O(row groups). `opts` matches
+/// [`decompress`] (a passphrase is needed for an encrypted archive).
 pub fn content_stats<R: Read>(reader: R, opts: impl Into<DecodeOptions>) -> Result<ContentStats> {
     let mut sink = StatsSink::default();
+    let blocks = std::sync::Mutex::new(Tally::default());
+    let fold = |text: &[u8]| {
+        let mut part = StatsSink::default();
+        // A block's text is whole records; writing to a tally cannot fail.
+        let _ = part.write_all(text);
+        blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .merge(&part.tally);
+    };
     // None of the statistics depend on the order of the reads.
     let opts = DecodeOptions {
         stored_order: true,
         ..opts.into()
     };
-    decompress(reader, &mut sink, opts)?;
-    Ok(sink.stats)
+    decompress_blocks(reader, &mut sink, opts, Some(&fold))?;
+    let mut tally = blocks
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tally.merge(&sink.tally);
+    Ok(tally.finish())
 }
 
 /// Decompress a grouped archive, splitting reads back into `G` writers by their
@@ -827,4 +927,34 @@ fn read_frame_at(region: &[u8], m: usize) -> Option<(usize, &[u8])> {
     let expected = u32::from_le_bytes(head[12..16].try_into().unwrap());
     let payload = region.get(m + FRAME_HEAD_LEN..m + FRAME_HEAD_LEN + len)?;
     (crc32c(payload) == expected).then_some((len, payload))
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn a_tally_does_not_depend_on_how_the_text_is_cut() {
+        let text = b"@a\nACGTNacgt.R\n+\n!\"#IJK~~~!!\r\n@b\n\n+\n\n@c\nGGGGG\r\n+\nFFFFF\n";
+        let tally = |chunk: usize| {
+            let mut sink = StatsSink::default();
+            for part in text.chunks(chunk) {
+                sink.write_all(part).unwrap();
+            }
+            sink.tally.finish()
+        };
+        let whole = tally(text.len());
+        assert_eq!((whole.reads, whole.bases), (3, 16));
+        assert_eq!((whole.min_len, whole.max_len), (0, 11));
+        assert_eq!(
+            (whole.a, whole.c, whole.g, whole.t, whole.n, whole.other),
+            (1, 1, 6, 1, 1, 6)
+        );
+        assert_eq!(whole.qual_hist[0], 3);
+        assert_eq!(whole.qual_hist[93], 3);
+        assert_eq!(whole.qual_sum, 1 + 2 + 40 + 41 + 42 + 3 * 93 + 5 * 37);
+        for chunk in 1..text.len() {
+            assert_eq!(tally(chunk), whole, "chunks of {chunk}");
+        }
+    }
 }
