@@ -9,7 +9,7 @@ format library and CLI. All codecs are **clean-room** implementations from specs
 and papers (CRAM 3.1 codecs spec, fqzcomp/SPRING/PgRC2), never translated from C
 — see `THIRD-PARTY-NOTICES.md`. The on-disk container format is `1.0`
 (`FORMAT_MAJOR`.`FORMAT_MINOR` in `crates/fqxv/src/lib.rs`), a number independent
-of the crate version (0.5.x): a reader refuses a differing major and tolerates a
+of the crate version: a reader refuses a differing major and tolerates a
 newer minor (backward-compatible additions).
 
 ## Commands
@@ -34,7 +34,7 @@ interactive session.** On the Bodhi cluster the login node and the default
 into over relaunching. Example:
 
 ```bash
-salloc --no-shell -p rna -c 32 --mem 64G -J fqxv-build   # once
+salloc --no-shell -p rna -c 32 --mem 64G -J fqxv-build --comment fqxv-build   # once
 srun --overlap --jobid=<JOBID> -- cargo nextest run -p fqxv   # per command
 ```
 
@@ -42,12 +42,29 @@ CI (`.github/workflows/ci.yml`) runs nextest, doctests, fmt, clippy, and
 an MSRV-1.95 check — all with `RUSTFLAGS=-Dwarnings`, so warnings fail the build.
 The `clippy` job passes `--all-targets --features fqxv-rans/bench` and stands in for
 `cargo check`; the test job skips the examples, which clippy compiles. Match that when
-reproducing CI locally. Each crate keeps its unit tests and `proptest!` blocks
+reproducing CI locally. The jobs that link with `lld` share their setup (lld,
+toolchain, cargo cache) in the composite action `.github/actions/rust`. CI runs only on
+pushes to `main` and pull requests based on `main`, so a PR stacked on a feature branch
+gets no checks. Each crate keeps its unit tests and `proptest!` blocks
 inline in `src/` under `#[cfg(test)]`, and ships a runnable `examples/*.rs`.
 
 The `bench/` directory is a **separate** benchmarking harness (pixi env, Slurm,
 `$SCRATCH` data) for comparing releases against the field (fqz_comp, SPRING,
 PgRC2, zstd, gzip) — it is not part of the Cargo build. See `bench/README.md`.
+
+## Working in parallel
+
+For several agents or worktrees on this repo at once:
+
+- Home is often over quota and `/tmp` is node-local: put `CARGO_TARGET_DIR`, inputs and
+  outputs in `/tmp` on the compute node, and what must cross nodes on the shared
+  filesystem.
+- Before timing or comparing two builds, check that each binary holds its change. Cargo
+  can skip a rebuild after an edit made on another node.
+- Keep temporary scripts in a directory of your own; subagents of one session share a
+  scratchpad.
+- Create worktrees one at a time: concurrent `git worktree add` runs collide on the
+  `.git/config` lock.
 
 ## Architecture
 
@@ -180,8 +197,19 @@ walks blocks must not assume they are in file order. Source file names, checksum
 user's JSON are a section after the last block (`container/metadata.rs`, no feature bit: old
 readers skip it); the CLI side is `origin.rs`. Archives therefore depend on input file names.
 
+A layout that ends in a footer is written through `PlainArchive` (`container/archive.rs`), or
+`Archive` (`container/shared_write.rs`) for the shared reference. A new writer should use
+them rather than frame the header and footer itself. Take `Stats::out_bytes` from the bytes
+written (`CrcWriter::written`), never from a sum kept by hand: a term missing from such a
+sum was #437. Long-read blocks in flight and copies of the quality model are limited by the
+memory available (`container/memory.rs`); the limits decide when work runs, never what is
+written.
+
 ## Invariants to preserve
 
+- **Old archives stay readable.** A new release reads what earlier releases wrote; the
+  golden fixtures are in `crates/fqxv/tests/fixtures/`.
+- **Ratio outranks speed.** Do not give up compressed size for speed unless asked.
 - **Determinism.** Output must be byte-identical regardless of thread count.
   Blocks are the unit of `rayon` parallelism; keep per-block work order-free.
 - **SIMD ≡ scalar.** Any vector backend must match the scalar reference exactly.
@@ -233,9 +261,10 @@ readers skip it); the CLI side is `origin.rs`. Archives therefore depend on inpu
   but speeds the `cargo nextest run` edit-test loop, which links ~10 per-crate
   test binaries. The toolchain ships lld as `rust-lld`; make `cc` find it once
   with `ln -sf "$(rustc --print sysroot)"/lib/rustlib/*/bin/gcc-ld/ld.lld
-  ~/.local/bin/`. CI `apt-get install`s the system `lld` in every compiling job
-  — the flag also applies to proc-macro/build-script links, so all of them (not
-  just the test jobs) need it.
+  ~/.local/bin/`. The flag is set for x86-64 Linux only. There it also applies to
+  proc-macro and build-script links, so every compiling CI job on that target installs
+  the system `lld`, not just the test jobs (`.github/actions/rust`); the ARM and `fmt`
+  jobs do not.
 - Release profile is fat-LTO, single codegen unit, `panic = "abort"`. Use the
   `profiling` profile for samply/perf (keeps symbols, no LTO).
 
