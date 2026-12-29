@@ -230,6 +230,24 @@ impl Spool {
         Ok(())
     }
 
+    /// Every byte as one slice, borrowed if they are in memory already.
+    pub(crate) fn bytes(&self) -> Result<Cow<'_, [u8]>> {
+        Ok(match self {
+            Spool::Memory(m) => Cow::Borrowed(m),
+            Spool::File(_) | Spool::Sealed { .. } => {
+                let len = match self {
+                    Spool::File(f) => f.metadata()?.len(),
+                    Spool::Sealed { len, .. } => *len,
+                    Spool::Memory(m) => m.len() as u64,
+                };
+                let len = usize::try_from(len).map_err(|_| Error::Truncated)?;
+                let mut out = Vec::with_capacity(len);
+                self.read_into(0, len, &mut out)?;
+                Cow::Owned(out)
+            }
+        })
+    }
+
     /// Every byte, as one slice in memory.
     pub(crate) fn into_memory(self) -> Result<Vec<u8>> {
         match self {
@@ -352,6 +370,7 @@ mod tests {
                 let mut copy = Vec::new();
                 s.copy_to(&mut copy).unwrap();
                 assert!(copy == data);
+                assert!(write(memory).bytes().unwrap()[..] == data[..]);
                 assert!(write(memory).into_memory().unwrap() == data);
             }
         }

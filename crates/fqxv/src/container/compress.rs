@@ -2,6 +2,7 @@
 
 use super::*;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, OnceLock};
 use tracing::{debug, info, instrument, warn};
@@ -1079,20 +1080,80 @@ pub(crate) fn compress_buffered<W: Write>(
     params: Params,
     group_size: u8,
 ) -> Result<Stats> {
-    compress_buffered_within(buf, writer, params, group_size, None)?
+    let pool = build_pool(params.threads)?;
+    compress_buffered_on(&pool, buf, writer, params, group_size, None)?
         .ok_or(Error::Malformed("no archive written"))
+}
+
+/// The most bytes the sequence of an archive may take before the archive is given up.
+///
+/// The bound may be set while the archive is being written, by whoever is writing the
+/// one it is compared with. Every total that is checked against it is kept, so the
+/// outcome ([`SeqLimit::exceeded`]) is the same whenever the bound arrives: an early
+/// bound only saves work.
+#[derive(Debug)]
+pub(crate) struct SeqLimit {
+    /// `u64::MAX` until it is known.
+    bound: AtomicU64,
+    /// The largest total checked so far.
+    largest: AtomicU64,
+}
+
+impl SeqLimit {
+    pub(crate) fn new(bound: u64) -> Self {
+        SeqLimit {
+            bound: AtomicU64::new(bound),
+            largest: AtomicU64::new(0),
+        }
+    }
+
+    /// A limit whose bound [`SeqLimit::set`] gives later.
+    pub(crate) fn unknown() -> Self {
+        SeqLimit::new(u64::MAX)
+    }
+
+    pub(crate) fn set(&self, bound: u64) {
+        self.bound.store(bound, Ordering::SeqCst);
+    }
+
+    /// Whether the archive may still be finished with `total` bytes of sequence.
+    fn admits(&self, total: u64) -> bool {
+        self.largest.fetch_max(total, Ordering::SeqCst);
+        total <= self.bound.load(Ordering::SeqCst)
+    }
+
+    /// Whether any total checked is above the bound.
+    pub(crate) fn exceeded(&self) -> bool {
+        self.largest.load(Ordering::SeqCst) > self.bound.load(Ordering::SeqCst)
+    }
 }
 
 /// [`compress_buffered`], or `None` as soon as the sequence is known to take more than
 /// `seq_limit` bytes, with nothing useful written. Only the shared-reference path looks
 /// at the limit: it codes all sequence before it writes, so stopping there saves coding
 /// the qualities.
+#[cfg(test)]
 pub(crate) fn compress_buffered_within<W: Write>(
+    buf: &[u8],
+    writer: W,
+    params: Params,
+    group_size: u8,
+    seq_limit: Option<u64>,
+) -> Result<Option<Stats>> {
+    let pool = build_pool(params.threads)?;
+    let seq_limit = seq_limit.map(SeqLimit::new);
+    compress_buffered_on(&pool, buf, writer, params, group_size, seq_limit.as_ref())
+}
+
+/// [`compress_buffered`] on a pool the caller built, which may be coding something else
+/// at the same time. With a `seq_limit`, `None` if the sequence is found to be above it.
+pub(crate) fn compress_buffered_on<W: Write>(
+    pool: &rayon::ThreadPool,
     buf: &[u8],
     writer: W,
     mut params: Params,
     group_size: u8,
-    seq_limit: Option<u64>,
+    seq_limit: Option<&SeqLimit>,
 ) -> Result<Option<Stats>> {
     // Neither layout below reorders reads.
     params.reorder = false;
@@ -1115,17 +1176,29 @@ pub(crate) fn compress_buffered_within<W: Write>(
         // plain fallback fans more blocks out concurrently, which offsets the freed
         // second assembly; candidate sequentialization reins the per-block peak in.)
         if resolve_platform_buf(params.platform, buf) != Platform::Nanopore {
-            return compress_longread_shared_ref(buf, writer, params, group_size, seq_limit);
+            return compress_longread_shared_ref(pool, buf, writer, params, group_size, seq_limit);
         }
     }
-    compress_buffered_plain(buf, writer, params, group_size).map(Some)
+    compress_plain_on(pool, buf, writer, params, group_size).map(Some)
 }
 
 /// Plain per-block layout: parse the buffer in parallel into blocks, then compress
 /// the blocks (in parallel) and write them in order. `group_size` is the
 /// interleaving already determined by the caller. This is the layout for short
 /// reads and the fallback when the long-read shared reference does not pay off.
+#[cfg(test)]
 pub(crate) fn compress_buffered_plain<W: Write>(
+    buf: &[u8],
+    writer: W,
+    params: Params,
+    group_size: u8,
+) -> Result<Stats> {
+    let pool = build_pool(params.threads)?;
+    compress_plain_on(&pool, buf, writer, params, group_size)
+}
+
+fn compress_plain_on<W: Write>(
+    pool: &rayon::ThreadPool,
     buf: &[u8],
     writer: W,
     params: Params,
@@ -1134,7 +1207,6 @@ pub(crate) fn compress_buffered_plain<W: Write>(
     let g = group_size.max(1) as usize;
     // Keep whole spots together: round the block target down to a multiple of g.
     let block_reads = (params.block_reads.max(1) / g).max(1) * g;
-    let pool = build_pool(params.threads)?;
     debug!(
         threads = pool.current_num_threads(),
         block_reads,
@@ -1142,7 +1214,7 @@ pub(crate) fn compress_buffered_plain<W: Write>(
         backend = ?fqxv_rans::Backend::detect(),
         "compress pool ready"
     );
-    let (chunks, gstart, _n) = parse_chunks(buf, g, &pool)?;
+    let (chunks, gstart, _n) = parse_chunks(buf, g, pool)?;
     let platform = resolve_platform_buf(params.platform, buf);
     // Byte-budgeted row-group ranges (min of block_reads and a raw-sequence byte
     // cap, on whole-spot boundaries) — a pure function of the read lengths and the
@@ -1165,7 +1237,7 @@ pub(crate) fn compress_buffered_plain<W: Write>(
         &params,
         group_size,
         platform,
-        &pool,
+        pool,
         PlainStreams::Sequence(&[], Contenders::ALL),
     )
 }
@@ -1497,16 +1569,16 @@ fn code_blocks<T: Send>(
 /// Returns `None` instead of starting pass 2 when the sequence, with the frame, takes
 /// more than `seq_limit` bytes.
 fn compress_longread_shared_ref<W: Write>(
+    pool: &rayon::ThreadPool,
     buf: &[u8],
     writer: W,
     params: Params,
     group_size: u8,
-    seq_limit: Option<u64>,
+    seq_limit: Option<&SeqLimit>,
 ) -> Result<Option<Stats>> {
     let g = group_size.max(1) as usize;
     let block_reads = (params.block_reads.max(1) / g).max(1) * g;
-    let pool = build_pool(params.threads)?;
-    let (chunks, gstart, _n) = parse_chunks(buf, g, &pool)?;
+    let (chunks, gstart, _n) = parse_chunks(buf, g, pool)?;
     let platform = resolve_platform_buf(params.platform, buf);
     // Auto keeps the full 256 MiB here (this path never runs for Nanopore), but an
     // explicit `block_seq_bytes` is honored: the shared reference is stored once
@@ -1532,16 +1604,16 @@ fn compress_longread_shared_ref<W: Write>(
             &params,
             group_size,
             platform,
-            &pool,
+            pool,
             PlainStreams::Sequence(seqs, contenders),
         )
         .map(Some)
     };
     let outgrown = |frame: usize, seqs: &[Vec<u8>]| {
         let total = frame + seqs.iter().map(Vec::len).sum::<usize>();
-        let outgrown = seq_limit.is_some_and(|limit| total as u64 > limit);
+        let outgrown = seq_limit.is_some_and(|limit| !limit.admits(total as u64));
         if outgrown {
-            info!(sequence = total, limit = ?seq_limit, "sequence outgrew the limit; stopping");
+            info!(sequence = total, "sequence outgrew the limit; stopping");
         }
         outgrown
     };
@@ -1574,7 +1646,7 @@ fn compress_longread_shared_ref<W: Write>(
     drop(all_seq);
     drop(all_lens);
     let ctxmix = source.any_takes_ctxmix(&ranges);
-    let batch = blocks_at_once(&source, &ranges, &params, platform, &pool, ctxmix);
+    let batch = blocks_at_once(&source, &ranges, &params, platform, pool, ctxmix);
     // The passes below leave the order to the pool unless memory is short.
     let group = if batch < pool.current_num_threads() {
         batch
@@ -1631,7 +1703,7 @@ fn compress_longread_shared_ref<W: Write>(
             let mut plain_seq = vec![plain_0];
             if seq_limit.is_some() {
                 // All the sequence first, to stop before the qualities if it is too much.
-                plain_seq.extend(code_blocks(&pool, group, rest, |r| {
+                plain_seq.extend(code_blocks(pool, group, rest, |r| {
                     let b = build(r);
                     encode_sequence_stream(&b.lens, &b.seq, &params, platform, contenders)
                 })?);
@@ -1660,7 +1732,7 @@ fn compress_longread_shared_ref<W: Write>(
                     ref_frame.len(),
                 ) =>
         {
-            let coded = code_blocks(&pool, group, rest, |r| {
+            let coded = code_blocks(pool, group, rest, |r| {
                 let b = build(r);
                 let (shared, plain, _) = encode_sequence_stream_shared(
                     &b.lens, &b.seq, &params, platform, &reference, contenders,
@@ -1702,7 +1774,7 @@ fn compress_longread_shared_ref<W: Write>(
                 "reference wins the block-0 probe by a wide margin; skipping the plain candidate"
             );
             let mut shared_seq = vec![shared_0];
-            shared_seq.extend(code_blocks(&pool, group, rest, |r| {
+            shared_seq.extend(code_blocks(pool, group, rest, |r| {
                 let b = build(r);
                 encode_sequence_stream_shared_only(&b.lens, &b.seq, &params, platform, &reference)
             })?);

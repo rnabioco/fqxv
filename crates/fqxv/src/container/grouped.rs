@@ -12,7 +12,8 @@
 //! for. Neither holds more than the blocks being coded in memory besides that.
 
 use super::*;
-use tracing::{info, warn};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tracing::{debug, info, warn};
 
 // --- read order -------------------------------------------------------------------
 
@@ -324,6 +325,11 @@ impl SpoolReader {
 
 // --- compressing ------------------------------------------------------------------
 
+/// What the whole-file reference of an ungrouped archive is taken to need per base of the
+/// input, when deciding whether it can be coded beside the grouped one: a copy of the
+/// bases and an index of them.
+const REFERENCE_BYTES_PER_BASE: u64 = 8;
+
 /// Input text above which the ungrouped archive is written without trying a
 /// whole-file reference, which would need several times this much memory.
 const SHARED_REFERENCE_MAX_TEXT: u64 = 8 << 30;
@@ -445,6 +451,12 @@ impl SpooledInput {
 /// ([`ungrouped_seq_limit`]). Above [`SHARED_REFERENCE_MAX_TEXT`] it is the plain layout
 /// without a whole-file reference, and that shortcut is not taken.
 ///
+/// The two are coded at the same time when the pool has more than one thread and both
+/// fit in [`Params::memory`] ([`memory_shares`]), and one after the other when not. The
+/// choice between them is the same either way: what the second has to stay within is
+/// only known once the first is written, so it is checked then, and sooner only to stop
+/// early.
+///
 /// Under [`Params::encrypt`] both are encrypted, each with a salt, and so a key, of its
 /// own: two archives under one key would use every nonce twice. The input is encrypted
 /// too if it has to wait in a file.
@@ -479,38 +491,101 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
     let names = input.first_names(NAMES_SAMPLE)?;
     params.settle_units_of(&names.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
     drop(names);
-    let mut grouped = SpoolWriter::new(&params.spool);
-    let (stats, seq_bytes) = write_grouped(
-        &mut grouped,
-        &input,
-        &blocks,
-        Some(&order),
-        &params,
-        platform,
-        &pool,
-    )?;
     let largest = blocks.iter().map(Vec::len).max().unwrap_or(0);
     let block_reads = params.block_reads;
-    drop(blocks);
+    let first = input.block(&blocks[0])?;
+    let shares = memory_shares(&input, &first, blocks.len(), &params, platform, &pool);
+    let mut grouped = SpoolWriter::new(&params.spool);
+    // Both unknown until the grouped archive is written.
+    let size_limit = AtomicU64::new(u64::MAX);
+    let seq_limit = SeqLimit::unknown();
     let mut capped = Capped {
         inner: SpoolWriter::new(&params.spool),
-        limit: grouped.len(),
+        limit: &size_limit,
         outgrown: false,
     };
-    let limit = Some(ungrouped_seq_limit(grouped.len(), seq_bytes, order.len()));
-    let plain = compress_ungrouped(
-        input,
-        &lens,
-        budget,
-        &mut capped,
-        params,
-        platform,
-        &pool,
-        limit,
-    );
-    // Stopped by either limit, or a complete archive.
+    let bound = |grouped_len: u64, seq_bytes: u64| {
+        size_limit.store(grouped_len, Ordering::SeqCst);
+        seq_limit.set(ungrouped_seq_limit(grouped_len, seq_bytes, order.len()));
+    };
+    let (stats, plain) = if let Some((grouped_memory, ungrouped_memory)) = shares {
+        debug!("coding the grouped and ungrouped archives at the same time");
+        let theirs = Params {
+            memory: Some(ungrouped_memory),
+            ..params.clone()
+        };
+        let ours = Params {
+            memory: Some(grouped_memory),
+            ..params
+        };
+        let text = if input.text_len <= SHARED_REFERENCE_MAX_TEXT {
+            Some(input.text.bytes()?)
+        } else {
+            None
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| match text.as_deref() {
+                Some(text) => {
+                    compress_buffered_on(&pool, text, &mut capped, theirs, 1, Some(&seq_limit))
+                }
+                None => ungrouped_from_spool(
+                    &input,
+                    &lens,
+                    budget,
+                    &mut capped,
+                    theirs,
+                    platform,
+                    &pool,
+                ),
+            });
+            let written = write_grouped(
+                &mut grouped,
+                &input,
+                &blocks,
+                first,
+                Some(&order),
+                &ours,
+                platform,
+                &pool,
+            );
+            match &written {
+                Ok((_, seq_bytes)) => bound(grouped.len(), *seq_bytes),
+                // Nothing to compare with: stop the other as soon as it can.
+                Err(_) => bound(0, 0),
+            }
+            let plain = other
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            Ok::<_, Error>((written?.0, plain))
+        })?
+    } else {
+        let (stats, seq_bytes) = write_grouped(
+            &mut grouped,
+            &input,
+            &blocks,
+            first,
+            Some(&order),
+            &params,
+            platform,
+            &pool,
+        )?;
+        drop(blocks);
+        bound(grouped.len(), seq_bytes);
+        let plain = compress_ungrouped(
+            input,
+            &lens,
+            budget,
+            &mut capped,
+            params,
+            platform,
+            &pool,
+            Some(&seq_limit),
+        );
+        (stats, plain)
+    };
+    // Given up for either limit, or a complete archive.
     let ungrouped = match plain {
-        _ if capped.outgrown => None,
+        _ if capped.too_large() || seq_limit.exceeded() => None,
         plain => plain?,
     };
     info!(
@@ -545,16 +620,64 @@ fn ungrouped_seq_limit(grouped: u64, seq: u64, order: usize) -> u64 {
     seq + order as u64 + grouped.saturating_sub(seq) / 1000
 }
 
-/// Fails once more than `limit` bytes are written.
-struct Capped {
+/// How much memory to give each of the two archives of [`compress_grouped`] to code them
+/// at the same time, `(grouped, ungrouped)`, or `None` to code one after the other.
+///
+/// The estimate is of each at its widest, a block a thread: an archive that would have to
+/// code fewer blocks at once is not worth slowing down further by a second one beside it.
+/// The ungrouped one also takes the input text, if that has to be read from a file, and
+/// the whole-file reference of the layouts that build one.
+fn memory_shares(
+    input: &SpooledInput,
+    first: &RawBlock,
+    blocks: usize,
+    params: &Params,
+    platform: Platform,
+    pool: &rayon::ThreadPool,
+) -> Option<(u64, u64)> {
+    let threads = pool.current_num_threads();
+    if threads < 2 {
+        return None;
+    }
+    let cost = BlockCost::to_encode(first, params, platform)?;
+    let grouped = cost.total(blocks.min(threads), threads);
+    let mut ungrouped = grouped;
+    if input.text_len <= SHARED_REFERENCE_MAX_TEXT {
+        if !matches!(input.text, Spool::Memory(_)) {
+            ungrouped = ungrouped.saturating_add(input.text_len);
+        }
+        if platform != Platform::Nanopore {
+            let bases: u64 = input.records.iter().map(|r| u64::from(r.seq)).sum();
+            ungrouped = ungrouped.saturating_add(REFERENCE_BYTES_PER_BASE.saturating_mul(bases));
+        }
+    }
+    let shares = Budget::new(params.memory).share(grouped, ungrouped);
+    if shares.is_none() {
+        debug!(
+            grouped,
+            ungrouped, "not enough memory to code both archives at once"
+        );
+    }
+    shares
+}
+
+/// Fails once more than `limit` bytes are written. The limit may be lowered meanwhile.
+struct Capped<'a> {
     inner: SpoolWriter,
-    limit: u64,
+    limit: &'a AtomicU64,
     outgrown: bool,
 }
 
-impl Write for Capped {
+impl Capped<'_> {
+    /// Whether more than the limit was written, or would have been.
+    fn too_large(&self) -> bool {
+        self.outgrown || self.inner.len() > self.limit.load(Ordering::SeqCst)
+    }
+}
+
+impl Write for Capped<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.inner.len() + buf.len() as u64 > self.limit {
+        if self.inner.len() + buf.len() as u64 > self.limit.load(Ordering::SeqCst) {
             self.outgrown = true;
             return Err(io::Error::other("larger than the grouped archive"));
         }
@@ -575,28 +698,46 @@ fn compress_ungrouped<W: Write>(
     params: Params,
     platform: Platform,
     pool: &rayon::ThreadPool,
-    seq_limit: Option<u64>,
+    seq_limit: Option<&SeqLimit>,
 ) -> Result<Option<Stats>> {
     if input.text_len <= SHARED_REFERENCE_MAX_TEXT {
         drop(input.records);
         let text = input.text.into_memory()?;
-        return compress_buffered_within(&text, writer, params, 1, seq_limit);
+        return compress_buffered_on(pool, &text, writer, params, 1, seq_limit);
     }
+    ungrouped_from_spool(&input, lens, budget, writer, params, platform, pool)
+}
+
+/// The ungrouped archive of an input too large to read back into memory: the plain layout
+/// without a whole-file reference.
+fn ungrouped_from_spool<W: Write>(
+    input: &SpooledInput,
+    lens: &[u32],
+    budget: usize,
+    writer: W,
+    params: Params,
+    platform: Platform,
+    pool: &rayon::ThreadPool,
+) -> Result<Option<Stats>> {
     let blocks: Vec<Vec<u32>> =
         block_ranges_from_lens(lens.iter().copied(), params.block_reads.max(1), budget, 1)
             .into_iter()
             .map(|(s, e)| (s as u32..e as u32).collect())
             .collect();
-    let (stats, _) = write_grouped(writer, &input, &blocks, None, &params, platform, pool)?;
+    let first = input.block(blocks.first().map_or(&[][..], Vec::as_slice))?;
+    let (stats, _) = write_grouped(writer, input, &blocks, first, None, &params, platform, pool)?;
     Ok(Some(stats))
 }
 
 /// Write the plain layout with the given reads in each block, behind the read-order
 /// frame when there is one. Also returns how many of the bytes are sequence.
+#[allow(clippy::too_many_arguments)]
 fn write_grouped<W: Write>(
     writer: W,
     input: &SpooledInput,
     blocks: &[Vec<u32>],
+    // The reads of `blocks[0]`.
+    first: RawBlock,
     order: Option<&[u8]>,
     params: &Params,
     platform: Platform,
@@ -657,7 +798,6 @@ fn write_grouped<W: Write>(
     };
 
     // The first block decides which of the expensive codecs are worth trying on the rest.
-    let first = input.block(&blocks[0])?;
     let threads = pool.current_num_threads().max(1);
     let cost = BlockCost::to_encode(&first, params, platform);
     let at_once = Budget::new(params.memory).blocks(cost, threads, threads);
