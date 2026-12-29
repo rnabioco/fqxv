@@ -38,7 +38,7 @@ for `--fast`; the default comes out that size or smaller:
 
 ```bash
 fqxv compress reads.fastq.gz --estimate
-# reads.fastq.gz (436.93 MB)  →  estimated fqxv ~216.87 MB  (50% smaller, ~2.01x)
+# reads.fastq.gz (458.15 MB)  →  estimated fqxv ~227.40 MB  (50% smaller, ~2.01x)
 ```
 
 A per-stream breakdown (names / sequence / quality) follows that headline; see
@@ -66,7 +66,7 @@ reads.fqxv
 │ plus line      │ normalized                  │
 │ format         │ v1.0                        │
 │ whole-file crc │ a1b2c3d4                    │
-│ file size      │ 44.11 MB (46,254,058 bytes) │
+│ file size      │ 46.25 MB (46,254,058 bytes) │
 │ encrypted      │ no                          │
 ╰────────────────┴─────────────────────────────╯
 ╭──────────┬────────────┬────────┬────────────╮

@@ -382,7 +382,8 @@ pub fn decode_clustered_rescue(src: &[u8]) -> Result<Vec<Vec<u8>>> {
                 let back = block.contigs.next()? as usize;
                 let ci = contigs
                     .len()
-                    .checked_sub(1 + back)
+                    .checked_sub(back)
+                    .and_then(|i| i.checked_sub(1))
                     .ok_or(Error::Malformed("contig back-reference out of range"))?;
                 let contig = &mut contigs[ci];
                 let off = block.offset(last_off[ci])?;
@@ -479,3 +480,27 @@ pub fn op_stats_rescue(reads: &[&[u8]], anchors: &[u32]) -> OpStats {
 // block against the frozen reference. [`decode_global_block`] replays reads
 // against the same reference — no vote/consensus reconstruction needed, so
 // decode is a straight slice-and-patch.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `1 + back` wrapped to zero for the largest back-reference, which then named the
+    /// contig past the last one.
+    #[test]
+    fn a_back_reference_past_the_first_contig_is_refused() {
+        let none = fqxv_seq::encode(&[], &[], 4).unwrap();
+        for back in [0, 1, u64::MAX - 1, u64::MAX] {
+            let mut w = BlockWriter::default();
+            w.ops.push(OP_CONTIG);
+            write_varint(&mut w.contigs, back);
+            let src = w.finish(V3, 1, &[none.clone(), none.clone()]).unwrap();
+            let got = decode_clustered_rescue(&src);
+            let refused = "contig back-reference out of range";
+            assert!(
+                matches!(got, Err(Error::Malformed(m)) if m == refused),
+                "{back}: {got:?}"
+            );
+        }
+    }
+}

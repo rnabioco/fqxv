@@ -323,7 +323,8 @@ pub(crate) fn read_metadata_body<R: Read + Seek>(
     r.read_exact(&mut section)?;
     section.truncate(len - 8);
     let crc = section.split_off(section.len() - CRC_LEN);
-    if !section.starts_with(&MAGIC_METADATA) || crc32c(&section).to_le_bytes() != crc[..] {
+    let crc = u32::from_le_bytes(crc.try_into().expect("4 bytes"));
+    if !section.starts_with(&MAGIC_METADATA) || !crc_holds(crc32c(&section), crc) {
         return Err(bad());
     }
     section.drain(..MAGIC_METADATA.len());

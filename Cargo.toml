@@ -78,6 +78,8 @@ unsafe_op_in_unsafe_fn = "forbid"
 missing_debug_implementations = "warn"
 missing_docs = "warn"
 unreachable_pub = "warn"
+# Set by `cargo fuzz`; `crc_holds` in `crates/fqxv/src/crc.rs` looks at it.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

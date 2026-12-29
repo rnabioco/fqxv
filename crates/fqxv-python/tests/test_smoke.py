@@ -155,6 +155,19 @@ def test_projection_matches_iteration(archive):
     assert block0[0].sequence == recs[0].sequence
 
 
+def test_a_block_length_past_the_file_is_not_allocated(archive, tmp_path):
+    if fqxv.inspect(archive).reordered:
+        pytest.skip("projection unavailable for reordered archives")
+    want = [r.sequence for r in fqxv.read_block(archive, 0)]
+    data = bytearray(pathlib.Path(archive).read_bytes())
+    at = data.index(b"FQXB") + 4
+    data[at : at + 8] = (1 << 62).to_bytes(8, "little")
+    path = tmp_path / "long.fqxv"
+    path.write_bytes(data)
+    # The index says where the block ends, so its own length is not needed.
+    assert [r.sequence for r in fqxv.read_block(str(path), 0)] == want
+
+
 def test_estimate_projects_size(fastq):
     est = fqxv.estimate(fastq)
     # The whole 8-read fixture fits in one sample, so the numbers are exact.

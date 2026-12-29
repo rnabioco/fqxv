@@ -698,6 +698,9 @@ fn reconstruct(
     let mut edits = EditReader::new(src, pos, max)?;
 
     let mut seq = vec![0u8; total_bases];
+    // Each read is coded once. Without this, a few bytes of manifest could have a long
+    // read rebuilt millions of times.
+    let mut seen = vec![false; n];
     // Cursors into each stream, advanced in the exact order `serialize` wrote them.
     let mut idp = 0usize; // read_ids
     let mut kp = 0usize; // kinds
@@ -709,7 +712,7 @@ fn reconstruct(
         let mut prev_start: i64 = 0;
         for _ in 0..count {
             let r = read_varint(&read_ids, &mut idp).ok_or(Error::Corrupt)? as usize;
-            if r >= n {
+            if r >= n || std::mem::replace(&mut seen[r], true) {
                 return Err(Error::Corrupt);
             }
             let kind = *kinds.get(kp).ok_or(Error::Corrupt)?;
@@ -949,6 +952,25 @@ mod tests {
                 assert!(matches!(r, Err(Error::Corrupt)), "skip {skip}: {r:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_read_coded_twice_is_refused() {
+        let coded = |times: usize| {
+            let mut all = Streams::default();
+            for _ in 0..times {
+                write_varint(&mut all.read_ids, 0);
+                write_varint(&mut all.placements, 0);
+                all.flips.push(0);
+                all.kinds.push(0);
+                all.edits.push_script(b"ACGTACGT", &[Op::Match(2)]);
+            }
+            let counts = vec![times as u64, 0];
+            let contigs = [b"ACGTACGT".to_vec()];
+            serialize(VERSION, Some(&contigs), &[2], b"AC", &Coded { counts, all }).unwrap()
+        };
+        assert_eq!(decode(&coded(1)).unwrap().1, b"AC");
+        assert!(matches!(decode(&coded(2)), Err(Error::Corrupt)));
     }
 
     #[test]
