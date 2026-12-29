@@ -34,8 +34,6 @@ pub fn verify<R: Read + Seek>(reader: R, opts: impl Into<DecodeOptions>) -> Resu
     let header = read_header(&mut r)?;
     if header.flags & FLAG_GLOBAL_REORDER != 0 {
         // No footer/whole-file digest here; decoding drives every frame CRC.
-        let keep_order = header.flags & FLAG_KEEP_ORDER != 0;
-        let has_reference = header.flags & FLAG_GLOBAL_REFERENCE != 0;
         // Either copy of the quality table decodes the archive; both must be whole
         // for it to be intact.
         if intact_table_copies(&mut r, &header)?.is_some_and(|n| n < TABLE_COPIES) {
@@ -45,16 +43,8 @@ pub fn verify<R: Read + Seek>(reader: R, opts: impl Into<DecodeOptions>) -> Resu
         }
         read_metadata_body(&mut r, &header)?;
         r.seek(SeekFrom::Start(header.header_len))?;
-        let qtable = read_quality_table(&mut r, &header, None)?;
-        decode_reordered_whole(
-            r,
-            io::sink(),
-            opts.threads,
-            keep_order,
-            header.group_size,
-            has_reference,
-            qtable.as_ref(),
-        )?;
+        let pool = build_pool(opts.threads)?;
+        decode_reordered_fastq(r, &mut [io::sink()], &pool, &header)?;
         return Ok(());
     }
     let footer = read_footer(&mut r, &header)?;
