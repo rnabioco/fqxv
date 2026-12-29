@@ -1,3 +1,4 @@
+use super::shared_tests::footer_of;
 use super::verify::verify_whole_file_crc;
 use super::*;
 
@@ -11,10 +12,30 @@ NNGGCCTA\n\
 +\n\
 ###IIIFF\n";
 
-fn compress_bytes(input: &[u8], params: Params) -> Vec<u8> {
+pub(super) fn compress_bytes(input: &[u8], params: Params) -> Vec<u8> {
     let mut out = Vec::new();
     compress(input, &mut out, params).expect("compress");
     out
+}
+
+/// The records of four-line FASTQ text.
+pub(super) fn parse_fastq(fastq: &[u8]) -> Vec<super::records::Record> {
+    let mut recs = Vec::new();
+    let mut lines = fastq.split(|&b| b == b'\n');
+    while let Some(name) = lines.next() {
+        if name.is_empty() {
+            break; // trailing newline
+        }
+        let seq = lines.next().unwrap();
+        let _plus = lines.next().unwrap();
+        let qual = lines.next().unwrap();
+        recs.push(super::records::Record {
+            name: name[1..].to_vec(), // strip '@'
+            seq: seq.to_vec(),
+            qual: qual.to_vec(),
+        });
+    }
+    recs
 }
 
 /// Force the single-end clustered reorder layout, bypassing the never-worse gate
@@ -1802,13 +1823,6 @@ fn deep_longread_fastq(
         off += l;
     }
     input
-}
-
-/// The parsed footer of an intact archive.
-fn footer_of(archive: &[u8]) -> Footer {
-    let mut r = io::Cursor::new(archive);
-    let header = read_header(&mut r).unwrap();
-    read_footer(&mut r, &header).unwrap()
 }
 
 /// `fastq` with every other read reverse-complemented (its quality left alone).

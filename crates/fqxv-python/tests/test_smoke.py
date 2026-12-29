@@ -10,29 +10,11 @@ at the repo root. Overrides:
 """
 import os
 import pathlib
-import shutil
 import subprocess
 
 import pytest
 
 import fqxv
-
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-
-
-def _fqxv_cli():
-    """Locate the fqxv CLI binary: FQXV_BIN, then PATH, then a built target/."""
-    env = os.environ.get("FQXV_BIN")
-    if env:
-        return env
-    found = shutil.which("fqxv")
-    if found:
-        return found
-    for profile in ("release", "debug"):
-        cand = REPO_ROOT / "target" / profile / "fqxv"
-        if cand.exists():
-            return str(cand)
-    return None
 
 
 def _write_fastq(dest_dir):
@@ -45,12 +27,9 @@ def _write_fastq(dest_dir):
     return fastq
 
 
-def _build_fixture(dest_dir):
+def _build_fixture(cli, dest_dir):
     """Compress a tiny synthetic FASTQ into a `.fqxv` the tests can read."""
     fastq = _write_fastq(dest_dir)
-    cli = _fqxv_cli()
-    if cli is None:
-        pytest.skip("fqxv CLI not found (set FQXV_BIN or build the workspace)")
     archive = dest_dir / "tiny.fqxv"
     subprocess.run(
         [cli, "--quiet", "compress", str(fastq), "-o", str(archive)],
@@ -61,12 +40,13 @@ def _build_fixture(dest_dir):
 
 
 @pytest.fixture(scope="session")
-def archive(tmp_path_factory):
+def archive(tmp_path_factory, request):
     """A tiny `.fqxv` fixture, built once per test session."""
     env = os.environ.get("FQXV_FIXTURE")
     if env and pathlib.Path(env).exists():
         return env
-    return str(_build_fixture(tmp_path_factory.mktemp("fqxv")))
+    cli = request.getfixturevalue("fqxv_cli")
+    return str(_build_fixture(cli, tmp_path_factory.mktemp("fqxv")))
 
 
 @pytest.fixture(scope="session")
@@ -100,8 +80,8 @@ def test_break_does_not_hang(archive):
     del it  # early drop must not deadlock the decode thread
 
 
-def test_read_metadata(tmp_path):
-    archive = _build_fixture(tmp_path)
+def test_read_metadata(tmp_path, fqxv_cli):
+    archive = _build_fixture(fqxv_cli, tmp_path)
     raw = (tmp_path / "tiny.fastq").read_bytes()
     meta = fqxv.read_metadata(archive)
     assert len(meta["sources"][0].pop("fastq_xxh128")) == 32
@@ -312,20 +292,17 @@ def longread_fastq(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
-def longread_archive(tmp_path_factory):
+def longread_archive(tmp_path_factory, fqxv_cli):
     """A multi-group Nanopore archive whose quality is coded against the sequence.
     Explicit ``--platform nanopore`` keeps each block's sequence self-contained (no
     shared reference), so a projected quality read can refetch and decode it."""
     d = tmp_path_factory.mktemp("fqxv_lr")
     fastq = _write_longread_fastq(d)
-    cli = _fqxv_cli()
-    if cli is None:
-        pytest.skip("fqxv CLI not found (set FQXV_BIN or build the workspace)")
     archive = d / "longread.fqxv"
     # --block-reads 100 → 3 row groups over 300 reads.
     subprocess.run(
         [
-            cli, "--quiet", "compress", "--platform", "nanopore",
+            fqxv_cli, "--quiet", "compress", "--platform", "nanopore",
             "--block-reads", "100", str(fastq), "-o", str(archive),
         ],
         check=True,
@@ -358,19 +335,16 @@ def test_longread_quality_is_coded_against_sequence(longread_archive):
 
 @pytest.mark.parametrize("fixture_name", ["fastq", "longread_fastq"])
 @pytest.mark.parametrize("level", [1, 5, 7, 8, 9])
-def test_estimate_archive_bytes_matches_cli(request, fixture_name, level):
+def test_estimate_archive_bytes_matches_cli(request, fqxv_cli, fixture_name, level):
     """`estimate` re-implements the CLI's ``level_to_*`` effort mapping; a copy that
     drifts would silently mis-size. Lock them together: the projected archive size
     must equal ``fqxv compress --level N --estimate tsv`` on the same input. The
     fixtures are small enough that both fully consume them, so the size is exact.
     The long-read fixture additionally exercises the tiler knobs (`level_to_tile`),
     which short reads never touch."""
-    cli = _fqxv_cli()
-    if cli is None:
-        pytest.skip("fqxv CLI not found (set FQXV_BIN or build the workspace)")
     fastq = request.getfixturevalue(fixture_name)
     out = subprocess.run(
-        [cli, "compress", "--level", str(level), "--estimate", "tsv", fastq],
+        [fqxv_cli, "compress", "--level", str(level), "--estimate", "tsv", fastq],
         check=True,
         capture_output=True,
         text=True,

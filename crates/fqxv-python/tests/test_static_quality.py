@@ -13,17 +13,14 @@ import pytest
 import fqxv
 import fqxv.remote as remote
 
-from test_remote import _RangeHandler, _fqxv_cli, server  # noqa: F401  (pytest fixture)
+from test_remote import _RangeHandler, server  # noqa: F401  (pytest fixture)
 
 
-def _compress(tmp_path_factory, name, fifth_value_from=None):
+def _compress(cli, tmp_path_factory, name, fifth_value_from=None):
     """Paired reads whose four quality values follow the bases, which only the
     table-driven coder can use, so that a table pays for itself in 8,000 reads.
     From spot ``fifth_value_from`` on, some qualities take a fifth value, which the
     table cannot code."""
-    cli = _fqxv_cli()
-    if cli is None:
-        pytest.skip("fqxv CLI not found (set FQXV_BIN or build the workspace)")
     d = tmp_path_factory.mktemp(name)
     rng = random.Random(77)
     quality = {"A": "F", "C": ":", "G": ",", "T": "F"}
@@ -49,16 +46,16 @@ def _compress(tmp_path_factory, name, fifth_value_from=None):
 
 
 @pytest.fixture(scope="session")
-def archive(tmp_path_factory):
+def archive(tmp_path_factory, fqxv_cli):
     """Three row groups, all coded from the table."""
-    return _compress(tmp_path_factory, "static")
+    return _compress(fqxv_cli, tmp_path_factory, "static")
 
 
 @pytest.fixture(scope="session")
-def mixed_archive(tmp_path_factory):
+def mixed_archive(tmp_path_factory, fqxv_cli):
     """Three row groups: two coded from the table, and a last one that the table
     cannot code, which keeps the adaptive coder."""
-    return _compress(tmp_path_factory, "mixed", fifth_value_from=8_000)
+    return _compress(fqxv_cli, tmp_path_factory, "mixed", fifth_value_from=8_000)
 
 
 def test_inspect_reports_the_table(archive):
@@ -140,16 +137,15 @@ def test_a_block_that_needs_no_table_is_read_without_it(mixed_archive, tmp_path)
             fqxv.read_qualities(path, groups=[group])
 
 
-def test_an_archive_without_a_table_has_none_to_verify(mixed_archive, tmp_path):
-    cli = _fqxv_cli()
+def test_an_archive_without_a_table_has_none_to_verify(mixed_archive, tmp_path, fqxv_cli):
     plain = str(tmp_path / "plain.fqxv")
     subprocess.run(
-        [cli, "--quiet", "decompress", mixed_archive, "-o", str(tmp_path / "reads.fastq")],
+        [fqxv_cli, "--quiet", "decompress", mixed_archive, "-o", str(tmp_path / "reads.fastq")],
         check=True,
         capture_output=True,
     )
     subprocess.run(
-        [cli, "--quiet", "compress", str(tmp_path / "reads.fastq"), "-o", plain],
+        [fqxv_cli, "--quiet", "compress", str(tmp_path / "reads.fastq"), "-o", plain],
         check=True,
         capture_output=True,
     )
