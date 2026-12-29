@@ -531,6 +531,15 @@ fn read_leading_records<R: Read>(r: &mut R, buf: &mut Vec<u8>, need: usize) -> R
     }
 }
 
+/// Split a `/1`..`/4` member suffix off a read name: the rest of the name, and the
+/// suffix digit if there is one. The one place that says what a mate suffix is.
+pub(crate) fn split_mate(name: &[u8]) -> (&[u8], Option<u8>) {
+    match name {
+        [base @ .., b'/', m @ b'1'..=b'4'] => (base, Some(*m)),
+        _ => (name, None),
+    }
+}
+
 /// Split a read name into the base that identifies its *spot* and an optional
 /// member marker. Handles the two conventions that actually mark a member: a
 /// `/1`..`/4` name suffix, and the Casava mate field at the head of the
@@ -544,8 +553,8 @@ fn read_leading_records<R: Read>(r: &mut R, buf: &mut Vec<u8>, need: usize) -> R
 /// equal markers vetoed the spot outright and the pairing was missed.
 pub(crate) fn mate_key(rec: &noodles_fastq::Record) -> (&[u8], Option<u8>) {
     let name: &[u8] = rec.name().as_ref();
-    if let [base @ .., b'/', m @ b'1'..=b'4'] = name {
-        return (base, Some(*m));
+    if let (base, Some(m)) = split_mate(name) {
+        return (base, Some(m));
     }
     let desc: &[u8] = rec.description().as_ref();
     let marker = match desc {
@@ -752,10 +761,7 @@ pub(crate) fn spot_base(def: &[u8]) -> &[u8] {
         .iter()
         .position(|&b| b == b' ' || b == b'\t')
         .unwrap_or(def.len());
-    match &def[..end] {
-        [base @ .., b'/', b'1'..=b'4'] => base,
-        name => name,
-    }
+    split_mate(&def[..end]).0
 }
 
 /// Running tally of spots whose members disagree on their base name.
