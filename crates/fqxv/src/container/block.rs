@@ -2053,7 +2053,8 @@ pub(crate) fn read_slices<'a>(
     Ok((s, q))
 }
 
-/// Split a grouped block into `g` FASTQ buffers by local read index mod `g`.
+/// Split a decoded grouped block into `g` FASTQ buffers, from `text`, by local read index
+/// mod `g`.
 ///
 /// De-interleaving is a block-local `i % g`, which is correct only because every
 /// block holds whole spots and starts on member 0 (enforced at encode by
@@ -2062,15 +2063,6 @@ pub(crate) fn read_slices<'a>(
 /// regression in the block splitter, or a crafted archive — would silently
 /// misroute the trailing partial spot and shift every following block's members.
 /// Reject it here so the failure is loud and localized rather than wrong output.
-pub(crate) fn decode_block_group(
-    buf: &[u8],
-    g: usize,
-    shared: Shared<'_>,
-) -> Result<(u64, Vec<Vec<u8>>)> {
-    split_fastq_of(decode_block_parts(buf, shared)?, g, Vec::new)
-}
-
-/// [`decode_block_group`] for a block already decoded.
 pub(crate) fn split_fastq_of(
     (n_reads, names, lens, seq, qual): BlockParts,
     g: usize,

@@ -314,17 +314,7 @@ where
     let stats = if header.flags & FLAG_GLOBAL_REORDER != 0 {
         par_visit_reordered(r, &pool, &header, selection, &states, &visit)?
     } else {
-        let cipher = cipher_for_header(&header, &opts)?;
-        par_visit_plain(
-            r,
-            &pool,
-            &header,
-            selection,
-            &opts,
-            cipher.as_ref(),
-            &states,
-            &visit,
-        )?
+        par_visit_plain(r, &pool, &header, selection, &opts, &states, &visit)?
     };
     Ok((states.into_merged(merge), stats))
 }
@@ -353,7 +343,6 @@ fn par_visit_plain<R, S, I, V>(
     header: &Header,
     sel: StreamSelection,
     opts: &DecodeOptions,
-    cipher: Option<&fqxv_crypt::ArchiveCipher>,
     states: &StatePool<'_, S, I>,
     visit: &V,
 ) -> Result<Stats>
@@ -363,20 +352,10 @@ where
     I: Fn() -> S + Sync,
     V: Fn(&mut S, u64, RecordRef<'_>) -> Result<()> + Sync,
 {
-    let qtable = read_quality_table(&mut r, header, cipher)?;
-    // The whole-file shared reference frame feeds only the sequence decoder
-    // (and, transitively, sequence-conditioned long-read quality), so a
-    // names-only or empty selection skips its decode too.
-    let reference = if header.flags & FLAG_GLOBAL_REFERENCE != 0 && !(sel.sequence || sel.quality) {
-        skip_framed(&mut r)?;
-        None
-    } else {
-        read_reference_frame(&mut r, header.flags, cipher)?
-    };
-    let shared = Shared::new(reference.as_ref(), qtable.as_ref());
+    let opened = Opened::read(&mut r, header, opts, sel)?;
+    let (cipher, order) = (opened.cipher.as_ref(), &opened.order);
     // A grouped archive's reads are visited block by block like any other's, under
     // the index they had in the original file.
-    let order = read_order_frame(&mut r, header, cipher)?;
     let mut positions = order.as_ref().map(ReadOrder::positions);
     let mut stats = Stats {
         group_size: header.group_size.max(1),
@@ -401,7 +380,7 @@ where
             pool,
             header,
             cipher,
-            qtable.as_ref(),
+            opened.table.as_ref(),
             opts,
             sel,
             prep,
@@ -417,9 +396,9 @@ where
         // Serial, in block order: open (decrypt, if encrypted) so the payload's
         // n_reads field is readable, and assign the block's record-index base.
         |i, raw| {
-            let opened = open_block_payload(&raw, cipher.map(|c| (c, i)))?.into_owned();
-            let reads = u64::from(peek_block_reads(&opened)?);
-            let at = match (&order, &mut positions) {
+            let payload = open_block_payload(&raw, cipher.map(|c| (c, i)))?.into_owned();
+            let reads = u64::from(peek_block_reads(&payload)?);
+            let at = match (order, &mut positions) {
                 (Some(order), Some(positions)) => {
                     order.check_block(i, reads)?;
                     BlockIndices::Listed(std::mem::take(&mut positions[i as usize]))
@@ -427,15 +406,15 @@ where
                 _ => BlockIndices::From(base),
             };
             base += reads;
-            Ok((opened, at))
+            Ok((payload, at))
         },
-        |(opened, at)| {
-            let parts = decode_block_parts_select(&opened, shared, sel)?;
+        |(payload, at)| {
+            let parts = decode_block_parts_select(&payload, opened.shared(), sel)?;
             visit_parts(parts, &at, sel, states, visit)
         },
         sink,
     )?;
-    if let Some(o) = &order {
+    if let Some(o) = order {
         o.check_complete(stats.blocks)?;
     }
     Ok(stats)
