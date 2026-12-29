@@ -24,6 +24,8 @@ RESULTS_DIR="${FQXV_RESULTS_DIR:-${SCRATCH:-$HOME/scratch}/fqxv/results}"
 THREADS="${FQXV_THREADS:-$(nproc)}"
 FQXV_BIN="${FQXV_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/target/release/fqxv}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./common.sh
+. "$HERE/common.sh"
 BINS="${FQXV_QUALITY_BINS:-bin8 bin4 bin2}"
 REFDIR="$RESULTS_DIR/refs"
 WORK="$RESULTS_DIR/concordance"
@@ -35,27 +37,6 @@ echo -e "dataset\tbin\tbase_snps\tbin_snps\tsnp_shared\tsnp_recall\tsnp_precisio
 
 # Count non-header records in a (plain) VCF; 0 if missing.
 count_vcf() { [[ -f "$1" ]] && awk '!/^#/{n++} END{print n+0}' "$1" || echo 0; }
-
-# Resolve a reference: `src` may be a URL (downloaded, gunzipped) or a local
-# FASTA path. Lands it in REFDIR and builds the bwa + samtools indexes (cached).
-# Echoes the local .fa path.
-prepare_ref() {  # src
-  local src="$1" base fa
-  base="$(basename "$src")"; base="${base%.gz}"
-  fa="$REFDIR/$base"
-  if [[ ! -f "$fa" ]]; then
-    if [[ -f "$src" ]]; then
-      if [[ "$src" == *.gz ]]; then gzip -dc "$src" > "$fa"; else cp "$src" "$fa"; fi
-    elif [[ "$src" == *.gz ]]; then
-      curl -fsSL "$src" | gzip -dc > "$fa"
-    else
-      curl -fsSL "$src" > "$fa"
-    fi
-  fi
-  [[ -f "$fa.fai" ]] || samtools faidx "$fa"
-  [[ -f "$fa.bwt" ]] || bwa index "$fa" >/dev/null 2>&1
-  echo "$fa"
-}
 
 # Align a FASTQ and call variants -> bgzipped, indexed VCF at "$pfx.vcf.gz".
 call_variants() {  # fastq ref pfx
