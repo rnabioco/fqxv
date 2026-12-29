@@ -213,17 +213,8 @@ pub fn layout(lens: &[u32], overlaps: &[Vec<Overlap>], opts: LayoutOpts) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::rand_seq;
     use crate::{ChainOpts, Index, Repeat, Sketch, find_overlaps};
-
-    fn rand_seq(n: usize, seed: u32) -> Vec<u8> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                b"ACGT"[(x >> 16) as usize % 4]
-            })
-            .collect()
-    }
 
     use fqxv_dna::revcomp_acgt as revcomp;
 

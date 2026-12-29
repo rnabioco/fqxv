@@ -295,17 +295,7 @@ impl Index {
 mod tests {
     use super::*;
     use crate::SeedScheme;
-
-    /// Deterministic pseudo-random bases.
-    fn rand_seq(n: usize, seed: u32) -> Vec<u8> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                b"ACGT"[(x >> 16) as usize % 4]
-            })
-            .collect()
-    }
+    use crate::testutil::rand_seq;
 
     #[test]
     fn length_mismatch_is_rejected() {

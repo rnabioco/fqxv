@@ -151,42 +151,9 @@ pub fn chain_span(anchors: &[Anchor], k: u32) -> (u32, u32, u32, u32) {
 mod tests {
     use super::*;
     use crate::apply;
+    use crate::testutil::{mutate, rand_seq};
     use crate::{ChainOpts, Chainer, Index, Repeat, SeedScheme, Sketch};
     use proptest::prelude::*;
-
-    fn rand_seq(n: usize, seed: u32) -> Vec<u8> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                b"ACGT"[(x >> 16) as usize % 4]
-            })
-            .collect()
-    }
-
-    fn mutate(s: &[u8], rate: f64, seed: u32) -> Vec<u8> {
-        let mut x = seed;
-        let mut next = || {
-            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (x >> 16) as usize
-        };
-        let mut out = Vec::with_capacity(s.len());
-        for &b in s {
-            if ((next() % 10_000) as f64 / 10_000.0) < rate {
-                match next() % 3 {
-                    0 => {}
-                    1 => {
-                        out.push(b"ACGT"[next() % 4]);
-                        out.push(b);
-                    }
-                    _ => out.push(b"ACGT"[next() % 4]),
-                }
-            } else {
-                out.push(b);
-            }
-        }
-        out
-    }
 
     /// Anchors on the exact diagonal, every `step` bases. Only valid when
     /// `query` really is `refr` on that diagonal — see "Anchors are trusted".

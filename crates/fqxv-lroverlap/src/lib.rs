@@ -65,6 +65,8 @@ mod overlap;
 mod radix;
 mod refine;
 mod script;
+#[cfg(test)]
+mod testutil;
 mod tile;
 
 // Re-exported from the leaf `fqxv-align` crate, which these modules were

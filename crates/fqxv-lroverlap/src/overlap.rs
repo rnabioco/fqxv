@@ -188,6 +188,7 @@ pub fn find_overlaps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{mutate, rand_seq};
     use crate::{Repeat, Sketch};
     use proptest::prelude::*;
 
@@ -210,44 +211,7 @@ mod tests {
         }
     }
 
-    fn rand_seq(n: usize, seed: u32) -> Vec<u8> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                b"ACGT"[(x >> 16) as usize % 4]
-            })
-            .collect()
-    }
-
     use fqxv_dna::revcomp_acgt as revcomp;
-
-    /// Apply substitutions and indels at roughly `rate`, like a noisy read.
-    fn mutate(s: &[u8], rate: f64, seed: u32) -> Vec<u8> {
-        let mut x = seed;
-        let mut next = || {
-            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (x >> 16) as usize
-        };
-        let mut out = Vec::with_capacity(s.len());
-        for &b in s {
-            let r = (next() % 10_000) as f64 / 10_000.0;
-            if r < rate {
-                match next() % 3 {
-                    0 => {} // deletion
-                    1 => {
-                        // insertion, then the base
-                        out.push(b"ACGT"[next() % 4]);
-                        out.push(b);
-                    }
-                    _ => out.push(b"ACGT"[next() % 4]), // substitution
-                }
-            } else {
-                out.push(b);
-            }
-        }
-        out
-    }
 
     fn build(reads: &[Vec<u8>]) -> (Index, Vec<u32>) {
         let lens: Vec<u32> = reads.iter().map(|r| r.len() as u32).collect();
