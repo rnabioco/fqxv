@@ -3,8 +3,8 @@
 
 use fqxv_dna::revcomp;
 use fqxv_shortref::{
-    Ahead, ChunkLiterals, Encoder, Error, Params, Reads, ReferenceDecoder, decode_slice,
-    expected_errors,
+    Ahead, ChunkLiterals, Encoder, Error, Matches, Params, Reads, ReferenceDecoder, SLICE_SPOTS,
+    decode_slice, decode_slice_matched, expected_errors,
 };
 use proptest::prelude::*;
 
@@ -262,6 +262,84 @@ proptest! {
         let (pieces, _) = encode(&reads, group, &params, (chunk, block));
         let decoded = decode(&pieces, group, limit).unwrap();
         prop_assert!(decoded == sorted(&reads, group, &pieces));
+    }
+}
+
+/// What the encoder says of where reads match is what a decoder finds, and it changes
+/// nothing else.
+#[test]
+fn both_sides_agree_on_matches() {
+    let mut run = paired(77, SLICE_SPOTS + 4000);
+    (run.len, run.error_every) = ((40, 60), 30);
+    let genome = Rng(78).bases(200_000);
+    let mut input = sequence(&genome, &run);
+    // A few reads from elsewhere.
+    let junk = Rng(79).bases(3000);
+    input.0[90_000..93_000].copy_from_slice(&junk);
+    for sort_spots in [false, true] {
+        let coded = |note_matches| {
+            let params = Params {
+                sort_spots,
+                note_matches,
+                ..small()
+            };
+            let mut enc = Encoder::new(params).unwrap();
+            let reads = Reads::new(input.0.clone(), &input.1, 2).unwrap();
+            // The first block has two slices.
+            let first = SLICE_SPOTS + 1000;
+            let blocks = [first, reads.spots() - first];
+            let mut chunk = enc.begin_chunk(&reads, &input.2, &blocks).unwrap();
+            let matches = chunk.matches();
+            assert!(chunk.matches().is_none());
+            let (literals, _) = chunk.detach();
+            let literals = literals.encode(|_| false).unwrap();
+            (chunk.finish().unwrap(), literals, matches, blocks)
+        };
+        let (chunk, literals, noted, blocks) = coded(true);
+        let (same, same_literals, none, _) = coded(false);
+        assert!(none.is_none());
+        assert!(chunk.extend == same.extend && chunk.blocks == same.blocks);
+        assert!(literals == same_literals);
+
+        let mut dec = ReferenceDecoder::new(1 << 30);
+        let hist = dec.extend_with(&chunk.extend, None).unwrap();
+        let literals = ChunkLiterals::decode(&literals, 1 << 26).unwrap();
+        let mut k = 0;
+        let mut seen = [0; 6];
+        for ((slices, noted), spots) in chunk.blocks.iter().zip(noted.unwrap()).zip(blocks) {
+            let mut found = Matches::default();
+            let mut lens = Vec::new();
+            for (i, s) in slices.iter().enumerate() {
+                let n = SLICE_SPOTS.min(spots - i * SLICE_SPOTS);
+                let own = literals.slice(k).unwrap();
+                let rf = dec.reference();
+                let got = decode_slice_matched(rf, &hist, own, s, 2, n, 1 << 26, true).unwrap();
+                let own = literals.slice(k).unwrap();
+                let plain = decode_slice(rf, &hist, own, s, 2, n, 1 << 26).unwrap();
+                assert!((&got.0, &got.1) == (&plain.0, &plain.1));
+                lens.extend(got.0);
+                found.append(&got.2);
+                k += 1;
+            }
+            assert!(found == noted);
+            // The classes say how many mismatches lie within each read.
+            assert!(found.mismatches.is_sorted_by(|a, b| a < b));
+            let (mut from, mut at) = (0, 0);
+            assert_eq!(lens.len(), found.classes.len());
+            for (&len, &class) in lens.iter().zip(&found.classes) {
+                at += len;
+                let to = found.mismatches.partition_point(|&p| p < at);
+                if class == Matches::LITERAL {
+                    assert_eq!(from, to);
+                } else {
+                    assert_eq!(class, Matches::class(to - from));
+                }
+                seen[usize::from(class)] += 1;
+                from = to;
+            }
+            assert_eq!(from, found.mismatches.len());
+        }
+        assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
     }
 }
 

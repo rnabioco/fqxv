@@ -21,7 +21,7 @@
 
 use std::sync::LazyLock;
 
-use fqxv_qtable::{Path, ROWS, Table, decode, decode_with};
+use fqxv_qtable::{CLASSES, Path, ROWS, Table, decode, decode_any, decode_with};
 use libfuzzer_sys::fuzz_target;
 
 /// Every row set, from a seed.
@@ -115,8 +115,18 @@ fuzz_target!(|data: &[u8]| {
         decode(table, src.0, &bases, &lens, group).ok() == scalar,
         "decode and the scalar decoder disagree"
     );
+    let classes: Vec<u8> = (0..lens.len()).map(|i| i as u8 % CLASSES).collect();
+    let classed = |path| {
+        let classes = Some(&classes[..]);
+        decode_any(path, table, src.0, &bases, &lens, group, classes).ok()
+    };
+    let scalar_classed = classed(Path::Scalar);
     for path in [Path::Avx2, Path::Avx512] {
         if path.available() {
+            assert!(
+                classed(path) == scalar_classed,
+                "{path:?} and the scalar decoder disagree on reads with classes"
+            );
             let fast = decode_with(path, table, src.0, &bases, &lens, group).ok();
             assert!(fast == scalar, "{path:?} and the scalar decoder disagree");
         }

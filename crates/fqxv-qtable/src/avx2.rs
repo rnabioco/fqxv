@@ -235,9 +235,10 @@ unsafe fn idx6(v: &Level, p: usize, h: usize, bv3: __m256i, mbv: __m256i) -> [__
             Some(mq) => (1, ld(mq, p, h)),
             None => (0, _mm256_set1_epi32(NONE_V)),
         };
-        // The base after in bits 0-2, the one before in 3-5, this one in 6-8.
+        // The base after (or the class) in bits 0-2, the one before in 3-5, this one in 6-8.
+        let (after, at_after) = v.after(p);
         let tri = or(
-            or(ld(v.before, p + 2, h), shl::<3>(ld(v.before, p, h))),
+            or(ld(after, at_after, h), shl::<3>(ld(v.before, p, h))),
             shl::<6>(ld(v.before, p + 1, h)),
         );
         let cyc = (p / 4).min(63) as i32;
@@ -440,6 +441,8 @@ struct DecPass<'a> {
     /// Read 1's roles, when this is read 2.
     mq: Option<&'a [u8]>,
     tb: &'a [u8],
+    /// Each lane's class, if the reads have one.
+    class: Option<&'a [u8; LANES]>,
     lens: &'a [i32; LANES],
     maxlen: usize,
     /// Each lane's mate bucket.
@@ -466,6 +469,7 @@ fn dec_mate(
         q: qp,
         mq: c.mq.map(<[u8]>::as_ptr),
         tb: c.tb.as_ptr(),
+        class: c.class.map(|c| c.as_ptr()),
     };
     // SAFETY: AVX2 is enabled here.
     let lenv = unsafe { lens2(c.lens) };
@@ -602,6 +606,7 @@ pub(crate) fn decode(table: &Table, src: &[u8], bases: &[u8], blk: &Block<'_>) -
                 q,
                 mq,
                 tb: &sc.b[0],
+                class: bt.class.as_ref().map(|c| &c[mate]),
                 lens: &bt.lens[mate],
                 maxlen: bt.maxlen[mate],
                 // SAFETY: AVX2 is enabled here.
@@ -728,6 +733,8 @@ struct EncPass<'a> {
     /// Read 1's roles, when this is read 2.
     mq: Option<&'a [u8]>,
     tb: &'a [u8],
+    /// Each lane's class, if the reads have one.
+    class: Option<&'a [u8; LANES]>,
     lens: &'a [i32; LANES],
     maxlen: usize,
     /// Each lane's mate bucket.
@@ -753,6 +760,7 @@ fn enc_ctx(c: &EncPass<'_>, out: &mut Steps<'_>) -> V2 {
         q: c.q.as_ptr(),
         mq: c.mq.map(<[u8]>::as_ptr),
         tb: c.tb.as_ptr(),
+        class: c.class.map(|c| c.as_ptr()),
     };
     // SAFETY: AVX2 is enabled here.
     let lenv = unsafe { lens2(c.lens) };
@@ -904,6 +912,7 @@ pub(crate) fn encode(table: &Table, reads: &Reads<'_>, blk: &Block<'_>) -> Resul
                 q: &sc.q[mate],
                 mq: (mate == 1).then(|| sc.q[0].as_slice()),
                 tb: &sc.b[mate],
+                class: bt.class.as_ref().map(|c| &c[mate]),
                 lens: &bt.lens[mate],
                 maxlen: bt.maxlen[mate],
                 // SAFETY: AVX2 is enabled here.

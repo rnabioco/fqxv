@@ -884,7 +884,8 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     let beside_shared = crate::feature::ENCRYPTED
         | crate::feature::STATIC_QUALITY
         | any_names
-        | crate::feature::UNORDERED;
+        | crate::feature::UNORDERED
+        | crate::feature::QUALITY_MATCH;
     if required_features & crate::feature::SHARED_REFERENCE != 0
         && (required_features & !beside_shared != crate::feature::SHARED_REFERENCE
             || prefix[16] != FLAG_PLUS_NORMALIZED
@@ -895,6 +896,15 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
 
     if required_features & crate::feature::UNORDERED != 0
         && required_features & crate::feature::SHARED_REFERENCE == 0
+    {
+        return Err(Error::UnsupportedFeature(required_features));
+    }
+
+    // Matches are to the shared reference, and what is coded beside them is coded from the
+    // table.
+    let matching = crate::feature::SHARED_REFERENCE | crate::feature::STATIC_QUALITY;
+    if required_features & crate::feature::QUALITY_MATCH != 0
+        && required_features & matching != matching
     {
         return Err(Error::UnsupportedFeature(required_features));
     }
@@ -919,7 +929,8 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
             let beside_table = crate::feature::QUALITY_CTXMIX
                 | crate::feature::ENCRYPTED
                 | crate::feature::SHARED_REFERENCE
-                | crate::feature::UNORDERED;
+                | crate::feature::UNORDERED
+                | crate::feature::QUALITY_MATCH;
             others & !beside_table == 0 && prefix[16] == FLAG_PLUS_NORMALIZED
         };
         if !layout_ok || usize::from(group_size) > MAX_STATIC_GROUP {

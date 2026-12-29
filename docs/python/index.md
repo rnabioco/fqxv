@@ -408,6 +408,10 @@ reader = fqxv.SequenceReader(index, header)
 seqs = reader.sequences(0, get)      # get(start, end) -> bytes
 ```
 
+`reader.qualities(0, get)` decodes a quality column however it is coded. One for which
+`quality_needs_matches_bytes(coded)` is true, usual for four-value qualities beside a
+reference, can be decoded in no other way.
+
 ## Errors
 
 Decode and I/O failures raise exceptions: a missing or unreadable file raises
@@ -459,7 +463,9 @@ remote client; `fqxv.remote` is built on them:
 | `decode_sequences_bytes(coded)` | `list[bytes]` | Decode one fetched sequence column |
 | `decode_qualities_bytes(coded, seq=None)` | `list[bytes]` | Decode one fetched quality column |
 | `quality_needs_sequence_bytes(coded)` | `bool` | Whether that column needs `seq` |
+| `quality_needs_matches_bytes(coded)` | `bool` | Whether only `SequenceReader.qualities` can decode that column |
 | `SequenceReader(index, header, *, max_reference=None).sequences(group, fetch)` | `list[bytes]` | Sequence of one row group, also if `Index.needs_reference`; `max_reference` limits the reference, in bases |
+| `….qualities(group, fetch)`, `….sequences_and_qualities(group, fetch)` | `list[bytes]`, or two | Qualities of one row group, however coded; or both columns for the work of one |
 
 `source` is a path (`str` / `os.PathLike`) or `bytes`; `open`,
 `decompress_to_path`, and `decompress_to_bytes` also accept a file-like object

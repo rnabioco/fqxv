@@ -161,10 +161,23 @@ class RemoteArchive:
     def _sequences(self, group: int) -> List[bytes]:
         if not self.index.needs_reference:
             return _decode_column("sequence", self._column("sequence", group))
+        return self._sequence_reader().sequences(group, self._get_range)
+
+    def _sequence_reader(self) -> _fqxv.SequenceReader:
         if self._reader is None:
             header = self._get_range(0, min(self.size, _fqxv.SequenceReader.MAX_HEADER))
             self._reader = _fqxv.SequenceReader(self.index, header)
-        return self._reader.sequences(group, self._get_range)
+        return self._reader
+
+    def _beside_matches(self, group: int, qcoded: bytes) -> Tuple[List[bytes], List[bytes]]:
+        """The sequences and qualities of a row group whose quality column ``qcoded`` is
+        coded beside where the reads match the shared reference."""
+        quality = tuple(self.index.stream_range(group, "quality"))
+
+        def fetch(start: int, end: int) -> bytes:
+            return qcoded if (start, end) == quality else self._get_range(start, end)
+
+        return self._sequence_reader().sequences_and_qualities(group, fetch)
 
     def _groups(self, groups: Optional[Iterable[int]]) -> List[int]:
         return list(range(self.index.num_groups)) if groups is None else list(groups)
@@ -225,6 +238,8 @@ class RemoteArchive:
         where they have been fetched already."""
         if not _fqxv.quality_needs_sequence_bytes(qcoded):
             return _decode_column("quality", qcoded)
+        if _fqxv.quality_needs_matches_bytes(qcoded):
+            return self._beside_matches(group, qcoded)[1]
         if seqs is None:
             seqs = self._sequences(group)
         if _fqxv.quality_needs_table_bytes(qcoded):
@@ -246,8 +261,12 @@ class RemoteArchive:
         out: List[RemoteRecord] = []
         for g in self._groups(groups):
             names = _decode_column("names", self._column("names", g))
-            seqs = self._sequences(g)
-            quals = self._qualities_of(g, self._column("quality", g), seqs)
+            qcoded = self._column("quality", g)
+            if _fqxv.quality_needs_matches_bytes(qcoded):
+                seqs, quals = self._beside_matches(g, qcoded)
+            else:
+                seqs = self._sequences(g)
+                quals = self._qualities_of(g, qcoded, seqs)
             out.extend(RemoteRecord(n, s, q) for n, s, q in zip(names, seqs, quals))
         return self._restore(out, groups)
 

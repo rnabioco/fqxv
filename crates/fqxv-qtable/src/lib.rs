@@ -58,9 +58,14 @@ mod lanes;
 mod neon;
 mod table;
 
-pub use coder::{Path, decode, decode_with, encode, encode_with};
+pub use coder::{
+    Path, decode, decode_any, decode_classed, decode_with, encode, encode_any, encode_classed,
+    encode_with,
+};
 pub use table::Table;
 
+/// Read classes there can be (see [`Table::fit_classed`]).
+pub const CLASSES: u8 = 6;
 /// Spots coded side by side. Part of the stream format.
 pub const LANES: usize = 16;
 /// rANS state sets, each with its own word stream. Step `t` of a batch uses set `t % SETS`.

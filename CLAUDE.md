@@ -135,7 +135,9 @@ ones. Build understanding bottom-up:
   16,384 is coded by the scalar path. The container uses it when
   `Params::static_quality` is set, which the CLI does by default together with the shared
   reference (hidden `--static-quality` for the other modes), and keeps it only where it
-  is smaller (`container/static_quality.rs`, `feature::STATIC_QUALITY`); the plan is
+  is smaller (`container/static_quality.rs`, `feature::STATIC_QUALITY`). Beside a shared reference the
+  table also goes by mismatches (`encode_classed`; `container/shared_match.rs` codes the
+  qualities again once reads are placed, `feature::QUALITY_MATCH`); the plan is
   `docs/design/static-quality.md`. No floating point in the fit, the scalar coder or
   any decoder; the vector encoders divide in `f64` where the quotient is provably
   exact (`div` in `avx2.rs`/`avx512.rs`), and in `f32` with an integer correction on

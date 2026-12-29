@@ -181,6 +181,8 @@ pub(crate) struct Block<'a> {
     pub(crate) st: &'a [usize],
     /// Reads per spot.
     pub(crate) group: usize,
+    /// Each read's class, if the table is for reads that have one.
+    pub(crate) classes: Option<&'a [u8]>,
     /// The longest read: at most [`MAX_LEN`].
     pub(crate) maxlen: usize,
 }
@@ -191,6 +193,8 @@ pub(crate) struct Batch {
     pub(crate) lens: [[i32; LANES]; 2],
     /// Where each lane's read starts in the block's bases and qualities, per mate.
     pub(crate) off: [[usize; LANES]; 2],
+    /// Each lane's class, per mate, if the reads have one.
+    pub(crate) class: Option<[[u8; LANES]; 2]>,
     /// The longest read of each mate.
     pub(crate) maxlen: [usize; 2],
     /// The longest read of either mate.
@@ -211,6 +215,7 @@ impl Block<'_> {
         let mut b = Batch {
             lens: [[0; LANES]; 2],
             off: [[0; LANES]; 2],
+            class: self.classes.map(|_| [[0; LANES]; 2]),
             maxlen: [0; 2],
             span: 0,
             quals: 0,
@@ -221,6 +226,9 @@ impl Block<'_> {
                 let n = self.lens[ri] as usize;
                 b.lens[mate][l] = n as i32;
                 b.off[mate][l] = self.st[ri];
+                if let (Some(to), Some(classes)) = (&mut b.class, self.classes) {
+                    to[mate][l] = classes[ri];
+                }
                 b.maxlen[mate] = b.maxlen[mate].max(n);
                 b.quals += n;
             }
@@ -268,12 +276,14 @@ impl Scratch {
 }
 
 /// The transposed buffers a context reads: this read's roles, read 1's roles
-/// when this is read 2, and this read's base codes.
+/// when this is read 2, and this read's base codes. `class` is the sixteen lanes'
+/// classes, which take the place of the base after, if there are any.
 #[derive(Clone, Copy)]
 pub(crate) struct Bufs {
     pub(crate) q: *const u8,
     pub(crate) mq: Option<*const u8>,
     pub(crate) tb: *const u8,
+    pub(crate) class: Option<*const u8>,
 }
 
 /// One level's view of [`Bufs`]: each pointer is to the lanes that position 0's
@@ -293,9 +303,21 @@ pub(crate) struct Level {
     pub(crate) r5: *const u8,
     /// Read 1's roles at the same position, when this is read 2.
     pub(crate) mq: Option<*const u8>,
-    /// This read's base codes one position back; the position itself and the
-    /// next one follow.
+    /// This read's base codes one position back; the position itself follows.
     pub(crate) before: *const u8,
+    /// Its base codes one position on, or its class.
+    after: *const u8,
+    /// All ones if `after` moves with the position, and zero if it is a class.
+    after_moves: usize,
+}
+
+impl Level {
+    /// Where the last digit of the base table is for position `p`: the base after it, or
+    /// the reads' class. As a pointer and a position to load from it.
+    #[inline(always)]
+    pub(crate) fn after(&self, p: usize) -> (*const u8, usize) {
+        (self.after, p & self.after_moves)
+    }
 }
 
 impl Bufs {
@@ -320,6 +342,10 @@ impl Bufs {
             r5: q(PAD + 5 * s),
             mq: self.mq.map(|m| m.wrapping_add(PAD * LANES)),
             before: self.tb.wrapping_add((PAD - 1) * LANES),
+            after: self
+                .class
+                .unwrap_or(self.tb.wrapping_add((PAD + 1) * LANES)),
+            after_moves: if self.class.is_some() { 0 } else { usize::MAX },
         }
     }
 }

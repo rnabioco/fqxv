@@ -18,6 +18,8 @@
 //!     number lists coded apart. Bit5 (STATIC_QUALITY) is set iff the quality
 //!     table frames below are there. Bit7 (UNORDERED) comes only with bit3: the spots
 //!     of each chunk are sorted by position, and their names are not the original ones.
+//!     Bit9 (QUALITY_MATCH) comes only with bits 3 and 5: the table is for quality streams
+//!     that go by where the reads match the reference.
 //! [1] sequence context order (k)
 //! [1] quality binning tag
 //! [1] flags (bit0: '+' normalized; bit1: reordered; bit2: order preserved;
@@ -60,7 +62,8 @@
 //!       opens `[1] 0x40  [8] xxh3-64 of the table, never sealed (LE)
 //!       [1] reads per spot` where any other
 //!       opens with fqxv-fqzcomp's version byte, 2; it is decoded with the block's
-//!       read lengths and bases. See `docs/design/static-quality.md`.
+//!       read lengths and bases. One that opens with 0x41 also needs to know where the
+//!       reads match the shared reference. See `docs/design/static-quality.md`.
 //! optional whole-file reference frame (plain layout only, present iff the flags
 //!   bit5 FLAG_GLOBAL_REFERENCE and the GLOBAL_REFERENCE feature bit are set):
 //!   [4] len (LE)  [4] CRC-32C  [len] reference bytes -- a single framed
@@ -80,8 +83,8 @@
 //!       Read i of the original file is the next unread one of its block, because
 //!       reads keep their file order within a block.
 //! reference frames (between the blocks, present iff the SHARED_REFERENCE feature bit
-//!   is set, never together with any other feature bit but ENCRYPTED, STATIC_QUALITY and
-//!   UNORDERED (which says the blocks do not have the spots in their original order),
+//!   is set, never together with any other feature bit but ENCRYPTED, STATIC_QUALITY,
+//!   QUALITY_MATCH, those of names and UNORDERED (which says the blocks do not have the spots in their original order),
 //!   reordering or G > 4):
 //!   [4] "FQXR"  [8] payload length (LE)  [4] CRC-32C of the payload (LE)
 //!   [4] parity length (LE)  [ ] payload, sealed if ENCRYPTED  [ ] parity
@@ -223,6 +226,7 @@ mod reorder;
 mod select;
 mod shared_access;
 mod shared_ahead;
+mod shared_match;
 mod shared_read;
 mod shared_recover;
 mod shared_unordered;
@@ -250,6 +254,7 @@ pub(crate) use parse::*;
 pub(crate) use reorder::*;
 pub(crate) use select::*;
 use shared_ahead::*;
+use shared_match::*;
 pub(crate) use shared_read::*;
 pub(crate) use shared_recover::*;
 pub(crate) use shared_unordered::*;
@@ -280,7 +285,8 @@ pub use metadata::{Checksum, Metadata, MetadataSource, SourceFile, read_metadata
 pub use random_access::{
     BlockContents, GroupLoc, Index, Stream, SuffixParse, decode_block_contents,
     decode_block_contents_with_table, decode_names, decode_quality, decode_quality_with_seq,
-    decode_quality_with_table, decode_sequence, quality_needs_sequence, quality_needs_table,
+    decode_quality_with_table, decode_sequence, quality_needs_matches, quality_needs_sequence,
+    quality_needs_table,
 };
 pub use records::{Record, RecordReader, decompress_records};
 pub use records_par::{RecordRef, decompress_records_par, decompress_records_par_select};
@@ -297,6 +303,8 @@ pub use verify::{
 
 #[cfg(test)]
 mod shared_damage_tests;
+#[cfg(test)]
+mod shared_match_tests;
 #[cfg(test)]
 mod shared_static_tests;
 #[cfg(test)]
