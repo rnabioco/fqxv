@@ -215,26 +215,14 @@ pub(crate) fn decompress_select<R: Read>(
                 })
             })?;
         } else {
-            let cipher = cipher_for_header(&header, &opts)?;
-            let qtable = read_quality_table(&mut r, &header, cipher.as_ref())?;
-            // Whole-file shared reference frame (plain layout): only the
-            // sequence decoder (and, transitively, sequence-conditioned
-            // quality) indexes it, so a names-only pass skips its decode too.
-            let reference =
-                if header.flags & FLAG_GLOBAL_REFERENCE != 0 && !(sel.sequence || sel.quality) {
-                    skip_framed(&mut r)?;
-                    None
-                } else {
-                    read_reference_frame(&mut r, header.flags, cipher.as_ref())?
-                };
-            let shared = Shared::new(reference.as_ref(), qtable.as_ref());
-            let order = read_order_frame(&mut r, &header, cipher.as_ref())?;
-            if let Some(order) = order.as_ref().filter(|_| !opts.stored_order) {
-                let mut stats = decode_grouped(
+            let opened = Opened::read(&mut r, &header, &opts, sel)?;
+            stats = if let Some(order) = opened.order.as_ref().filter(|_| !opts.stored_order) {
+                let cipher = opened.cipher.as_ref();
+                decode_grouped(
                     &mut r,
                     &pool,
                     order,
-                    cipher.as_ref(),
+                    cipher,
                     sel,
                     &opts,
                     |name, seq, qual| {
@@ -244,67 +232,17 @@ pub(crate) fn decompress_select<R: Read>(
                             qual: qual.to_vec(),
                         })
                     },
-                )?;
-                stats.out_bytes = out_bytes;
-                return Ok(stats);
-            }
-            stats = Stats::default();
-            let sink = |(reads, recs): (u64, Vec<Record>)| {
-                if let Some(o) = &order {
-                    o.check_block(stats.blocks, reads)?;
-                }
-                for rec in recs {
-                    emit2(rec)?;
-                }
-                stats.reads += reads;
-                stats.blocks += 1;
-                Ok(())
-            };
-            if header.is_shared() {
-                let finish = |(), parts| records_of(parts, sel);
-                decode_shared(
-                    &mut r,
-                    &pool,
-                    &header,
-                    cipher.as_ref(),
-                    qtable.as_ref(),
-                    &opts,
-                    sel,
-                    |_, _| Ok(()),
-                    finish,
-                    sink,
-                )?;
+                )?
             } else {
-                decode_ordered(
-                    &mut r,
-                    &pool,
-                    opts.budget(sel),
-                    |i, raw| Ok((i, raw)),
-                    |(i, raw)| {
-                        let buf = open_block_payload(&raw, cipher.as_ref().map(|c| (c, i)))?;
-                        decode_block_records_select(&buf, shared, sel)
-                    },
-                    sink,
-                )?;
-            }
-            if let Some(o) = &order {
-                o.check_complete(stats.blocks)?;
-            }
+                let finish = |parts| records_of(parts, sel);
+                opened.decode(&mut r, &pool, &header, &opts, sel, finish, |recs| {
+                    recs.into_iter().try_for_each(&mut emit2)
+                })?
+            };
         }
     }
     stats.out_bytes = out_bytes;
     Ok(stats)
-}
-
-/// Decode one plain-layout block into per-read [`Record`]s under `sel`
-/// (deselected fields empty). Wraps [`decode_block_parts_select`] with
-/// bounds-checked per-read slicing.
-fn decode_block_records_select(
-    buf: &[u8],
-    shared: Shared<'_>,
-    sel: StreamSelection,
-) -> Result<(u64, Vec<Record>)> {
-    records_of(decode_block_parts_select(buf, shared, sel)?, sel)
 }
 
 /// A decoded block as records.

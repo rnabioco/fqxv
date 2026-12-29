@@ -578,7 +578,7 @@ fn paired_split_spans_multiple_blocks() {
 #[test]
 fn grouped_block_rejects_partial_spot() {
     // The whole-spots invariant (a block's read count is a multiple of g) is
-    // enforced at encode but nowhere recorded on disk, so `decode_block_group`
+    // enforced at encode but nowhere recorded on disk, so `split_fastq_of`
     // guards it: a block whose count is not a multiple of g would otherwise
     // silently misroute the trailing partial spot. Build a valid 3-read block
     // (a plain single-end archive) and feed it to the grouped splitter as g = 2.
@@ -590,9 +590,13 @@ fn grouped_block_rejects_partial_spot() {
     let payload = &archive[start..start + payload_len];
 
     // g that divides the count still decodes; g = 2 does not divide 3 and errors.
-    assert!(decode_block_group(payload, 1, Shared::default()).is_ok());
-    assert!(decode_block_group(payload, 3, Shared::default()).is_ok());
-    let err = decode_block_group(payload, 2, Shared::default()).unwrap_err();
+    let split = |g| {
+        let parts = block::decode_block_parts(payload, Shared::default()).unwrap();
+        split_fastq_of(parts, g, Vec::new)
+    };
+    assert!(split(1).is_ok());
+    assert!(split(3).is_ok());
+    let err = split(2).unwrap_err();
     assert!(
         matches!(err, Error::Malformed(_)),
         "partial-spot block must be rejected, got {err:?}"
