@@ -1,5 +1,6 @@
 //! `fqxv` command-line interface — a thin front-end over the [`fqxv`] library.
 
+mod errors;
 mod origin;
 mod output;
 mod password;
@@ -80,7 +81,7 @@ const MAX_SHARED_SPOT: usize = 4;
 
 /// Reference-free FASTQ archiver for short-read data.
 #[derive(Debug, Parser)]
-#[command(name = "fqxv", version = VERSION, about, long_about = None, styles = STYLES, after_help = EXAMPLES)]
+#[command(name = "fqxv", version = VERSION, about, long_about = None, styles = STYLES, after_help = EXAMPLES, max_term_width = 100)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -90,7 +91,13 @@ struct Cli {
     /// Capped at the cores this process may use, so an explicit value never
     /// oversubscribes. More threads take more memory. Governs both compression and
     /// the parallel BGZF decode path.
-    #[arg(long, global = true, default_value_t = 0)]
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 0,
+        value_name = "N",
+        help_heading = "Global options"
+    )]
     threads: usize,
 
     /// Increase log verbosity (repeatable: -v, -vv, -vvv).
@@ -98,15 +105,57 @@ struct Cli {
     /// -v adds info, -vv adds debug, -vvv adds trace with targets, thread ids,
     /// and span timing. All logs go to stderr, so piped FASTQ stays clean.
     /// Overridden by RUST_LOG if set.
-    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    #[arg(short, long, global = true, action = clap::ArgAction::Count, help_heading = "Global options")]
     verbose: u8,
 
     /// Silence all output except errors.
     ///
     /// Suppresses the progress indicator, the end-of-run summary and warnings,
     /// including those about discarded data.
-    #[arg(short, long, global = true, conflicts_with = "verbose")]
+    #[arg(
+        short,
+        long,
+        global = true,
+        conflicts_with = "verbose",
+        help_heading = "Global options"
+    )]
     quiet: bool,
+}
+
+/// Writes a log event as `warning: what happened`, the form of every other message.
+struct PlainEvents;
+
+impl<S, N> fmt::FormatEvent<S, N> for PlainEvents
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &fmt::FmtContext<'_, S, N>,
+        mut writer: fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        let (label, color) = match *event.metadata().level() {
+            tracing::Level::ERROR => ("error", 31),
+            tracing::Level::WARN => ("warning", 33),
+            tracing::Level::INFO => ("info", 32),
+            tracing::Level::DEBUG => ("debug", 34),
+            tracing::Level::TRACE => ("trace", 35),
+        };
+        if writer.has_ansi_escapes() {
+            write!(writer, "\x1b[{color}m{label}:\x1b[0m ")?;
+        } else {
+            write!(writer, "{label}: ")?;
+        }
+        ctx.field_format().format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
+
+/// Whether to use color on stderr: only on a terminal, and not if `NO_COLOR` is set.
+fn color_stderr() -> bool {
+    io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
 /// Install the `tracing` subscriber. Verbosity comes from `-v/-vv/-vvv` and
@@ -135,6 +184,7 @@ fn init_tracing(verbose: u8, quiet: bool) {
     let builder = fmt()
         .with_writer(io::stderr)
         .with_env_filter(filter)
+        .with_ansi(color_stderr())
         .with_level(true);
     // -vvv adds the noisy-but-useful detail; lower levels stay terse.
     if verbose >= 3 {
@@ -144,7 +194,7 @@ fn init_tracing(verbose: u8, quiet: bool) {
             .with_span_events(fmt::format::FmtSpan::CLOSE)
             .init();
     } else {
-        builder.with_target(false).without_time().init();
+        builder.event_format(PlainEvents).init();
     }
 }
 
@@ -160,7 +210,7 @@ enum Command {
         /// Plain or gzipped; `-` reads one stream from stdin. One file =
         /// single-end, 2 = paired, 3-4 = single-cell; multiple files are
         /// interleaved per spot. Order is preserved for `--split`.
-        #[arg(num_args = 1..)]
+        #[arg(num_args = 1.., required = true)]
         inputs: Vec<PathBuf>,
         /// Output `.fqxv` path (default: alongside the input).
         ///
@@ -238,16 +288,22 @@ enum Command {
         /// block size, and from level 8 add a hashed high-order model, for a better
         /// ratio at more time and memory. No level looks for redundancy across short
         /// reads, so even 9 is usually larger than the default without `--level`.
-        #[arg(short, long, help_heading = "Advanced")]
+        #[arg(
+            short,
+            long,
+            value_name = "N",
+            help_heading = "Advanced",
+            value_parser = clap::value_parser!(u8).range(1..=9)
+        )]
         level: Option<u8>,
-        /// Opt-in lossy quality binning (default: lossless).
+        /// Opt-in lossy quality binning.
         ///
         /// Changes the data. Quantizes quality scores to a fixed set of levels
         /// (Illumina 8/4/2-bin, or the Nanopore/HiFi CoLoRd cutpoints) for a
         /// smaller quality stream at the cost of exact fidelity.
-        #[arg(long, value_enum, default_value_t = QualityBin::Lossless, help_heading = "Advanced")]
+        #[arg(long, value_enum, default_value_t = QualityBin::Lossless, value_name = "TABLE", help_heading = "Advanced")]
         quality_bin: QualityBin,
-        /// Read-order guarantee: `preserve` (default), `any` or `shuffle`.
+        /// Read-order guarantee.
         ///
         /// `preserve` restores the original order on decompress. `any` lets
         /// single-end reads come back in a different order where that makes the
@@ -425,12 +481,12 @@ enum Command {
         /// `auto` (default) restores the slot labels the archive recorded, falling
         /// back to `_R1`,`_R2`,…; `r` forces `_R1`,`_R2`,… and `num` forces
         /// `_1`,`_2`,… regardless of what was recorded.
-        #[arg(long, value_enum, default_value_t = MateStyle::Auto, requires = "split", help_heading = "Advanced")]
+        #[arg(long, value_enum, default_value_t = MateStyle::Auto, requires = "split", conflicts_with_all = ["output", "stdout"], value_name = "STYLE", help_heading = "Advanced")]
         mate_style: MateStyle,
         /// Write plain `.fastq` for `--split` (default is `.fastq.gz`).
         ///
         /// For `-o FILE`, compression follows the file extension instead.
-        #[arg(long, requires = "split", help_heading = "Advanced")]
+        #[arg(long, requires = "split", conflicts_with_all = ["output", "stdout"], help_heading = "Advanced")]
         no_gzip: bool,
         /// Best-effort recovery of a corrupted archive.
         ///
@@ -478,7 +534,7 @@ enum Command {
     /// report a batch — one TSV/JSON entry per archive, keyed by filename.
     Info {
         /// Input `.fqxv` file(s), or a directory scanned for `*.fqxv`.
-        #[arg(num_args = 1..)]
+        #[arg(num_args = 1.., required = true)]
         inputs: Vec<PathBuf>,
         /// Also report content statistics (decodes the whole archive).
         ///
@@ -512,7 +568,7 @@ enum Command {
     /// recursively for `*.fqxv`) to verify a batch.
     Verify {
         /// Input `.fqxv` file(s), or a directory scanned for `*.fqxv`.
-        #[arg(num_args = 1..)]
+        #[arg(num_args = 1.., required = true)]
         inputs: Vec<PathBuf>,
         /// Faster, weaker check: per-block CRC via the footer index.
         ///
@@ -730,13 +786,24 @@ fn main() -> anyhow::Result<()> {
 
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let subject = match &cli.command {
+        Command::Compress { inputs, .. } => errors::Subject::Fastq(inputs.clone()),
+        Command::Decompress { input, recover, .. } => errors::Subject::Archive {
+            path: input.clone(),
+            recover: *recover,
+        },
+        Command::Info { .. } | Command::Verify { .. } => errors::Subject::Batch,
+    };
+    run_command(cli).map_err(|e| subject.explain(e))
+}
+
+fn run_command(cli: Cli) -> anyhow::Result<()> {
     init_tracing(cli.verbose, cli.quiet);
     // Color the user-facing summaries only on an interactive stderr with color
     // permitted; honor the `NO_COLOR` convention. Quiet mode prints no summary,
     // so color is moot there.
-    report::set_color(
-        !cli.quiet && io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
-    );
+    report::set_color(!cli.quiet && color_stderr());
+    progress::set_quiet(cli.quiet);
     configure_global_pool(cli.threads).context("configuring the global thread pool")?;
     // Clean up an in-progress temp archive if we are interrupted mid-compress, so
     // an interrupted stream never orphans a partial file (the atomic rename
@@ -769,9 +836,6 @@ fn run() -> anyhow::Result<()> {
             shared_reference,
             static_quality,
         } => {
-            if inputs.is_empty() {
-                anyhow::bail!("at least one input FASTQ is required");
-            }
             if output.as_deref().is_some_and(is_stdin) {
                 anyhow::bail!("compress cannot write to stdout; pass -o FILE");
             }
@@ -869,7 +933,9 @@ fn run() -> anyhow::Result<()> {
                 let recorder = recorder.as_ref().filter(|_| from_stdin);
                 let mut reader = open_input_recorded(&inputs[0], Arc::clone(&counter), recorder)?;
                 let first = first_reads(&mut *reader)?;
-                let binning = coarsest_binning(&first, platform.map(Into::into))?;
+                let binning = coarsest_binning(&first, platform.map(Into::into))
+                    .map_err(|e| errors::Subject::Fastq(inputs.clone()).explain(e))
+                    .context("reading the first reads, to pick the quality table")?;
                 if from_stdin {
                     head = Some((first, reader, counter));
                 }
@@ -1160,6 +1226,9 @@ fn run() -> anyhow::Result<()> {
             // pre-check and the `--split` header peek); stdin can only be consumed
             // once, so those paths are gated off below.
             let stdin_input = is_stdin(&input);
+            if output.is_none() && split.is_none() && !stdout {
+                anyhow::bail!(NO_OUTPUT);
+            }
             if stdin_input && recover {
                 // Recovery rescans for block-sync markers, which needs to seek —
                 // stdin can't be rewound.
@@ -1687,6 +1756,7 @@ fn gather_info(path: &Path, stats: bool, opts: &fqxv::DecodeOptions) -> anyhow::
     // `--stats` requires a full decode (unlike the metadata above, which comes
     // from the header + footer index); do it once and share across formats.
     let content = if stats {
+        let _spinner = progress::Spinner::live(format!("reading {}…", path.display()));
         Some(
             fqxv::content_stats(
                 File::open(path).with_context(|| format!("opening input {}", path.display()))?,
@@ -1978,6 +2048,7 @@ fn print_info_human(out: &mut impl Write, fi: &FileInfo) -> io::Result<()> {
     } else {
         "clustered (not preserved)"
     };
+    // First what the archive holds, then how it is coded, then where it came from.
     let mut meta = TableBuilder::default();
     let mut meta_row = |k: &str, v: String| meta.push_record([k.to_string(), v]);
     meta_row("property", "value".to_string());
@@ -1992,6 +2063,28 @@ fn print_info_human(out: &mut impl Write, fi: &FileInfo) -> io::Result<()> {
     if let Some(spots) = report.spots {
         meta_row("spots", group_digits(spots));
     }
+    meta_row("platform", info.platform.label().to_string());
+    meta_row("quality", report.quality);
+    meta_row("reordered", bool_word(info.reordered, "yes", "no"));
+    if info.reordered || info.grouped {
+        meta_row("read order", read_order.to_string());
+    }
+    meta_row(
+        "file size",
+        format!(
+            "{} ({} bytes)",
+            report.file_size_human,
+            group_digits(fi.file_size)
+        ),
+    );
+    meta_row(
+        "encrypted",
+        if info.encrypted {
+            format!("yes ({} ciphertext)", format_size(info.encrypted_bytes))
+        } else {
+            "no".to_string()
+        },
+    );
     // Blocks, annotated with the average reads per block when both are known.
     let blocks = if info.blocks > 0 && info.reads > 0 {
         format!(
@@ -2003,13 +2096,7 @@ fn print_info_human(out: &mut impl Write, fi: &FileInfo) -> io::Result<()> {
         group_digits(info.blocks)
     };
     meta_row("blocks", blocks);
-    meta_row("platform", info.platform.label().to_string());
     meta_row("sequence order", info.seq_order.to_string());
-    meta_row("quality", report.quality);
-    meta_row("reordered", bool_word(info.reordered, "yes", "no"));
-    if info.reordered || info.grouped {
-        meta_row("read order", read_order.to_string());
-    }
     if info.shared_reference {
         let size = format_size(info.reference_bytes);
         let of = bool_word(info.encrypted, "encrypted data", "sequence");
@@ -2043,22 +2130,6 @@ fn print_info_human(out: &mut impl Write, fi: &FileInfo) -> io::Result<()> {
     meta_row(
         "whole-file crc",
         report.whole_file_crc.unwrap_or_else(|| "—".to_string()),
-    );
-    meta_row(
-        "file size",
-        format!(
-            "{} ({} bytes)",
-            report.file_size_human,
-            group_digits(fi.file_size)
-        ),
-    );
-    meta_row(
-        "encrypted",
-        if info.encrypted {
-            format!("yes ({} ciphertext)", format_size(info.encrypted_bytes))
-        } else {
-            "no".to_string()
-        },
     );
     match &fi.metadata {
         Ok(m) => {
@@ -2263,6 +2334,7 @@ fn print_verify(
     // are actually encrypted; a plain archive ignores it.
     let mut results: Vec<Verified> = Vec::with_capacity(files.len());
     for Listed { path, found } in files {
+        let _spinner = progress::Spinner::live(format!("verifying {}…", path.display()));
         let opts = fqxv::DecodeOptions {
             threads,
             password: password.clone(),
@@ -2541,7 +2613,7 @@ fn coarsest_binning(
         platform,
         ..Default::default()
     };
-    let e = fqxv::estimate(first, params, 16).context("reading the first reads")?;
+    let e = fqxv::estimate(first, params, 16)?;
     Ok(match e.platform {
         fqxv::Platform::Nanopore => fqxv::QualityBinning::BinOnt,
         fqxv::Platform::PacBio => fqxv::QualityBinning::BinHifi,
@@ -2640,13 +2712,14 @@ fn warn_redundant_binning(inputs: &[PathBuf], binning: fqxv::QualityBinning) {
         return;
     }
     let pct = 100.0 * changed as f64 / sampled as f64;
+    let levels = if distinct == 1 { "level" } else { "levels" };
     let hint = if target_levels > 2 {
         " Use lossless, or a coarser bin (e.g. bin2) if you want a real size reduction."
     } else {
         " Use lossless instead."
     };
     warn!(
-        "input quality already has {distinct} distinct level(s); --quality-bin {name} \
+        "input quality already has only {distinct} distinct {levels}; --quality-bin {name} \
          targets {target_levels} and re-quantizes {pct:.0}% of sampled bases — this adds \
          distortion for little or no size gain.{hint}"
     );
@@ -2769,7 +2842,7 @@ fn warn_held_in_memory(inputs: &[PathBuf]) {
 }
 
 fn open_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
-    decode_input(raw_input(path)?, None)
+    decode_input(raw_input(path)?, path, None)
 }
 
 /// Whether the decompress input is stdin (`-`). A stream can only be read once and
@@ -2864,18 +2937,21 @@ fn raw_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
 
 /// Wrap a raw source in the right decoder, sniffing gzip/BGZF from the leading
 /// magic bytes (identical decoded stream either way — see the module note above).
-/// `recorder` takes note of the file at the path given with it, and of the FASTQ in it.
+/// Errors name `path`. `recorder` takes note of that file and of the FASTQ in it.
 fn decode_input(
     mut src: Box<dyn Read + Send>,
-    recorder: Option<(&origin::Recorder, &Path)>,
+    path: &Path,
+    recorder: Option<&origin::Recorder>,
 ) -> anyhow::Result<Box<dyn Read + Send>> {
     // Peek enough to classify: 2 bytes for gzip magic, 18 for a full BGZF header.
     let mut magic = [0u8; 18];
-    let n = read_up_to(&mut src, &mut magic)?;
+    let n = read_up_to(&mut src, &mut magic)
+        .with_context(|| format!("reading {}", errors::name_of(path)))?;
     let head = io::Cursor::new(magic[..n].to_vec());
     let mut chained: Box<dyn Read + Send> = Box::new(head.chain(src));
     let gzipped = n >= 2 && magic[..2] == [0x1f, 0x8b];
-    if let Some((recorder, path)) = recorder {
+    errors::refuse_other_formats(path, &magic[..n])?;
+    if let Some(recorder) = recorder {
         chained = recorder.file(path, chained, gzipped)?;
     }
     let text: Box<dyn Read + Send> = if is_bgzf(&magic[..n]) {
@@ -2890,8 +2966,13 @@ fn decode_input(
     } else {
         chained
     };
+    let text = Box::new(errors::NamedReader {
+        inner: text,
+        name: errors::name_of(path),
+        gzipped,
+    });
     match recorder.filter(|_| gzipped) {
-        Some((recorder, _)) => Ok(recorder.text(text)?),
+        Some(recorder) => Ok(recorder.text(text)?),
         None => Ok(text),
     }
 }
@@ -2920,7 +3001,7 @@ fn open_input_recorded(
         inner: raw_input(path)?,
         count,
     });
-    decode_input(counted, recorder.map(|r| (r, path)))
+    decode_input(counted, path, recorder)
 }
 
 /// [`open_input_with_counter`] with a fresh counter returned alongside. `--estimate`
@@ -3082,7 +3163,7 @@ fn run_estimate(
     for path in inputs {
         let (reader, counter) = open_input_counted(path)?;
         let est = fqxv::estimate(reader, params.clone(), per_input)
-            .with_context(|| format!("estimating {}", path.display()))?;
+            .map_err(|e| errors::Subject::Fastq(vec![path.clone()]).explain(e.into()))?;
         let consumed = counter.load(Ordering::Relaxed);
         let disk = if path.as_os_str() == "-" {
             None
@@ -3426,6 +3507,9 @@ fn is_gzip_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
 }
 
+const NO_OUTPUT: &str = "no output specified: pass -o FILE (\".gz\" for BGZF), --split PREFIX for \
+     separate mate files, or -Z/--stdout to stream interleaved FASTQ to stdout";
+
 /// Resolve the interleaved-output sink from `-o`/`-Z`. An explicit path (or `-o -`)
 /// wins; `-Z/--stdout` streams raw to stdout; with neither we refuse rather than
 /// dump a whole FASTQ to the terminal. Stdout is always raw so a piped decode isn't
@@ -3441,10 +3525,7 @@ fn open_sink(
         Some(p) if p.as_os_str() == "-" => Ok((None, FastqSink::Raw(Box::new(io::stdout())))),
         Some(p) => open_fastq_file(p, force).map(|(pending, sink)| (Some(pending), sink)),
         None if to_stdout => Ok((None, FastqSink::Raw(Box::new(io::stdout())))),
-        None => anyhow::bail!(
-            "no output specified: pass -o FILE (\".gz\" for BGZF), --split PREFIX for separate \
-             mate files, or -Z/--stdout to stream interleaved FASTQ to stdout"
-        ),
+        None => anyhow::bail!(NO_OUTPUT),
     }
 }
 

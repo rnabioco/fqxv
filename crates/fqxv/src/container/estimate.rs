@@ -97,24 +97,21 @@ fn sample_block<R: Read>(
     max_bases: usize,
 ) -> Result<(RawBlock, u64, bool)> {
     let target = max_reads.max(1);
-    let mut fq = noodles_fastq::io::Reader::new(BufReader::new(reader));
+    let mut fq = BufReader::new(reader);
     let mut blk = RawBlock::default();
-    let mut rec = noodles_fastq::Record::default();
+    let (mut header, mut seq, mut qual) = (Vec::new(), Vec::new(), Vec::new());
     let mut raw_bytes = 0u64;
     let mut exhausted = false;
     while blk.n_reads() < target && blk.seq.len() < max_bases {
-        if fq.read_record(&mut rec)? == 0 {
+        let read = read_raw_record(&mut fq, &mut header, &mut seq, &mut qual);
+        if !read.map_err(|e| e.at_read(0, blk.n_reads() as u64 + 1))? {
             exhausted = true;
             break;
         }
-        let (name, desc) = (rec.name(), rec.description());
-        let (seq, qual) = (rec.sequence(), rec.quality_scores());
         // Normalized FASTQ record size = the bytes `decompress` emits for it:
-        // `@` + header + `\n` + seq + `\n+\n` + qual + `\n` (6 fixed bytes). The
-        // header is `name`, plus a single space and the description when present.
-        let header = name.len() + if desc.is_empty() { 0 } else { 1 + desc.len() };
-        raw_bytes += (header + seq.len() + qual.len() + RECORD_FRAMING) as u64;
-        blk.push(name, desc, seq, qual);
+        // `@` + header + `\n` + seq + `\n+\n` + qual + `\n` (6 fixed bytes).
+        raw_bytes += (header.len() + seq.len() + qual.len() + RECORD_FRAMING) as u64;
+        blk.push_raw(&header, &seq, &qual);
     }
     Ok((blk, raw_bytes, exhausted))
 }

@@ -38,7 +38,7 @@ fqxv decompress <INPUT> (-o <OUTPUT> | --split <PREFIX> | -Z)
 
 `--output`, `--split`, and `--stdout` are mutually exclusive, as are `--split` and
 `--recover`; `--fasta` cannot be combined with `--split` or `--recover`.
-`--mate-style` / `--no-gzip` apply only with `--split`.
+`--mate-style` / `--no-gzip` apply only with `--split`, and are refused with `-o` or `-Z`.
 
 ## Examples
 

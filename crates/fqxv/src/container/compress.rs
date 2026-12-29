@@ -649,14 +649,25 @@ pub fn compress_auto<'a, R: Read + Send + 'a, W: Write>(
     let mut prefix = Vec::new();
     let eof = read_leading_records(&mut reader, &mut prefix, AUTODETECT_PEEK)?;
 
-    let mut fq = noodles_fastq::io::Reader::new(&prefix[..]);
+    // Read by the parser that all reads go through, so that input which is not FASTQ is
+    // reported in the same way from the first read on.
+    let mut head = &prefix[..];
+    let (mut def, mut seq, mut qual) = (Vec::new(), Vec::new(), Vec::new());
     let mut peeked: Vec<noodles_fastq::Record> = Vec::with_capacity(AUTODETECT_PEEK);
-    for _ in 0..AUTODETECT_PEEK {
-        let mut rec = noodles_fastq::Record::default();
-        if fq.read_record(&mut rec)? == 0 {
+    while peeked.len() < AUTODETECT_PEEK {
+        let read = read_raw_record(&mut head, &mut def, &mut seq, &mut qual);
+        if !read.map_err(|e| e.at_read(0, peeked.len() as u64 + 1))? {
             break;
         }
-        peeked.push(rec);
+        let at = memchr::memchr2(b' ', b'\t', &def).unwrap_or(def.len());
+        let (name, rest) = def.split_at(at);
+        let definition =
+            noodles_fastq::record::Definition::new(name, rest.get(1..).unwrap_or_default());
+        peeked.push(noodles_fastq::Record::new(
+            definition,
+            seq.clone(),
+            qual.clone(),
+        ));
     }
     // The peek's last record is genuinely the stream's last only if the reader
     // ran dry *and* the peek stopped short of its own cap — at the cap there may
@@ -722,7 +733,7 @@ pub fn compress_auto<'a, R: Read + Send + 'a, W: Write>(
         check_spot_coherence(&prefix, g as usize);
     }
     if clusters(&params, usize::from(g)) {
-        let all = buffer_records(&prefix)?;
+        let all = buffer_records(&prefix[..])?;
         drop(prefix); // the whole input: not needed once its records are buffered
         return encode_reordered(all, writer, params, g);
     }
@@ -883,7 +894,7 @@ pub fn compress_interleaved<R: Read + Send, W: Write>(
     reader.read_to_end(&mut buf)?;
     check_spot_coherence(&buf, g as usize);
     if clusters(&params, usize::from(g)) {
-        let all = buffer_records(&buf)?;
+        let all = buffer_records(&buf[..])?;
         drop(buf); // the whole input: not needed once its records are buffered
         return encode_reordered(all, writer, params, g);
     }
@@ -895,11 +906,11 @@ pub fn compress_interleaved<R: Read + Send, W: Write>(
 /// archive early and drops the surplus reads from the longer files into a
 /// well-formed, plausible-looking archive — the one unequal-count direction that
 /// fails silently rather than loudly.
-fn members_at_eof<R: BufRead>(fqs: &mut [R]) -> Result<()> {
+fn members_at_eof<R: BufRead>(fqs: &mut [R], reads: u64) -> Result<()> {
     let (mut def, mut seq, mut qual) = (Vec::new(), Vec::new(), Vec::new());
     for fq in fqs.iter_mut().skip(1) {
         if read_raw_record(fq, &mut def, &mut seq, &mut qual)? {
-            return Err(Error::Malformed("inputs have unequal read counts"));
+            return Err(Error::UnequalInputs { shortest: 0, reads });
         }
     }
     Ok(())
@@ -965,11 +976,14 @@ fn compress_streams<'a, W: Write>(
             let parts: Vec<Result<RawBlock>> = std::thread::scope(|sc| {
                 let hs: Vec<_> = fqs
                     .iter_mut()
-                    .map(|fq| {
+                    .enumerate()
+                    .map(|(i, fq)| {
                         sc.spawn(move || -> Result<RawBlock> {
                             let mut blk = RawBlock::default();
                             let (mut d, mut s, mut q) = (Vec::new(), Vec::new(), Vec::new());
-                            while read_raw_record(fq, &mut d, &mut s, &mut q)? {
+                            while read_raw_record(fq, &mut d, &mut s, &mut q)
+                                .map_err(|e| e.at_read(i, blk.n_reads() as u64 + 1))?
+                            {
                                 blk.push_raw(&d, &s, &q);
                             }
                             Ok(blk)
@@ -983,7 +997,16 @@ fn compress_streams<'a, W: Write>(
             let parts: Vec<RawBlock> = parts.into_iter().collect::<Result<_>>()?;
             let n0 = parts[0].n_reads();
             if parts.iter().any(|p| p.n_reads() != n0) {
-                return Err(Error::Malformed("inputs have unequal read counts"));
+                let (shortest, reads) = parts
+                    .iter()
+                    .map(RawBlock::n_reads)
+                    .enumerate()
+                    .min_by_key(|&(_, n)| n)
+                    .unwrap_or_default();
+                return Err(Error::UnequalInputs {
+                    shortest,
+                    reads: reads as u64,
+                });
             }
             let mut all = RawBlock::default();
             all.header_buf
@@ -1014,18 +1037,19 @@ fn compress_streams<'a, W: Write>(
         let mut all = RawBlock::default();
         loop {
             for j in 0..g {
-                if !read_raw_record(
+                let read = read_raw_record(
                     &mut fqs[j % files],
                     &mut defs[j],
                     &mut seqs[j],
                     &mut quals[j],
-                )? {
+                );
+                if !read.map_err(|e| e.at_read(j % files, all.n_reads() as u64 + 1))? {
                     if j == 0 {
-                        members_at_eof(&mut fqs)?;
+                        members_at_eof(&mut fqs, all.n_reads() as u64)?;
                         cohere.finish(g);
                         return encode_reordered(all, writer, params, g as u8);
                     }
-                    return Err(Error::Malformed("inputs have unequal read counts"));
+                    return Err(Error::PartialSpot(g));
                 }
             }
             if g > 1 {

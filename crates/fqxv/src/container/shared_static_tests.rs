@@ -314,7 +314,7 @@ fn the_table_is_kept_without_the_reference() {
 
 #[test]
 fn the_gate_adds_up_blocks_and_settles_them() {
-    let raw = buffer_records(&interleaved(&files(2, 6000, 71, 0..0))).unwrap();
+    let raw = buffer_records(&interleaved(&files(2, 6000, 71, 0..0))[..]).unwrap();
     let table = fit_block(&raw, 2, QualityBinning::Lossless)
         .unwrap()
         .unwrap();

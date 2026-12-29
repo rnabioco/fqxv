@@ -27,11 +27,12 @@ pub(crate) const ASSEMBLY_WINDOWS: usize = 8;
 /// Buffer every record of a single (possibly interleaved) FASTQ stream into one
 /// [`RawBlock`], preserving input order. Used by the reorder path, which needs the
 /// whole file resident before it can cluster globally.
-pub(crate) fn buffer_records(buf: &[u8]) -> Result<RawBlock> {
+pub(crate) fn buffer_records<R: BufRead>(mut r: R) -> Result<RawBlock> {
     let mut all = RawBlock::default();
-    let mut r: &[u8] = buf;
     let (mut def, mut seq, mut qual) = (Vec::new(), Vec::new(), Vec::new());
-    while read_raw_record(&mut r, &mut def, &mut seq, &mut qual)? {
+    while read_raw_record(&mut r, &mut def, &mut seq, &mut qual)
+        .map_err(|e| e.at_read(0, all.n_reads() as u64 + 1))?
+    {
         all.push_raw(&def, &seq, &qual);
     }
     Ok(all)
@@ -86,12 +87,7 @@ pub(crate) fn compress_reordered_whole<R: Read + Send, W: Write>(
 ) -> Result<Stats> {
     // Buffer every read; input order is preserved, so an interleaved stream stays
     // interleaved and the permutation can restore that spot order on decode.
-    let mut all = RawBlock::default();
-    let mut br = BufReader::new(reader);
-    let (mut def, mut seq, mut qual) = (Vec::new(), Vec::new(), Vec::new());
-    while read_raw_record(&mut br, &mut def, &mut seq, &mut qual)? {
-        all.push_raw(&def, &seq, &qual);
-    }
+    let all = buffer_records(BufReader::new(reader))?;
     encode_reordered(all, writer, params, group_size)
 }
 
@@ -151,9 +147,7 @@ pub(crate) fn encode_reordered<W: Write>(
     // this by construction; the buffered single-stream paths do not.
     let g = group_size.max(1) as usize;
     if g > 1 && !all.n_reads().is_multiple_of(g) {
-        return Err(Error::Malformed(
-            "interleaved stream ended mid-spot (record count not a multiple of group size)",
-        ));
+        return Err(Error::PartialSpot(g));
     }
 
     // Long-read data: reorder buys nothing (the non-reorder deep-context path is

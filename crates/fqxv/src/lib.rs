@@ -234,7 +234,7 @@ pub enum Error {
         what: String,
     },
     /// A block referenced a codec parameter this build doesn't support.
-    #[error("malformed fqxv block: {0}")]
+    #[error("malformed fqxv data: {0}")]
     Malformed(&'static str),
     /// A FASTQ record's sequence and quality lines differ in length. Valid FASTQ
     /// requires them equal; caught per-record at parse time so a compensating
@@ -247,6 +247,34 @@ pub enum Error {
         /// The record's quality-line length.
         qual: usize,
     },
+    /// A FASTQ record is not laid out as one. The payload says what is wrong.
+    #[error("invalid FASTQ: {0}")]
+    InvalidFastq(&'static str),
+    /// An [`Error::InvalidFastq`] or [`Error::RecordLengthMismatch`] together with the
+    /// place where it was found.
+    #[error("read {read}: {error}")]
+    Input {
+        /// Which of the inputs, from 0.
+        input: usize,
+        /// Which read of that input, from 1.
+        read: u64,
+        /// What is wrong with it.
+        error: Box<Error>,
+    },
+    /// The inputs of a grouped archive do not have the same number of reads.
+    #[error(
+        "inputs have different numbers of reads: input {} ends after {reads}, before another",
+        shortest + 1
+    )]
+    UnequalInputs {
+        /// Which of the inputs ended first, from 0.
+        shortest: usize,
+        /// How many reads it has.
+        reads: u64,
+    },
+    /// A single input with several reads per spot ends within a spot.
+    #[error("the number of reads is not a multiple of {0}, the reads per spot")]
+    PartialSpot(usize),
     /// Read-name codec failure.
     #[error(transparent)]
     Tokenizer(#[from] fqxv_tokenizer::Error),
@@ -294,6 +322,20 @@ pub enum Error {
         "column-projection random access is not supported on encrypted archives; decode the whole archive instead"
     )]
     EncryptedArchiveNotSupported,
+}
+
+impl Error {
+    /// Add the place of an error in a FASTQ record. Other errors stay as they are.
+    pub(crate) fn at_read(self, input: usize, read: u64) -> Self {
+        match self {
+            Error::InvalidFastq(_) | Error::RecordLengthMismatch { .. } => Error::Input {
+                input,
+                read,
+                error: Box::new(self),
+            },
+            other => other,
+        }
+    }
 }
 
 /// The result type for this crate.

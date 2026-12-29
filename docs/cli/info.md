@@ -48,16 +48,16 @@ sample.fqxv
 │ layout         │ paired (group size 2)        │
 │ reads          │ 20,000                       │
 │ spots          │ 10,000                       │
-│ blocks         │ 1 (avg 20,000 reads)         │
 │ platform       │ Illumina                     │
-│ sequence order │ 11                           │
 │ quality        │ lossless                     │
 │ reordered      │ no                           │
+│ file size      │ 1.06 MB (1,058,497 bytes)    │
+│ encrypted      │ no                           │
+│ blocks         │ 1 (avg 20,000 reads)         │
+│ sequence order │ 11                           │
 │ plus line      │ normalized                   │
 │ format         │ v1.0                         │
 │ whole-file crc │ a1b2c3d4                     │
-│ file size      │ 1.06 MB (1,058,497 bytes)    │
-│ encrypted      │ no                           │
 ╰────────────────┴──────────────────────────────╯
 ╭──────────┬───────────┬────────┬────────────╮
 │ stream   │     bytes │  share │ bytes/read │
