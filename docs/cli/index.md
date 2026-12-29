@@ -26,11 +26,3 @@ recursively for `*.fqxv`, and report one entry per archive.
 
 `compress` and `decompress` fan blocks out across threads with `rayon`; the
 output is byte-identical regardless of thread count.
-
-## Exit status
-
-| Status | Meaning |
-| --- | --- |
-| `0` | Success. |
-| `1` | The command failed. The message names the file and, where there is something to do about it, says what. |
-| `2` | The command line is wrong: a missing input, an unknown option, a `--level` that is not 1 to 9, or options that exclude each other. |
