@@ -23,6 +23,11 @@ pub fn write_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
+/// How many bytes [`write_varint`] appends for `v`.
+pub fn varint_len(v: u64) -> usize {
+    v.max(1).ilog2() as usize / 7 + 1
+}
+
 /// Decode an unsigned LEB128 varint from `src` starting at `*pos`, advancing
 /// `*pos` past the bytes consumed.
 ///
@@ -474,6 +479,7 @@ mod tests {
         fn varint_round_trips(v: u64) {
             let mut out = Vec::new();
             write_varint(&mut out, v);
+            prop_assert_eq!(varint_len(v), out.len());
             let mut pos = 0;
             prop_assert_eq!(read_varint(&out, &mut pos), Some(v));
             prop_assert_eq!(pos, out.len());

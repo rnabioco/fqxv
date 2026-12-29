@@ -113,7 +113,7 @@ fn sample_block<R: Read>(
         // `@` + header + `\n` + seq + `\n+\n` + qual + `\n` (6 fixed bytes). The
         // header is `name`, plus a single space and the description when present.
         let header = name.len() + if desc.is_empty() { 0 } else { 1 + desc.len() };
-        raw_bytes += (header + seq.len() + qual.len() + 6) as u64;
+        raw_bytes += (header + seq.len() + qual.len() + RECORD_FRAMING) as u64;
         blk.push(name, desc, seq, qual);
     }
     Ok((blk, raw_bytes, exhausted))

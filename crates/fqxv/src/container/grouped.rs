@@ -354,7 +354,7 @@ struct RecordAt {
 impl RecordAt {
     /// `@name\nseq\n+\nqual\n`
     fn text_len(self) -> usize {
-        self.name as usize + 2 * self.seq as usize + 6
+        self.name as usize + 2 * self.seq as usize + RECORD_FRAMING
     }
 }
 
