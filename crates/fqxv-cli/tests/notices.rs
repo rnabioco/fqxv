@@ -34,15 +34,15 @@ fn options_without_effect_warn() {
     ];
     let said = |extra: &[&str]| fqxv(&[&base, extra].concat());
 
-    assert!(!said(&[]).contains("WARN"));
+    assert!(!said(&[]).contains("warning:"));
     assert!(said(&["--keep-order"]).contains("--keep-order has no effect"));
     assert!(said(&["--no-rescue"]).contains("--no-rescue has no effect"));
-    assert!(!said(&["--block-reads", "50"]).contains("WARN"));
-    assert!(!said(&["--order", "any", "--block-reads", "50"]).contains("WARN"));
+    assert!(!said(&["--block-reads", "50"]).contains("warning:"));
+    assert!(!said(&["--order", "any", "--block-reads", "50"]).contains("warning:"));
     let reordered = &["--order", "any", "--no-rescue", "--block-reads", "50"];
     assert!(said(reordered).contains("--block-reads does not apply"));
     // Where they act, or are only reordered by default, nothing is said of them.
-    assert!(!said(&["--order", "any", "--keep-order", "--no-rescue"]).contains("WARN"));
+    assert!(!said(&["--order", "any", "--keep-order", "--no-rescue"]).contains("warning:"));
     assert!(!said(&["--interleaved", "5", "--no-rescue"]).contains("--no-rescue"));
     // `--max` puts `--order` back to `preserve`.
     let max = said(&["--max", "--order", "any", "--keep-order"]);
@@ -110,7 +110,7 @@ fn blocks_that_are_mostly_overhead_warn() {
     let said = |extra: &[&str]| fqxv(&[&base, extra].concat());
 
     // Just under the number of blocks it takes.
-    assert!(!said(&["--block-reads", "2"]).contains("WARN"));
+    assert!(!said(&["--block-reads", "2"]).contains("warning:"));
     let warned = said(&["--block-reads", "1"]);
     let size = std::fs::metadata(&a).unwrap().len();
     std::fs::remove_file(&a).unwrap();

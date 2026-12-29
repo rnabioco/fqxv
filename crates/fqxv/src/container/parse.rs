@@ -5,6 +5,11 @@ use rayon::prelude::*;
 
 // --- parallel FASTQ parsing --------------------------------------------------
 
+/// What is wrong with a record, for [`Error::InvalidFastq`].
+pub(crate) const NO_NAME_LINE: &str = "a record must start with '@'";
+pub(crate) const NO_PLUS_LINE: &str =
+    "no '+' line after the sequence (damaged, cut short, or sequence on several lines)";
+
 /// One record's location: its normalized header lives in the owning chunk's
 /// header arena (`[prev.hdr_end .. hdr_end)`); its sequence and quality bytes are
 /// contiguous ranges of the input buffer (CR/LF already excluded).
@@ -90,7 +95,7 @@ pub(crate) fn read_raw_record<R: BufRead>(
     }
     let d = strip_eol(qual);
     if d.first() != Some(&b'@') {
-        return Err(Error::Malformed("expected '@' at FASTQ record start"));
+        return Err(Error::InvalidFastq(NO_NAME_LINE));
     }
     def.extend_from_slice(&d[1..]);
 
@@ -107,7 +112,7 @@ pub(crate) fn read_raw_record<R: BufRead>(
     // repaired into a valid archive rather than rejected. It also let a garbage
     // third line through, since only the pair of lengths was ever compared.
     if qual.first() != Some(&b'+') {
-        return Err(Error::Malformed("expected FASTQ '+' separator line"));
+        return Err(Error::InvalidFastq(NO_PLUS_LINE));
     }
 
     qual.clear();
@@ -172,7 +177,7 @@ pub(crate) fn parse_chunk(buf: &[u8], start: usize, end: usize) -> Result<ChunkP
     let mut pos = start;
     while pos < end {
         if buf[pos] != b'@' {
-            return Err(Error::Malformed("expected FASTQ record start ('@')"));
+            return Err(Error::InvalidFastq(NO_NAME_LINE));
         }
         let (def_off, def_len, p1) = take_line(buf, pos, end);
         // Header text is everything after the '@', name/description-normalized.
@@ -181,7 +186,7 @@ pub(crate) fn parse_chunk(buf: &[u8], start: usize, end: usize) -> Result<ChunkP
 
         let (seq_off, seq_len, p2) = take_line(buf, p1, end);
         if buf.get(p2) != Some(&b'+') {
-            return Err(Error::Malformed("expected FASTQ '+' separator line"));
+            return Err(Error::InvalidFastq(NO_PLUS_LINE));
         }
         let (_, _, p3) = take_line(buf, p2, end);
         let (qual_off, qual_len, p4) = take_line(buf, p3, end);
@@ -262,9 +267,7 @@ pub(crate) fn parse_chunks(
     gstart.push(acc);
     let n = acc;
     if g > 1 && !n.is_multiple_of(g) {
-        return Err(Error::Malformed(
-            "interleaved stream ended mid-spot (record count not a multiple of group size)",
-        ));
+        return Err(Error::PartialSpot(g));
     }
     Ok((chunks, gstart, n))
 }

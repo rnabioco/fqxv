@@ -58,16 +58,16 @@ reads.fqxv
 ├────────────────┼─────────────────────────────┤
 │ layout         │ single-end (group size 1)   │
 │ reads          │ 1,000,000                   │
-│ blocks         │ 4 (avg 250,000 reads)       │
 │ platform       │ Illumina                    │
-│ sequence order │ 11                          │
 │ quality        │ lossless                    │
 │ reordered      │ no                          │
+│ file size      │ 44.11 MB (46,254,058 bytes) │
+│ encrypted      │ no                          │
+│ blocks         │ 4 (avg 250,000 reads)       │
+│ sequence order │ 11                          │
 │ plus line      │ normalized                  │
 │ format         │ v1.0                        │
 │ whole-file crc │ a1b2c3d4                    │
-│ file size      │ 44.11 MB (46,254,058 bytes) │
-│ encrypted      │ no                          │
 ╰────────────────┴─────────────────────────────╯
 ╭──────────┬────────────┬────────┬────────────╮
 │ stream   │      bytes │  share │ bytes/read │

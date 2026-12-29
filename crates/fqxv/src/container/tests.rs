@@ -246,7 +246,8 @@ fn compensating_seq_qual_mismatch_is_rejected() {
     );
 
     assert!(
-        matches!(plain, Err(Error::RecordLengthMismatch { seq: 4, qual: 2 })),
+        matches!(&plain, Err(Error::Input { input: 0, read: 1, error })
+            if matches!(**error, Error::RecordLengthMismatch { seq: 4, qual: 2 })),
         "plain path must reject the first mis-sized record, got {plain:?}"
     );
     assert!(
@@ -693,7 +694,7 @@ fn interleaved_odd_count_errors() {
     let mut truncated = INTERLEAVED.to_vec();
     truncated.extend_from_slice(b"@s3/1\nACGT\n+\nIIII\n"); // dangling mate
     let err = compress_interleaved(&truncated[..], &mut Vec::new(), Params::default(), 2);
-    assert!(matches!(err, Err(Error::Malformed(_))));
+    assert!(matches!(err, Err(Error::PartialSpot(2))));
 }
 
 #[test]
@@ -1033,7 +1034,8 @@ fn streaming_parser_rejects_malformed_records() {
         ];
         let err = compress_multi(readers, &mut Vec::new(), Params::default());
         assert!(
-            matches!(err, Err(Error::Malformed(_))),
+            matches!(&err, Err(Error::Input { input: 0, error, .. })
+                if matches!(**error, Error::InvalidFastq(_))),
             "expected an error, got {err:?}"
         );
     }
@@ -1061,7 +1063,7 @@ fn odd_record_count_rejected_by_both_layouts() {
         };
         let err = compress_interleaved(&input[..], &mut Vec::new(), params, 2);
         assert!(
-            matches!(err, Err(Error::Malformed(_))),
+            matches!(err, Err(Error::PartialSpot(2))),
             "compress_interleaved reorder={reorder}: expected an error, got {err:?}"
         );
     }
@@ -1089,7 +1091,13 @@ fn unequal_mate_counts_error() {
     let readers: Vec<Box<dyn Read + Send>> =
         vec![Box::new(&r1[..]) as Box<dyn Read + Send>, Box::new(&r2[..])];
     let err = compress_multi(readers, &mut Vec::new(), Params::default());
-    assert!(matches!(err, Err(Error::Malformed(_))));
+    assert!(matches!(
+        err,
+        Err(Error::UnequalInputs {
+            shortest: 1,
+            reads: 1
+        })
+    ));
 }
 
 /// The other direction: member 0 is the *shortest*. Both interleaving loops end
@@ -1110,7 +1118,13 @@ fn short_first_mate_errors_rather_than_truncating() {
             vec![Box::new(&r1[..]) as Box<dyn Read + Send>, Box::new(&r2[..])];
         let err = compress_multi(readers, &mut Vec::new(), params);
         assert!(
-            matches!(err, Err(Error::Malformed(_))),
+            matches!(
+                err,
+                Err(Error::UnequalInputs {
+                    shortest: 0,
+                    reads: 1
+                })
+            ),
             "reorder={reorder}: expected an error, got {err:?}"
         );
     }
@@ -1125,7 +1139,16 @@ fn empty_first_mate_errors() {
     let readers: Vec<Box<dyn Read + Send>> =
         vec![Box::new(&r1[..]) as Box<dyn Read + Send>, Box::new(&r2[..])];
     let err = compress_multi(readers, &mut Vec::new(), Params::default());
-    assert!(matches!(err, Err(Error::Malformed(_))), "got {err:?}");
+    assert!(
+        matches!(
+            err,
+            Err(Error::UnequalInputs {
+                shortest: 0,
+                reads: 0
+            })
+        ),
+        "got {err:?}"
+    );
 }
 
 /// Three inputs of differing fixed lengths — the 10x barcode/cDNA/sample-index
@@ -3334,7 +3357,7 @@ fn plain_candidate_from_slices_matches_serialized() {
             .as_bytes(),
         );
     }
-    let all = buffer_records(&fq).unwrap();
+    let all = buffer_records(&fq[..]).unwrap();
     let serialized = serialize_block(&all);
     let pool = build_pool(2).unwrap();
     let (chunks, gstart, n) = parse_chunks(&serialized, 1, &pool).unwrap();

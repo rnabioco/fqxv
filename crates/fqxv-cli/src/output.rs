@@ -96,6 +96,27 @@ impl AtomicOutput {
     /// re-enforces the rule atomically, so a destination that appears while we
     /// are working is still not clobbered.
     pub(crate) fn create(final_path: &Path, force: bool) -> anyhow::Result<(Self, File)> {
+        let shown = final_path.display();
+        match fs::metadata(final_path) {
+            Ok(meta) if meta.is_dir() => {
+                anyhow::bail!("output {shown} is a directory; give the name of a file in it");
+            }
+            // Written beside its destination and renamed, an output would replace a device
+            // or a pipe and not go through it.
+            Ok(meta) if !meta.is_file() => anyhow::bail!(
+                "output {shown} is not a regular file; use `decompress -Z > {shown}` for FASTQ, \
+                 or `compress --estimate` to see the size of an archive without keeping it"
+            ),
+            _ => {}
+        }
+        if let Some(dir) = final_path.parent().filter(|d| !d.as_os_str().is_empty())
+            && !dir.exists()
+        {
+            anyhow::bail!(
+                "cannot write {shown}: the folder {} does not exist",
+                dir.display()
+            );
+        }
         if !force && final_path.exists() {
             anyhow::bail!(
                 "output {} already exists; pass -f/--force to overwrite",

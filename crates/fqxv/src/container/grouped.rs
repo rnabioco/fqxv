@@ -372,7 +372,8 @@ impl SpooledInput {
             batch.clear();
             let first = records.len();
             while batch.len() < INGEST_BATCH
-                && read_raw_record(&mut r, &mut def, &mut seq, &mut qual)?
+                && read_raw_record(&mut r, &mut def, &mut seq, &mut qual)
+                    .map_err(|e| e.at_read(0, records.len() as u64 + 1))?
             {
                 records.push(RecordAt {
                     off: text.len() + batch.len() as u64,

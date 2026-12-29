@@ -655,7 +655,7 @@ fn a_block_that_claims_the_wrong_table_fails_its_checks() {
             seed,
             ..Shape::new(2, 2000)
         });
-        buffer_records(&interleaved(&f)).unwrap()
+        buffer_records(&interleaved(&f)[..]).unwrap()
     };
     let (b1, b2) = (raw(1), raw(2));
     let fit = |b: &RawBlock| fit_block(b, 2, QualityBinning::Lossless).unwrap().unwrap();
@@ -814,7 +814,7 @@ fn fitted(g: usize, spots: usize, seed: u64) -> (RawBlock, QualityTable) {
         seed,
         ..Shape::new(g, spots)
     });
-    let b = buffer_records(&interleaved(&f)).unwrap();
+    let b = buffer_records(&interleaved(&f)[..]).unwrap();
     let t = fit_block(&b, g, QualityBinning::Lossless).unwrap().unwrap();
     (b, t)
 }

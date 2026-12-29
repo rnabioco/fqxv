@@ -18,7 +18,7 @@
 
 use std::io::IsTerminal;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressStyle};
@@ -28,6 +28,14 @@ const TICK_STRINGS: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦",
 
 /// How often the monitor thread samples the byte counter and redraws.
 const REFRESH: Duration = Duration::from_millis(120);
+
+/// Whether [`Spinner::live`] stays silent. Set once at startup.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Say whether `--quiet` was given.
+pub(crate) fn set_quiet(on: bool) {
+    QUIET.store(on, Ordering::Relaxed);
+}
 
 /// A single-line indeterminate status indicator (TTY-animated, non-TTY plain,
 /// quiet-inert).
@@ -61,6 +69,13 @@ impl Spinner {
             eprintln!("{message}");
             Self { pb: None }
         }
+    }
+
+    /// A spinner for commands whose stderr is otherwise empty: nothing is printed where
+    /// stderr is not a terminal. Cleared when dropped.
+    pub(crate) fn live(message: impl Into<String>) -> Self {
+        let silent = QUIET.load(Ordering::Relaxed) || !std::io::stderr().is_terminal();
+        Self::start(message, silent)
     }
 
     /// Clear the indicator without printing a final line — the caller prints its
@@ -169,8 +184,22 @@ impl Bar {
         // abandons or drops the bar — no separate stop flag needed.
         let feeder = pb.clone();
         std::thread::spawn(move || {
+            let mut reading = unit == Unit::Bytes;
             while !feeder.is_finished() {
-                feeder.set_position(counter.load(Ordering::Relaxed));
+                let at = counter.load(Ordering::Relaxed);
+                feeder.set_position(at);
+                // Coding goes on after the last byte is read, for minutes on a large input.
+                // A full bar would look stuck.
+                if reading && total.is_some_and(|total| at >= total) {
+                    reading = false;
+                    feeder.set_style(
+                        ProgressStyle::with_template(
+                            "{spinner:.cyan} {msg} input read, finishing ({elapsed} so far)",
+                        )
+                        .expect("valid template")
+                        .tick_strings(TICK_STRINGS),
+                    );
+                }
                 std::thread::sleep(REFRESH);
             }
         });

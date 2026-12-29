@@ -20,18 +20,6 @@ pub(crate) struct RawBlock {
 }
 
 impl RawBlock {
-    pub(crate) fn push(&mut self, name: &[u8], description: &[u8], seq: &[u8], qual: &[u8]) {
-        self.header_buf.extend_from_slice(name);
-        if !description.is_empty() {
-            self.header_buf.push(b' ');
-            self.header_buf.extend_from_slice(description);
-        }
-        self.header_ends.push(self.header_buf.len() as u32);
-        self.lens.push(seq.len() as u32);
-        self.seq.extend_from_slice(seq);
-        self.qual.extend_from_slice(qual);
-    }
-
     /// Append a record whose header text is already in its final (normalized)
     /// form — see [`normalize_header`]. Used by the parallel parser, which builds
     /// the name/description join itself and hands over the finished header bytes.

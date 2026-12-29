@@ -77,11 +77,11 @@ impl<R: Read> Input<R> {
             return Ok(None);
         }
         if self.line()?.first() != Some(&b'@') {
-            return Err(Error::Malformed("expected '@' at FASTQ record start"));
+            return Err(Error::InvalidFastq(NO_NAME_LINE));
         }
         let seq = self.line()?.len();
         if self.line()?.first() != Some(&b'+') {
-            return Err(Error::Malformed("expected FASTQ '+' separator line"));
+            return Err(Error::InvalidFastq(NO_PLUS_LINE));
         }
         let qual = self.line()?.len();
         if seq != qual {
@@ -161,21 +161,38 @@ impl<R: Read> Cutter<R> {
 
     /// Take a spot into the block. False if there is none left.
     fn spot(&mut self) -> Result<bool> {
-        const UNEQUAL: Error = Error::Malformed("inputs have unequal read counts");
         if self.done {
             return Ok(false);
         }
         let files = self.inputs.len();
+        // Spots before this one.
+        let spots = self.spots + (self.reads / self.g) as u64;
         for j in 0..self.g {
-            let Some(len) = self.inputs[j % files].record()? else {
+            // With one input, all reads of the spot come from it.
+            let (from, read) = match files {
+                1 => (0, spots * self.g as u64 + j as u64 + 1),
+                _ => (j, spots + 1),
+            };
+            let record = self.inputs[from].record();
+            let Some(len) = record.map_err(|e| e.at_read(from, read))? else {
                 if j > 0 {
-                    return Err(UNEQUAL);
+                    return Err(match files {
+                        1 => Error::PartialSpot(self.g),
+                        _ => Error::UnequalInputs {
+                            shortest: j,
+                            reads: spots,
+                        },
+                    });
                 }
                 // The other inputs must have ended too. A short first one would
                 // otherwise drop the rest of them in silence.
-                for input in &mut self.inputs[1..] {
-                    if input.record()?.is_some() {
-                        return Err(UNEQUAL);
+                for (i, input) in self.inputs.iter_mut().enumerate().skip(1) {
+                    let record = input.record().map_err(|e| e.at_read(i, spots + 1));
+                    if record?.is_some() {
+                        return Err(Error::UnequalInputs {
+                            shortest: 0,
+                            reads: spots,
+                        });
                     }
                 }
                 self.done = true;
@@ -410,7 +427,15 @@ mod tests {
         let mut files: Vec<&[u8]> = texts.to_vec();
         let (mut d, mut s, mut q) = (Vec::new(), Vec::new(), Vec::new());
         let mut blocks = vec![RawBlock::default()];
-        let unequal = || Err("malformed container: inputs have unequal read counts".to_string());
+        let unequal = |shortest, reads| {
+            let e = match texts.len() {
+                1 => Error::PartialSpot(g),
+                _ => Error::UnequalInputs { shortest, reads },
+            };
+            Err(e.to_string())
+        };
+        // Reads taken from each file.
+        let mut taken = vec![0u64; files.len()];
         loop {
             let b = blocks.last_mut().unwrap();
             if b.n_reads() >= reads || b.seq.len() >= bases {
@@ -420,17 +445,18 @@ mod tests {
             for j in 0..g {
                 let f = j % files.len();
                 let more = read_raw_record(&mut files[f], &mut d, &mut s, &mut q);
-                if more.map_err(|e| e.to_string())? {
+                if more.map_err(|e| e.at_read(f, taken[f] + 1).to_string())? {
+                    taken[f] += 1;
                     b.push_raw(&d, &s, &q);
                     continue;
                 }
                 if j > 0 {
-                    return unequal();
+                    return unequal(j, taken[f]);
                 }
-                for file in &mut files[1..] {
+                for (f, file) in files.iter_mut().enumerate().skip(1) {
                     let more = read_raw_record(file, &mut d, &mut s, &mut q);
-                    if more.map_err(|e| e.to_string())? {
-                        return unequal();
+                    if more.map_err(|e| e.at_read(f, taken[f] + 1).to_string())? {
+                        return unequal(0, taken[0]);
                     }
                 }
                 blocks.retain(|b| b.n_reads() > 0);
@@ -470,11 +496,7 @@ mod tests {
             key(cut(texts, g, reads, bases, step)),
             key(reference(texts, g, reads, bases)),
         );
-        // How an error is worded is not compared for the prefix, which `Display` owns.
-        match (&a, &b) {
-            (Err(a), Err(b)) => assert!(a == b || a.ends_with("unequal read counts"), "{a} {b}"),
-            _ => assert!(a == b, "{texts:?} {g} {reads} {bases} {step}: {a:?} {b:?}"),
-        }
+        assert!(a == b, "{texts:?} {g} {reads} {bases} {step}: {a:?} {b:?}");
     }
 
     #[test]
