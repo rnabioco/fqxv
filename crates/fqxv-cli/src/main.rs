@@ -656,54 +656,6 @@ impl From<QualityBin> for fqxv::QualityBinning {
     }
 }
 
-/// Map a 1-9 effort level to a sequence context order (higher = better ratio).
-fn level_to_order(level: u8) -> u8 {
-    (level as usize + 6).clamp(1, 11) as u8
-}
-
-/// Map a 1-9 effort level to the hashed high-order sequence tier `(order, bits)`
-/// (`1 << bits` table slots). Off below level 8; the table costs ~`16 << bits`
-/// bytes per active block, so it is gated to the top levels where the user has
-/// opted into maximum compression. `0` order disables it. Applies to the
-/// non-reorder (`--order preserve`) path only.
-fn level_to_hash(level: u8) -> (u8, u8) {
-    match level {
-        0..=7 => (0, 0),
-        _ => (13, 25), // level 8 and up
-    }
-}
-
-/// Map a 1-9 effort level to reads per block. Larger blocks train the sequence
-/// model on more reads (better ratio) at the cost of parallelism and memory.
-fn level_to_block(level: u8) -> usize {
-    match level {
-        0..=2 => 128 << 10,
-        3..=4 => 256 << 10,
-        5..=6 => 1 << 20,
-        7..=8 => 2 << 20,
-        _ => 4 << 20,
-    }
-}
-
-/// Map a 1-9 effort level to the per-block raw-sequence byte budget passed as
-/// `Params::block_seq_bytes` — the block-granularity lever for long-read input,
-/// where the byte budget (not `block_reads`) is what cuts blocks (#273).
-///
-/// The lower levels use 0 (auto): the library resolves it per platform, giving
-/// Nanopore smaller blocks so long-read archives decode block-parallel (measured
-/// 3.2× full-decode at 8 threads for +1.08% size on a 576 MB MinION file).
-/// Level 9 pins the budget to the hard cap instead: it keeps maximal blocks and buys
-/// that ~1% back at the price of the flat decode curve. The default is otherwise level
-/// 9 but uses auto, which gives Nanopore the smaller blocks and every other platform
-/// the cap. Short-read input is unaffected either way (its read-count budget binds
-/// first).
-fn level_to_seq_budget(level: u8) -> usize {
-    match level {
-        0..=8 => 0,
-        _ => usize::MAX,
-    }
-}
-
 /// `--temp-dir` with the library's default memory limit.
 fn spool_options(dir: Option<PathBuf>) -> fqxv::SpoolOptions {
     fqxv::SpoolOptions {
@@ -712,65 +664,17 @@ fn spool_options(dir: Option<PathBuf>) -> fqxv::SpoolOptions {
     }
 }
 
-/// Map a 1-9 effort level to `Params::quality_chunks` — the within-block
-/// quality-decode parallelism lever for long-read input (#278).
+/// The library's settings for `level`, or for the default if `best`.
 ///
-/// The lower levels use 0 (auto): the library codes long-read (Nanopore /
-/// PacBio) quality **chunked** — a serial warmup plus parallel segments — so
-/// the stream that is 92–98% of long-read decode time no longer serializes a
-/// block, for a measured ~0.2–0.4% of archive size. Level 9 pins the serial layout (1)
-/// instead, buying those tenths of a percent back at the price of serial within-block
-/// quality, exactly as it pins the block byte budget. The default uses auto too. Short
-/// reads are unaffected either way (their position-context quality is never chunked).
-fn level_to_quality_chunks(level: u8) -> usize {
-    match level {
-        0..=8 => 0,
-        _ => 1,
+/// The default is level 9, but cuts long reads for parallel decoding as the lower levels
+/// do. Level 9 itself gives that up for the last percent or two (#273).
+fn level_params(level: u8, best: bool) -> fqxv::Params {
+    let mut params = fqxv::Params::for_level(level);
+    if best {
+        params.block_seq_bytes = 0;
+        params.quality_chunks = 0;
     }
-}
-
-/// How finely long reads are cut for parallel decoding, as `Params` takes it.
-#[derive(Debug, PartialEq, Eq)]
-struct LongReadLayout {
-    block_seq_bytes: usize,
-    quality_chunks: usize,
-}
-
-/// The [`LongReadLayout`] of an explicit level, or of the default for `None`.
-///
-/// The default takes the parallel layout of the lower levels. The smallest one saves a
-/// few hundredths of a percent on PacBio and a percent or two on Nanopore, but decodes
-/// no faster on 32 threads than on 2 (#273).
-fn long_read_layout(level: Option<u8>) -> LongReadLayout {
-    match level {
-        None => LongReadLayout {
-            block_seq_bytes: 0,
-            quality_chunks: 0,
-        },
-        Some(level) => LongReadLayout {
-            block_seq_bytes: level_to_seq_budget(level),
-            quality_chunks: level_to_quality_chunks(level),
-        },
-    }
-}
-
-/// Map a 1-9 effort level to the multi-reference tiler's `(band, max_refs)`
-/// (Nanopore long reads only — the only path that runs the tiler). Best-of-N
-/// reference selection is the dominant ONT sequence-ratio lever, so it ramps with
-/// effort: the lower levels keep the cheap single-reference cover (byte-identical
-/// to what ships without this knob), the upper levels turn on best-of-N, and
-/// level 9, which the default uses, reaches the best-ratio operating point — measured
-/// band 768 / best-of-4 = ~0.89 b/base on `ecoli_ont` (CoLoRd: 0.83 at its
-/// default priority, 0.75 at `-p ratio`), at ~6× the tiler's alignment time.
-/// Above AVX2 the alignment is already vectorised, so the cost is purely the
-/// extra candidate alignments the user opted into.
-fn level_to_tile(level: u8) -> (usize, usize) {
-    match level {
-        0..=6 => (256, 1), // codec default: single reference, current ONT speed
-        7 => (256, 2),     // best-of-2: the cheap knee (~-14% for ~1.5× tiler time)
-        8 => (256, 4),     // best-of-4 (~-19%)
-        _ => (768, 4),     // level 9 and the default: wide band + best-of-4
-    }
+    params
 }
 
 /// Resolve the `--threads` budget to a concrete worker count: 0 means all
@@ -966,35 +870,22 @@ fn main() -> anyhow::Result<()> {
             let verify_password = encrypt_spec.as_ref().map(|s| s.passphrase.clone());
             let user_metadata = metadata.as_deref().map(origin::read_user_metadata);
             let user_metadata = user_metadata.transpose()?;
-            let (tile_band, tile_max_refs) = level_to_tile(level);
-            let layout = long_read_layout((!best).then_some(level));
+            let block_reads = block_reads.filter(|&n| n > 0);
+            let base = level_params(level, best);
             let params = fqxv::Params {
-                seq_order: level_to_order(level),
-                seq_hash_order: level_to_hash(level).0,
-                seq_hash_bits: level_to_hash(level).1,
                 // An explicit --block-reads overrides the level's block size,
                 // decoupling random-access granularity from effort. A zero is
                 // meaningless; treat it as "unset" and fall back to the level. Tiny
                 // blocks no longer bomb: the sequence codec caps its per-block model
                 // to the block's own base count (see `fqxv_seq::encode`).
-                block_reads: block_reads
-                    .filter(|&n| n > 0)
-                    .unwrap_or(level_to_block(level)),
+                block_reads: block_reads.unwrap_or(base.block_reads),
                 // An explicit --block-reads keeps its historical semantics: the
                 // read count alone sets the block size (byte budget pinned to the
-                // hard cap). Otherwise the level decides: the lower levels take
-                // the library's platform auto — smaller Nanopore blocks for
-                // decode parallelism (#273) — and level 9 pins the cap for the
-                // last ~1% of ratio. The default takes auto too.
-                block_seq_bytes: match block_reads.filter(|&n| n > 0) {
+                // hard cap).
+                block_seq_bytes: match block_reads {
                     Some(_) => usize::MAX,
-                    None => layout.block_seq_bytes,
+                    None => base.block_seq_bytes,
                 },
-                // Long-read quality decodes (and encodes) chunk-parallel at the
-                // lower levels and by default; level 9 keeps the serial smallest
-                // layout.
-                quality_chunks: layout.quality_chunks,
-                quality_chunks_nanopore_only: false,
                 quality_binning,
                 reorder: reorders,
                 keep_order: keep_order && reorders,
@@ -1006,8 +897,6 @@ fn main() -> anyhow::Result<()> {
                 spool: spool_options(temp_dir.clone()),
                 threads: cli.threads,
                 platform: platform.map(Into::into),
-                tile_band,
-                tile_max_refs,
                 // Record which slot each input came from, so `--split` can restore
                 // the original per-slot names instead of renumbering positionally.
                 // Empty unless every input yields a distinct slot token.
@@ -1015,7 +904,7 @@ fn main() -> anyhow::Result<()> {
                 encrypt: encrypt_spec,
                 shared_reference: (shared_reference || shares).then(|| {
                     let mut s = fqxv::SharedReference::default();
-                    if block_reads.is_some_and(|n| n > 0) {
+                    if block_reads.is_some() {
                         s.min_blocks = 1; // the size asked for, however few blocks that makes
                     }
                     s
@@ -1026,6 +915,7 @@ fn main() -> anyhow::Result<()> {
                 name_units: None,
                 memory: None,
                 metadata: origin::metadata_source(recorder.clone(), user_metadata),
+                ..base
             };
             warn_redundant_binning(&inputs, params.quality_binning);
             // `--estimate` samples the input and reports a projected ratio/size
@@ -1965,32 +1855,7 @@ fn info_json_report(fi: &FileInfo) -> InfoReport {
 /// size table, and — with `--stats` — content statistics and a quality histogram.
 fn print_info_human(fi: &FileInfo) {
     let info = &fi.info;
-    let content = &fi.content;
-    let total = info.names_bytes + info.seq_bytes + info.qual_bytes;
-    let pct = |x: u64| {
-        if total > 0 {
-            100.0 * x as f64 / total as f64
-        } else {
-            0.0
-        }
-    };
-    let per_read = |x: u64| (info.reads > 0).then_some(x as f64 / info.reads as f64);
-    let layout = match info.group_size {
-        1 => "single-end".to_string(),
-        2 => "paired".to_string(),
-        g => format!("grouped x{g} (single-cell)"),
-    };
-    let quality = match info.quality_binning {
-        0 => "lossless",
-        1 => "lossy (Illumina 8-bin)",
-        2 => "lossy (Illumina 4-bin, RTA4)",
-        3 => "lossy (2-bin, custom)",
-        4 => "lossy (Nanopore 4-bin)",
-        5 => "lossy (PacBio HiFi 5-bin)",
-        _ => "unknown",
-    };
-    let spots = (info.group_size > 1).then(|| info.reads / info.group_size.max(1) as u64);
-    let bytes_per_read = (info.reads > 0).then_some(total as f64 / info.reads as f64);
+    let report = info_json_report(fi);
 
     // Human report: a metadata table, a per-stream size table, and — with
     // `--stats` — a content-statistics table plus a quality histogram.
@@ -2008,10 +1873,10 @@ fn print_info_human(fi: &FileInfo) {
     meta_row("property", "value".to_string());
     meta_row(
         "layout",
-        format!("{layout} (group size {})", info.group_size),
+        format!("{} (group size {})", report.layout, info.group_size),
     );
     meta_row("reads", group_digits(info.reads));
-    if let Some(spots) = spots {
+    if let Some(spots) = report.spots {
         meta_row("spots", group_digits(spots));
     }
     // Blocks, annotated with the average reads per block when both are known.
@@ -2027,7 +1892,7 @@ fn print_info_human(fi: &FileInfo) {
     meta_row("blocks", blocks);
     meta_row("platform", info.platform.label().to_string());
     meta_row("sequence order", info.seq_order.to_string());
-    meta_row("quality", quality.to_string());
+    meta_row("quality", report.quality);
     meta_row("reordered", bool_word(info.reordered, "yes", "no"));
     if info.reordered || info.grouped {
         meta_row("read order", read_order.to_string());
@@ -2064,13 +1929,13 @@ fn print_info_human(fi: &FileInfo) {
     );
     meta_row(
         "whole-file crc",
-        fi.crc_hex.clone().unwrap_or_else(|| "—".to_string()),
+        report.whole_file_crc.unwrap_or_else(|| "—".to_string()),
     );
     meta_row(
         "file size",
         format!(
             "{} ({} bytes)",
-            human_bytes(fi.file_size),
+            report.file_size_human,
             group_digits(fi.file_size)
         ),
     );
@@ -2093,12 +1958,12 @@ fn print_info_human(fi: &FileInfo) {
     let mut meta = meta.build();
     meta.with(Style::rounded());
 
-    println!("{}", fi.path.display());
+    println!("{}", report.file);
     println!("{meta}");
     // Per-stream sizes can't be known without decrypting every block, so an
     // encrypted archive skips this table rather than showing a fabricated split
     // (the meta table above already reports the real ciphertext total).
-    if !info.encrypted {
+    if let Some(sizes) = report.streams {
         let mut streams = TableBuilder::default();
         streams.push_record([
             "stream".to_string(),
@@ -2106,17 +1971,18 @@ fn print_info_human(fi: &FileInfo) {
             "share".to_string(),
             "bytes/read".to_string(),
         ]);
-        for (label, bytes) in [
-            ("names", info.names_bytes),
-            ("sequence", info.seq_bytes),
-            ("quality", info.qual_bytes),
-            ("total", total),
+        for (label, s) in [
+            ("names", sizes.names),
+            ("sequence", sizes.sequence),
+            ("quality", sizes.quality),
+            ("total", sizes.total),
         ] {
             streams.push_record([
                 label.to_string(),
-                group_digits(bytes),
-                format!("{:.1}%", pct(bytes)),
-                per_read(bytes).map_or_else(|| "—".to_string(), |x| format!("{x:.3}")),
+                group_digits(s.bytes),
+                format!("{:.1}%", s.pct),
+                s.per_read
+                    .map_or_else(|| "—".to_string(), |x| format!("{x:.3}")),
             ]);
         }
         let mut streams = streams.build();
@@ -2124,14 +1990,14 @@ fn print_info_human(fi: &FileInfo) {
             .with(Style::rounded())
             .with(Modify::new(Columns::new(1..)).with(Alignment::right()));
         println!("{streams}");
-        if let Some(bpr) = bytes_per_read {
+        if let Some(bpr) = report.bytes_per_read {
             println!("{bpr:.2} bytes/read");
         }
     }
     if let Ok(Some(user)) = fi.metadata.as_ref().map(|m| m.user.as_deref()) {
         println!("metadata\n{}", origin::user_text(user));
     }
-    if let Some(cs) = content {
+    if let Some(cs) = &fi.content {
         print!("{}", render_content_stats(cs));
     }
 }
@@ -3509,11 +3375,13 @@ mod tests {
 
     #[test]
     fn only_level_9_gives_up_parallel_long_read_decoding() {
-        let default = long_read_layout(None);
-        assert_eq!((default.block_seq_bytes, default.quality_chunks), (0, 0));
-        assert_eq!(long_read_layout(Some(5)), default);
-        let nine = long_read_layout(Some(9));
-        assert_eq!((nine.block_seq_bytes, nine.quality_chunks), (usize::MAX, 1));
+        let layout = |level, best| {
+            let p = level_params(level, best);
+            (p.block_seq_bytes, p.quality_chunks)
+        };
+        assert_eq!(layout(9, true), (0, 0));
+        assert_eq!(layout(5, false), (0, 0));
+        assert_eq!(layout(9, false), (usize::MAX, 1));
     }
 
     /// A real 18-byte BGZF block header (from `bgzip`): gzip magic, deflate,

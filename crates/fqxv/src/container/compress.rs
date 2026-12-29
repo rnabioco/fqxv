@@ -333,6 +333,48 @@ const UNITS_SAMPLE_BYTES: usize = 4 << 20;
 const NAMES_MIN_SAVING: usize = 1 << 12;
 
 impl Params {
+    /// The parameters of an effort level, 1 to 9: what the CLI's `--level` sets, with
+    /// everything else at its default. A higher value acts as 9.
+    ///
+    /// - The sequence context order rises to 11 at level 5. Levels 8 and 9 add the hashed
+    ///   high-order model, which takes about `16 << bits` bytes for each active block.
+    /// - Larger blocks train the models on more reads, at the cost of parallelism and
+    ///   memory.
+    /// - The tiler, which only Nanopore reads use, tries more references for each read
+    ///   from level 7 on (about -14% sequence for 1.5 times its time at 7, -19% at 8), and
+    ///   level 9 widens its band too.
+    /// - Level 9 keeps long reads in the largest blocks with serial quality. That saves a
+    ///   few hundredths of a percent on PacBio and a percent or two on Nanopore, but
+    ///   decodes no faster on 32 threads than on 2 (#273, #278). The lower levels leave
+    ///   both to the library, which cuts long reads for parallel decoding.
+    pub fn for_level(level: u8) -> Params {
+        let (seq_hash_order, seq_hash_bits) = if level >= 8 { (13, 25) } else { (0, 0) };
+        let (tile_band, tile_max_refs) = match level {
+            0..=6 => (256, 1),
+            7 => (256, 2),
+            8 => (256, 4),
+            _ => (768, 4),
+        };
+        let (block_seq_bytes, quality_chunks) = if level >= 9 { (usize::MAX, 1) } else { (0, 0) };
+        Params {
+            seq_order: level.min(5) + 6,
+            seq_hash_order,
+            seq_hash_bits,
+            block_reads: match level {
+                0..=2 => 128 << 10,
+                3..=4 => 256 << 10,
+                5..=6 => 1 << 20,
+                7..=8 => 2 << 20,
+                _ => 4 << 20,
+            },
+            block_seq_bytes,
+            quality_chunks,
+            tile_band,
+            tile_max_refs,
+            ..Params::default()
+        }
+    }
+
     /// Decide [`Params::compact_names`] and [`Params::name_units`] on the reads `first`
     /// returns, unless they are settled already. Has to happen before a name is coded or the
     /// header written.

@@ -194,10 +194,10 @@ readers skip it); the CLI side is `origin.rs`. Archives therefore depend on inpu
   preserved exactly. This is the one documented deviation from byte-losslessness.
 - **CLI modes.** The default is the smallest lossless archive (level 9 plus the shared
   reference or read grouping). `--fast` is `--level 5`; `--level 1-9` maps to sequence
-  context order and block size via `level_to_order`/`level_to_block` in
-  `fqxv-cli/src/main.rs`. `--max-lossy` adds quality binning. `--max` is a deprecated,
-  hidden name for the default and must stay lossless. On Nanopore the default gives up
-  a percent or two for parallel decode (`long_read_layout`); `--level 9` does not.
+  context order and block size in `Params::for_level`, which the Python `estimate` uses
+  too. `--max-lossy` adds quality binning. `--max` is a deprecated, hidden name for the
+  default and must stay lossless. On Nanopore the default gives up a percent or two
+  for parallel decode (`level_params`); `--level 9` does not.
 - **Encryption stays per-block.** When `Params.encrypt`/an archive's
   `feature::ENCRYPTED` bit is set, sealing/opening must stay a per-block,
   order-free operation (`fqxv_crypt::ArchiveCipher`) — never a stream cipher
