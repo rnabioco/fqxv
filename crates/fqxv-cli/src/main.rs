@@ -720,9 +720,8 @@ fn spool_options(dir: Option<PathBuf>) -> fqxv::SpoolOptions {
 /// the stream that is 92–98% of long-read decode time no longer serializes a
 /// block, for a measured ~0.2–0.4% of archive size. Level 9 pins the serial layout (1)
 /// instead, buying those tenths of a percent back at the price of serial within-block
-/// quality, exactly as it pins the block byte budget. The default uses auto for
-/// Nanopore only (`Params::quality_chunks_nanopore_only`). Short reads are unaffected either
-/// way (their position-context quality is never chunked).
+/// quality, exactly as it pins the block byte budget. The default uses auto too. Short
+/// reads are unaffected either way (their position-context quality is never chunked).
 fn level_to_quality_chunks(level: u8) -> usize {
     match level {
         0..=8 => 0,
@@ -735,25 +734,22 @@ fn level_to_quality_chunks(level: u8) -> usize {
 struct LongReadLayout {
     block_seq_bytes: usize,
     quality_chunks: usize,
-    nanopore_only: bool,
 }
 
 /// The [`LongReadLayout`] of an explicit level, or of the default for `None`.
 ///
-/// The default writes the smallest archive except on Nanopore, where it takes the
-/// parallel layout of the lower levels: the smallest one saves a percent or two but
-/// decodes no faster on 32 threads than on 2 (#273).
+/// The default takes the parallel layout of the lower levels. The smallest one saves a
+/// few hundredths of a percent on PacBio and a percent or two on Nanopore, but decodes
+/// no faster on 32 threads than on 2 (#273).
 fn long_read_layout(level: Option<u8>) -> LongReadLayout {
     match level {
         None => LongReadLayout {
             block_seq_bytes: 0,
             quality_chunks: 0,
-            nanopore_only: true,
         },
         Some(level) => LongReadLayout {
             block_seq_bytes: level_to_seq_budget(level),
             quality_chunks: level_to_quality_chunks(level),
-            nanopore_only: false,
         },
     }
 }
@@ -995,10 +991,10 @@ fn main() -> anyhow::Result<()> {
                     None => layout.block_seq_bytes,
                 },
                 // Long-read quality decodes (and encodes) chunk-parallel at the
-                // lower levels; level 9 keeps the serial smallest layout. The
-                // default is parallel on Nanopore and serial elsewhere.
+                // lower levels and by default; level 9 keeps the serial smallest
+                // layout.
                 quality_chunks: layout.quality_chunks,
-                quality_chunks_nanopore_only: layout.nanopore_only,
+                quality_chunks_nanopore_only: false,
                 quality_binning,
                 reorder: reorders,
                 keep_order: keep_order && reorders,
@@ -3512,14 +3508,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_cuts_only_nanopore_finely() {
+    fn only_level_9_gives_up_parallel_long_read_decoding() {
         let default = long_read_layout(None);
         assert_eq!((default.block_seq_bytes, default.quality_chunks), (0, 0));
-        assert!(default.nanopore_only);
-        // `--fast` cuts every long-read platform, level 9 none.
-        let fast = long_read_layout(Some(5));
-        assert_eq!((fast.block_seq_bytes, fast.quality_chunks), (0, 0));
-        assert!(!fast.nanopore_only);
+        assert_eq!(long_read_layout(Some(5)), default);
         let nine = long_read_layout(Some(9));
         assert_eq!((nine.block_seq_bytes, nine.quality_chunks), (usize::MAX, 1));
     }

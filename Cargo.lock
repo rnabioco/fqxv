@@ -648,6 +648,7 @@ dependencies = [
  "ctrlc",
  "flate2",
  "fqxv",
+ "fqxv-fqzcomp",
  "indicatif",
  "md-5",
  "memchr",
