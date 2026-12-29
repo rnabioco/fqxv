@@ -2821,7 +2821,7 @@ impl CountingSink {
 impl Write for CountingSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
-        let newlines = buf[..n].iter().filter(|&&b| b == b'\n').count() as u64;
+        let newlines = memchr::memchr_iter(b'\n', &buf[..n]).count() as u64;
         if newlines > 0 {
             let total = self.lines.fetch_add(newlines, Ordering::Relaxed) + newlines;
             self.reads
