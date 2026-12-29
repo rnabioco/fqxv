@@ -918,16 +918,11 @@ fn find_block_marker(buf: &[u8]) -> Option<usize> {
 /// bad/oversized length, a frame that runs past the buffer, or a CRC mismatch —
 /// i.e. a false-positive marker or a corrupt frame.
 fn read_frame_at(region: &[u8], m: usize) -> Option<(usize, &[u8])> {
-    let head = region.get(m..m + FRAME_HEAD_LEN)?;
-    if head[..BLOCK_MAGIC.len()] != BLOCK_MAGIC {
-        return None;
-    }
-    let len = u64::from_le_bytes(head[4..12].try_into().unwrap());
+    let (len, expected) = parse_frame_head(region.get(m..m + FRAME_HEAD_LEN)?)?;
     if len == 0 || len > MAX_BLOCK_PAYLOAD {
         return None;
     }
     let len = len as usize;
-    let expected = u32::from_le_bytes(head[12..16].try_into().unwrap());
     let payload = region.get(m + FRAME_HEAD_LEN..m + FRAME_HEAD_LEN + len)?;
     (crc32c(payload) == expected).then_some((len, payload))
 }

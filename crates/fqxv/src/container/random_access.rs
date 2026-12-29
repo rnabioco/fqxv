@@ -163,18 +163,8 @@ impl Index {
             return Ok(SuffixParse::NeedAtLeast(TRAILER_LEN as u64));
         }
         let trailer = &suffix[suffix.len() - TRAILER_LEN..];
-        if trailer[8..] != FOOTER_MAGIC {
-            return Err(Error::Malformed("missing footer trailer magic"));
-        }
-        let footer_offset = u64::from_le_bytes(trailer[..8].try_into().unwrap());
+        let footer_offset = parse_trailer(trailer, file_len, false)?;
         let body_end = file_len - TRAILER_LEN as u64;
-        if footer_offset < HEADER_LEN as u64
-            || body_end
-                .checked_sub(footer_offset)
-                .is_none_or(|room| room < 4 + 8 + FOOTER_CRC_TAIL as u64)
-        {
-            return Err(Error::Malformed("footer offset out of range"));
-        }
         // Bytes of the archive this suffix covers begin at this absolute offset.
         let suffix_start = file_len - suffix.len() as u64;
         if footer_offset < suffix_start {
