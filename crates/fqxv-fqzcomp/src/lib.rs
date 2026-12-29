@@ -523,17 +523,31 @@ macro_rules! by_size_class {
     };
 }
 
-/// Run `$avx2` if the CPU supports AVX2, else `$scalar`.
+/// Whether the CPU has every feature the AVX2 decode twins are compiled for.
+///
+/// Those twins also enable BMI1, BMI2, LZCNT and POPCNT, which measured faster.
+/// CPUs with AVX2 normally have them, but each is its own CPUID bit. The encode
+/// twins enable AVX2 alone, because the extra features did not speed them up.
+#[cfg(target_arch = "x86_64")]
+fn has_decode_features() -> bool {
+    std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("bmi1")
+        && std::is_x86_feature_detected!("bmi2")
+        && std::is_x86_feature_detected!("lzcnt")
+        && std::is_x86_feature_detected!("popcnt")
+}
+
+/// Run `$avx2` if `$detected` says the CPU supports it, else `$scalar`.
 ///
 /// The choice is made once per payload, not per symbol: `$avx2` is a
 /// `#[target_feature]` twin that inlines the same generic loop, so the vector
 /// model code inlines into it instead of sitting behind a call for every symbol.
 /// Both arms code byte-identical streams.
 macro_rules! by_cpu {
-    ($scalar:expr, $avx2:expr) => {{
+    ($detected:expr, $scalar:expr, $avx2:expr) => {{
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 was just detected.
+        if $detected {
+            // SAFETY: `$detected` just checked every feature `$avx2` enables.
             return unsafe { $avx2 };
         }
         // SAFETY: the `AVX2 = false` instantiation has no CPU requirement.
@@ -553,6 +567,7 @@ fn encode_payload_into<const NM: usize, const ADAPT: bool>(
     qmin: u8,
 ) {
     by_cpu!(
+        std::is_x86_feature_detected!("avx2"),
         encode_reads::<NM, ADAPT, false>(models, enc, lens, binned, seq, dense, qmin),
         encode_reads_avx2::<NM, ADAPT>(models, enc, lens, binned, seq, dense, qmin)
     )
@@ -689,14 +704,15 @@ fn decode_payload<const NM: usize>(
     quals: &mut Vec<u8>,
 ) -> Result<()> {
     by_cpu!(
+        has_decode_features(),
         decode_reads::<NM, false>(lens, syms, seq, qmin, k, dec, quals),
         decode_reads_avx2::<NM>(lens, syms, seq, qmin, k, dec, quals)
     )
 }
 
-/// [`decode_reads`] compiled for AVX2.
+/// [`decode_reads`] compiled for AVX2 and the features of [`has_decode_features`].
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
 fn decode_reads_avx2<const NM: usize>(
     lens: &[u32],
     syms: &[u8],
@@ -3804,8 +3820,8 @@ mod tests {
             wire in proptest::collection::vec(proptest::num::u8::ANY, 0..256),
             seq_mode in proptest::bool::ANY,
         ) {
-            if !std::is_x86_feature_detected!("avx2") {
-                eprintln!("skipping: no AVX2");
+            if !has_decode_features() {
+                eprintln!("skipping: no AVX2 or BMI");
                 return Ok(());
             }
             let lens: Vec<u32> = reads.iter().map(|r| r.len() as u32).collect();
