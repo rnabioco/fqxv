@@ -112,7 +112,7 @@ for rec in fqxv.open("reads.fqxv", streams=("seq",)):
 
 ids = [r.name for r in fqxv.open("reads.fqxv", streams="names")]
 
-# streams=() decodes nothing: count reads at framing speed.
+# streams=() decodes nothing: count reads.
 n = sum(1 for _ in fqxv.open("reads.fqxv", streams=()))
 ```
 

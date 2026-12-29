@@ -98,7 +98,7 @@ fn check(f: &Fixture) {
         ..Default::default()
     };
     let mut got = Vec::new();
-    fqxv::decompress(&archive[..], &mut got, opts).unwrap_or_else(|e| {
+    let stats = fqxv::decompress(&archive[..], &mut got, opts.clone()).unwrap_or_else(|e| {
         panic!(
             "BACKWARD COMPATIBILITY BROKEN: fixture `{}` ({}) no longer decodes: {e}\n\
                  This archive was written by an earlier build and must stay readable.",
@@ -125,6 +125,12 @@ fn check(f: &Fixture) {
         f.name,
         f.note
     );
+
+    // Counting the reads decodes none of them, and checks the count another way.
+    let none = fqxv::StreamSelection::NONE;
+    let counted = fqxv::decompress_records_select(&archive[..], opts, none, |_| {})
+        .unwrap_or_else(|e| panic!("fixture `{}`: counting reads: {e}", f.name));
+    assert_eq!(counted.reads, stats.reads, "fixture `{}`", f.name);
 }
 
 /// The fixtures are only worth their bytes if they cover distinct paths. This

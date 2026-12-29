@@ -1950,6 +1950,15 @@ impl<'a> BlockView<'a> {
         {
             return Err(Error::Malformed("block stream length disagreement"));
         }
+        // With no stream decoded nothing above has checked the count, and the caller
+        // makes that many records. The names stream has a token count for each read.
+        if !(sel.names || want_seq || want_qual)
+            && (n_reads > fqxv_bytes::MAX_LENS || fqxv_tokenizer::count(self.names)? != n_reads)
+        {
+            return Err(Error::Malformed(
+                "block read count disagrees with its names",
+            ));
+        }
         // End-to-end check: each reconstructed stream must digest to the value the
         // encoder stored. A mismatch here (with the frame CRC intact) means a codec
         // decoded valid bytes into wrong output — the failure mode CRC cannot see —

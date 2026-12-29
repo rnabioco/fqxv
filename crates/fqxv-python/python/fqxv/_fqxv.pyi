@@ -22,7 +22,7 @@ ReadSource = Union[StrOrBytesPath, _Readable]
 
 # The `streams=` selection: one stream name or an iterable of them, out of
 # "names"/"name", "sequence"/"seq", "quality"/"qual". None decodes everything;
-# an empty iterable decodes nothing (count reads at framing speed).
+# an empty iterable decodes nothing (count reads).
 Streams = Optional[Union[str, Iterable[str]]]
 
 # A passphrase for an encrypted archive: `str` is UTF-8-encoded, `bytes` used

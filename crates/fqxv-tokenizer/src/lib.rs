@@ -941,9 +941,33 @@ pub fn decode(src: &[u8]) -> Result<Vec<Vec<u8>>> {
     }
 }
 
-/// Decode a stream of version 1 or 2.
-fn decode_names(src: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut r = Cursor::new(src);
+/// How many names a stream produced by [`encode`], [`encode_compact`] or [`encode_units`]
+/// holds, without decoding them.
+///
+/// The stream's own count is checked against its token counts, of which there is one a
+/// name, as [`decode`] does.
+pub fn count(src: &[u8]) -> Result<usize> {
+    let src = match src.split_first() {
+        Some((&UNITS_VERSION, rest)) => units::inner_stream(&mut Cursor::new(rest))?.1,
+        _ => src,
+    };
+    Ok(read_head(&mut Cursor::new(src), src.len())?.n_records)
+}
+
+/// What a stream of version 1 or 2 starts with.
+struct Head {
+    flags: u8,
+    /// The column of `x`, if two columns are coded as coordinates.
+    cx: Option<usize>,
+    n_records: usize,
+    /// Most bytes any one stream may decode to.
+    max_out: usize,
+    /// A token count for each record, as varints.
+    counts: Vec<u8>,
+}
+
+/// Read the [`Head`] of a stream of `len` bytes.
+fn read_head(r: &mut Cursor<'_>, len: usize) -> Result<Head> {
     let flags = match r.u8()? {
         FORMAT_VERSION => 0,
         COMPACT_VERSION => r.u8()?,
@@ -952,7 +976,6 @@ fn decode_names(src: &[u8]) -> Result<Vec<Vec<u8>>> {
     if flags & !(WITH_LIST | WITH_COORDS) != 0 {
         return Err(Error::Malformed("unknown name stream flags"));
     }
-    // The column of `x`, if two columns are coded as coordinates.
     let cx = match flags & WITH_COORDS {
         0 => None,
         _ => Some(usize::from(r.u8()?)),
@@ -965,12 +988,11 @@ fn decode_names(src: &[u8]) -> Result<Vec<Vec<u8>>> {
     // Per-stream decode cap for the untrusted direct-decode path (see
     // [`MAX_STREAM_EXPANSION`]). Well above any legitimate single stream, but
     // finite, so a corrupt length header cannot allocate gigabytes.
-    let max_out = src
-        .len()
+    let max_out = len
         .saturating_mul(MAX_STREAM_EXPANSION)
         .max(MIN_STREAM_BOUND);
 
-    let counts = read_stream(&mut r, max_out)?;
+    let counts = read_stream(r, max_out)?;
     // `counts` holds exactly one token-count varint per record (>= 1 byte each),
     // so a valid `n_records` can never exceed `counts.len()`. Enforcing that here
     // turns the `col.len() + run > n_records` check in `read_op_rle` and the
@@ -980,6 +1002,25 @@ fn decode_names(src: &[u8]) -> Result<Vec<Vec<u8>>> {
     if n_records > counts.len() {
         return Err(Error::Malformed("record count exceeds token stream"));
     }
+    Ok(Head {
+        flags,
+        cx,
+        n_records,
+        max_out,
+        counts,
+    })
+}
+
+/// Decode a stream of version 1 or 2.
+fn decode_names(src: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut r = Cursor::new(src);
+    let Head {
+        flags,
+        cx,
+        n_records,
+        max_out,
+        counts,
+    } = read_head(&mut r, src.len())?;
     let str_lens = read_stream(&mut r, max_out)?;
     let str_data = read_stream(&mut r, max_out)?;
     let num_vals = read_stream(&mut r, max_out)?;
