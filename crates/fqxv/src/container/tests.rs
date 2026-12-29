@@ -29,6 +29,33 @@ fn compress_reorder_clustered(input: &[u8], params: Params) -> Vec<u8> {
     out
 }
 
+/// `Stats::out_bytes` of the clustered layout is the length of the archive, with
+/// the name-template frame empty (names stored) and not (names regenerated) (#437).
+#[test]
+fn reorder_out_bytes_is_the_archive_length() {
+    let input = dup_rich_input('x');
+    for (keep_order, regenerate_names) in [(true, false), (false, false), (false, true)] {
+        let params = Params {
+            reorder: true,
+            keep_order,
+            regenerate_names,
+            ..Params::default()
+        };
+        let mut archive = Vec::new();
+        let stats = super::reorder::compress_clustered_forced(&input[..], &mut archive, params, 1)
+            .expect("clustered compress");
+        assert_eq!(
+            archive[HDR_OFF_FLAGS] & FLAG_REGEN_NAMES != 0,
+            regenerate_names
+        );
+        assert_eq!(
+            stats.out_bytes,
+            archive.len() as u64,
+            "keep_order={keep_order} regenerate_names={regenerate_names}"
+        );
+    }
+}
+
 /// A truncated FASTQ must be an error in BOTH `--order` modes, not an abort in
 /// one of them.
 ///
