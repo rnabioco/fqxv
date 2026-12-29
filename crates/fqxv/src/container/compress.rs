@@ -193,9 +193,8 @@ pub struct Params {
     /// With [`Params::quality_chunks`] at 0 (auto), segment only Nanopore quality and
     /// leave PacBio's serial. No effect with an explicit segment count.
     ///
-    /// The CLI's default sets this: it writes the smallest archive, except on Nanopore,
-    /// where the smallest one decodes at the same low speed on any number of threads
-    /// (issue #273).
+    /// For a caller that wants the smaller PacBio archive at the cost of decoding its
+    /// quality on one thread a block. The CLI does not set it.
     pub quality_chunks_nanopore_only: bool,
     /// Per-member slot labels recorded in the archive, one per interleaved member
     /// (`"R1"`, `"I1"`, `"2"`, …). Purely descriptive: nothing in decode depends on
