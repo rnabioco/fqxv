@@ -254,7 +254,7 @@ pub struct Params {
     /// what the machine and its control groups leave the process, read once at the
     /// start (Linux only; no limit elsewhere). It does not change the archive.
     ///
-    /// Of the budget, a quarter may go to copies of the quality model, and no more
+    /// Of the budget, half may go to copies of the quality model, and no more
     /// than 8 GiB if none is given here.
     pub memory: Option<u64>,
     /// What to record about the origin of the input: names and checksums of the source
