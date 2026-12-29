@@ -112,9 +112,10 @@ ones. Build understanding bottom-up:
   strand, a per-block candidate for long reads.
 - **`fqxv-reorder`** (→ dna, rans, seq) — PgRC2/SPRING-class read reordering
   (minimizer clustering, reverse-complement aware) for cross-read redundancy.
-  `lib.rs` holds only the crate-common core (`Error`, `IntMap`, decode limits);
-  the codec lives in sibling modules (`plan`, `column`, `clustered`, `rescue`,
-  `global`, `merge`, plus `refpack`) re-exported flat from the root.
+  `lib.rs` holds only the crate-common core (`Error`, `IntMap`, decode limits),
+  `block.rs` the streams and checks that the block codecs share; the codec lives in
+  sibling modules (`plan`, `column`, `clustered`, `rescue`, `global`, `merge`, plus
+  `refpack`) re-exported flat from the root.
 - **`fqxv-align`** — leaf crate of edit-distance alignment primitives, extracted
   from `fqxv-lroverlap` (#252): `align_banded` (banded Needleman-Wunsch,
   bit-parallel, 64 cells per `u64` step) and `wfa_align`/`wfa_align_opt`
@@ -125,7 +126,8 @@ ones. Build understanding bottom-up:
 - **`fqxv-lroverlap`** (→ align, dna, rans, range) — long-read cross-read overlap codec
   (minimizers → overlaps → layout → consensus → per-read banded edit script →
   rANS). `encode`/`decode` are the container's sequence path for long-read blocks
-  (auto-selected, kept only when it beats order-k). Sibling of `fqxv-reorder`;
+  (auto-selected, kept only when it beats order-k). The consensus (`codec.rs`) and tile
+  (`tile.rs`) codecs share their edit streams in `edits.rs`. Sibling of `fqxv-reorder`;
   never depends on it.
 - **`fqxv-shortref`** (→ bytes, dna, range, seq) — short-read coding against a shared
   reference: packed reference, sampled 24-mer index, mapping, coverage histogram,
@@ -173,7 +175,9 @@ ones. Build understanding bottom-up:
 - **`fqxv`** — the `.fqxv` container format; composes all codec crates into
   `compress`/`compress_multi`/`decompress`/`decompress_split`/`inspect`. This is
   where the on-disk layout lives (`src/container/`).
-- **`fqxv-cli`** — thin clap front-end over the `fqxv` library (`fqxv` binary).
+- **`fqxv-cli`** — thin clap front-end over the `fqxv` library (`fqxv` binary). The library's
+  errors know neither file names nor options; `errors.rs` adds both. Summaries are in
+  `report.rs`, exit statuses in `docs/cli/index.md`.
 - **`fqxv-python`** — read-only PyO3 bindings published to PyPI as `fqxv`
   (maturin mixed layout, abi3 wheels). Wraps decode, `inspect`/`estimate`/`verify`,
   and the footer-index projection primitives that `fqxv.remote` drives over HTTP
@@ -197,8 +201,8 @@ walks blocks must not assume they are in file order. Source file names, checksum
 user's JSON are a section after the last block (`container/metadata.rs`, no feature bit: old
 readers skip it); the CLI side is `origin.rs`. Archives therefore depend on input file names.
 
-A layout that ends in a footer is written through `PlainArchive` (`container/archive.rs`), or
-`Archive` (`container/shared_write.rs`) for the shared reference. A new writer should use
+Every layout that ends in a footer is written through `Archive` (`container/archive.rs`), and
+those made of blocks are read through `Opened` (`container/decompress.rs`). New code should use
 them rather than frame the header and footer itself. Take `Stats::out_bytes` from the bytes
 written (`CrcWriter::written`), never from a sum kept by hand: a term missing from such a
 sum was #437. Long-read blocks in flight and copies of the quality model are limited by the
@@ -207,6 +211,12 @@ written.
 
 ## Invariants to preserve
 
+- **Counts from an archive are untrusted.** Bound every count and length a decoder reads, by
+  the size of its input or by what the block can hold, before allocating or looping on it,
+  and the work a small input can ask for in total;
+  `try_reserve` alone is no bound. Fuzz changes to a decoder (`fuzz/README.md`;
+  `fuzz/slurm.sh` runs every target on the cluster). Under `--cfg fuzzing` the container's
+  CRC checks are off.
 - **Old archives stay readable.** A new release reads what earlier releases wrote; the
   golden fixtures are in `crates/fqxv/tests/fixtures/`.
 - **Ratio outranks speed.** Do not give up compressed size for speed unless asked.

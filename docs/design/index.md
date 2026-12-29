@@ -84,7 +84,8 @@ They are omitted from some edges above to keep the graph legible.
   default for up to four reads per spot, and keeps it when the archive is smaller — see
   [Shared reference](shared-reference.md).
 - **`fqxv-qtable`** — codes qualities of at most four values from a table fitted to the
-  file. Written only behind a hidden flag — see [Static-table quality](static-quality.md).
+  file. The CLI uses it by default for short reads, beside the shared
+  reference, and keeps it where it is smaller — see [Static-table quality](static-quality.md).
 - **`fqxv-crypt`** — key derivation and per-block encryption for `--encrypt`, on
   RustCrypto's crates — see [Encryption](encryption.md).
 - **`fqxv-dna`** — a leaf crate of shared nucleotide primitives (the 2-bit ACGT
@@ -136,8 +137,8 @@ LZMA over the 2-bit-packed consensus — whichever comes out smaller.
 - [Shared reference for short reads](shared-reference.md) — coding short reads
   against a reference assembled from the file, which the default does.
 - [Static-table quality coding](static-quality.md) — coding four-value Illumina
-  qualities from a table fitted to the file, sixteen reads at a time. Readable by
-  this release; written only behind a hidden flag so far.
+  qualities from a table fitted to the file, sixteen reads at a time, which the default
+  does.
 - [Encryption](encryption.md) — how `--encrypt` seals an archive block by block, and what
   it does and does not protect.
 - [Parallel decode](parallel-decode.md) — the design record for decoding one long-read

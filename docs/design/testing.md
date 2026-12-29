@@ -54,7 +54,7 @@ either rejected or silently misdecoded. Two mechanisms close that hole.
   a format change was made deliberately and gated per the
   [evolution policy](container.md#versioning-and-evolution-policy), and keep the
   old fixtures either way. The fixtures also seed the `container` fuzz target's
-  corpus, which otherwise has to guess the magic and a valid header CRC before it
+  corpus, which otherwise has to guess the magic and the header before it
   reaches any decode path.
 - ✅ **`compat` CI job.** The only job that puts two *different* builds of fqxv in
   the same room: it downloads the newest published release's static Linux CLI,
@@ -99,13 +99,15 @@ crash the process**:
   `rejects_huge_length_count`, `rejects_huge_total_length`,
   `decode_never_aborts_on_garbage` in both `fqxv-fqzcomp` and `fqxv-seq`.
   Mirrors the htscodecs fqzcomp 1-bp buffer-overrun fix (NEWS 1.5.2).
-- ✅ **`cargo-fuzz` harness over every decoder.** `fuzz/fuzz_targets/` has eleven
-  coverage-guided targets — `container`, `rans`, `tokenizer`, `seq`, `matchcm`,
+- ✅ **`cargo-fuzz` harness over every decoder.** `fuzz/fuzz_targets/` has twelve
+  coverage-guided targets — `container`, `container_records`, `rans`, `tokenizer`, `seq`, `matchcm`,
   `fqzcomp`, `reorder`, `lroverlap`, `shortref`, `shortref_reference`, `qtable` — each
   feeding arbitrary bytes straight to a decode entry point, the invariant being that a decoder returns `Ok`/`Err` on *any* input and
   never panics/aborts (release is `panic = "abort"`). This complements the in-tree
   proptest corruption harness (`crates/fqxv/tests/corruption.rs`), which mutates
-  valid encodings in normal CI. See `fuzz/README.md`.
+  valid encodings in normal CI. In a fuzzing build the container takes any stored
+  CRC-32C but zero, so that mutated payloads reach the decoders behind it, and
+  `fuzz/slurm.sh` runs every target at once on a cluster. See `fuzz/README.md`.
 - ✅ **Inline `decode_never_aborts_on_garbage` in every codec crate.** The cheap
   random-garbage regression test — arbitrary bytes straight to a decode entry
   point, asserting only that it returns — now runs without the nightly fuzz
@@ -241,7 +243,10 @@ Round-trip tests over random data almost never generate these:
   `--interleaved 0` error paths), `quality_bin.rs` (compress→decompress with
   `--quality-bin`), `stdin_stream.rs` (stdin round-trip + `--split`-from-stdin
   rejection), `modes.rs` (the default, `--fast`, `--max`, `--max-lossy`), `notices.rs`
-  (warnings), `encryption.rs`, `rm_source.rs` and `shared_reference.rs`. Plus the `resolve_threads` unit test for `--threads 0`.
-- ▶ Remaining CLI gaps: no test exercises the **`--level` → order/block mapping**,
-  and no end-to-end CLI test drives `--threads 0` (only the `resolve_threads`
+  (warnings), `encryption.rs`, `rm_source.rs`, `shared_reference.rs`, `origin.rs`
+  (source files and metadata), `summary.rs`, `errors.rs` (messages that name the file) and
+  `reporting.rs` (cut archives, wrong passphrases, closed pipes, exit statuses). Plus the `resolve_threads` unit test for `--threads 0`.
+- ✅ The `--level` → order/block mapping is pinned by `levels_keep_their_settings`
+  (`Params::for_level`, in the container tests).
+- ▶ Remaining CLI gap: no end-to-end CLI test drives `--threads 0` (only the `resolve_threads`
   unit test does).

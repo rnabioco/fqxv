@@ -206,7 +206,11 @@ the whole file. Each skipped block is logged with the reads lost, and a summary
 is printed at the end:
 
 ```text
-warning: recovered 812 block(s), skipped 3 corrupt block(s) — 30000 read(s) lost
+warning: skipping corrupt block block=6 off=1222390 reads_lost=5000 error=corrupted fqxv data: block 6 (crc mismatch)
+warning: skipping corrupt block block=9 off=1832544 reads_lost=5000 error=corrupted fqxv data: block 9 (crc mismatch)
+warning: recovered 18 block(s), skipped 2 corrupt block(s) — 10000 read(s) lost
+decompressed damaged.fqxv -> recovered.fastq
+  90,000 reads · 18 blocks in 0.4s  ·  33.06 MB (81.9 MB/s)
 ```
 
 Notes and limits:
@@ -225,7 +229,9 @@ Notes and limits:
   falls back to scanning for each block's sync marker, so it resynchronizes past a
   corrupt length prefix or a bad block and still recovers every intact block. The
   per-block read counts are gone with the footer, so how many reads are missing cannot
-  be known, and a warning says so. **Not for an [encrypted](#encryption)
+  be known, and a warning says so. The scan stops with an error if false markers make it
+  check more than 16 times the size of the file, which only a crafted file does; what was
+  recovered before that has been written. **Not for an [encrypted](#encryption)
   archive**, though: an encrypted block's decryption key is derived from its
   position in the archive, and marker-scanning cannot reliably recover that position
   once the footer (which records it directly) is gone — recovery on an encrypted

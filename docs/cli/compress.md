@@ -42,7 +42,7 @@ preserved for the split.
 
 | Option | Description |
 | --- | --- |
-| `-l, --level <N>` | Effort 1–9 for `--fast` compression; implies `--fast`. Higher raises the sequence context order (up to order 11, reached at level 5) and the block size, and enables a hashed high-order tier at level 8+. `--fast` alone is level 5. |
+| `-l, --level <N>` | Effort 1–9 for `--fast` compression; implies `--fast`. Other values are refused. Higher raises the sequence context order (up to order 11, reached at level 5) and the block size, and enables a hashed high-order tier at level 8+. `--fast` alone is level 5. |
 | `--block-reads <N>` | Reads per row group, overriding the size `--level` would pick. Decouples random-access granularity from effort: smaller groups give finer remote/parallel access and more parallelism at some ratio cost; larger groups the reverse. On long-read input, where a byte budget normally cuts blocks, an explicit N makes the read count alone govern the cut. Not used where reads are clustered (`--no-rescue`), with a warning, nor where [grouping long reads](#grouping-long-reads) wins. See [Row-group sizing](#row-group-sizing). |
 | `--order <MODE>` | Read-order guarantee: `preserve` (default, restores original order), `any` (single-end reads may come back in another order where that is smaller; for short reads it rarely is, because names cost more out of order than the order does, so the archive is mostly that of `preserve`), or `shuffle` (discards the original order and all original names, and numbers the reads instead, with a warning; see [below](#discarding-order-and-names)). |
 | `--interleaved <N>` | Interleaving of a *single* input, in members per spot (1 = single-end, 2 = paired as from `sracha get -Z`). Auto-detected from read names by default. Ignored with multiple inputs. |
@@ -103,7 +103,9 @@ discarding their order and names.
 
     fqxv 0.8 and older refuse most archives this release writes, with an "upgrade fqxv"
     error. `--fast` does not avoid that: most Illumina runs and all long reads need this
-    release there too. Upgrade everywhere the archives will be read.
+    release there too. fqxv 0.9 refuses those of most Nanopore runs,
+    and most default archives of short reads with binned qualities.
+    Upgrade everywhere the archives will be read.
     [Which archives 0.8 can read](#reading-archives-with-fqxv-08) has the
     details. This release reads every archive that older ones wrote.
 
@@ -135,9 +137,14 @@ No option of `compress` keeps to what 0.8 can read, and `info` does not show it.
 cannot upgrade, try it with their version: `fqxv verify` reports `upgrade fqxv` at once. In the Rust library,
 `Params::compact_names = Some(false)` keeps names in the old form.
 
-fqxv 0.9 reads what 0.8 does and more, but refuses archives of reads with UUIDs or long lists of
-numbers in their names, as most Nanopore reads have. `Params::name_units = Some(false)`
-keeps to what it can read.
+fqxv 0.9 reads what 0.8 does and more, but refuses
+
+- archives of reads with UUIDs or long lists of numbers in their names, as most Nanopore reads
+  have. `Params::name_units = Some(false)` keeps to what it can read;
+- most default archives of short reads with binned qualities (at most four values, as from
+  NovaSeq), whose qualities are coded by [where the reads match the shared
+  reference](../design/static-quality.md#beside-matches-to-the-reference). `--fast` avoids
+  that, as does `SharedReference::quality_matches = false` in the library.
 
 ## Source files and metadata
 
@@ -539,6 +546,11 @@ Full design and rationale: [Encryption](../design/encryption.md).
 
 ## Notes
 
+- Input is plain or gzipped FASTQ. `compress` recognizes zstd, bzip2 and xz files and
+  refuses them; decompress those on the way in:
+  `zstd -dc reads.fastq.zst | fqxv compress - -o reads.fqxv`.
+- Input that is not valid FASTQ or is cut short, and files with different numbers of reads,
+  are errors that name the file, and where it can be told the read. No archive is written.
 - Windows line endings are not kept: decompressing gives the same reads with Unix line
   endings. `compress` warns when an input starts with one.
 - **Losslessness:** read name + description, sequence, and quality are preserved

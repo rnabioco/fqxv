@@ -42,32 +42,39 @@ fqxv info sample.fqxv
 
 ```text
 sample.fqxv
-╭────────────────┬──────────────────────────────╮
-│ property       │ value                        │
-├────────────────┼──────────────────────────────┤
-│ layout         │ paired (group size 2)        │
-│ reads          │ 20,000                       │
-│ spots          │ 10,000                       │
-│ platform       │ Illumina                     │
-│ quality        │ lossless                     │
-│ reordered      │ no                           │
-│ file size      │ 1.06 MB (1,058,497 bytes)    │
-│ encrypted      │ no                           │
-│ blocks         │ 1 (avg 20,000 reads)         │
-│ sequence order │ 11                           │
-│ plus line      │ normalized                   │
-│ format         │ v1.0                         │
-│ whole-file crc │ a1b2c3d4                     │
-╰────────────────┴──────────────────────────────╯
-╭──────────┬───────────┬────────┬────────────╮
-│ stream   │     bytes │  share │ bytes/read │
-├──────────┼───────────┼────────┼────────────┤
-│ names    │    76,416 │   7.2% │      3.821 │
-│ sequence │   455,180 │  43.0% │     22.759 │
-│ quality  │   526,867 │  49.8% │     26.343 │
-│ total    │ 1,058,463 │ 100.0% │     52.923 │
-╰──────────┴───────────┴────────┴────────────╯
-52.92 bytes/read
+╭──────────────────┬──────────────────────────────────╮
+│ property         │ value                            │
+├──────────────────┼──────────────────────────────────┤
+│ layout           │ paired (group size 2)            │
+│ reads            │ 20,000                           │
+│ spots            │ 10,000                           │
+│ platform         │ Illumina                         │
+│ quality          │ lossless                         │
+│ reordered        │ no                               │
+│ file size        │ 218.50 KB (218,502 bytes)        │
+│ encrypted        │ no                               │
+│ blocks           │ 1 (avg 20,000 reads)             │
+│ sequence order   │ 11                               │
+│ shared reference │ 104.51 KB, part of the sequence  │
+│ plus line        │ normalized                       │
+│ format           │ v1.0                             │
+│ whole-file crc   │ b2c44da7                         │
+│ source file 1    │ sample_R1.fastq.gz               │
+│ source md5 1     │ 08a642278ed84a70e2d51e7d165a1bc3 │
+│ fastq xxh128 1   │ 54e96777b02a1a3437ece376138ff4d4 │
+│ source file 2    │ sample_R2.fastq.gz               │
+│ source md5 2     │ 94d02194eff1ef6f153287debc617ed9 │
+│ fastq xxh128 2   │ 5a0f272719df234bfbd36a740ddd2056 │
+╰──────────────────┴──────────────────────────────────╯
+╭──────────┬─────────┬────────┬────────────╮
+│ stream   │   bytes │  share │ bytes/read │
+├──────────┼─────────┼────────┼────────────┤
+│ names    │  19,426 │   9.1% │      0.971 │
+│ sequence │ 148,702 │  69.4% │      7.435 │
+│ quality  │  46,155 │  21.5% │      2.308 │
+│ total    │ 214,283 │ 100.0% │     10.714 │
+╰──────────┴─────────┴────────┴────────────╯
+10.71 bytes/read
 ```
 
 ## Machine-readable output
@@ -83,7 +90,7 @@ fqxv info sample.fqxv --tsv
 
 ```text
 file_size	reads	blocks	group_size	seq_order	quality_binning	reordered	names_bytes	seq_bytes	qual_bytes	platform	format_version	whole_file_crc	encrypted	encrypted_bytes
-1058497	20000	1	2	11	0	0	76416	455180	526867	illumina	256	a1b2c3d4	0	
+218502	20000	1	2	11	0	0	19426	148702	46155	illumina	256	b2c44da7	0	
 ```
 
 `encrypted` and `encrypted_bytes` are always the last two columns; the second is empty
@@ -93,7 +100,8 @@ by name rather than by position.
 
 `--json` emits a single object with the same facts plus derived fields
 (percentage shares, `bytes_per_read`, and human labels). The shares and rates are
-rounded here; the real output has full precision. `spots` and
+rounded here; the real output has full precision, and ends with the
+[`sources`](#source-files-and-metadata) left out here. `spots` and
 `bytes_per_read` are omitted for single-end or empty archives:
 
 ```bash
@@ -103,8 +111,8 @@ fqxv info sample.fqxv --json
 ```json
 {
   "file": "sample.fqxv",
-  "file_size": 1058497,
-  "file_size_human": "1.06 MB",
+  "file_size": 218502,
+  "file_size_human": "218.50 KB",
   "platform": "illumina",
   "complete": true,
   "reads": 20000,
@@ -120,14 +128,14 @@ fqxv info sample.fqxv --json
   "grouped": false,
   "plus_normalized": true,
   "streams": {
-    "names": { "bytes": 76416, "pct": 7.2, "per_read": 3.821 },
-    "sequence": { "bytes": 455180, "pct": 43.0, "per_read": 22.759 },
-    "quality": { "bytes": 526867, "pct": 49.8, "per_read": 26.343 },
-    "total": { "bytes": 1058463, "pct": 100.0, "per_read": 52.923 }
+    "names": { "bytes": 19426, "pct": 9.1, "per_read": 0.971 },
+    "sequence": { "bytes": 148702, "pct": 69.4, "per_read": 7.435 },
+    "quality": { "bytes": 46155, "pct": 21.5, "per_read": 2.308 },
+    "total": { "bytes": 214283, "pct": 100.0, "per_read": 10.714 }
   },
-  "bytes_per_read": 52.92,
+  "bytes_per_read": 10.71,
   "format_version": 256,
-  "whole_file_crc": "a1b2c3d4",
+  "whole_file_crc": "b2c44da7",
   "encrypted": false
 }
 ```
@@ -192,6 +200,25 @@ default header/footer-only read.
 fqxv info sample.fqxv --stats
 ```
 
+```text
+╭───────────────┬───────────────────────────────╮
+│ content       │ value                         │
+├───────────────┼───────────────────────────────┤
+│ reads         │ 20,000                        │
+│ bases         │ 3,000,000                     │
+│ read length   │ 150 (fixed)                   │
+│ GC content    │ 50.0%                         │
+│ A / C / G / T │ 25.0% / 25.0% / 25.0% / 25.0% │
+│ N bases       │ 0 (0.00%)                     │
+│ mean quality  │ Q34.5                         │
+╰───────────────┴───────────────────────────────╯
+quality distribution
+  Q 0–4                             0.9%
+  Q10–14 █                          4.5%
+  Q25–29 ██                         8.2%
+  Q35–39 ████████████████████████  86.4%
+```
+
 ## Reporting a batch
 
 Several inputs — or a directory, scanned recursively for `*.fqxv` — report one
@@ -205,8 +232,8 @@ fqxv info archives/ --tsv
 
 ```text
 file	file_size	reads	blocks	group_size	seq_order	quality_binning	reordered	names_bytes	seq_bytes	qual_bytes	platform	format_version	whole_file_crc	encrypted	encrypted_bytes
-archives/reads.fqxv	43564	400	1	1	11	0	0	6577	10492	26310	illumina	256	d27290bb	0	
-archives/sample.fqxv	79192	800	1	2	11	0	0	7488	20669	50840	illumina	256	249666e0	0	
+archives/reads.fqxv	681160	100000	1	1	11	0	0	74176	372885	229943	illumina	256	ae25aa12	0	
+archives/sample.fqxv	218502	20000	1	2	11	0	0	19426	148702	46155	illumina	256	b2c44da7	0	
 ```
 
 `--json` emits an array of the same per-file objects.
@@ -218,7 +245,8 @@ still reported, and the exit status is then `1`.
 
 An archive whose end is missing, after a broken download for example, or damaged is still
 reported, but the counts and sizes are only of the blocks that were found. The human
-report then starts with an `INCOMPLETE` row, `--json` has `"complete": false`, and `--tsv`,
+report then starts with an `INCOMPLETE` row (`cut short or damaged; counts and sizes are of
+what is left`), `--json` has `"complete": false`, and `--tsv`,
 whose columns are fixed, comes with a warning on stderr. The exit status is `0` all the
 same. `"complete": true` does not mean that the archive is intact: use
 [`verify`](verify.md) for that.
@@ -236,7 +264,7 @@ same. `"complete": true` does not mean that the archive is intact: use
 | `reordered` | Whether reads were clustered/reordered for a better ratio. |
 | `read order` | For reordered archives, whether the original order is restored; for grouped long reads, that it is. |
 | `shared reference` | For short reads coded against a [shared reference](../design/shared-reference.md), its compressed size, which is part of the sequence. |
-| `quality table` | For archives that hold a [fitted quality table](../design/static-quality.md) (experimental), its size and how many blocks use it. |
+| `quality table` | For archives that hold a [fitted quality table](../design/static-quality.md) (by default, short reads with at most four quality values), its size and how many blocks use it. |
 | `plus line` | Whether the `+` line was normalized. |
 | `format` | On-disk container format version, `vMAJOR.MINOR` (currently `v1.0`). |
 | `whole-file crc` | Stored whole-file CRC-32C (hex); the value `verify` recomputes. Shown as `—` (and omitted from `--json`) for a globally reordered archive, which carries per-frame CRCs instead. |

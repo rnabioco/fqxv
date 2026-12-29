@@ -67,6 +67,13 @@ already far beyond a realistic cracking budget here. The chosen params are
 recorded per archive (not baked into a build), so a later release can raise
 the default without breaking any archive already written.
 
+**A reader limits what they may cost.** The parameters come from the archive and are used
+before anything in it is authenticated, so a crafted header could otherwise ask for up to
+4 TiB. `derive_key` refuses more than 4 GiB of memory (`KdfParams::MAX_M_COST_KIB`, twice
+the largest set RFC 9106 recommends) or 64 GiB filled over all iterations
+(`KdfParams::MAX_WORK_KIB`). Writing goes through the same check, so no archive can be made
+that would then be refused.
+
 ## On-disk layout
 
 ### Header: feature bit + critical extension
@@ -130,7 +137,7 @@ filter, and there's no reason to give up the second for having the first.
 The footer keeps its existing wire shape and per-group stride (`[8 offset][4
 read_count]` + three `[8 offset][4 len][4 crc32c]` `StreamLoc` triples,
 `FOOTER_GROUP_BYTES` = 60) — no new distinct encrypted-footer shape. What
-changes is what's written into those triples: `block::write_blocks`'s
+changes is what's written into those triples: `block::write_block`'s
 `whole_block_stream_locs` gives all three `StreamLoc` entries the *same*
 `(offset, len, crc32c)`, pointing at the whole sealed block rather than at
 three real sub-block ranges. That's the honest value to record once a stream
@@ -307,7 +314,7 @@ archive's `nonce_id` and a position index — callers never construct one:
 
 **Position-bound AAD is what defeats splicing, reordering, and duplication
 for the primary decode path.** `decompress`/`decompress_split` read blocks
-strictly sequentially from the start of the block region (`for_each_block_batch`
+strictly sequentially from the start of the block region (`decode_ordered`
 tracks the ordinal as it reads, exactly the index a block was sealed under);
 they never skip past a failure. So for that path, "the block's position in
 the byte stream" and "the ordinal it was sealed under" are the same thing by
@@ -358,11 +365,10 @@ Two claims that don't conflict:
    existing invariant (CLAUDE.md) holds unchanged. `salt`/`nonce_id` are drawn
    once, up front, before the per-block parallel loop runs; each block's
    nonce/AAD is a pure function of that fixed `nonce_id` and the block's
-   ordinal, itself established (via `block_ranges`/`FooterIndex`) before any
-   thread starts encoding. Sealing happens inside the same per-block `rayon`
-   closure that already does codec work (`block::write_blocks`) — encryption
-   introduces no new serialization point against the parallel-blocks
-   invariant.
+   ordinal. Blocks are coded in parallel and sealed as they are written, in file
+   order (`block::write_block`); a reader opens each on the thread that decodes
+   it. Sealing needs nothing but the block and its ordinal, so it depends on
+   no other block.
 
 ## Out of scope for this release
 

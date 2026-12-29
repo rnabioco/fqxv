@@ -378,6 +378,10 @@ cannot grow within format major 1**, and any change to its shape must set a
 `required_features` bit so an older reader refuses at the header, long before it
 seeks here.
 
+**Entries are in file order.** Row groups are listed as they lie in the file, and so are
+the reference frames, and each block ends before the next one starts. A reader treats a
+footer that breaks this as damaged, so no entry can have a block decoded twice.
+
 ### Encrypted archives
 
 An archive compressed with `--encrypt` (`feature::ENCRYPTED`, header extension
@@ -932,7 +936,7 @@ plausible-looking newer archive now stops at a clear error instead of being
 mis-read as valid.
 
 **On major bumps.** A major bump is a last resort. The extension mechanisms are
-sized so it should not be needed: 57 unused `required_features` bits, a TLV
+sized so it should not be needed: 54 unused `required_features` bits, a TLV
 extension region that can hold up to 64 KiB of skippable or critical header
 records, and 249 unused sequence method-byte values. Between them, foreseeable
 evolution — new codecs, new metadata, new whole-file structures — fits inside
