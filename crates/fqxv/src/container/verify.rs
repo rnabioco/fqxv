@@ -198,7 +198,7 @@ pub(crate) fn verify_whole_file_crc<R: Read>(
 /// row-group index, in parallel, without recomputing the whole-file digest.
 ///
 /// This is a deliberately *weaker* check than [`verify`]: it covers each block's
-/// coded payload but **not** the 10-byte header, the footer index itself, or the
+/// coded payload but **not** the header, the footer index itself, or the
 /// inter-block framing (`[len][crc]`) bytes — corruption confined to those
 /// regions slips past. In exchange the blocks are read straight from their footer
 /// offsets with positioned reads and checked concurrently, so on a parallel
@@ -248,50 +248,48 @@ fn check_order_frame<R: Read + Seek>(r: &mut R, header: &Header) -> Result<()> {
 /// Verify each block's stored CRC in parallel via positioned reads (Unix).
 #[cfg(unix)]
 pub(crate) fn quick_check_blocks(file: &File, footer: &Footer, threads: usize) -> Result<()> {
-    use std::os::unix::fs::FileExt;
-
     let pool = build_pool(threads)?;
     pool.install(|| {
-        footer
-            .groups
-            .par_iter()
-            .enumerate()
-            .try_for_each(|(i, &(off, _read_count))| {
-                // Block frame on disk: [4 BLOCK_MAGIC][8 payload_len][4 crc32c][payload].
-                let mut frame = [0u8; FRAME_HEAD_LEN];
-                file.read_exact_at(&mut frame, off)
-                    .map_err(|_| Error::Truncated)?;
-                if frame[..BLOCK_MAGIC.len()] != BLOCK_MAGIC {
-                    return Err(Error::Corrupt {
-                        what: format!("block {i} (bad sync marker)"),
-                    });
-                }
-                let len = u64::from_le_bytes(frame[4..12].try_into().unwrap());
-                if len == 0 {
-                    return Err(Error::Malformed(
-                        "row-group offset points at the terminator",
-                    ));
-                }
-                if len > MAX_BLOCK_PAYLOAD {
-                    return Err(Error::Malformed("block payload length exceeds the maximum"));
-                }
-                let expected = u32::from_le_bytes(frame[12..].try_into().unwrap());
-                // Fallible allocation: a corrupt-but-in-range length must not abort
-                // the process (mirrors `read_block`).
-                let mut buf = Vec::new();
-                buf.try_reserve_exact(len as usize)
-                    .map_err(|_| Error::Malformed("block payload too large to allocate"))?;
-                buf.resize(len as usize, 0);
-                file.read_exact_at(&mut buf, off + FRAME_HEAD_LEN as u64)
-                    .map_err(|_| Error::Truncated)?;
-                if crc32c(&buf) != expected {
-                    return Err(Error::Corrupt {
-                        what: format!("block {i}"),
-                    });
-                }
-                Ok(())
-            })
+        let groups = footer.groups.par_iter().enumerate();
+        groups.try_for_each(|(i, &(off, _read_count))| check_block_at(file, i, off))
     })
+}
+
+/// Check the stored CRC of block `i`, whose frame is at `off`.
+#[cfg(unix)]
+fn check_block_at(file: &File, i: usize, off: u64) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let mut head = [0u8; FRAME_HEAD_LEN];
+    file.read_exact_at(&mut head, off)
+        .map_err(|_| Error::Truncated)?;
+    let Some((len, expected)) = parse_frame_head(&head) else {
+        return Err(Error::Corrupt {
+            what: format!("block {i} (bad sync marker)"),
+        });
+    };
+    if len == 0 {
+        return Err(Error::Malformed(
+            "row-group offset points at the terminator",
+        ));
+    }
+    if len > MAX_BLOCK_PAYLOAD {
+        return Err(Error::Malformed("block payload length exceeds the maximum"));
+    }
+    // Fallible allocation: a corrupt-but-in-range length must not abort
+    // the process (mirrors `read_block`).
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len as usize)
+        .map_err(|_| Error::Malformed("block payload too large to allocate"))?;
+    buf.resize(len as usize, 0);
+    file.read_exact_at(&mut buf, off + FRAME_HEAD_LEN as u64)
+        .map_err(|_| Error::Truncated)?;
+    if crc32c(&buf) != expected {
+        return Err(Error::Corrupt {
+            what: format!("block {i}"),
+        });
+    }
+    Ok(())
 }
 
 /// Platforms without positioned reads can't read blocks concurrently from one
@@ -545,37 +543,10 @@ pub(crate) fn scan_failed_blocks(file: &File, footer: &Footer, threads: usize) -
             .par_iter()
             .enumerate()
             .filter_map(|(i, &(off, _read_count))| {
-                let ok = block_crc_ok(file, off).unwrap_or(false);
-                (!ok).then_some(i as u64)
+                check_block_at(file, i, off).is_err().then_some(i as u64)
             })
             .collect()
     })
-}
-
-/// True if the block frame at `off` reads back with a matching stored CRC.
-#[cfg(unix)]
-pub(crate) fn block_crc_ok(file: &File, off: u64) -> Result<bool> {
-    use std::os::unix::fs::FileExt;
-
-    let mut frame = [0u8; FRAME_HEAD_LEN];
-    file.read_exact_at(&mut frame, off)
-        .map_err(|_| Error::Truncated)?;
-    if frame[..BLOCK_MAGIC.len()] != BLOCK_MAGIC {
-        return Ok(false);
-    }
-    let len = u64::from_le_bytes(frame[4..12].try_into().unwrap());
-    if len == 0 || len > MAX_BLOCK_PAYLOAD {
-        return Ok(false);
-    }
-    let expected = u32::from_le_bytes(frame[12..].try_into().unwrap());
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(len as usize).is_err() {
-        return Ok(false);
-    }
-    buf.resize(len as usize, 0);
-    file.read_exact_at(&mut buf, off + FRAME_HEAD_LEN as u64)
-        .map_err(|_| Error::Truncated)?;
-    Ok(crc32c(&buf) == expected)
 }
 
 /// Serial footer-driven block scan (the fallback / non-Unix path).

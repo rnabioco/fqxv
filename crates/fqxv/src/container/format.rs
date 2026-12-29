@@ -132,6 +132,14 @@ pub(crate) const TRAILER_LEN: usize = 12;
 pub(crate) const BLOCK_MAGIC: [u8; 4] = *b"FQXB";
 /// Frame overhead before a block payload: `BLOCK_MAGIC + [8] len + [4] crc`.
 pub(crate) const FRAME_HEAD_LEN: usize = BLOCK_MAGIC.len() + 8 + CRC_LEN;
+
+/// The payload length and CRC in the head of a block frame, as they are stored. `None`
+/// if it does not start with the marker, or is cut short.
+pub(crate) fn parse_frame_head(head: &[u8]) -> Option<(u64, u32)> {
+    let mut c = Cursor::new(head.strip_prefix(&BLOCK_MAGIC)?);
+    Some((c.u64().ok()?, c.u32().ok()?))
+}
+
 pub(crate) const FLAG_PLUS_NORMALIZED: u8 = 0x01;
 pub(crate) const FLAG_REORDERED: u8 = 0x02;
 pub(crate) const FLAG_KEEP_ORDER: u8 = 0x04;
@@ -575,19 +583,6 @@ pub(crate) fn write_footer<W: Write>(
     let before_footer = (BLOCK_MAGIC.len() + 8 + metadata.len()) as u64;
     let footer_offset = index.offset + before_footer;
 
-    let mut body = Vec::with_capacity(
-        4 + index.entries.len() * FOOTER_GROUP_BYTES + 8 + footer_crc_tail(cipher.is_some()),
-    );
-    body.extend_from_slice(&(index.entries.len() as u32).to_le_bytes());
-    for (&(off, read_count), streams) in index.entries.iter().zip(&index.streams) {
-        body.extend_from_slice(&off.to_le_bytes());
-        body.extend_from_slice(&read_count.to_le_bytes());
-        for s in streams {
-            body.extend_from_slice(&s.offset.to_le_bytes());
-            body.extend_from_slice(&s.len.to_le_bytes());
-            body.extend_from_slice(&s.crc.to_le_bytes());
-        }
-    }
     if index
         .frames
         .as_ref()
@@ -595,13 +590,14 @@ pub(crate) fn write_footer<W: Write>(
     {
         return Err(Error::Malformed("too many reference frames"));
     }
-    push_extra_locs(
-        &mut body,
+    let mut body = footer_body(
+        &index.entries,
+        &index.streams,
         index.order,
         index.frames.as_deref(),
         index.quality_table,
+        total_reads,
     );
-    body.extend_from_slice(&total_reads.to_le_bytes());
     // Feed the body-so-far through the tee; the tee's CRC is now the digest of
     // everything preceding the whole_file_crc field — exactly what it records.
     w.write_all(&body)?;
@@ -624,6 +620,32 @@ pub(crate) fn write_footer<W: Write>(
     w.write_all(&FOOTER_MAGIC)?;
     // body = n_groups..whole_file_crc[..tag]; +CRC_LEN footer_crc.
     Ok(before_footer + body.len() as u64 + CRC_LEN as u64 + TRAILER_LEN as u64)
+}
+
+/// The footer from its start through `total_reads`.
+fn footer_body(
+    groups: &[(u64, u32)],
+    streams: &[[StreamLoc; 3]],
+    order: Option<StreamLoc>,
+    frames: Option<&[FrameLoc]>,
+    quality_table: Option<StreamLoc>,
+    total_reads: u64,
+) -> Vec<u8> {
+    let mut body =
+        Vec::with_capacity(4 + groups.len() * FOOTER_GROUP_BYTES + 8 + footer_crc_tail(true));
+    body.extend_from_slice(&(groups.len() as u32).to_le_bytes());
+    for (&(off, read_count), streams) in groups.iter().zip(streams) {
+        body.extend_from_slice(&off.to_le_bytes());
+        body.extend_from_slice(&read_count.to_le_bytes());
+        for s in streams {
+            body.extend_from_slice(&s.offset.to_le_bytes());
+            body.extend_from_slice(&s.len.to_le_bytes());
+            body.extend_from_slice(&s.crc.to_le_bytes());
+        }
+    }
+    push_extra_locs(&mut body, order, frames, quality_table);
+    body.extend_from_slice(&total_reads.to_le_bytes());
+    body
 }
 
 /// The part of the footer that only the grouped layout, the shared-reference layout
@@ -1096,27 +1118,17 @@ impl Footer {
     /// [`fqxv_crypt::ArchiveCipher::mac_footer`] (`n_groups .. whole_file_crc`,
     /// inclusive) from this struct's already-parsed fields, for
     /// [`fqxv_crypt::ArchiveCipher::verify_footer`]. Byte-identical to the
-    /// original by construction: [`parse_footer_body`] parses exactly this shape,
-    /// so re-serializing it in the same field order reproduces the same bytes.
+    /// original: both come from [`footer_body`], and [`parse_footer_body`] parses
+    /// exactly this shape.
     pub(crate) fn body_bytes(&self) -> Vec<u8> {
-        let mut body = Vec::with_capacity(4 + self.groups.len() * FOOTER_GROUP_BYTES + 8 + 4);
-        body.extend_from_slice(&(self.groups.len() as u32).to_le_bytes());
-        for (&(off, read_count), streams) in self.groups.iter().zip(&self.stream_locs) {
-            body.extend_from_slice(&off.to_le_bytes());
-            body.extend_from_slice(&read_count.to_le_bytes());
-            for s in streams {
-                body.extend_from_slice(&s.offset.to_le_bytes());
-                body.extend_from_slice(&s.len.to_le_bytes());
-                body.extend_from_slice(&s.crc.to_le_bytes());
-            }
-        }
-        push_extra_locs(
-            &mut body,
+        let mut body = footer_body(
+            &self.groups,
+            &self.stream_locs,
             self.order,
             self.frames.as_deref(),
             self.quality_table,
+            self.total_reads,
         );
-        body.extend_from_slice(&self.total_reads.to_le_bytes());
         body.extend_from_slice(&self.whole_file_crc.to_le_bytes());
         body
     }
@@ -1132,6 +1144,24 @@ pub(crate) fn footer_crc_tail(encrypted: bool) -> usize {
     FOOTER_CRC_TAIL + if encrypted { fqxv_crypt::TAG_LEN } else { 0 }
 }
 
+/// Where the footer starts, from the trailer of an archive of `file_len` bytes.
+pub(crate) fn parse_trailer(trailer: &[u8], file_len: u64, encrypted: bool) -> Result<u64> {
+    if trailer[8..] != FOOTER_MAGIC {
+        return Err(Error::Malformed("missing footer trailer magic"));
+    }
+    let footer_offset = u64::from_le_bytes(trailer[..8].try_into().unwrap());
+    // Body must hold at least n_groups(4) + total_reads(8) + the crc tail.
+    if footer_offset < HEADER_LEN as u64
+        // Subtracted, not added: the offset is any 64-bit value the file holds.
+        || (file_len - TRAILER_LEN as u64)
+            .checked_sub(footer_offset)
+            .is_none_or(|room| room < 4 + 8 + footer_crc_tail(encrypted) as u64)
+    {
+        return Err(Error::Malformed("footer offset out of range"));
+    }
+    Ok(footer_offset)
+}
+
 /// Read the footer by seeking to the EOF trailer and following its back-pointer,
 /// then verify the footer's own CRC before trusting any offset in it. `header` says
 /// which shape to expect: encryption widens the tail ([`footer_crc_tail`]) and
@@ -1145,20 +1175,8 @@ pub(crate) fn read_footer<R: Read + Seek>(r: &mut R, header: &Header) -> Result<
     let mut trailer = [0u8; TRAILER_LEN];
     r.seek(SeekFrom::End(-(TRAILER_LEN as i64)))?;
     r.read_exact(&mut trailer)?;
-    if trailer[8..] != FOOTER_MAGIC {
-        return Err(Error::Malformed("missing footer trailer magic"));
-    }
-    let footer_offset = u64::from_le_bytes(trailer[..8].try_into().unwrap());
+    let footer_offset = parse_trailer(&trailer, end, encrypted)?;
     let body_end = end - TRAILER_LEN as u64;
-    // Body must hold at least n_groups(4) + total_reads(8) + the crc tail.
-    if footer_offset < HEADER_LEN as u64
-        // Subtracted, not added: the offset is any 64-bit value the file holds.
-        || body_end
-            .checked_sub(footer_offset)
-            .is_none_or(|room| room < 4 + 8 + footer_crc_tail(encrypted) as u64)
-    {
-        return Err(Error::Malformed("footer offset out of range"));
-    }
     // Read the whole footer body in one shot, then parse and CRC-check it from
     // memory — cheaper and simpler than incremental reads, and lets the CRC guard
     // the index before any offset is dereferenced.
