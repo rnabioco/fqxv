@@ -1,9 +1,7 @@
 # fqxv verify
 
-Check the integrity of a `.fqxv` archive without decoding it or writing any
-output. `verify` validates the CRC-32C checksums the container carries — the
-whole-file checksum, the footer checksum, and every block frame — and reports
-each check in a table.
+Check a `.fqxv` archive for damage without decompressing it. `verify` checks the checksums
+in the archive and reports each check in a table.
 
 ## Usage
 
@@ -24,12 +22,12 @@ a batch; the exit status is non-zero if *any* archive is corrupt or could not be
 
 | Option | Description |
 | --- | --- |
-| `--quick` | Faster, weaker check: validate each block's stored CRC via the footer index (parallel positioned reads) instead of the whole-file digest. |
+| `--quick` | Faster, weaker check: check only the checksum of each block, not that of the whole file. |
 | `--source` | Also decode the archive and compare the FASTQ with the hashes recorded for the source files. Costs a full `decompress`. See [below](#checking-against-the-source). |
 | `--tsv` | Emit tab-separated per-check rows instead of the table (a batch prepends a `file` column). |
 | `--json` | Emit a JSON object instead of the table (a batch emits an array of them). |
-| `--threads <N>` | Worker threads (0 = all cores) for the parallelized CRC pass. |
-| `--password-file <PATH>` | Passphrase for an [encrypted](#encryption) archive's footer-authentication check. Optional even for an encrypted archive — every other check still runs without it. `verify` never prompts interactively (see [Encryption](#encryption)). |
+| `--threads <N>` | Worker threads (0 = all cores). |
+| `--password-file <PATH>` | Passphrase for the end-of-archive check of an [encrypted](#encryption) archive. Optional, since every other check runs without it. `verify` never prompts interactively (see [Encryption](#encryption)). |
 
 ## Output and exit status
 
@@ -67,8 +65,7 @@ triggers a block-by-block scan that names the damaged blocks:
 sample.fqxv: CORRUPT
 ```
 
-`--quick` runs only the per-block payload CRCs, so its table omits the
-`whole-file CRC` row (see the note below on what it trades away).
+`--quick` checks only the blocks, so its table has no `whole-file CRC` row.
 
 ### Machine-readable output
 
@@ -127,29 +124,21 @@ fqxv verify archives/ --tsv | awk -F'\t' '$3=="fail"'
 
 ## Notes
 
-- Without `--source`, `verify` never runs the codecs — the default check reads the archive once and
-  recomputes the whole-file CRC-32C (parallelized across cores), which covers
-  **every** byte: the header, the footer index, the inter-block framing, and
-  every payload. Only when that CRC fails does it make a second pass to localize
+- The default check covers every byte of the archive. If it fails, `verify` goes on to name
   the damaged blocks.
-- `--quick` instead checks only the per-block payload CRCs, reading blocks
-  concurrently from their footer offsets. On a large multi-block archive this is
-  typically a few times faster and still localizes any failure to specific
-  blocks, but it is a **weaker** check: corruption confined to the header,
-  footer, or framing bytes is not detected, and a single-block archive gains no
-  parallelism. The globally-reordered layout has no per-block index, so both
-  modes verify it by decoding into a sink (one `streams (decode)` check).
-- In an archive that codes short reads against a shared reference, `verify` also checks
-  the frames that hold it (`reference frames`), with and without `--quick`. It lists
-  those that `decompress --recover` can repair apart from those that are lost, which
-  cost the blocks that need them.
+- `--quick` is typically a few times faster on an archive with many blocks, but it is a
+  **weaker** check: it misses damage outside the blocks.
+- Archives made with `--order any --no-rescue`, and reordered ones from older releases, are
+  checked by decompressing them (one `streams (decode)` check).
+- Archives of short reads made by default also get a `reference frames` check, for the data
+  that their blocks share. It says which damage `decompress --recover` can repair.
 - To *recover data* from an archive that fails verification rather than just
   detect the damage, use [`decompress --recover`](decompress.md#recovering-a-corrupted-archive),
   which skips the corrupt blocks and decodes the rest.
 
 ## Checking against the source
 
-`compress` [records](compress.md#source-files-and-metadata) a hash (XXH3-128) of the FASTQ in each input file.
+`compress` [records](compress.md#source-files-and-metadata) a hash (XXH3-128) of the FASTQ of each input file.
 `verify --source` decodes the archive and compares, which shows that it still
 gives back the original data, without the original at hand:
 
@@ -164,25 +153,19 @@ archive needs `--password-file`.
 
 ## Encryption
 
-Every check above works on an [encrypted](compress.md#encryption) archive with
-no passphrase — CRC-32C covers whatever bytes are actually on disk, ciphertext
-included, so it needs no key. Pass `--password-file` to additionally run a
-`footer auth tag` check: it proves both that the passphrase is correct and
-that no block was silently dropped from the archive's *tail* — something the
-keyless CRC checks above cannot catch, since an attacker with file-write
-access can always recompute them for a forged, shorter footer. Without
-`--password-file` that one row is reported as `ok` with detail `skipped (no
-passphrase supplied)`, not silently omitted:
+Every check above works on an [encrypted](compress.md#encryption) archive without the
+passphrase. With `--password-file`, `verify` also runs a `footer auth tag` check, which shows
+that the passphrase is right and that no blocks were removed from the end of the archive. The
+other checks cannot show that, because someone who can write to the file can recompute them.
+Without a passphrase the row reads `ok`, with a note that it was skipped:
 
 ```text
 │ footer auth tag │ ok     │ skipped (no passphrase supplied) │
 ```
 
-With the wrong passphrase that row is `not checked` and the verdict is `NOT CHECKED`,
-unless another check found damage. If the passphrase opens the blocks but the footer does
-not match it, the footer was tampered with, and the verdict is `CORRUPT`.
+With the wrong passphrase that row is `not checked` and the verdict is `NOT CHECKED`, unless
+another check found damage. If the passphrase opens the blocks but the footer does not match
+them, the archive was tampered with, and the verdict is `CORRUPT`.
 
-`verify` **never prompts interactively** for this, unlike `compress`/
-`decompress` — a routine `fqxv verify archives/*.fqxv` batch run should never
-block waiting on a TTY. Supply `--password-file` or set `FQXV_PASSWORD`
-explicitly if you want the deeper check.
+`verify` never prompts for a passphrase, so a batch run does not stop to wait. Use
+`--password-file` or `FQXV_PASSWORD`.

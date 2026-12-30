@@ -1,9 +1,8 @@
 # fqxv decompress
 
-Restore FASTQ from a `.fqxv` archive — to a file, to split mate files, or
-streamed to stdout for a pipe. You must choose exactly one destination
-(`-o`, `--split`, or `-Z`); a bare `decompress` with none errors rather than
-flooding the terminal.
+Restore FASTQ from a `.fqxv` archive to a file, to split mate files, or
+streamed to stdout for a pipe. Choose one destination (`-o`, `--split`, or `-Z`). A
+`decompress` with none of these is an error, to keep reads off your terminal.
 
 ![fqxv decompress demo](../images/decompress.gif)
 
@@ -25,13 +24,13 @@ fqxv decompress <INPUT> (-o <OUTPUT> | --split <PREFIX> | -Z)
 | --- | --- |
 | `-o, --output <PATH>` | Interleaved FASTQ output file. A `.gz` extension writes block-gzip (BGZF); any other extension writes plain FASTQ. `-o -` streams to stdout. |
 | `-Z, --stdout` | Stream interleaved, always-raw FASTQ to stdout (for piping into an aligner). Required to write to stdout. |
-| `--split <PREFIX>` | Restore separate per-spot files: `<PREFIX>_R1.fastq.gz … _R<G>.fastq.gz` (block-gzip by default), or the archive's recorded slot labels if it has them. |
-| `--mate-style <auto\|r\|num>` | `--split` labels: `auto` → the archive's recorded slot labels, else `_R1`,`_R2`,… (default); `r` → always `_R1`,`_R2`,…; `num` → always `_1`,`_2`,…. |
+| `--split <PREFIX>` | Restore separate per-spot files: `<PREFIX>_R1.fastq.gz … _R<G>.fastq.gz` (block-gzip by default), or the slot labels recorded in the archive. |
+| `--mate-style <auto\|r\|num>` | `--split` labels: `auto` → the recorded slot labels, else `_R1`,`_R2`,… (default); `r` → always `_R1`,`_R2`,…; `num` → always `_1`,`_2`,…. |
 | `--no-gzip` | Write plain `.fastq` for `--split` instead of the default `.fastq.gz`. |
-| `--fasta` | Write FASTA instead of FASTQ. The quality stream is **skipped, not decoded** — ~12× faster on long-read archives, ~1.3–1.6× single-threaded on short-read Illumina — for k-mer counters, classifiers, and aligners that ignore base qualities. See [below](#sequence-only-decode-fasta). |
-| `--recover` | Best-effort decode of a corrupted archive: skip blocks that fail their CRC and emit the rest. See [below](#recovering-a-corrupted-archive). |
+| `--fasta` | Write FASTA instead of FASTQ. Quality scores are not decoded, which is much faster. For k-mer counters, classifiers and aligners that ignore base qualities. See [below](#sequence-only-decode-fasta). |
+| `--recover` | Best-effort decode of a corrupted archive: skip damaged blocks and write the rest. See [below](#recovering-a-corrupted-archive). |
 | `--any-order` | Let reads come out as they are stored. Only matters for long-read archives whose reads were grouped; see [below](#grouped-long-read-archives). |
-| `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system's), for the same archives. |
+| `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system temporary directory), for the same archives. |
 | `-f, --force` | Overwrite output FASTQ file(s) if they already exist. By default an existing `-o` file or `--split` mate file is left untouched and the command errors before decoding. Ignored when writing to stdout (`-Z` / `-o -`). |
 | `--threads <N>` | Worker threads (0 = all cores). |
 | `--password-file <PATH>` | Passphrase for an [encrypted](#encryption) archive (a single trailing newline stripped). Ignored, with no error, against a plain archive. |
@@ -49,7 +48,7 @@ fqxv decompress reads.fqxv -o reads.fastq
 # to a block-gzip file (BGZF, indexable by tabix/samtools)
 fqxv decompress reads.fqxv -o reads.fastq.gz
 
-# stream interleaved to an aligner (no temp files) — -Z is required for stdout
+# stream interleaved to an aligner (no temp files); -Z is required for stdout
 fqxv decompress sample.fqxv -Z | bwa mem -p ref.fa -
 fqxv decompress sample.fqxv -Z | bowtie2 --interleaved - -x idx
 
@@ -63,18 +62,14 @@ fqxv decompress sample.fqxv --split out
 fqxv decompress sample.fqxv --split out --no-gzip --mate-style num
 #   -> out_1.fastq, out_2.fastq
 
-# sequence-only FASTA, straight into a k-mer counter — the quality stream is
-# never decoded (~12x faster on long-read archives)
+# FASTA, straight into a k-mer counter
 fqxv decompress reads.fqxv --fasta -Z | kmc -fa ...
 ```
 
 ## Reading a remote archive
 
-`decompress` reads `-` from stdin and decodes it as it arrives (it only reads
-forward and stops at the archive's terminator frame), so an archive in S3 or behind
-a URL is read by piping a transfer tool into it. The tool owns the download — auth,
-retries, resume, multipart — and fqxv just decodes the stream; no fqxv network
-dependency, no temp file:
+`decompress -` decodes an archive from standard input as it arrives. To read one from S3 or a
+URL, pipe it in with a transfer tool, which handles authentication and retries:
 
 ```bash
 # S3 with the AWS CLI — uses your normal credentials (IAM instance/task role,
@@ -89,13 +84,11 @@ curl -fsSL "https://my-bucket.s3.amazonaws.com/reads.fqxv?X-Amz-Signature=…" \
 gsutil cat gs://my-bucket/reads.fqxv | fqxv decompress - -o reads.fastq
 ```
 
-A truncated transfer is caught (the decode hits EOF before the terminator frame and
-errors) rather than yielding a silent short prefix. `--recover` and `--split` need a
-seekable file — a stream can't be rewound — so download to a file first for those,
-or decode interleaved (`-Z`) and split downstream.
+A truncated transfer ends in an error. `--recover` and `--split` need a file, so download
+the archive first for those, or decode interleaved with `-Z` and split afterwards.
 
-For programmatic access, the Python bindings read a remote archive without the CLI —
-whole-file streaming (`fqxv.open(response)` / `fqxv.remote.stream(url)`) or fetching
+The Python package can also read a remote archive,
+by streaming the whole file (`fqxv.open(response)` / `fqxv.remote.stream(url)`) or by fetching
 just one column over HTTP range requests (`fqxv.remote.RemoteArchive`). See the
 [Python bindings](../python/index.md).
 
@@ -115,7 +108,7 @@ reads that `--any-order` left as they are stored. `-q` leaves it out.
 
 ## Grouped long-read archives
 
-Long-read archives written without `--fast` may store overlapping reads together instead of in file order (`fqxv info`
+Long-read archives written without `--fast` may store overlapping reads together (`fqxv info`
 shows `read order: preserved (overlapping reads grouped)`). Reads still come out in
 their original order, but the first can only be written once the last block is
 decoded. Up to 2 GiB of FASTQ waits in memory, and more goes to a temporary file
@@ -136,59 +129,36 @@ fqxv decompress hifi.fqxv --any-order -Z | minimap2 -ax map-hifi ref.fa -
 ## Notes
 
 - For a grouped archive, the `-o`/`-Z` (interleaved) output emits `m0, m1, …` per
-  spot — exactly the interleaved layout aligners expect with `-p` /
+  spot, the interleaved layout that aligners expect with `-p` /
   `--interleaved`.
-- `--split` reads the archive's group size from its header and creates that many
+- `--split` reads the group size from the archive header and creates that many
   output files, in the original input order.
-- Newer archives also record each member's **original slot label**
-  when it could be derived from the input file names, and `--mate-style auto` (the
-  default) restores those names. This matters for runs whose read slots are empty
-  over part of the run: their per-slot files are numbered by original slot and can
-  have gaps (`_2` and `_4`, no `_1`/`_3`), so positional naming would silently
-  renumber them to `_1`/`_2`. Pass `--mate-style r` or `num` to force positional
-  names, and note that older archives (and inputs without a recognizable slot
-  token) have no labels to restore and always number positionally.
-- BGZF outputs use a multithreaded block-gzip encoder on the `--threads` pool, so
-  the resulting `.gz` files are valid gzip and additionally support random access
-  via a `.gzi` index (`bgzip`/`samtools`/`tabix`).
+- Where the input file names had labels such as `_2` and `_4`, the archive records them and
+  `--mate-style auto` (the default) uses them again. Pass `--mate-style r` or `num` to number
+  the files in order instead. Archives without recorded labels are always numbered in order.
+- BGZF output is valid gzip and can be indexed for random access (`bgzip`, `samtools`,
+  `tabix`).
 
 ## Integrity
 
-Every decode verifies, per block, the stored CRC-32C (before decode) and an
-xxh3-64 digest of the decoded content (after decode), so on-disk corruption or a
-codec that decodes valid bytes into wrong output is caught rather than emitted. In
-addition, a file `decompress` reads the footer's authoritative read count up front
-and confirms the decode produced exactly that many reads — a truncated archive
-(which also loses its footer) is rejected instead of yielding a short, silent
-prefix. Use [`--recover`](#recovering-a-corrupted-archive) to intentionally salvage
-a damaged archive.
+Every block is checked before and after decoding, so a damaged archive ends in an error and
+not in wrong reads. When reading from a file, `decompress` also checks the number of reads
+against the archive, so a truncated file is refused. Use
+[`--recover`](#recovering-a-corrupted-archive) to salvage a damaged archive.
 
 ## Sequence-only decode (FASTA)
 
-Many analysis tools — k-mer counters, taxonomic classifiers, aligners run without
-base-quality awareness — never look at quality scores. `--fasta` emits single-line
-`>name` + sequence records and **seeks past the quality stream without decoding
-it**, which makes the archive directly usable as sequence input at the quality
-stream's full decode cost saved. The win tracks where decode compute sits: on
-long-read archives the sequence-conditioned quality model dominates, and `--fasta`
-measured **~12× faster** (ONT E. coli, 1 and 16 threads); on short-read Illumina
-the sequence context model shares the cost, for ~1.3–1.6× single-threaded
-(NovaSeq/MiSeq) — at high thread counts short-read decode is bounded by the serial
-output path, so the saving shows up as ~35% less CPU rather than less wall time.
+`--fasta` writes `>name` and the sequence on one line each, and does not decode the quality
+scores. In tests this was about 12× faster on a Nanopore archive and 1.3 to 1.6× faster on
+Illumina archives on one thread.
 
 ```bash
 fqxv decompress reads.fqxv --fasta -o reads.fasta
 fqxv decompress reads.fqxv --fasta -Z | kmc -fa @/dev/stdin out workdir
 ```
 
-Records come back in the same order (and for grouped archives, the same
-interleaving) a full decompress would emit. Integrity: every stream that **is**
-decoded keeps its per-block content-digest check; the skipped quality stream's
-digest cannot be checked (its content is never reconstructed), so `fqxv verify`
-remains the tool for whole-archive integrity. Programmatic equivalents:
-`decompress_fasta` and the stream-selective `decompress_records_select` /
-`RecordReader::with_selection` (names / sequence / quality, each independently
-selectable) in the Rust API.
+Records come in the same order as from a full decompression. The quality scores that are
+skipped are also not checked, so use [`fqxv verify`](verify.md) to check a whole archive.
 
 ## Recovering a corrupted archive
 
@@ -199,11 +169,8 @@ everything that is still intact instead of failing outright:
 fqxv decompress --recover damaged.fqxv -o recovered.fastq
 ```
 
-Because blocks are independent and the footer's row-group index records each
-block's absolute offset, a block that fails its CRC (or won't decode) is skipped
-by seeking straight to the next one — one bad byte costs a single row group, not
-the whole file. Each skipped block is logged with the reads lost, and a summary
-is printed at the end:
+Damaged blocks are skipped, so damage in one place costs one block and not the whole file.
+Each skipped block is reported with the number of reads lost:
 
 ```text
 warning: skipping corrupt block block=6 off=1222390 reads_lost=5000 error=corrupted fqxv data: block 6 (crc mismatch)
@@ -215,50 +182,23 @@ decompressed damaged.fqxv -> recovered.fastq
 
 Notes and limits:
 
-- Output is interleaved FASTQ, exactly like a normal `decompress`; `--recover`
-  cannot be combined with `--split`.
-- The exit status is `0` when anything was recovered, so look at the warnings. It is
-  `1`, and no output file is written, when the archive is damaged and no reads could be
-  recovered.
-- Recovery applies to the **plain** layout only. A globally-clustered
-  [reordered](../design/container.md#reordered-archives) archive is all-or-nothing
-  (its streams are mutually dependent) and returns an error directing you to a
-  plain `decompress`.
-- **A lost footer is handled.** When the footer index is unreadable — the common
-  truncated-download case, which also takes the trailing blocks with it — recovery
-  falls back to scanning for each block's sync marker, so it resynchronizes past a
-  corrupt length prefix or a bad block and still recovers every intact block. The
-  per-block read counts are gone with the footer, so how many reads are missing cannot
-  be known, and a warning says so. The scan stops with an error if false markers make it
-  check more than 16 times the size of the file, which only a crafted file does; what was
-  recovered before that has been written. **Not for an [encrypted](#encryption)
-  archive**, though: an encrypted block's decryption key is derived from its
-  position in the archive, and marker-scanning cannot reliably recover that position
-  once the footer (which records it directly) is gone — recovery on an encrypted
-  archive requires an intact footer and the right passphrase, and errors otherwise rather than risk
-  decrypting blocks under the wrong position. Recompress from source if both are
-  lost.
-
-- An archive that codes short reads against a **shared reference** (the default for
-  short reads) stores it in frames between the blocks. A frame with one short run of
-  damage is repaired. If one is lost, the blocks that need it are skipped,
-  which can be all that follow. Both are reported:
-
-    ```text
-    warning: repaired 1 damaged reference frame(s) — nothing is lost by that, but recompress the output to have an intact archive
-    warning: 1 reference frame(s) could not be repaired — blocks that need them are skipped
-    ```
-
-    Without a footer, "reads lost" counts the reads of the skipped blocks that are
-    themselves intact. An encrypted archive needs its footer here too.
+- Output is interleaved FASTQ, as from a normal `decompress`. `--recover` cannot be
+  combined with `--split`.
+- The exit status is `0` when anything was recovered, so read the warnings. It is `1`, and no
+  output file is written, when the archive is damaged and no reads could be recovered.
+- **A truncated file** has lost the index at its end. The remaining blocks are still found
+  and recovered, but the number of missing reads cannot be known.
+- **Archives of short reads made by default** store a reference that their blocks share.
+  `fqxv` can repair a short run of damage in it. If part of it is lost beyond repair, the
+  blocks that need that part are skipped, which can be all that follow.
+- **Encrypted archives** can be recovered only if the index at the end is intact. If it is
+  lost, compress the source again.
+- An archive made with `--order any --no-rescue`, or a reordered one from an older release,
+  cannot be partly recovered. `decompress` without `--recover` is the only way to read it.
 
 ## Encryption
 
-`--password-file <PATH>` supplies the passphrase for an [encrypted](compress.md#encryption)
-archive; without it, `decompress` falls back to the `FQXV_PASSWORD` environment
-variable, then — for a seekable file input on a real terminal — an interactive
-hidden prompt. stdin input (`-`) can't pause mid-stream to prompt, so it relies on
-`--password-file`/`FQXV_PASSWORD` or errors clearly. A passphrase against a
-*plain* archive is simply unused, no error. See
-[`compress --encrypt`](compress.md#encryption) for the full passphrase-precedence
-rules and the format's design.
+`--password-file <PATH>` gives the passphrase of an [encrypted](compress.md#encryption)
+archive. Without it, `decompress` uses the `FQXV_PASSWORD` environment variable, and then, for
+a file on a terminal, asks for it. With standard input (`-`) it cannot ask. A passphrase
+given for an unencrypted archive is ignored.

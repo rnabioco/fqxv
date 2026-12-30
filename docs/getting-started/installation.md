@@ -7,7 +7,7 @@
 ## Bioconda
 
 `fqxv` is packaged on [Bioconda](https://bioconda.github.io/), which is the
-easiest way to get it into a project environment.
+easiest way to get it.
 
 With [pixi](https://pixi.sh):
 
@@ -15,7 +15,7 @@ With [pixi](https://pixi.sh):
 pixi add bioconda::fqxv
 ```
 
-With `conda` (or `mamba`/`micromamba`) — Bioconda needs the `conda-forge`
+With `conda` (or `mamba`/`micromamba`). Bioconda needs the `conda-forge`
 channel alongside it:
 
 ```bash
@@ -43,16 +43,12 @@ dependencies:
   - fqxv=0.9.0
 ```
 
-The recipe carries a `run_exports` pin on the minor version, so while `fqxv` is
-pre-1.0 an environment solved against it stays on the minor series it was built
-with. That pin is about the *CLI surface*, which is still 0.x — the on-disk
-format is stable at 1.0 and archives stay readable across releases regardless.
+Archives written by one release stay readable by later ones, whichever version you pin.
 
 ## Containers
 
-Because fqxv is on Bioconda, [BioContainers](https://biocontainers.pro/)
-automatically publishes a Docker/Singularity image for every release — no local
-build required.
+[BioContainers](https://biocontainers.pro/) publishes a Docker and Singularity image of
+every Bioconda release.
 
 ```bash
 # Docker / Podman
@@ -64,18 +60,12 @@ singularity run \
   https://depot.galaxyproject.org/singularity/fqxv:0.9.0--hfa8f182_0 fqxv --help
 ```
 
-quay.io publishes no `latest` tag for Bioconda-derived images, so a tag has to
-name a concrete `<version>--<build>` that really exists. The pins here track the
-current Bioconda release and are refreshed weekly by a CI job
-(`.github/workflows/bioconda-sync.yml`). BioContainers builds an image a day or
-two behind a new release, so just after a release the tag here may still name
-the previous version — see
-[quay.io](https://quay.io/repository/biocontainers/fqxv?tab=tags) for every
-published `<version>--<build>` tag.
+There is no `latest` tag, so you have to name a full `<version>--<build>` tag. The tags
+are listed on [quay.io](https://quay.io/repository/biocontainers/fqxv?tab=tags). A new
+release can take a day or two to appear there.
 
-The image carries only the `fqxv` CLI. Mount your working directory (the `-v`
-above) so `fqxv` can read the FASTQ and write the archive back out; Singularity
-bind-mounts `$PWD` by default.
+The image holds only the `fqxv` command. Mount your working directory, as `-v` does above;
+Singularity mounts `$PWD` by default.
 
 ## Nextflow
 
@@ -100,24 +90,17 @@ process FQXV_COMPRESS {
 }
 ```
 
-Pin the version for reproducibility, as above. Dropping the version from the
-`conda` directive (`conda 'bioconda::fqxv'`) resolves to whatever is current in
-Bioconda instead, which is convenient for ad-hoc runs but makes the pipeline
-non-reproducible.
+Pass `--threads ${task.cpus}` to keep `fqxv` within the cores that the executor allocated.
+The archive is the same on any number of threads. `--verify` decodes each new archive before
+reporting success, which is worth the time in a pipeline that deletes its FASTQ afterwards.
+The default mode needs much more memory than `--fast` on large inputs (see [Choosing a
+mode](../cli/compress.md#choosing-a-mode)).
 
-Pass `--threads ${task.cpus}` so `fqxv` respects the executor's allocation
-rather than its default of all the cores it can see. Output is deterministic regardless of
-thread count, so the same input still produces a byte-identical archive when the
-allocation changes. `--verify` re-decodes the fresh archive and only commits it
-on a clean round-trip, which is worth the time in a pipeline that deletes its
-FASTQ afterwards.
-
-The same shape works for Snakemake (`conda:` / `container:` directives) and for
-WDL/CWL (`docker:` runtime).
+The same image and Bioconda package work with Snakemake, WDL and CWL.
 
 ## Prebuilt binaries
 
-Every release attaches a static `fqxv` binary per platform to its [GitHub
+Every release has a `fqxv` binary for each platform to its [GitHub
 Release](https://github.com/rnabioco/fqxv/releases), plus a `SHA256SUMS.txt`:
 
 | Asset | Platform |
@@ -135,104 +118,41 @@ tar xzf fqxv-$VER-x86_64-unknown-linux-musl.tar.gz
 mv fqxv ~/.local/bin/
 ```
 
-The binaries are built for each target's generic baseline; `fqxv-rans` picks its
-AVX2/AVX-512 paths at runtime, so one binary runs on old and new CPUs alike.
-Reach for these when you want a single static file with no environment manager
-around it — Windows is binary-only, since Bioconda does not target it.
+One binary runs on old and new CPUs, and uses AVX2 or AVX-512 where the CPU has them.
+Windows is available only this way.
 
-## Prerequisites (building from source)
+## Building from source
 
-- Rust 1.95 or later (the workspace MSRV)
-- Cargo (comes with Rust)
+You need Rust 1.95 or later. To install the latest code from the repository into
+`~/.cargo/bin`:
 
-## Building the CLI
+```bash
+cargo install --git https://github.com/rnabioco/fqxv fqxv-cli
+fqxv --version
+```
+
+Or build a checkout:
 
 ```bash
 git clone https://github.com/rnabioco/fqxv.git
 cd fqxv
-cargo build --release
+cargo build --release          # the binary is target/release/fqxv
 ```
 
-The binary is at `target/release/fqxv`. Copy it onto your `PATH`:
+On x86-64 Linux a build in a checkout links with `lld`, which must be installed, and the
+binary needs a CPU with AVX2.
 
-```bash
-cp target/release/fqxv ~/.local/bin/
-```
-
-Or install it into `~/.cargo/bin` without keeping a checkout:
-
-```bash
-cargo install --git https://github.com/rnabioco/fqxv fqxv-cli
-```
-
-Verify:
-
-```bash
-fqxv --version
-fqxv --help
-```
-
-## Using the crates
-
-`fqxv` is a Cargo workspace of one-crate-per-algorithm codecs plus the `fqxv`
-container library. Depend on whichever layer you need:
-
-```toml
-[dependencies]
-# the whole archiver (container + all codecs)
-fqxv = { git = "https://github.com/rnabioco/fqxv.git" }
-
-# or an individual codec
-fqxv-rans     = { git = "https://github.com/rnabioco/fqxv.git" }  # rANS Nx16
-fqxv-range    = { git = "https://github.com/rnabioco/fqxv.git" }  # range coder
-fqxv-fqzcomp  = { git = "https://github.com/rnabioco/fqxv.git" }  # quality model
-fqxv-seq      = { git = "https://github.com/rnabioco/fqxv.git" }  # sequence model
-fqxv-tokenizer= { git = "https://github.com/rnabioco/fqxv.git" }  # read-name tokenizer
-fqxv-reorder  = { git = "https://github.com/rnabioco/fqxv.git" }  # read clustering
-fqxv-lroverlap= { git = "https://github.com/rnabioco/fqxv.git" }  # long-read overlap codec
-fqxv-shortref = { git = "https://github.com/rnabioco/fqxv.git" }  # short reads against a shared reference
-fqxv-qtable   = { git = "https://github.com/rnabioco/fqxv.git" }  # static-table coding of four-value qualities
-fqxv-crypt    = { git = "https://github.com/rnabioco/fqxv.git" }  # archive encryption (RustCrypto)
-fqxv-align    = { git = "https://github.com/rnabioco/fqxv.git" }  # banded alignment / WFA
-fqxv-bytes    = { git = "https://github.com/rnabioco/fqxv.git" }  # shared byte primitives
-fqxv-dna      = { git = "https://github.com/rnabioco/fqxv.git" }  # shared nucleotide primitives
-```
-
-(`fqxv-bytes` and `fqxv-dna` are leaf crates of the LEB128/zig-zag and 2-bit
-ACGT/revcomp primitives the codec crates share; the codecs pull them in
-transitively, so you rarely depend on them directly.)
-
-The crates are not published to crates.io — distribution is the CLI binaries
-above and the Python package below — so depend on them by git.
-
-Every crate is dual-licensed **MIT OR Apache-2.0**.
+The Rust crates are not on crates.io. To use them as a library, see [Using the
+crates](../design/index.md#using-the-crates).
 
 ## Python
 
-A read-only Python package reads `.fqxv` archives directly — see the
-[Python API](../python/index.md):
+A separate, read-only package reads `.fqxv` archives from Python (see the [Python
+API](../python/index.md)):
 
 ```bash
 uv pip install fqxv
 ```
 
-It ships abi3 wheels on [PyPI](https://pypi.org/project/fqxv/) and is separate
-from the Bioconda CLI package: install both if you want to compress from the
-shell and read archives from Python.
-
-## Development
-
-```bash
-cargo nextest run --workspace   # unit + property tests (CI uses --profile ci)
-cargo test --doc --workspace    # doctests (nextest does not run these)
-cargo clippy --workspace --all-targets --features fqxv-rans/bench
-cargo fmt --all
-```
-
-CI runs the same set with `RUSTFLAGS=-Dwarnings`, plus a build against the 1.95
-MSRV.
-
-Benchmarks (against gzip / zstd / xz / fqz_comp / fqzcomp5 / SPRING / CoLoRd)
-live under `bench/` and run in the `bench` [pixi](https://pixi.sh) environment
-declared in the root `pixi.toml` (`pixi install -e bench`); see the repository
-`bench/README.md`.
+Install both this and the command if you want to compress in the shell and read archives in
+Python.

@@ -1,44 +1,21 @@
 # Benchmarks
 
-Field comparison against general-purpose and FASTQ-specific compressors on two
-real Illumina RNA-seq runs spanning both quality regimes. Produced by the
-harness in `bench/`, 4M-read subsets, 44 threads per tool, single node.
-[Long reads](#long-reads-ont-pacbio) are measured separately, against CoLoRd.
-How decompression throughput scales with thread count is measured separately in
-[Decode scaling](decode-scaling.md).
+How `fqxv` compares with general-purpose and FASTQ compressors on size, speed and memory.
+Results depend on the data (WGS or RNA-seq, coverage, full-range or binned qualities), so
+try it on your own files. Decompression on many threads has [its own page](decode-scaling.md).
 
-!!! note
-    Ratios and throughput vary with data type (WGS vs RNA-seq), coverage, and
-    quality regime (full-range vs binned). Run the `bench/` harness on your own
-    libraries before drawing conclusions.
+The tables compare three lossless modes of `fqxv`:
 
-!!! note "Provenance"
-    Measured 2026-12-30 with v0.10.0 (commit `ac46eb3`), every tool
-    included, except where a figure says otherwise. Every time and memory figure is one
-    run, alone on its node, reading and writing the node's own disk; all those nodes have
-    Xeon Gold 6240R CPUs. The Illumina tables are
-    **4M-read subsets**; the whole-file per-dataset matrix, the source of the
-    ratios quoted in the README, lives in the repository's `bench/RESULTS.md`, along
-    with MiSeq, MGI/BGISEQ and miRNA rows this page does not cover. Its ratios are
-    higher because ratio grows with file size. Field-tool versions are whatever the
-    repository's `pixi.lock` pins for the `bench` environment (`pixi list -e bench`).
+- **`fqxv`** (the default): the smallest archive that gives everything back.
+- **`fqxv --fast`**: faster and much lighter on memory, also keeps everything.
+- **`fqxv --order shuffle`**: keeps sequences and qualities but discards read order and
+  replaces names with numbers (mates stay together). SPRING also discards order, but keeps
+  names. These rows add `-l 9`.
 
-`fqxv` has three lossless operating points and, uniquely among the tools here, is
-**deterministic** (byte-identical output regardless of thread count):
+## What the default costs
 
-- **`fqxv`** (the default) — the smallest archive that gives everything back. It looks
-  for redundancy across reads: short reads are coded against a
-  [shared reference](design/shared-reference.md) assembled from them, and
-  [overlapping long reads are grouped](design/longread.md#grouping-reads-into-blocks).
-- **`fqxv --fast`** — block-local, preserves everything.
-- **`fqxv --order shuffle`** — reads come back as the same sequence+quality multiset but
-  **renumbered** (original names and order discarded; mates stay together). SPRING discards the order too, but
-  keeps the names. The rows here add `-l 9`.
-
-### What the default costs
-
-The default buys its ratio with memory and time. On a 30x human genome (HG001), 32
-threads:
+The default spends memory and time to get a smaller archive. On a 30x human genome (HG001),
+32 threads:
 
 | | Archive | Peak memory | Compress |
 | --- | ---: | ---: | ---: |
@@ -46,16 +23,14 @@ threads:
 | `fqxv --fast` | 31.65 GB | **10.1 GB** | **4 min 38 s** |
 | `fqxv --order shuffle` | **8.82 GB** | 36.2 GB | 21 min 57 s |
 
-The default's archive is 3.2× smaller than `--fast`'s, for 3.5× the memory and 3.3× the time. All three
-round trips matched. These figures are from `5a24677`. **On a smaller machine, use `--fast`.**
+The default archive is 3.2× smaller than the `--fast` one, for 3.5× the memory and 3.3× the
+time. **On a smaller machine, use `--fast`.** On the 4M-read sets below the default peaks at
+5.2 to 6.1 GB and `--fast` at 2.3 to 2.5 GB.
 
-On the 4M-read subsets below the default peaks at 5.2 to 6.1 GB and `--fast` at 2.3 to
-2.5 GB.
+## NovaSeq 6000, binned quality (DRR174812), 4M reads, 572 Mbase
 
-## NovaSeq 6000, binned quality (DRR174812) — 4M reads, 572 Mbase
-
-![NovaSeq compression ratio — fqxv vs the field](images/illumina_ratio_novaseq.dark.png)
-![NovaSeq compression ratio — fqxv vs the field](images/illumina_ratio_novaseq.light.png)
+![NovaSeq compression ratio: fqxv vs the field](images/illumina_ratio_novaseq.dark.png)
+![NovaSeq compression ratio: fqxv vs the field](images/illumina_ratio_novaseq.light.png)
 
 *Compression ratio (higher is better); fqxv modes in teal. Full numbers below.*
 
@@ -70,17 +45,17 @@ On the 4M-read subsets below the default peaks at 5.2 to 6.1 GB and `--fast` at 
 | xz -9 | 9.0× | 10 MB/s | **777 MB/s** | 6.8 GB | yes | — |
 | gzip | 5.0× | **383 MB/s** | 380 MB/s | <0.1 GB | yes | — |
 
-![NovaSeq compress throughput — fqxv vs the field](images/illumina_speed_novaseq.dark.png)
-![NovaSeq compress throughput — fqxv vs the field](images/illumina_speed_novaseq.light.png)
+![NovaSeq compress throughput: fqxv vs the field](images/illumina_speed_novaseq.dark.png)
+![NovaSeq compress throughput: fqxv vs the field](images/illumina_speed_novaseq.light.png)
 
 *Compress throughput in MB/s (higher is faster); fqxv modes in teal. `--fast` runs at 93% of
 the speed of gzip (`pigz`) for twice its ratio. The default is 1.7× as fast as SPRING, 1.6× as
 fast as fqz_comp, and 16 to 18× as fast as zstd -19 and xz -9.*
 
-## GAIIx, full-range quality (SRR453566) — 4M reads, 385 Mbase
+## GAIIx, full-range quality (SRR453566), 4M reads, 385 Mbase
 
-![GAIIx compression ratio — fqxv vs the field](images/illumina_ratio_gaiix.dark.png)
-![GAIIx compression ratio — fqxv vs the field](images/illumina_ratio_gaiix.light.png)
+![GAIIx compression ratio: fqxv vs the field](images/illumina_ratio_gaiix.dark.png)
+![GAIIx compression ratio: fqxv vs the field](images/illumina_ratio_gaiix.light.png)
 
 *Compression ratio (higher is better); fqxv modes in teal. Full numbers below.*
 
@@ -95,32 +70,25 @@ fast as fqz_comp, and 16 to 18× as fast as zstd -19 and xz -9.*
 | zstd -19 | 6.00× | 13 MB/s | **637 MB/s** | 3.4 GB | yes | — |
 | gzip | 3.77× | **416 MB/s** | 287 MB/s | <0.1 GB | yes | — |
 
-## Reading the numbers
+## What the short-read tables show
 
-- **The default is smaller than SPRING on both datasets** (24.4× vs 22.0× and 10.85× vs
-  10.32×) while keeping read order, which SPRING does not. It compresses 1.7× as fast on
-  NovaSeq and 2.6× as fast on the full-range set, and decompresses 1.8 to 2.3× as fast.
-- **`fqxv --order shuffle` is the smallest here**: 16 to 17% smaller than the default, in
-  1.2 to 1.3 times the time and less memory. SPRING keeps the
-  read *names*, which cost it 12.4 MB on the full-range set and almost nothing on NovaSeq;
-  shuffle is ahead by more than that.
-- **Neither holds everywhere.** On the hardest short-read case in the wider matrix
-  (MGI/BGISEQ, `bench/RESULTS.md`) SPRING is still smaller, and on 22 bp miRNA reads the
-  default (10.23×) is behind SPRING (12.22×) and fqz_comp (12.94×). There
-  `--order shuffle` is the smallest, at 15.14×.
-- **The default decodes faster than `--fast`**, by 1.5× on the full-range set and 2.6× on
-  NovaSeq, and faster than gzip on both. zstd and xz are still faster; see
-  [Decode scaling](decode-scaling.md).
-- **`--fast` trades ratio for speed**: still ahead of fqz_comp, zstd and xz on ratio, at
-  over 90% of the compress speed of gzip.
-- **Determinism and verified losslessness are `fqxv`'s alone here.** Every `fqxv`
-  archive round-trips its exact content (sequence+quality multiset, and names in
-  the order-preserving modes); `fqz_comp` fails the content round-trip in this harness
-  on both sets.
-- **Lossy quality is a separate tier.** `fqxv --quality-bin bin8|bin4|bin2` and
-  SPRING's `ill_bin` / `binary` modes quantize quality for more ratio; compare
-  those against each other, not against the lossless rows above. See
-  [Lossy quality](#lossy-quality).
+- **The default is smaller than SPRING on both sets** (24.4× against 22.0×, and 10.85×
+  against 10.32×) and keeps read order. It compresses 1.7× as fast on NovaSeq and 2.6× as
+  fast on GAIIx, and decompresses 1.8 to 2.3× as fast.
+- **`--order shuffle` is the smallest**, 16 to 17% smaller than the default, in 1.2 to 1.3
+  times the time and with less memory. SPRING keeps read names, which cost it 12.4 MB on the
+  GAIIx set and almost nothing on NovaSeq. The lead of shuffle is larger than that.
+- **SPRING is still smaller on some data.** It wins on an MGI/BGISEQ set
+  ([`bench/RESULTS.md`](https://github.com/rnabioco/fqxv/blob/main/bench/RESULTS.md)). On
+  22 bp miRNA reads the default (10.23×) is behind SPRING (12.22×) and fqz_comp (12.94×),
+  and `--order shuffle` is the smallest at 15.14×.
+- **The default decompresses faster than `--fast`**, 1.5× on GAIIx and 2.6× on NovaSeq, and
+  faster than gzip on both. zstd and xz are faster still (see [Decode
+  scaling](decode-scaling.md)).
+- **`--fast` trades size for speed**: a smaller archive than fqz_comp, zstd and xz, at over
+  90% of the compression speed of gzip.
+- **Every `fqxv` archive gave back the original content** (sequences and qualities, plus
+  names in the order-preserving modes). `fqz_comp` failed that check on both sets.
 
 ## Long reads (ONT / PacBio)
 
@@ -129,30 +97,28 @@ common uses (contig assembly, mRNA isoform discovery) are not single-base assays
 [quality binning](#lossy-quality) is usually a sensible choice. Variant calling and
 similar single-base work is where qualities can still matter.
 
-Long-read FASTQ compresses correctly today — read lengths are `u32` end to end,
-blocks are cut by a raw-byte budget so ragged reads still parallelize, and the
-short-read reorder codec auto-disables. Long-read blocks pick a sequence codec per
-block from several candidates and keep the smallest (see
-[the sequence codecs](#the-sequence-codecs) below), so no block ever regresses
-below the within-read order-k model.
+The tables below compare lossless archives with CoLoRd `-q org`, its lossless quality mode,
+in the mode for the platform (`compress-ont` or `compress-pbhifi`), at its default priority
+and at `-p ratio`, its best-ratio preset. Sizes are in MB (10⁶ bytes); totals include read
+names, and bits/base counts sequence only.
 
-The tables below compare against CoLoRd `-q org` (its lossless quality mode),
-using the subcommand for the platform (`compress-ont` or `compress-pbhifi`), at
-its default priority and at `-p ratio`, its best-ratio preset. CoLoRd's sequence
-and quality columns are the stream sizes it reports itself; fqxv's come from
-`fqxv info`. Totals also include names and container overhead. Sizes are decimal
-MB (bytes ÷ 10⁶); bits/base is sequence only, over the true base count.
+!!! note
 
-![Long-read compression ratio — fqxv vs CoLoRd](images/longread_ratio.dark.png)
-![Long-read compression ratio — fqxv vs CoLoRd](images/longread_ratio.light.png)
+    The Nanopore figures on this page were measured with v0.10.0. The default and `--level 9`
+    have since changed how they [compress Nanopore
+    sequence](design/longread.md#the-k-mer-graph-coder): archives are 2 to 6% smaller and
+    decompress 1.8 to 3.5 times as slowly. `--fast` is unchanged.
 
-*Whole-file ratio (higher is better); fqxv in teal. Bars are lossless, fqxv's default
-against CoLoRd `-p ratio -q org`, except the two marked **lossy**: fqxv's default with
-`--quality-bin ont` and CoLoRd's default lossy quality (at its default priority). Those
+![Long-read compression ratio: fqxv vs CoLoRd](images/longread_ratio.dark.png)
+![Long-read compression ratio: fqxv vs CoLoRd](images/longread_ratio.light.png)
+
+*Whole-file ratio (higher is better); fqxv in teal. Bars are lossless, the fqxv default
+against CoLoRd `-p ratio -q org`, except the two marked **lossy**: the fqxv default with
+`--quality-bin ont` and the default lossy quality of CoLoRd (at its default priority). Those
 two discard quality detail (mean \|Δ\| 3.35 and 2.64 Phred), so compare them only with
 each other.*
 
-**`ecoli_ont`** (DRR205413, 301 Mbase, 21,140 reads, mean Q≈11.5 — noisy older
+**`ecoli_ont`** (DRR205413, 301 Mbase, 21,140 reads, mean Q≈11.5, noisy older
 basecaller):
 
 | Tool | Ratio | Total | Sequence | Quality | Sequence bits/base |
@@ -163,9 +129,8 @@ basecaller):
 | `fqxv --fast` | 3.08× | 196.4M | 38.6M | 157.7M | 1.025 |
 | CoLoRd (default) | 3.05× | 197.9M | 31.4M | 166.5M | 0.833 |
 
-On Nanopore the default is not the smallest mode: it keeps the blocks and quality
-segments of `--fast`, which decode in parallel. `-l 9` gives that up for 1.4% of the
-archive.
+On Nanopore the default is not the smallest mode. It gives up 1.4% to `-l 9` in order to
+decompress on many threads.
 
 **`ecoli_hifi`** (SRR11434954 subset, Sequel II, 1.55 Gbase, mean Q≈27, ~300×):
 
@@ -194,22 +159,19 @@ archive.
 | CoLoRd `-p ratio` | 21.48× | 59.3M | **3.8M** | 52.0M | **0.050** |
 | CoLoRd (default) | 20.08× | 63.5M | 4.3M | 55.6M | 0.057 |
 
-CoLoRd's default priority is `-p memory`. Its third preset, `-p balanced`, falls
-between the two shown: 3.09× on ONT, 4.69× on `ecoli_hifi`, 28.68× on Revio WGS
-and 20.17× on the amplicon set. Those four figures are from 2026-12-24, and CoLoRd's stream
-sizes from 2026-12-26. Neither was measured again; the other CoLoRd archives came out the same
-size as then, to within 0.01%.
+The default priority of CoLoRd is `-p memory`. Its third preset, `-p balanced`, falls between
+the two shown: 3.09× on ONT, 4.69× on `ecoli_hifi`, 28.68× on Revio WGS and 20.17× on the
+amplicon set.
 
-What the streams show:
+In summary:
 
-- **fqxv is smaller than CoLoRd on all three HiFi sets**: by 17% on Revio WGS, 10% on
-  the amplicon set and 7% on `ecoli_hifi`, against `-p ratio`. On ONT the default is
+- **On PacBio HiFi fqxv is smaller than CoLoRd on all three sets**: by 17% on Revio WGS, 10%
+  on the amplicon set and 7% on `ecoli_hifi`, against `-p ratio`. On Nanopore the default is
   0.3% larger, and `-l 9` is 1.1% smaller.
-- **Quality is where fqxv leads**, on every set: by 7.3% on `ecoli_hifi`, 12% on the
+- **fqxv stores quality scores smaller on every set**: by 7.3% on `ecoli_hifi`, 12% on the
   amplicon set, 24% on Revio WGS and 3.5% on ONT.
-- **CoLoRd still codes sequence smaller on three of the four sets.** The exception is
-  Revio WGS, where grouping overlapping reads takes fqxv's sequence stream from 77.2M
-  to 29.2M.
+- **CoLoRd stores sequence smaller on three of the four sets.** The exception is Revio WGS,
+  where grouping overlapping reads takes the sequence from 77.2M to 29.2M.
 
 ### Long-read speed
 
@@ -221,68 +183,29 @@ Compress seconds and peak memory, 16 threads:
 | `fqxv --fast` | **22 s**, 6.6 GB | **102 s**, 15.3 GB | **75 s**, 10.8 GB | **57 s**, 5.0 GB |
 | CoLoRd `-p ratio` | 48 s, **3.2 GB** | 301 s, **3.7 GB** | 94 s, **4.1 GB** | 167 s, **2.9 GB** |
 
-**`--fast` compresses faster than CoLoRd's best-ratio preset on all four sets, and the default
-on two of them.** fqxv takes 1.8 to 4.1 times the memory. CoLoRd's default priority,
+**`--fast` compresses faster than the best-ratio preset of CoLoRd on all four sets, and the default
+on two of them.** fqxv takes 1.8 to 4.1 times the memory. The default priority of CoLoRd,
 `-p memory`, is quicker than its `-p ratio` and was not timed under the same conditions.
 
-**On HiFi, whether the default is worth its time depends on coverage.** On Revio WGS its
-archive is 40% smaller than `--fast`'s for 1.5 times the time. On the two sets where a shared reference
-already covers the reads it gains 0.4% (`ecoli_hifi`) and nothing (amplicon) for 1.4 to 1.6×
-the time: use `--fast` there.
-
-### The sequence codecs
-
-Long-read blocks are coded by up to four sequence methods and the **smallest is
-kept per block**, so selection is automatic and a block can never regress below the
-within-read order-k model. All are clean-room Rust, byte-identical across thread
-counts, and every archive round-trips (per-block content digest plus
-`compress --verify`). Three of them are the long-read levers, each tuned to a
-different coverage/error regime:
-
-- **Shared whole-file overlap reference** — the high-coverage HiFi lever
-  (`fqxv-lroverlap`: minimizers → overlaps → consensus → per-read banded edit
-  script → rANS). The container assembles **one** consensus over the whole file,
-  stores it once in a framed region before the first block, and codes every block's
-  reads against that frozen frame — so a read codes identically no matter which
-  block holds it, and blocks stay independently decodable. On `ecoli_hifi` (120k
-  reads, 1.55 Gbase, ~300×) this puts the sequence stream at **0.064 bits/base**,
-  a ~10× shrink over the within-read model, and 0.053 with reads grouped by default. Storing the
-  reference once instead of per block was the whole gap to the harness result.
-  CoLoRd in HiFi mode still codes this stream smaller (0.046–0.050 bits/base).
-- **Raw large-window LZMA** — an ordinary-coverage lever. A real genome at typical
-  (not 300×) coverage carries **exact** cross-read matches that neither the
-  within-read model nor a per-block voted consensus can reach. On the **Revio
-  WGS** run (`hifi_revio_wgs`, SRR36938642, 1.35 Gbase) it cut the sequence stream
-  from **1.391 to 0.683 bits/base**, taking the whole archive from **9.7× to 17×**.
-- **Multi-reference tiling + anchor-restricted coding** — the Nanopore lever,
-  offered on PacBio too since #301. Each read is coded against earlier *raw* reads
-  with best-of-N reference selection (by default and at `-l 9`), which pays where a
-  read sits closer to another single read than to a divergent consensus. Rather
-  than re-aligning the whole read, the coder seeds minimizers, chains them, and
-  aligns only the short inter-anchor gaps (CoLoRd-style). On ONT, `-l 9` sequence is
-  **0.887 bits/base**. On Revio WGS it took the stream from 0.683 to **0.553**
-  when it was added. The [match model](design/longread.md#the-match-model) then took it to
-  0.457, and grouping reads to **0.173**, where the archive is 38.5×.
-
-See [Long-read support](design/longread.md) for the full analysis.
+**On HiFi, whether the default is worth its time depends on coverage.** On Revio WGS, at
+ordinary coverage, its archive is 40% smaller than that of `--fast` for 1.5 times the time.
+On the high-coverage and amplicon sets it gains 0.4% and nothing for 1.4 to 1.6× the time, so
+use `--fast` there.
 
 ## Lossy quality
 
-`--quality-bin` rounds qualities for a smaller archive; sequence, names and order are
-kept. The tables give the compression ratio of **default-mode** archives, lossless
-against binned, with the mean absolute quality error per base (mean \|Δ\|, Phred) in
-parentheses or beside it. They were made with the v0.10.0 release binary on the whole
-files of the wider matrix (R1 alone for the paired runs), so the ratios differ from the
-4M-read tables above. The mean error depends on the table, not the mode.
+`--quality-bin` rounds quality scores for a smaller archive; sequences, names and order are
+kept. The tables give the ratio of **default-mode** archives of whole files (R1 alone for
+paired runs), so they differ from the 4M-read tables above. The mean absolute error per base
+(mean \|Δ\|, Phred) is in parentheses or in its own column.
 
 | Short-read set | lossless | `bin8` | `bin4` | `bin2` |
 | --- | ---: | ---: | ---: | ---: |
 | NovaSeq 6000 (DRR174812) | 27.76× | 27.76× (0.21) | 27.76× (2.85) | 41.44× (0.67) |
 | GAIIx (SRR453566) | 10.53× | 17.98× (1.18) | 31.30× (2.61) | 35.66× (3.47) |
 
-The NovaSeq run already has only four quality values. `bin8` and `bin4` change some of
-them but merge none, so the archive does not shrink: there they cost accuracy for
-nothing.
+The NovaSeq run already has only four quality values. `bin8` and `bin4` change some of them
+but merge none, so there they lose accuracy without making the archive smaller.
 
 | Long-read set | table | lossless | binned | mean \|Δ\| |
 | --- | --- | ---: | ---: | ---: |
@@ -291,76 +214,60 @@ nothing.
 | `hifi_revio_wgs` | `hifi` | 38.46× | 56.72× | 4.83 |
 | `hifi_revio_amplicon` | `hifi` | 23.89× | 48.47× | 4.56 |
 
-`ont` and `hifi` differ only in how Q93 is handled: `hifi` keeps it as its own level,
-`ont` folds it into the top bin. Nanopore data do not reach Q93, so on them the two are
-the same. Binning removes much of the stream fqxv is best at and leaves sequence
-dominant, so the platform match matters — see
-[Lossy quality binning](cli/compress.md#lossy-quality-binning).
+`ont` and `hifi` differ only in Q93, which `hifi` keeps as its own level. Use the table for
+your platform (see [Lossy quality binning](cli/compress.md#lossy-quality-binning)).
 
-Against CoLoRd's default lossy quality, on `ecoli_ont` CoLoRd's archive is 2% smaller
-(76.8M against 78.2M) and keeps more detail (mean \|Δ\| 2.64 against 3.35). On HiFi the two
-are not at matched fidelity: on `ecoli_hifi` CoLoRd keeps far more detail than `hifi`
-(mean \|Δ\| 6.3 against 14.3) in a larger archive (132.1M against 103.8M).
+Compared with the default lossy quality of CoLoRd, on `ecoli_ont` the CoLoRd archive is 2%
+smaller (76.8M against 78.2M) and keeps more detail (mean \|Δ\| 2.64 against 3.35). On
+`ecoli_hifi` CoLoRd keeps far more detail than `hifi` (mean \|Δ\| 6.3 against 14.3) in a
+larger archive (132.1M against 103.8M).
 
 ## Storage vs the native NCBI `.sra`
 
-Most public FASTQ ships as NCBI's `.sra` — itself a compressed columnar store
-(2-bit-packed bases, a quality model, spot/name columns). So for anyone pulling
-from SRA/ENA the honest question is not "fqxv vs gzip" but "is a lossless `.fqxv`
-worth keeping instead of the `.sra` I'd otherwise store?" It is: the default
-(fully lossless) is smaller than the native `.sra` on every platform — **~2× on
-average** (geomean 0.47 of the `.sra` size).
+Public FASTQ usually comes from NCBI as `.sra`, which is already compressed. A lossless
+`.fqxv` archive from the default mode is smaller than the `.sra` on every platform, about
+half its size on average (geometric mean 0.47).
 
-![fqxv vs native .sra — archive size by run](images/sra_vs_native.dark.png)
-![fqxv vs native .sra — archive size by run](images/sra_vs_native.light.png)
+![fqxv vs native sra: archive size by run](images/sra_vs_native.dark.png)
+![fqxv vs native sra: archive size by run](images/sra_vs_native.light.png)
 
-*Storage per run in each format (smaller is better): the raw `.fastq` you
-download, the native `.sra` NCBI ships, and the lossless default `fqxv` archive.
-Both mates counted; `.sra` sizes from `sracha info`. NovaSeq wins most (its
-quality is pre-binned, so the lossless point is already compact); ONT wins least
-(its full-range quality stream is most of the archive). Refreshed 2026-12-30 —
-regenerate with `bench/scripts/sra_compare.sh`.*
+*Size of each run in each format (smaller is better): the raw `.fastq`, the `.sra` from
+NCBI and the default `fqxv` archive. Both mates are counted, and `.sra` sizes come from
+`sracha info`. NovaSeq gains most, since its qualities are binned already, and ONT least,
+since full-range qualities are most of its archive.*
 
-## Round-trip fidelity (alignment level)
+## Do the reads survive?
 
-A compression ratio only counts if the reads survive intact. Beyond `fqxv`'s
-internal round-trip digest, the `bench/scripts/bam_identity.sh` harness proves fidelity
-*through a real analysis*: it aligns the original reads and the `fqxv`
-round-tripped reads with `bwa mem` and compares the BAMs with an order-independent
-multiset digest (`bench/tools/bamcmp.rs`).
+We aligned original reads and reads that had been through `fqxv` with `bwa mem` and compared
+the BAM files (`bench/scripts/bam_identity.sh`). On *E. coli* MiSeq (SRR2627175, 2.19 M
+reads, GCF_000005845.2):
 
-On E. coli MiSeq (SRR2627175, 2.19 M reads, GCF_000005845.2):
-
-| Mode | BAM vs original | Detail |
+| Mode | BAM compared with original | Detail |
 | --- | --- | --- |
 | lossless (default) | **byte-identical** | every field, including the coordinate-sorted file |
 | `--order any` | **byte-identical** | kept the order of this single-end input |
 | `--order shuffle` | differs | reads are renamed and reordered, as asked |
-| `--quality-bin bin8` | reads unmoved; QUAL only | mean \|Δ\| 1.10, max 4 Phred (72.7% of bases) |
-| `--quality-bin bin4` | reads unmoved; QUAL only | mean \|Δ\| 2.79, max 10 Phred (96.7%) |
-| `--quality-bin bin2` | reads unmoved; QUAL only | mean \|Δ\| 1.90, max 13 Phred (78.0%) |
+| `--quality-bin bin8` | same alignments; QUAL differs | mean \|Δ\| 1.10, max 4 Phred (72.7% of bases) |
+| `--quality-bin bin4` | same alignments; QUAL differs | mean \|Δ\| 2.79, max 10 Phred (96.7%) |
+| `--quality-bin bin2` | same alignments; QUAL differs | mean \|Δ\| 1.90, max 13 Phred (78.0%) |
 
-- **Lossless is byte-identical at the BAM level**, not just the FASTQ: placement
-  (FLAG/POS/MAPQ/CIGAR/SEQ), quality, and read names all match.
-- **Lossy quality binning never moves a read.** Placement is identical for every
-  bin; only the quality string changes, by a bounded amount.
+With quality binning no read moved; only the quality strings changed.
 
-!!! note "Read order is load-bearing"
-    A control that shuffles the *identical* read set (same multiset, verified by
-    `fqdigest`) and realigns shows `bwa mem` itself placing **~1.2%** of reads
-    differently — deterministically, independent of thread count and unaffected
-    by `-K`. So a reproducible BAM depends on preserving read order, which `fqxv`
-    does by default and with `--fast`. This is an aligner
-    property, not a `fqxv` effect: the reads going in are byte-identical.
+!!! note "Read order can change alignments"
 
-## Codecs
+    Shuffling the same reads and aligning them again made `bwa mem` place about 1.2% of them
+    differently, whatever the thread count or `-K`. To reproduce a BAM exactly, keep the read
+    order, as the default and `--fast` do.
 
-Every codec is clean-room, pure Rust — there is **no external/C compressor
-dependency**. The reordered sequence path assembles a shared reference over the
-clustered reads and codes each read as a position on it; the reference itself is
-2-bit-packed and coded with a clean-room LZMA (or the order-*k* `fqxv-seq` model,
-whichever is smaller), split into fixed blocks compressed in parallel. Quality is
-a fqzcomp-class context model coded over only the quality levels that occur.
-Assembly, the overlap-merge, the reference coder, and the per-block codecs all fan
-out with `rayon`, and every stage uses fixed, thread-independent boundaries so
-output never depends on the thread count.
+## How these were measured
+
+- Measured 2026-12-30 with v0.10.0 (commit `ac46eb3`), except the 30x genome (commit
+  `5a24677`), the CoLoRd `-p balanced` ratios (2026-12-24) and the CoLoRd stream sizes
+  (2026-12-26).
+- Every time and memory figure is one run, alone on its node (Xeon Gold 6240R), reading and
+  writing local disk.
+- The Illumina tables use the first 4M reads and 44 threads. Ratios are higher on whole files,
+  which [`bench/RESULTS.md`](https://github.com/rnabioco/fqxv/blob/main/bench/RESULTS.md)
+  reports, along with MiSeq, MGI/BGISEQ and miRNA data.
+- Tool versions are those of `pixi.lock` for the `bench` environment. The scripts are in
+  [`bench/`](https://github.com/rnabioco/fqxv/tree/main/bench).

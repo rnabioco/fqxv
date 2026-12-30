@@ -171,6 +171,13 @@ need the bit. The first 65,536 names decide whether to set it: only if they shri
 4 KiB, or half a bit each. In the reorder layout it is set only if a block then uses the form.
 `Params::compact_names` overrides the choice.
 
+The choice depends on the reads. On the first 30,000 reads or fewer of 87 short-read uploads
+to the SRA, fqxv 0.8.1 refused 62 of the `--fast` archives and read 25; two of those 25 were
+refused once more of their reads were included. To write archives for older readers from the
+library, set `Params::compact_names = Some(false)` (0.8), `Params::name_units = Some(false)`
+(0.9), and `SharedReference::quality_matches = false` (0.9, binned short reads in the
+default mode).
+
 ### UUIDs and number lists in names
 
 A UUID splits into a random number of digit and letter runs, so in a stream of version 1 or
@@ -480,6 +487,17 @@ never-worse gate adopts the layout only when the frame plus the reference-coded
 sequence beats the plain layout it would otherwise fall back to (which is itself
 the per-block best of the other methods, not order-k alone). See
 [long reads](longread.md#wiring-and-the-per-block-coverage-cap).
+
+**By default, blocks of short reads grow with the file.** Each holds a sixth of the bases
+before it, and at least 67 Mbase, until blocks are of full size. A block of quality decodes
+on one thread, so the two or three blocks that a file of 4 million reads had kept only as
+many threads busy. On three files of 400 to 600 Mbase, 44 threads decoded 1.7 to 3.4× as
+fast and compressed 1.3 to 2.0× as fast, for 0.14% and 0.09% more size on two and 0.5% less
+on the third. `--level 9` keeps full-size blocks, as does `--block-reads 4194304`.
+
+**`--order shuffle` cuts small files into more blocks than the level says**, up to six, of
+at least 67 Mbase each. On three files of 400 to 600 Mbase this made decoding 1.2 to 3.4× as
+fast on 44 threads, for 0.05 to 0.4% of size. An explicit `--block-reads` is taken as given.
 
 ## Grouped long reads
 
