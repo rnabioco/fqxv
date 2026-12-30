@@ -1,17 +1,18 @@
 [package]
 name = "fqxv-lroverlap"
-description = "Cross-read overlap detection for long-read (ONT/PacBio) sequence compression"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+description = "Cross-read overlap detection for long-read (ONT/PacBio) sequence compression"
 repository.workspace = true
-authors.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[lints]
-workspace = true
+[[bench]]
+harness = false
+name = "lroverlap"
 
 # `fqxv-reorder` is a sibling in the DAG, never a parent:
 # depending on it would drag the short-read clustering path — `plan`,
@@ -21,15 +22,14 @@ workspace = true
 fqxv-align.workspace = true
 fqxv-bytes.workspace = true
 fqxv-dna.workspace = true
-fqxv-rans.workspace = true
 fqxv-range.workspace = true
-thiserror.workspace = true
+fqxv-rans.workspace = true
 rayon.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
 criterion.workspace = true
+proptest.workspace = true
 
-[[bench]]
-name = "lroverlap"
-harness = false
+[lints]
+workspace = true

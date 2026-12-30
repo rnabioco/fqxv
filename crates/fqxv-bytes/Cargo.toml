@@ -1,17 +1,17 @@
 [package]
 name = "fqxv-bytes"
-description = "Shared byte-serialization primitives (LEB128 varints and zig-zag) for the fqxv FASTQ toolkit"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+description = "Shared byte-serialization primitives (LEB128 varints and zig-zag) for the fqxv FASTQ toolkit"
 repository.workspace = true
-authors.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[lints]
-workspace = true
-
 [dev-dependencies]
 proptest.workspace = true
+
+[lints]
+workspace = true

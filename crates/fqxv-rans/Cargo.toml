@@ -1,30 +1,30 @@
 [package]
 name = "fqxv-rans"
-description = "rANS Nx16 entropy coder (scalar + AVX2 order-0 decode, runtime dispatch) — a clean-room implementation of the CRAM 3.1 codec"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+description = "rANS Nx16 entropy coder (scalar + AVX2 order-0 decode, runtime dispatch) — a clean-room implementation of the CRAM 3.1 codec"
 repository.workspace = true
-authors.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
-
-[lints]
-workspace = true
 
 [features]
 # Exposes internal scalar/AVX2 entry points for the benchmark harness only.
 bench = []
 
+[[bench]]
+harness = false
+name = "rans"
+required-features = ["bench"]
+
 [dependencies]
 thiserror.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
 criterion.workspace = true
+proptest.workspace = true
 
-[[bench]]
-name = "rans"
-harness = false
-required-features = ["bench"]
+[lints]
+workspace = true

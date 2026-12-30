@@ -1,28 +1,28 @@
 [package]
 name = "fqxv-qtable"
-description = "Static-table coding of four-value quality scores for the fqxv FASTQ toolkit"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+description = "Static-table coding of four-value quality scores for the fqxv FASTQ toolkit"
 repository.workspace = true
-authors.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[lints]
-workspace = true
+[[bench]]
+harness = false
+name = "qtable"
 
 [dependencies]
 rayon.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
 criterion.workspace = true
 # The coder this one replaces, for the benchmark to compare with.
 fqxv-fqzcomp.workspace = true
+proptest.workspace = true
 
-[[bench]]
-name = "qtable"
-harness = false
+[lints]
+workspace = true

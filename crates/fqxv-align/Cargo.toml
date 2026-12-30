@@ -1,14 +1,22 @@
 [package]
 name = "fqxv-align"
-description = "Edit-distance sequence alignment (banded DP and wavefront) for the fqxv FASTQ toolkit"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+description = "Edit-distance sequence alignment (banded DP and wavefront) for the fqxv FASTQ toolkit"
 repository.workspace = true
-authors.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[[bench]]
+harness = false
+name = "align"
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true
@@ -17,11 +25,3 @@ workspace = true
 # outside fqxv can take the alignment primitives without inheriting the
 # long-read codec's dependency cone (`fqxv-bytes`/`dna`/`rans`/`range`/`seq`,
 # `rayon`, `thiserror`).
-
-[dev-dependencies]
-proptest.workspace = true
-criterion.workspace = true
-
-[[bench]]
-name = "align"
-harness = false

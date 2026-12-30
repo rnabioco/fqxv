@@ -1,31 +1,31 @@
 [package]
 name = "fqxv-reorder"
-description = "PgRC2/SPRING-style reference-free read reordering engine for short-read FASTQ"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+description = "PgRC2/SPRING-style reference-free read reordering engine for short-read FASTQ"
 repository.workspace = true
-authors.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[lints]
-workspace = true
+[[bench]]
+harness = false
+name = "reorder"
 
 [dependencies]
 fqxv-bytes.workspace = true
 fqxv-dna.workspace = true
-fqxv-rans.workspace = true
 fqxv-range.workspace = true
+fqxv-rans.workspace = true
 fqxv-seq.workspace = true
-thiserror.workspace = true
 rayon.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
 criterion.workspace = true
+proptest.workspace = true
 
-[[bench]]
-name = "reorder"
-harness = false
+[lints]
+workspace = true
