@@ -5,9 +5,9 @@ The `fqxv` binary has four subcommands:
 | Command | Purpose |
 | --- | --- |
 | [`compress`](compress.md) | Compress one or more FASTQ files to a `.fqxv` archive |
-| [`decompress`](decompress.md) | Restore FASTQ — to files, split mates, or stdout |
-| [`verify`](verify.md) | Validate a container's CRC-32C checksums without decompressing |
-| [`info`](info.md) | Print container metadata and per-stream sizes |
+| [`decompress`](decompress.md) | Restore FASTQ to files, split mates or stdout |
+| [`verify`](verify.md) | Check an archive for damage without decompressing it |
+| [`info`](info.md) | Show the reads, platform and sizes of an archive |
 
 `verify` and `info` also take several archives, or a directory scanned
 recursively for `*.fqxv`, and report one entry per archive.
@@ -34,5 +34,4 @@ recursively for `*.fqxv`, and report one entry per archive.
 | `130` | Ended by Ctrl-C, `SIGTERM` or `SIGHUP`. Unfinished output files are removed. |
 | `141` | Whatever read stdout stopped before the end, as `head` does. Nothing is printed about it. |
 
-`compress` and `decompress` fan blocks out across threads with `rayon`; the
-output is byte-identical regardless of thread count.
+The output is the same on any number of threads.

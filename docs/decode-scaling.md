@@ -1,29 +1,17 @@
 # Decode scaling
 
-How fast does the archive turn back into FASTQ when you throw cores at it?
-
-The BINSEQ paper ([Teyssier & Dobin 2026, *PLOS Comput Biol*,
-doi:10.1371/journal.pcbi.1014181](https://doi.org/10.1371/journal.pcbi.1014181))
-makes the case that a sequencing format is an *analysis substrate*, not just an
-archive: consumers reading gzip-compressed FASTQ saturate at 2–4 threads —
-DEFLATE inflation is inherently serial, so allocating more cores buys nothing —
-while block-based binary formats keep scaling near-linearly. `fqxv` has the
-structural properties BINSEQ builds on (independent, parallel-decodable blocks;
-a footer index for random access; paired mates in one file) *plus*
-FASTQ-specialized compression, but the [benchmarks](benchmarks.md) page only
-reports ratio and single-configuration throughput. This page measures the
-scaling story directly: full-decompression throughput versus thread count, for
-`fqxv` against `gzip`, `pigz`, and `zstd` decoding the same FASTQ.
+How fast an archive turns back into FASTQ as you add threads, compared with `gzip`, `pigz`
+and `zstd` on the same reads. `gzip` files cannot be decompressed in parallel, so tools that
+read them gain nothing past a few threads. `fqxv` archives are made of independent blocks,
+which decompress in parallel. ([Teyssier & Dobin 2026](https://doi.org/10.1371/journal.pcbi.1014181)
+describe why this matters for analysis tools.)
 
 ## Results
 
-Throughput is MB/s of decompressed FASTQ (decimal MB, one timed run per point). Every
-cell decoded to the byte-identical output — the piped byte count is checked for
-every tool at every thread count. "ratio" is compressed-size ÷ plain FASTQ,
-measured on these exact inputs (it differs slightly from `bench/RESULTS.md`,
-which divides by the *raw* SRA dump before `+`-line normalization).
+Speed is in MB of FASTQ written per second (one timed run per point). "ratio" is the size of
+the FASTQ divided by the compressed size, on these inputs.
 
-### NovaSeq 6000, paired 2×151 bp (DRR174812) — 10.09 GB, 29.4 M reads
+### NovaSeq 6000, paired 2×151 bp (DRR174812), 10.09 GB, 29.4 M reads
 
 | tool | size | ratio | 1 thr | 2 | 4 | 8 | 16 | 32 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -33,18 +21,12 @@ which divides by the *raw* SRA dump before `+`-line normalization).
 | `pigz -dc -p N` | 2.137 GB | 4.7× | 287 | 359 | 359 | 360 | 356 | 360 |
 | `zstd -dc -T N` | 1.133 GB | 8.9× | 765 | 759 | 770 | 765 | 760 | 762 |
 
-The default archive is **2.8× smaller than `zstd -19 --long`** and the faster of the two
-`fqxv` points at every thread count. Coding against a shared reference leaves the
-decoder less work per read, and its qualities decode from a table fitted to the file.
-It passes `pigz` at 4 threads, edges past `zstd` at 8, and scales **9.1×** from 1→16
-threads (122 → 1,115 MB/s), with no further gain at 32. `--fast` scales
-11× from 1→32 and passes `pigz` between 8 and 16 threads.
-`pigz` gains once from its separate read/write/CRC threads (1.3× over one
-thread) and is then flat — its own documentation is clear that DEFLATE
-decompression cannot be parallelized. `zstd` ignores `-T` on decode entirely
-(single-threaded by design), it is just a very fast serial decoder.
+The default archive is **2.8× smaller than `zstd -19 --long`**, and faster than `--fast` at
+every thread count. It passes `pigz` at 4 threads and `zstd` at 8, and is **9.1×** as fast on
+16 threads as on 1 (122 to 1,115 MB/s), with no further gain at 32. `--fast` gains 11× from 1
+to 32 threads and passes `pigz` between 8 and 16.
 
-### MiSeq, paired 2×301 bp, full-range quality (SRR2627175) — 2.34 GB, 4.4 M reads
+### MiSeq, paired 2×301 bp, full-range quality (SRR2627175), 2.34 GB, 4.4 M reads
 
 | tool | size | ratio | 1 thr | 2 | 4 | 8 | 16 | 32 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -54,14 +36,12 @@ decompression cannot be parallelized. `zstd` ignores `-T` on decode entirely
 | `pigz -dc -p N` | 881 MB | 2.7× | 185 | 212 | 212 | 212 | 213 | 212 |
 | `zstd -dc -T N` | 536 MB | 4.4× | 562 | 550 | 568 | 564 | 481 | 560 |
 
-The default stops gaining at 16 threads, where it is 1.7 times as fast as `pigz`. It has
-**13 blocks** (see below). `--fast` has **5 blocks** and ends just short of
-`pigz`. The default archive is 1.4× smaller than `zstd -19`.
-Full-range quality also makes each decoded byte more expensive than NovaSeq's
-4-symbol binned quality. The `zstd` figure at 16 threads is one low run of a decoder that
-uses one thread at any setting.
+The default stops gaining at 16 threads, where it is 1.7 times as fast as `pigz`. `--fast`
+ends just short of `pigz`. This file has fewer blocks than the NovaSeq one (13, and 5 with
+`--fast`), and full-range qualities take more work per byte. The default archive is 1.4×
+smaller than `zstd -19`.
 
-### ONT MinION, ~14 kb reads (DRR205413) — 0.60 GB, 21,140 reads
+### ONT MinION, ~14 kb reads (DRR205413), 0.60 GB, 21,140 reads
 
 | tool | size | ratio | 1 thr | 2 | 4 | 8 | 16 | 32 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -71,106 +51,38 @@ uses one thread at any setting.
 | `pigz -dc -p N` | 311 MB | 1.9× | 176 | 201 | 198 | 201 | 201 | 201 |
 | `zstd -dc -T N` | 254 MB | 2.4× | 344 | 344 | 342 | 343 | 342 | 353 |
 
-Nanopore is where `fqxv` decodes slowest: at 32 threads it is well under half the speed of
-serial `gzip`. It wins the ratio comparison outright (24% smaller than
-`zstd -19 --long`) and it scales, **9.7×** from 1→32 threads (127.6 s → 13.1 s full
-decode). Two choices make that possible. A 64 MiB Nanopore block budget
-(#275) cuts this file into **5 blocks** instead of 2, and each block's quality stream,
-most of the decode work, is split into a warmup prefix plus 7 chunks that decode in
-parallel once the bases exist (#279). The curve
-flattens past 16 threads (38 → 46 MB/s at 32) not for lack of tasks but
-because concurrent chunk decoders random-walk large context models, about 200 MiB each
-on this file — memory parallelism, not cores, is the ceiling.
-
-`--level 9` still writes the smallest Nanopore archive, with 2 blocks and
-serial quality; its curve was not measured here, but in the
-[benchmark matrix](benchmarks.md) it took 111 s at 16 threads where the default took 19 s.
+Nanopore is where `fqxv` decompresses slowest: at 32 threads it is well under half the speed
+of `gzip`. Its archive is 24% smaller than that of `zstd -19 --long`, and 32 threads are
+**9.7×** as fast as 1 (127.6 s down to 13.1 s), with little gain past 16.
 
 !!! note
 
-    These figures predate the [k-mer graph coder](design/longread.md#the-k-mer-graph-coder), which the
-    default and `--level 9` now use for Nanopore sequence. It decodes each block's bases on one
-    thread, at 0.4 to 0.6 µs a base, before the quality chunks can start. The file above then takes
-    57 s at 16 threads by default and 272 s with `--level 9`. `--fast` decodes as before.
+    These Nanopore figures were measured before the default and `--level 9` changed how they
+    [compress Nanopore sequence](design/longread.md#the-k-mer-graph-coder). The file above now
+    takes 57 s at 16 threads by default and 272 s with `--level 9`. `--fast` is unchanged.
 
-## Why the curves look like this
+## Choosing for speed
 
-**The unit of `fqxv` decode parallelism is the block.** Blocks are independent
-by construction (the same property that makes compression deterministic and
-random access possible), so decode fans out block-per-task — but it cannot fan
-out further than the archive has blocks:
-
-| dataset | blocks (default) | saturates at | blocks (`--fast`) | saturates at |
-| --- | ---: | --- | ---: | --- |
-| DRR174812 | 26 | ~16 threads | 29 | ~32 threads |
-| SRR2627175 | 13 | ~16 threads | 5 | ~8 threads |
-| DRR205413 | 5 | ~32 threads (chunked) | 5 | ~32 threads (chunked) |
-
-By default, blocks of short reads start at 67 Mbase and
-[grow with the file](cli/compress.md), so a small file has more of them than with `--fast` and
-a large one fewer.
-
-For long reads, blocks alone could not be un-serialized from the inside: quality is coded
-*conditioned on the decoded bases*, so a block's sequence
-must finish decoding before its quality can start. Coding quality as a serial
-warmup plus K−1 chunks (issue #278/#279; design and measured costs in
-`docs/design/parallel-decode.md`) lets within-block quality fan-out compose with the
-block-level parallelism, which is what the ONT table measures. The sequence stream itself
-still decodes serially per block. Short-read archives never chunk.
-
-**`gzip`'s flat line is a property of the format, not a slow implementation.**
-A `.gz` member is one DEFLATE stream whose back-references chain each byte to
-the bytes before it; nothing can be inflated before what precedes it. `pigz`
-parallelizes *compression*, but on decode it can only offload read/write/CRC —
-the ~1.3× step from 1→2 threads above, then flat forever. This is exactly the
-2–4-thread FASTQ saturation BINSEQ measures, reproduced here at the
-decompression layer itself.
-
-**`zstd` decode is serial too — just fast.** `-T` affects compression only;
-decode of a standard single-frame `.zst` is one thread, and its ~0.35–0.8 GB/s
-makes it the raw-decode-speed champion in this field. If pure decode
-throughput on a few threads is the only thing that matters, `zstd` is the
-honest recommendation — what it gives up is the ratio (the `fqxv` default is 2.8×
-smaller on NovaSeq, 1.4× on MiSeq, 1.3× on ONT), record-level random access,
-and the container's verify/determinism guarantees.
-
-**`fqxv` buys its ratio with per-byte decode work.** Sequence and quality come
-back through adaptive context-model range coders — inherently serial per block,
-several times more work per byte than DEFLATE. One `fqxv` thread is therefore
-slower than one `gzip` thread, and parallel blocks are how the archive earns it
-back: with enough blocks (DRR174812) the default passes serial `gzip` at 2 threads and
-`--fast` at 8. At high thread counts the range-coder
-working set makes decode increasingly memory-bandwidth-bound, so the `--fast` curve
-bends (422 → 503 MB/s from 16 → 32 threads, not 2×) — more cores past that
-point buy little.
+- **Few threads, speed above all:** `zstd` decompresses fastest, on one thread. Its archive
+  is larger than the `fqxv` default (2.8× larger on NovaSeq, 1.4× on MiSeq, 1.3× on ONT).
+- **Many threads:** the default `fqxv` archive passes `gzip` and `pigz` on Illumina data.
+  One `fqxv` thread is slower than one `gzip` thread.
+- **A file cannot use more threads than it has blocks.** Large files have more blocks. See
+  [`--block-reads`](cli/compress.md#row-group-sizing).
 
 ## Method
 
-Produced by `bench/scripts/decode_scaling.sh` (submit it with
-`FQXV_SUITES=decode bench/scripts/submit_parallel.sh`, one node per dataset and tool); raw numbers with full run metadata in
-[`docs/charts/decode_scaling.tsv`](charts/decode_scaling.tsv).
+Run with `bench/scripts/decode_scaling.sh`; raw numbers are in
+[`charts/decode_scaling.tsv`](charts/decode_scaling.tsv).
 
-- **Datasets** (staged with `sracha`, plain FASTQ): see tables above; paired
-  runs are the concatenated R1+R2 bytes. The `+` separator lines are
-  normalized (`+SRR… length=…` → `+`) *before* compressing the byte-stream
-  tools' inputs, because `fqxv` performs that normalization by design (its one
-  documented deviation from byte-losslessness, shared with SPRING/fqz_comp) —
-  without it no byte-count comparison could succeed.
-- **Compressed inputs**, synthesized once from the same bytes: `.fqxv` (`--fast`) and
-  `.max.fqxv` (the default) from the build below (paired runs as one spot-interleaved archive),
-  `.fastq.gz` from `pigz -6` (the harness's gzip baseline of record; standard
-  DEFLATE, decodable by `gzip`), `.fastq.zst` from `zstd -19 --long=27` (the
-  `zstd19` point in `bench/scripts/toolsets.sh`).
-- **Measurement**: each cell is a full decompression with output piped to
-  `wc -c` — a real pipe, never `/dev/null` (tools can fast-path a null sink)
-  and never the filesystem. hyperfine, one timed run after an untimed one.
-  The byte count is asserted identical across every tool and thread count
-  (for paired archives `fqxv -Z` emits the same records interleaved, so the
-  byte *count* matches the R1+R2 concatenation).
-- **Commands** at thread count N: `fqxv decompress in.fqxv -Z --quiet
-  --threads N`, `gzip -dc` (no thread knob), `pigz -dc -p N`,
-  `zstd -dc --long=27 -T N`.
-- **Hardware/versions**: Bodhi `rna`-partition nodes (Intel Xeon Gold 6240R), each step
-  bound to 32 CPUs of a node with nothing else running, files on the node's own disk,
-  measured 2026-12-30. All three tables use v0.10.0 (commit `ac46eb3`).
-  gzip 1.12, pigz 2.8, zstd 1.5.7, hyperfine 1.20.0.
+- Each point is a full decompression piped to `wc -c`, timed once by hyperfine after an
+  untimed run. Every tool and thread count gave the same number of bytes.
+- Paired runs are the R1 and R2 bytes together, with `+` lines reduced to a bare `+` for all
+  tools, as `fqxv` does.
+- Inputs: the default and `--fast` `.fqxv` archives, `.fastq.gz` from `pigz -6`, and
+  `.fastq.zst` from `zstd -19 --long=27`.
+- Commands at N threads: `fqxv decompress in.fqxv -Z --quiet --threads N`, `gzip -dc`,
+  `pigz -dc -p N`, `zstd -dc --long=27 -T N` (zstd decompresses on one thread whatever `-T`
+  says).
+- Xeon Gold 6240R nodes with nothing else running, 32 CPUs, local disk, measured 2026-12-30
+  with v0.10.0 (commit `ac46eb3`). gzip 1.12, pigz 2.8, zstd 1.5.7, hyperfine 1.20.0.

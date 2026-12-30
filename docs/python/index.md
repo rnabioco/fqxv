@@ -1,16 +1,14 @@
 # Python API
 
-`fqxv` ships a **read-only** Python package for consuming `.fqxv` archives
-directly from Python — no subprocess, no intermediate FASTQ file. Compression
-stays in the [CLI](../cli/index.md); the Python side reads, and with `estimate()`
-measures without writing anything.
+The `fqxv` Python package reads `.fqxv` archives directly, without the command and without
+an intermediate FASTQ file. It cannot compress: use the [command](../cli/index.md) for that.
+`estimate()` predicts archive sizes without writing anything.
 
 ```bash
 uv pip install fqxv
 ```
 
-The wheels are `abi3` (one per platform, CPython ≥ 3.9) and carry the native
-codecs, so there is no separate Rust toolchain to install. To build from a
+It needs CPython 3.9 or later. No Rust toolchain is needed. To build from a
 checkout instead:
 
 ```bash
@@ -20,14 +18,11 @@ maturin develop            # from crates/fqxv-python/
 
 ## Iterating records
 
-`fqxv.open()` streams records in the order the archive stores them — the original
-file order for every order-preserving archive, which is the default. It works on **every** layout, including the
-globally-reordered ones, where single-end reads may come back clustered rather than
-in file order, as they and pairs do from an `--order shuffle` archive (mates stay together); check
-`fqxv.inspect(path).keep_order` if that matters. Decoding runs on a background
-thread behind a bounded channel, so a plain archive streams in constant memory;
-a globally-reordered archive has mutually dependent streams and is decoded
-whole-file, so it stays resident while you iterate.
+`fqxv.open()` streams records from any archive, in the original file order unless the archive
+was made with `--order any` or `shuffle` (check `fqxv.inspect(path).keep_order` if that
+matters; mates stay together either way). Records are decoded in the background and memory
+stays bounded for most archives. Those made with `--order any --no-rescue`, and reordered ones
+from older releases, are held in memory whole.
 
 A long-read archive written without `--fast` may store overlapping reads together
 (`fqxv.inspect(path).grouped`). Its records still come in their original order, which
@@ -44,18 +39,16 @@ for rec in fqxv.open("reads.fqxv"):
 ```
 
 Each `Record` exposes `name` (the header with the leading `@` stripped),
-`sequence`, and `quality` as `bytes`. Bytes — not `str` — because reads are
-stored losslessly and read names are not guaranteed to be UTF-8.
+`sequence`, and `quality` as `bytes`, because read names are not necessarily UTF-8.
 
-In-memory input works anywhere a path does — pass `bytes` instead of a filename:
+In-memory input works anywhere a path does: pass `bytes` instead of a filename:
 
 ```python
 data = open("reads.fqxv", "rb").read()
 n = sum(1 for _ in fqxv.open(data))
 ```
 
-So does any file-like object with `.read()` — an HTTP response or an AWS SDK
-body streams straight in, with no staging file and no HTTP code in fqxv:
+So does any file-like object with `.read()`, such as an HTTP response or an AWS SDK body:
 
 ```python
 import boto3
@@ -64,24 +57,22 @@ for rec in fqxv.open(body):
     ...
 ```
 
-File-like sources work for the forward-only entry points — `open()`,
+File-like sources work for the forward-only functions: `open()`,
 `decompress_to_path()`, `decompress_to_bytes()`. Everything else (`inspect`,
 `open_index`, the projections, `read_block`, `verify`) seeks, so it takes a path
 or `bytes`.
 
-`open()` also works as a context manager, and breaking out early is safe (the
-decode thread is stopped cleanly):
+`open()` also works as a context manager, and you can stop early:
 
 ```python
 with fqxv.open("reads.fqxv") as reader:
     for rec in reader:
         if rec.sequence.startswith(b"ACGT"):
-            break        # no hang; the decoder is torn down on exit
+            break
 ```
 
 For long archives, take records in batches: `reader.read_batch(n)` returns the next `n`
-records as a list, and an empty list at the end. The records are the ones iteration
-gives, without the per-record cost of handing control back and forth to the decoder:
+records as a list, and an empty list at the end. This is faster than one record at a time:
 
 ```python
 reader = fqxv.open("reads.fqxv")
@@ -93,20 +84,16 @@ while batch := reader.read_batch(4096):
 Pass `threads=` to control the decode pool (default `0` = all cores). Pass
 `password=` (`bytes` or `str`; a `str` is UTF-8-encoded, the same rule the CLI
 uses for its own passphrase sources) for an [encrypted](#reading-encrypted-archives)
-archive — ignored, with no error, against a plain one.
+archive. It is ignored for a plain one.
 
 ## Decoding only some streams
 
-Many consumers never read all three streams — k-mer counters and classifiers
-want only sequences, an ID audit only names. `open()` takes a `streams=`
-selection: one stream name or an iterable of names out of `"names"`,
-`"sequence"`, `"quality"` (the short forms `"name"`/`"seq"`/`"qual"` also
-work). Deselected fields come back as empty `bytes`, and their coded streams
-are **skipped, never entropy-decoded** — the decode cost of everything you did
-not ask for disappears.
+If you need only sequences, or only names, say so with `streams=`: one of `"names"`,
+`"sequence"`, `"quality"` (or `"name"`, `"seq"`, `"qual"`), or several of them. The others
+come back as empty `bytes` and are not decoded, which saves time.
 
 ```python
-# Sequence-only pass: k-mer counting / classification input, straight from the archive.
+# Sequences only, for k-mer counting or classification.
 for rec in fqxv.open("reads.fqxv", streams=("seq",)):
     count(rec.sequence)            # rec.name == rec.quality == b""
 
@@ -116,31 +103,20 @@ ids = [r.name for r in fqxv.open("reads.fqxv", streams="names")]
 n = sum(1 for _ in fqxv.open("reads.fqxv", streams=()))
 ```
 
-How much skipping buys depends on where the archive's decode compute sits:
-sequence-only decode measured **~12× faster** on an ONT long-read archive (the
-sequence-conditioned quality model dominates decode there) and ~1.3–1.6×
-single-threaded on short-read Illumina; at high thread counts the short-read
-win shows up as freed CPU time rather than wall time. Two caveats:
+In tests, decoding only sequences was about 12× faster than decoding everything on a
+Nanopore archive, and 1.3 to 1.6× faster on Illumina archives on one thread. Keep in mind:
 
-- **Long-read quality needs the sequence.** On long-read archives quality is
-  coded against the bases, so selecting quality still decodes the sequence
-  stream internally (it is returned empty unless selected). Names and sequence
-  have no such dependency.
-- **Skipped streams are not verified.** Every stream that *is* decoded keeps
-  its integrity checks, but a skipped stream's content digest cannot be checked
-  (its content is never reconstructed). Run `fqxv.verify()` when you need the
-  whole archive vouched for.
+- Long-read quality scores are compressed against the sequence, so selecting quality also
+  decodes the sequence.
+- Skipped data is not checked for damage. Use `fqxv.verify()` to check the whole archive.
 
-Selection works on **every** layout, including globally-reordered archives —
-unlike the [column projections](#column-projection-random-access) below, which
-need the plain layout's footer index but can also skip *reading* the deselected
-bytes (the streaming selection reads the whole file and skips the decode).
+This works on every archive. The [column functions](#column-projection-random-access) below
+can also avoid reading the skipped data at all, but not on every archive.
 
 ### FASTA output
 
-`decompress_to_path()` and `decompress_to_bytes()` take `fasta=True` — the CLI's
-`decompress --fasta` as an API: single-line FASTA (`>name` + sequence), with the
-quality stream skipped entirely, at the same speedups as above.
+`decompress_to_path()` and `decompress_to_bytes()` take `fasta=True`, like
+`fqxv decompress --fasta`: `>name` and the sequence, without quality scores.
 
 ```python
 fqxv.decompress_to_path("reads.fqxv", "reads.fasta", fasta=True)
@@ -156,7 +132,7 @@ n = fqxv.decompress_to_path("reads.fqxv", "reads.fastq")
 # ...or get the FASTQ bytes directly.
 raw = fqxv.decompress_to_bytes("reads.fqxv")
 
-# Metadata only — no payload decode.
+# Metadata only, without decompressing.
 info = fqxv.inspect("reads.fqxv")
 print(info.reads, info.blocks, info.format_version, info.platform)
 ```
@@ -184,8 +160,8 @@ print(meta["user"])
 `decompress_to_bytes` take a `password=` keyword for an
 [encrypted](#reading-encrypted-archives) archive, same as `fqxv.open()`.
 
-`format_version` is the **container format** version packed as
-`(major << 8) | minor` — `256` for format 1.0 — and is independent of the
+`format_version` is the version of the **file format**, as `(major << 8) | minor` (`256` for
+format 1.0). It is separate from the
 `fqxv` package version. `member_labels` holds the original per-slot labels
 (`["R1", "R2"]`, `["2", "4"]`, …) when the archive recorded them, and is empty
 otherwise. `platform` is the human label (`"Illumina"`, `"Oxford Nanopore"`,
@@ -195,13 +171,13 @@ otherwise. `platform` is the human label (`"Illumina"`, `"Oxford Nanopore"`,
 
 ## Column projection & random access
 
-An `.fqxv` archive carries a footer index with per-stream byte offsets and CRCs.
-That makes it **Parquet-shaped**: you can fetch and decode a
-single column, or a single row group, without touching the rest. Read names are
-typically under 1% of the archive, so an ID-only pass reads ~100× less.
+An index at the end of the archive records where the names, sequences and quality scores of
+each block (row group) are. You can read one of these columns, or one block, without the
+rest. Read names are typically under 1% of the archive, so a pass over only the read IDs reads
+about 100× less.
 
 ```python
-# Just the read names (IDs) — a fraction of the archive.
+# Just the read names (IDs), a fraction of the archive.
 ids = fqxv.read_names("reads.fqxv")
 
 # Just the sequences, skipping quality entirely.
@@ -213,9 +189,8 @@ first_group = fqxv.read_sequences("reads.fqxv", groups=[0])
 
 `read_names`, `read_sequences`, and `read_qualities` each return a flat
 `list[bytes]` across the requested groups (all groups when `groups` is omitted),
-verifying every fetched stream against its stored CRC before decoding. Long-read
-quality is coded against the sequence, so `read_qualities` also reads the
-sequence column for those groups; names and sequences stand alone.
+and check what they read against its checksum. For long reads `read_qualities` also reads the
+sequences of those groups.
 
 Inspect the index and decode a whole row group as records:
 
@@ -239,42 +214,34 @@ without `groups=` is still in the original order, but the rows of chosen groups,
 `read_block`, are as stored. `Index.read_order_range()` locates the record of the
 original order, `None` for every other archive.
 
-!!! note "Short reads coded against a shared reference"
+!!! note "Default short-read archives"
 
-    Such an archive (`Index.needs_reference`) stores the reference between its row
-    groups. Names, qualities and whole columns cost what they always do. The *sequence*
-    of a single row group, by `read_sequences(groups=…)` or `read_block`, also needs
-    every part of the reference before it, so a late one takes much of the time and
-    memory of decoding the archive. Ask for several groups in one call, in file order,
-    or keep a `SequenceReader`.
+    These (`Index.needs_reference`) store a reference built from the reads, spread between the
+    blocks. Names, qualities and whole columns cost what they always do. The *sequences* of one
+    block, by `read_sequences(groups=…)` or `read_block`, also need all of the reference before
+    it, so a late block takes much of the time and memory of decompressing the archive. Ask for
+    several blocks in one call, in file order, or keep a `SequenceReader`.
 
 !!! note "Reordered archives"
 
-    Projection and `open_index` require the plain (per-block) layout. A
-    globally-reordered archive (`--order any` or `shuffle` with `--no-rescue`, or
-    without it from release 0.8 or older, or for very short reads) has no footer index — its streams are mutually dependent — so these raise
-    `fqxv.FqxvError`. Use `fqxv.open()` to iterate those (with `streams=` if you
-    only need a subset). Check
-    `info = fqxv.inspect(path)` if you need to branch: it is one if `info.reordered`
-    and not `info.shared_reference`. Compressing with a
-    smaller `--block-reads` makes projection finer-grained on the plain layout.
+    Some reordered archives have no index (`--order any` or `shuffle` with `--no-rescue`, or
+    without it from release 0.8 or older, or for very short reads), and these functions raise
+    `fqxv.FqxvError` on them. Use `fqxv.open()` instead, with `streams=` if you need only part.
+    To test, call `info = fqxv.inspect(path)`: there is no index if `info.reordered` and not
+    `info.shared_reference`. A smaller `--block-reads` makes column access finer-grained.
 
 !!! note "Encrypted archives"
 
-    Projection and `open_index` also raise `fqxv.FqxvError` on an
-    [encrypted](#reading-encrypted-archives) archive — whole-block encryption
-    means a single stream can't be fetched or decrypted independently of the
-    block that contains it, so there is no way to project just one column.
-    `open_index`/`inspect(path).encrypted` tell you this without a password;
-    use `fqxv.open()`/`decompress_to_path`/`decompress_to_bytes` with
+    These functions also raise `fqxv.FqxvError` on an
+    [encrypted](#reading-encrypted-archives) archive, where one column cannot be decrypted
+    alone. `inspect(path).encrypted` tells you without a password. Use `fqxv.open()`/`decompress_to_path`/`decompress_to_bytes` with
     `password=` to read the whole archive instead.
 
 ## Estimating a compression ratio
 
-`fqxv.estimate()` projects an archive's size from a **FASTQ** input (not an
-archive) from a bounded leading sample — the library behind
-`fqxv compress --estimate`. Names are coded for real; sequence and quality sizes are
-predicted from their entropy, usually within 1 to 2% of a real `--fast` run. gzip/BGZF input is decoded transparently, and
+`fqxv.estimate()` projects the size of an archive from a **FASTQ** input (not an
+archive) from a sample at its start, like `fqxv compress --estimate`. It is usually within 1
+to 2% of a real `--fast` run. gzip/BGZF input is decoded transparently, and
 nothing is written.
 
 ```python
@@ -290,7 +257,7 @@ est = fqxv.estimate(["R1.fastq.gz", "R2.fastq.gz"], level=9)
 `ratio`. The byte counts describe the sample; `ratio` (raw ÷ archive) is
 scale-invariant and holds for the whole file. `exhausted` is `True` when the whole
 input fit in the sample; the sizes are then for the whole file, but still estimates. `platform` is the lowercase token detected from the sample (`"illumina"`,
-`"nanopore"`, `"pacbio"`, `"mgi"`, `"unknown"`) — not the same spelling as
+`"nanopore"`, `"pacbio"`, `"mgi"`, `"unknown"`), which is not spelled like
 `Info.platform`, which is the human label.
 
 Keyword arguments: `level` (1-9, default `5`), `quality_binning` (`"lossless"`,
@@ -298,7 +265,7 @@ Keyword arguments: `level` (1-9, default `5`), `quality_binning` (`"lossless"`,
 `1048576`), and `threads`. However high `sample_reads` is, the sample stops at 300,000
 reads or 256 MiB of sequence. A grouped estimate splits `sample_reads` across its
 inputs and rejects a cross-platform mix. The estimate is for
-`fqxv compress --level N` (level 5 is `--fast`). What the CLI's default gains from
+`fqxv compress --level N` (level 5 is `--fast`). What the default mode of the command gains from
 redundancy across reads is not modelled, so a default archive comes out this size or
 smaller.
 
@@ -308,18 +275,13 @@ smaller.
 fqxv.verify("reads.fqxv")     # returns None; raises if the archive is bad
 ```
 
-Checks the header, footer, and stored whole-file CRC in one linear pass (the
-globally-reordered layout, which has no footer, is checked by a full decode).
-This is the tool for "is this archive intact": a *streaming* read of a truncated
-archive can end early and silently, since the block region carries no running
-read count.
+Checks the whole file against its checksums. Archives without an index are checked by
+decompressing them. Use this to ask whether an archive is intact: a *streaming* read of a
+truncated archive can end early without an error.
 
-`verify()` needs no passphrase for these checks — CRC-32C covers whatever
-bytes are on disk, ciphertext included. Pass `password=` on an
-[encrypted](#reading-encrypted-archives) archive to additionally check a
-footer-authentication tag, which catches trailing blocks silently dropped from
-the archive (something the CRC checks alone cannot, since they're
-keyless and forgeable by anyone with file-write access).
+`verify()` needs no passphrase for these checks. With `password=` on an
+[encrypted](#reading-encrypted-archives) archive it also detects blocks removed from the end
+of the archive, which the checksums alone cannot.
 
 ## Reading encrypted archives
 
@@ -332,25 +294,19 @@ for rec in fqxv.open("reads.fqxv", password=b"hunter2"):   # bytes or str
     ...
 ```
 
-Archives encrypted with `fqxv compress --encrypt` (ChaCha20-Poly1305,
-per-block AEAD) are decoded with the same `fqxv.open`/`decompress_to_path`/
+Archives encrypted with `fqxv compress --encrypt` are read with the same `fqxv.open`/`decompress_to_path`/
 `decompress_to_bytes`/`verify` entry points above, plus a `password=` keyword
-(`bytes` used verbatim, or `str` UTF-8-encoded — the same rule the CLI's
+(`bytes` used verbatim, or `str` UTF-8-encoded, the same rule as for
 `--password-file`/`FQXV_PASSWORD`/prompt sources follow, so one passphrase
-works everywhere). `inspect()`/`open_index()` never need a password: whether
-an archive is encrypted, and its total ciphertext size, are readable from the
-header and footer alone. **Compression stays in the CLI** — there is no
-Python-side `compress(..., encrypt=...)`. Column-projection random access
-(`open_index`, `read_names`, `fqxv.remote`'s per-column fetches) does not work
-on an encrypted archive; see the note above. Full design:
-[Encryption](../design/encryption.md).
+works everywhere). `inspect()` needs no password. Column access (`open_index`, `read_names`
+and the column functions of `fqxv.remote`) does not work on an encrypted archive; see the note
+above.
 
 ## Reading over HTTP
 
-`fqxv.remote` reads an archive over HTTP using the standard library only (no
-dependencies). Streaming feeds the response straight into the decoder; projection
-fetches the footer index from the archive tail and then only the columns you ask
-for, with `Range` requests.
+`fqxv.remote` reads an archive over HTTP with the Python standard library alone. It can
+stream the whole archive, or fetch the index and then only the columns you ask for, with
+`Range` requests.
 
 ```python
 import fqxv.remote as remote
@@ -366,22 +322,19 @@ n = remote.download("https://host/reads.fqxv", "reads.fastq")   # read count
 ```
 
 `RemoteArchive` exposes `.names()`, `.sequences()`, `.qualities()`, and
-`.records()` — each taking an optional `groups=` — plus `.index`, `.size`, and
+`.records()` — each taking an optional `groups=`, plus `.index`, `.size` and
 `.bytes_fetched`. The module-level shortcuts are `open_index`, `read_names`,
 `read_sequences`, `read_qualities`, `stream`, and `download`; all accept
 `headers=` for an `Authorization` header on a private object. `stream()` also
 takes [`streams=`](#decoding-only-some-streams) (decode only some streams while
-streaming — the archive body is still transferred) and `download()` takes
+streaming; the whole archive is still transferred) and `download()` takes
 `fasta=True`. Both also take `password=` and support
 [encrypted](#reading-encrypted-archives) archives, since they transfer and
-decode the whole body; `RemoteArchive`/`open_index` and the other
-column-projection functions do not (whole-block encryption means a stream
-can't be fetched without its whole block) and raise clearly on one — use
-`stream`/`download` instead.
+decode the whole body. `RemoteArchive`, `open_index` and the other column functions raise an
+error on one.
 
-To drive the same thing from a different client — an async `httpx`/`aiohttp`
-session issuing range fetches concurrently — call the IO-free primitives
-directly:
+To use your own HTTP client, for instance an async `httpx` or `aiohttp` session, call the
+functions that do no I/O:
 
 ```python
 index, need = fqxv.parse_index_suffix(tail, file_size)   # tail = bytes=-65536 body
@@ -391,11 +344,11 @@ names = fqxv.decode_names_bytes(coded)
 ```
 
 `parse_index_suffix(suffix, file_len)` returns `(Index, None)` when the fetched
-tail reached the footer, or `(None, need_at_least)` when it fell short — refetch
-that many trailing bytes and call again; the second length is exact, so it costs
-at most one extra round trip. Long-read quality is coded against the sequence:
+tail reached the footer, or `(None, need_at_least)` when it fell short. Then fetch
+that many trailing bytes and call again, which needs at most one extra request.
+For long reads, decoding quality needs the sequence:
 `quality_needs_sequence_bytes(coded)` reports that, and
-`decode_qualities_bytes(coded, seq)` takes the group's concatenated decoded bases.
+`decode_qualities_bytes(coded, seq)` takes the concatenated decoded bases of the group.
 
 If `index.needs_reference`, sequence columns are decoded by a `SequenceReader` instead.
 It needs the start of the archive, and asks for the byte ranges it wants, so a late row
@@ -435,25 +388,24 @@ except OSError as e:
 
 | Function | Returns | Notes |
 | --- | --- | --- |
-| `open(source, *, threads=0, streams=None, password=None, any_order=False)` | `Reader` | Iterator of `Record`; every layout. `streams=` decodes a subset — deselected fields are `b""`, their streams skipped |
+| `open(source, *, threads=0, streams=None, password=None, any_order=False)` | `Reader` | Iterator of `Record`. `streams=` decodes some columns; the others are `b""` |
 | `Reader.read_batch(n)` | `list[Record]` | The next `n` records; fewer at the end, then `[]` |
 | `decompress_to_path(source, dest, *, threads=0, fasta=False, password=None, any_order=False)` | `int` | Read count; interleaved FASTQ, or single-line FASTA with `fasta=True` (quality skipped) |
 | `decompress_to_bytes(source, *, threads=0, fasta=False, password=None, any_order=False)` | `bytes` | Interleaved FASTQ, or single-line FASTA with `fasta=True` |
-| `inspect(source)` | `Info` | Header + footer metadata; no password needed, even for an encrypted archive |
-| `read_metadata(source, *, password=None)` | `dict` or `None` | Source file names and checksums, and the user's JSON; an encrypted archive needs `password=` |
-| `open_index(source)` | `Index` | Footer row-group index (plain layout); raises on an encrypted archive |
+| `inspect(source)` | `Info` | Metadata, without decompressing; no password needed |
+| `read_metadata(source, *, password=None)` | `dict` or `None` | Source file names and checksums, and your JSON; an encrypted archive needs `password=` |
+| `open_index(source)` | `Index` | Block index; raises on an encrypted archive or one without an index |
 | `read_names(source, groups=None)` | `list[bytes]` | Names for the groups (or all) |
 | `read_sequences(source, groups=None)` | `list[bytes]` | Sequences for the groups (or all) |
 | `read_qualities(source, groups=None)` | `list[bytes]` | Qualities for the groups (or all) |
 | `read_block(source, group)` | `list[Record]` | Decode one whole row group |
 | `estimate(source, *, level=5, quality_binning="lossless", sample_reads=1048576, threads=0)` | `Estimate` | Projected size/ratio from a FASTQ; `source` may be a list of mates |
-| `verify(source, *, threads=0, password=None)` | `None` | Integrity check; raises if the archive is bad. `password=` on an encrypted archive additionally checks the footer auth tag |
+| `verify(source, *, threads=0, password=None)` | `None` | Raises if the archive is damaged. With `password=`, also detects blocks removed from the end |
 
 `password` is `bytes` (used verbatim) or `str` (UTF-8-encoded); see
 [Reading encrypted archives](#reading-encrypted-archives).
 
-Random-access primitives — no I/O of their own, for driving a custom (e.g. async)
-remote client; `fqxv.remote` is built on them:
+Functions that do no I/O, for your own remote client (`fqxv.remote` is built on them):
 
 | Function | Returns | Notes |
 | --- | --- | --- |

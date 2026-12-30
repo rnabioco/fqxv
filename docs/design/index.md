@@ -102,6 +102,33 @@ They are omitted from some edges above to keep the graph legible.
   score rather than the sequence length. `fqxv-lroverlap` aligns the gaps between
   chained anchors with these and re-exports the names.
 
+## Using the crates
+
+The crates are not published to crates.io. Depend on the layer you need by git:
+
+```toml
+[dependencies]
+# the whole archiver (container and all codecs)
+fqxv = { git = "https://github.com/rnabioco/fqxv.git" }
+# or one codec
+fqxv-rans = { git = "https://github.com/rnabioco/fqxv.git" }
+```
+
+Every crate is dual-licensed MIT OR Apache-2.0.
+
+## Development
+
+```bash
+cargo nextest run --workspace   # unit and property tests (CI uses --profile ci)
+cargo test --doc --workspace    # doctests (nextest does not run these)
+cargo clippy --workspace --all-targets --features fqxv-rans/bench
+cargo fmt --all
+```
+
+CI runs the same set with `RUSTFLAGS=-Dwarnings`, plus a build with Rust 1.95, the minimum
+supported version. Benchmarks against other tools are under `bench/`, in the `bench`
+[pixi](https://pixi.sh) environment of the root `pixi.toml`; see `bench/README.md`.
+
 ## Clean-room provenance
 
 The CRAM-family codecs (rANS Nx16, the fqzcomp quality model, the name

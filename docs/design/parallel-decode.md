@@ -384,3 +384,23 @@ blocks; they are upper bounds on wall, not throughput promises.
   gates deciding where the trial runs.
 - `fqxv-python` needs nothing: it wraps the container decode, which sees the
   same `(lens, quals)` from `decode_seq`.
+
+## Block counts behind the decode-scaling curves
+
+Full decompression fans out one block per task, so a file cannot use more threads than it has
+blocks unless quality is chunked within a block. In the runs on [Decode
+scaling](../decode-scaling.md) (v0.10.0):
+
+| dataset | blocks (default) | saturates at | blocks (`--fast`) | saturates at |
+| --- | ---: | --- | ---: | --- |
+| DRR174812 | 26 | ~16 threads | 29 | ~32 threads |
+| SRR2627175 | 13 | ~16 threads | 5 | ~8 threads |
+| DRR205413 | 5 | ~32 threads (chunked) | 5 | ~32 threads (chunked) |
+
+On the Nanopore file the 64 MiB block budget (#275) gives 5 blocks instead of 2, and each
+block's quality stream, most of the decode work, is a warmup prefix plus 7 chunks that decode
+in parallel once the bases exist (#279). The curve flattens past 16 threads (38 to 46 MB/s at
+32) because concurrent chunk decoders random-walk context models of about 200 MiB each, so
+memory is the limit. The sequence stream still decodes serially per block. Short-read
+archives are never chunked, and at high thread counts their range-coder working set makes
+decode increasingly memory-bandwidth-bound.

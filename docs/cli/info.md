@@ -1,6 +1,7 @@
 # fqxv info
 
-Print container metadata and per-stream compressed sizes for a `.fqxv` archive.
+Show what is in a `.fqxv` archive: the reads, the platform, and the compressed sizes of names,
+sequence and quality.
 
 ![fqxv info demo](../images/info.gif)
 
@@ -11,12 +12,11 @@ fqxv info <INPUTS>... [--stats] [--tsv | --json]
 ```
 
 By default `info` prints a human-readable report of two tables (metadata and
-per-stream sizes) from the header and footer index alone — it does not decode any
-payload. Pass `--tsv` or `--json` for machine-readable output; the two are
+sizes) without decompressing anything. Pass `--tsv` or `--json` for machine-readable output; the two are
 mutually exclusive.
 
 Give several files, or a directory (scanned recursively for `*.fqxv`), to report
-a batch — see [Reporting a batch](#reporting-a-batch).
+a batch (see [Reporting a batch](#reporting-a-batch)).
 
 ## Arguments
 
@@ -28,7 +28,7 @@ a batch — see [Reporting a batch](#reporting-a-batch).
 
 | Option | Description |
 | --- | --- |
-| `-s, --stats` | Also report content statistics — read-length spread, base composition, GC%, and the quality distribution. This decodes the whole archive, so it costs a full decompress. An [encrypted](#encryption) archive needs its passphrase for this. |
+| `-s, --stats` | Also report content statistics: read-length spread, base composition, GC% and the quality distribution. This takes as long as a decompression. An [encrypted](#encryption) archive needs its passphrase for this. |
 | `--tsv` | Emit a single machine-readable TSV line instead of the human report (a batch prepends a `file` column and prints one row per archive). |
 | `--json` | Emit a JSON object instead of the human report (a batch emits an array of them). |
 | `--password-file <PATH>` | Passphrase for an [encrypted](#encryption) archive, to show its [source files and metadata](#source-files-and-metadata). `FQXV_PASSWORD` works too. `info` never prompts. |
@@ -79,10 +79,9 @@ sample.fqxv
 
 ## Machine-readable output
 
-`--tsv` emits a fixed header line plus one data line. The column names are stable, so it is safe to parse in scripts and the
-benchmark harness. Note that `format_version` here is the numeric packing
-`(major << 8) | minor` — `256` for format 1.0 — not the `v1.0` string the human
-report prints:
+`--tsv` prints a header line and one data line. The column names are stable, so scripts can
+parse them. `format_version` here is a number, `(major << 8) | minor`, which is `256` for the
+`v1.0` of the report:
 
 ```bash
 fqxv info sample.fqxv --tsv
@@ -143,25 +142,19 @@ fqxv info sample.fqxv --json
 With `--stats`, the object gains a nested `stats` block (read/base counts, length
 spread, GC fraction, base composition, mean quality, and a quality histogram).
 
-Every report also carries `"encrypted": false`; on an encrypted archive
-`"encrypted"` is `true`, `"streams"` and `"bytes_per_read"` are omitted (a
-per-stream split can't be known without decrypting every block), and
-`"encrypted_bytes"` gives the total on-disk ciphertext instead. See
-[Encryption](#encryption).
+On an encrypted archive `"encrypted"` is `true`, `"streams"` and `"bytes_per_read"` are left
+out, and `"encrypted_bytes"` gives the total encrypted size. See [Encryption](#encryption).
 
 ## Encryption
 
-`info` does not need a passphrase: `encrypted`/`encrypted_bytes` come from the
-header and footer alone, the same as every other field here except the source files and
-metadata, which are encrypted. Give `--password-file` or `FQXV_PASSWORD` to see those. See
-[`compress --encrypt`](compress.md#encryption) for how to create one and
-[`verify`](verify.md#encryption) for the deeper, password-gated integrity
-check.
+`info` needs no passphrase except to show the source files and metadata, which are
+encrypted. Give `--password-file` or `FQXV_PASSWORD` to see those. See [`compress
+--encrypt`](compress.md#encryption) and [`verify`](verify.md#encryption).
 
 ## Source files and metadata
 
-The report shows what [`compress`](compress.md#source-files-and-metadata) recorded: each input's
-name, the MD5 of the file if it was gzipped, and the XXH3-128 hash of its FASTQ. A JSON document stored with
+The report shows what [`compress`](compress.md#source-files-and-metadata) recorded: the name of each
+input, the MD5 of the file if it was gzipped, and the XXH3-128 hash of its FASTQ. A JSON document stored with
 `compress --metadata` is printed below the tables.
 
 `--json` has them as `sources` and `metadata`. A field that was not recorded is left out, and so are both keys for an
@@ -221,8 +214,8 @@ quality distribution
 
 ## Reporting a batch
 
-Several inputs — or a directory, scanned recursively for `*.fqxv` — report one
-entry per archive. The human output prints each archive's tables under its
+Several inputs, or a directory scanned recursively for `*.fqxv`, report one
+entry per archive. The human output prints the tables of each archive under its
 filename; the machine-readable forms stay keyed by file, so a batch is directly
 loadable:
 
@@ -259,15 +252,15 @@ same. `"complete": true` does not mean that the archive is intact: use
 | `reads` / `spots` | Total reads; spots = reads / group size (paired/grouped only). |
 | `blocks` | Number of independently-coded blocks. |
 | `platform` | Sequencing platform (`Illumina`, `Oxford Nanopore`, `PacBio`, `MGI/BGI`, or `unknown`), detected from read names at compress time. Override with `compress --platform`. |
-| `sequence order` | Order of the sequence context model. |
+| `sequence order` | A compression setting: the context length of the sequence model. |
 | `quality` | `lossless` or the lossy binning level used. |
-| `reordered` | Whether reads were clustered/reordered for a better ratio. |
+| `reordered` | Whether reads were reordered for a better ratio. |
 | `read order` | For reordered archives, whether the original order is restored; for grouped long reads, that it is. |
-| `shared reference` | For short reads coded against a [shared reference](../design/shared-reference.md), its compressed size, which is part of the sequence. |
-| `quality table` | For archives that hold a [fitted quality table](../design/static-quality.md) (by default, short reads with at most four quality values), its size and how many blocks use it. |
+| `shared reference` | For short reads, the compressed size of the [reference built from the reads](../design/shared-reference.md), which is part of the sequence size. |
+| `quality table` | Size of the [quality table](../design/static-quality.md) and the number of blocks that use it. Appears for short reads with at most four quality values. |
 | `plus line` | Whether the `+` line was normalized. |
 | `format` | On-disk container format version, `vMAJOR.MINOR` (currently `v1.0`). |
-| `whole-file crc` | Stored whole-file CRC-32C (hex); the value `verify` recomputes. Shown as `—` (and omitted from `--json`) for a globally reordered archive, which carries per-frame CRCs instead. |
-| `names` / `sequence` / `quality` | Compressed bytes per stream, with share of the three-stream total. Omitted for an [encrypted](#encryption) archive — see `encrypted`. |
+| `whole-file crc` | Stored whole-file CRC-32C (hex), which `verify` recomputes. Shown as `—` and left out of `--json` for archives made with `--order any --no-rescue`. |
+| `names` / `sequence` / `quality` | Compressed bytes of each, and their share of the total. Left out for an [encrypted](#encryption) archive. |
 | `source file` / `source md5` / `fastq xxh128` | Name of each input file, the MD5 of the file as given (gzipped input only), and the XXH3-128 hash of its FASTQ. See [above](#source-files-and-metadata). |
-| `encrypted` | Whether the archive is [encrypted](#encryption) — readable without a passphrase. When true, the per-stream table is replaced by the total on-disk ciphertext size. |
+| `encrypted` | Whether the archive is [encrypted](#encryption). If so, the total encrypted size replaces the second table. |
