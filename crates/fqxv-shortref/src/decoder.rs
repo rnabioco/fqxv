@@ -77,7 +77,7 @@ impl ReferenceDecoder {
     #[must_use]
     pub fn new(max: usize) -> Self {
         ReferenceDecoder {
-            rf: Reference::new(),
+            rf: crate::external::get().map_or_else(Reference::new, |e| e.rf.clone()),
             max: max.min(MAX_REFERENCE),
             broken: false,
         }

@@ -19,7 +19,7 @@ use fqxv_range::wide::{Decoder, Encoder};
 
 use crate::align::{Alignment, MAX_PLACED, Placement, mates, predict, template_length};
 use crate::histogram::Histogram;
-use crate::model::{Coder, Flag, Number, Tree};
+use crate::model::{Coder, Flag, Meter, Number, Sink, Tree};
 use crate::packed::PackedSeq;
 use crate::reads::{Reads, apply_odd};
 use crate::reference::Reference;
@@ -279,6 +279,9 @@ struct Slice<'a, C> {
     expected: Vec<u8>,
     /// Where the reads so far match the reference, if anybody asks.
     matches: Option<Matches>,
+    /// For the meter: where the external reference ends, and the last read's mismatches.
+    ext_end: usize,
+    so_far: usize,
 }
 
 impl<C: Coder> Slice<'_, C> {
@@ -306,11 +309,13 @@ impl<C: Coder> Slice<'_, C> {
         let mut class = Class::Free;
         if anchor.is_some() {
             let known = Class::of(a, len, mate, main);
+            c.field(2);
             class = Class::from_symbol(m.class[split].code(c, known as u32));
         }
         let (pos, rc) = match (class, anchor, mate) {
             (Class::Template, _, Some((o, l))) if split == 0 => {
                 let t = template_length(o, l, a, len).unwrap_or(0);
+                c.field(7);
                 let t = i64::from(m.template.code(c, t as u32));
                 if o.rc {
                     (i64::from(o.pos) + l as i64 - t, false)
@@ -320,6 +325,7 @@ impl<C: Coder> Slice<'_, C> {
             }
             (Class::Long | Class::Short, Some(o), _) => {
                 let d = fqxv_bytes::zigzag(i64::from(a.pos) - i64::from(o.pos));
+                c.field(8);
                 let (d, rc) = if class == Class::Short {
                     (m.short.code(c, d), o.rc)
                 } else {
@@ -329,10 +335,18 @@ impl<C: Coder> Slice<'_, C> {
                 (i64::from(o.pos).wrapping_add(fqxv_bytes::unzigzag(d)), rc)
             }
             (Class::Free, ..) => {
+                c.field(if split > 0 {
+                    5
+                } else if mate.is_some() {
+                    4
+                } else {
+                    3
+                });
                 let p = match &mut self.sorted {
                     Some(s) if std::mem::take(&mut self.leads) => s.code(c, a.pos),
                     _ => self.hist.code_position(c, a.pos) as i64,
                 };
+                c.field(6);
                 (p, m.free_rc.code(c, a.rc))
             }
             _ => return Err(Error::Malformed("placement refers to nothing")),
@@ -343,6 +357,7 @@ impl<C: Coder> Slice<'_, C> {
     /// Code how a read is placed.
     fn alignment(&mut self, a: Alignment, len: usize, mate: Option<Mate>) -> Result<Alignment> {
         let (c, m) = (&mut self.coder, &mut self.m);
+        c.field(1);
         let f = &mut m.placements[mate.map_or(0, |m| 1 + m.at.placements())];
         let n = match f[0].code(c, a.placements() != 1) {
             false => 1,
@@ -360,6 +375,7 @@ impl<C: Coder> Slice<'_, C> {
             return Ok(Alignment::whole(main, 0));
         }
         let (at, first) = a.first().unwrap_or_default();
+        self.coder.field(9);
         let at = if len <= 1 << BREAK_BITS.0 {
             self.m.break_at.code(&mut self.coder, at as u32) as usize
         } else {
@@ -384,6 +400,7 @@ impl<C: Coder> Slice<'_, C> {
         let len = s.len();
         let decoding = self.literals.is_some();
         let (c, m) = (&mut self.coder, &mut self.m);
+        c.field(0);
         if m.has_n.code(c, s.contains(&b'N')) {
             let mut last = false;
             for b in s.iter_mut() {
@@ -419,6 +436,7 @@ impl<C: Coder> Slice<'_, C> {
                 _ => Matches::class(0),
             });
         }
+        self.so_far = 0;
         if at.placements() == 0 {
             if let Some(l) = &mut self.literals {
                 l.take(len, &mut self.expected)?;
@@ -436,6 +454,7 @@ impl<C: Coder> Slice<'_, C> {
         };
         let split = usize::from(at.placements() == 2);
         let (c, m) = (&mut self.coder, &mut self.m);
+        c.field(10);
         let differs = !decoding && s.iter().zip(expected).any(|(a, b)| a != b && *a != b'N');
         done.imperfect = m.imperfect[known + 3 * split].code_steady(c, differs);
         if !done.imperfect {
@@ -455,6 +474,7 @@ impl<C: Coder> Slice<'_, C> {
             let k = k * 2 + usize::from(last);
             let k = k * 16 + i * 16 / len;
             let k = k * 2 + usize::from(mate.is_some());
+            c.field(11);
             last = m.mismatch[k].code_steady(c, s[i] != expected[i]);
             recent = (recent << 1 | u32::from(last)) & 0xF_FFFF;
             if !last {
@@ -473,6 +493,7 @@ impl<C: Coder> Slice<'_, C> {
                 4
             };
             let step = (usize::from(code_strict(s[i]) & 3) + 4 - e) & 3;
+            c.field(12);
             let f = &mut m.substitute[e * 5 + before];
             let step = if f[0].code(c, step == 1) {
                 1
@@ -481,6 +502,7 @@ impl<C: Coder> Slice<'_, C> {
             };
             s[i] = SYM2BASE[(e + step) & 3];
         }
+        self.so_far = so_far;
         if let Some(class) = self.matches.as_mut().and_then(|m| m.classes.last_mut()) {
             *class = Matches::class(so_far);
         }
@@ -523,6 +545,7 @@ impl<C: Coder> Slice<'_, C> {
         }
         let pair = mates(&widths[..lens.len()]);
         self.leads = true;
+        let ext_end = self.ext_end;
         let mut first = None;
         let mut rest = seq;
         for j in 0..lens.len() {
@@ -534,7 +557,20 @@ impl<C: Coder> Slice<'_, C> {
                 first = Some(done);
             }
             out[j] = done.at;
+            let n = done.at.placements();
+            let inside = |p: Option<Placement>| p.is_some_and(|p| (p.pos as usize) < ext_end);
+            let path = match n {
+                0 => 3,
+                1 => 2 * usize::from(!inside(done.at.main())),
+                _ => {
+                    2 - usize::from(inside(done.at.main()))
+                        - usize::from(inside(done.at.first().map(|f| f.1)))
+                }
+            };
+            self.coder
+                .read_done(path, widths[j], n == 2, self.so_far);
         }
+        self.coder.field(0);
         Ok(())
     }
 }
@@ -632,12 +668,28 @@ pub(crate) fn encode_slice_matched(
     spots: Range<usize>,
     matched: bool,
 ) -> Result<(Vec<u8>, Matches)> {
+    if crate::external::metering() {
+        encode_slice_on(Meter::new(), rf, hist, reads, alignments, spots, matched)
+    } else {
+        encode_slice_on(Encoder::new(), rf, hist, reads, alignments, spots, matched)
+    }
+}
+
+fn encode_slice_on<S: Sink>(
+    coder: S,
+    rf: &Reference,
+    hist: &Histogram,
+    reads: &Reads,
+    alignments: &[Alignment],
+    spots: Range<usize>,
+    matched: bool,
+) -> Result<(Vec<u8>, Matches)> {
     if alignments.len() != reads.len() || spots.end > reads.spots() || !hist.fits(rf) {
         return Err(Error::Input("alignments do not match the reads"));
     }
     let g = reads.group();
     let mut x = Slice {
-        coder: Encoder::new(),
+        coder,
         m: Models::new(),
         rf,
         hist,
@@ -646,6 +698,8 @@ pub(crate) fn encode_slice_matched(
         leads: false,
         expected: Vec::new(),
         matches: matched.then(Matches::default),
+        ext_end: crate::encoder::EXT_END.load(std::sync::atomic::Ordering::Relaxed),
+        so_far: 0,
     };
     let mut seen: HashMap<[Alignment; MAX_GROUP], usize> = HashMap::new();
     let mut last = [0u32; MAX_GROUP];
@@ -758,6 +812,8 @@ pub fn decode_slice_matched(
         leads: false,
         expected: Vec::new(),
         matches: matched.then(Matches::default),
+        ext_end: crate::encoder::EXT_END.load(std::sync::atomic::Ordering::Relaxed),
+        so_far: 0,
     };
     // The last spots, for repeats. Grows as they are decoded, never from `spots`.
     let mut window: Vec<[Alignment; MAX_GROUP]> = Vec::new();

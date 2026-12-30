@@ -531,7 +531,7 @@ fn write_chunks<'a, W: Write>(
     let mut ar = None;
     // Chunks to be coded once the reference is built.
     let mut held = VecDeque::new();
-    if next.is_some() {
+    if next.is_some() || fqxv_shortref::external_digest() != 0 {
         drop(coded);
         let mut spots = 0;
         let mut size = 0;

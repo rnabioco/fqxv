@@ -71,7 +71,7 @@ fn chain(before: u64, head: &[u8], body: &[u8]) -> u64 {
 }
 
 /// The frames so far, as the writer or the reader sees them.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Chain {
     /// Frames so far, which is the next one's ordinal.
     pub(crate) frames: u32,
@@ -171,6 +171,16 @@ pub(crate) fn open_frame(
     }
 }
 
+impl Default for Chain {
+    fn default() -> Self {
+        Chain {
+            frames: 0,
+            digest: fqxv_shortref::external_digest(),
+            literals: VecDeque::new(),
+        }
+    }
+}
+
 impl Chain {
     /// Write a frame, and note it for the footer.
     pub(crate) fn write<W: Write>(
@@ -199,6 +209,9 @@ impl Chain {
             return Err(Error::Malformed("reference frame too long"));
         }
         let (parity, crc) = parity_of(head, body);
+        if std::env::var_os("FQXV_METER").is_some() {
+            eprintln!("FRAME {kind:?} bytes={len} parity={}", parity.len());
+        }
         w.write_all(&FRAME_MAGIC)?;
         w.write_all(&len.to_le_bytes())?;
         w.write_all(&crc.to_le_bytes())?;
@@ -769,7 +782,7 @@ impl Follower {
     pub(crate) fn new(limit: Option<u64>) -> Self {
         Follower {
             state: State::new(reference_limit(limit)),
-            digest: Some(0),
+            digest: Some(fqxv_shortref::external_digest()),
         }
     }
 

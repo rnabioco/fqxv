@@ -20,6 +20,92 @@ pub(crate) trait Coder {
     ) -> (u32, u32);
     /// Code the low `bits` bits of `v`, unmodelled.
     fn raw(&mut self, v: u64, bits: u32) -> u64;
+    /// What the bits from here on are for. Only the meter cares.
+    #[inline]
+    fn field(&mut self, _field: usize) {}
+    /// A read of `bases` was coded by `path`. Only the meter cares.
+    #[inline]
+    fn read_done(&mut self, _path: usize, _bases: usize, _split: bool, _mismatches: usize) {}
+}
+
+/// An encoder that can be finished.
+pub(crate) trait Sink: Coder {
+    fn finish(self) -> Vec<u8>;
+}
+
+impl Sink for Encoder {
+    fn finish(self) -> Vec<u8> {
+        Encoder::finish(self)
+    }
+}
+
+/// An encoder that adds up what each field costs.
+pub(crate) struct Meter {
+    e: Encoder,
+    field: usize,
+    own: f64,
+    t: crate::external::Tally,
+}
+
+#[allow(clippy::float_arithmetic)]
+impl Meter {
+    pub(crate) fn new() -> Self {
+        Meter {
+            e: Encoder::new(),
+            field: 0,
+            own: 0.0,
+            t: Default::default(),
+        }
+    }
+    #[inline]
+    fn cost(&mut self, bits: f64) {
+        self.t.field[self.field] += bits;
+        self.own += bits;
+    }
+}
+
+#[allow(clippy::float_arithmetic)]
+impl Coder for Meter {
+    fn bit(&mut self, p: u32, bit: bool) -> bool {
+        let q = f64::from(if bit { p } else { 65536 - p }) / 65536.0;
+        self.cost(-q.log2());
+        Encoder::bit(&mut self.e, p, bit);
+        bit
+    }
+    fn interval(
+        &mut self,
+        known: (u32, u32),
+        bits: u32,
+        _find: impl FnOnce(u32) -> (u32, u32),
+    ) -> (u32, u32) {
+        self.cost(f64::from(bits) - f64::from(known.1).log2());
+        Encoder::interval(&mut self.e, known.0, known.1, bits);
+        known
+    }
+    fn raw(&mut self, v: u64, bits: u32) -> u64 {
+        self.cost(f64::from(bits));
+        Encoder::raw(&mut self.e, v, bits);
+        v
+    }
+    fn field(&mut self, field: usize) {
+        self.field = field;
+    }
+    fn read_done(&mut self, path: usize, bases: usize, split: bool, mismatches: usize) {
+        self.t.path_bits[path] += self.own;
+        self.own = 0.0;
+        self.t.path_reads[path] += 1;
+        self.t.path_bases[path] += bases as u64;
+        self.t.split_reads += u64::from(split);
+        self.t.imperfect_reads += u64::from(mismatches > 0);
+        self.t.mismatches += mismatches as u64;
+    }
+}
+
+impl Sink for Meter {
+    fn finish(self) -> Vec<u8> {
+        crate::external::add_tally(&self.t);
+        self.e.finish()
+    }
 }
 
 impl Coder for Encoder {

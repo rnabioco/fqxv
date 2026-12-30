@@ -21,41 +21,7 @@ pub(crate) type Patch = (u32, u8);
 /// The bases of `rf` that these reads outvote, in order of position.
 pub(crate) fn find(rf: &Reference, reads: &Reads, alignments: &[Alignment]) -> Vec<Patch> {
     let inside = |p: usize| (PAD..rf.end()).contains(&p);
-    // Every disagreement, as position and base.
-    let mut votes: Vec<u64> = (0..reads.len())
-        .into_par_iter()
-        .with_min_len(4096)
-        .fold(
-            || (Vec::new(), Vec::new()),
-            |(mut votes, mut expected), i| {
-                let s = reads.read(i);
-                for (from, to, at) in alignments[i].parts(s.len()) {
-                    expected.clear();
-                    predict(rf, at, s.len(), (from, to), &mut expected);
-                    if expected == s[from..to] {
-                        continue;
-                    }
-                    for (k, &e) in (from..to).zip(&expected) {
-                        let c = code_strict(s[k]);
-                        if s[k] == e || c > 3 {
-                            continue;
-                        }
-                        let (p, c) = if at.rc {
-                            (s.len() - 1 - k, 3 - c)
-                        } else {
-                            (k, c)
-                        };
-                        let p = at.pos as usize + p;
-                        if inside(p) {
-                            votes.push((p as u64) << 2 | u64::from(c));
-                        }
-                    }
-                }
-                (votes, expected)
-            },
-        )
-        .flat_map_iter(|(votes, _)| votes)
-        .collect();
+    let mut votes = differences(rf, reads, alignments, inside);
     votes.par_sort_unstable();
 
     // The most popular replacement at each position, if it has enough support to win
@@ -123,6 +89,49 @@ pub(crate) fn find(rf: &Reference, reads: &Reads, alignments: &[Alignment]) -> V
         .zip(&agree)
         .filter(|(w, n)| w.2 >= n.load(Relaxed) + MARGIN)
         .map(|(w, _)| (w.0, w.1))
+        .collect()
+}
+
+/// Every disagreement at a position that is `inside`, as position and base.
+pub(crate) fn differences(
+    rf: &Reference,
+    reads: &Reads,
+    alignments: &[Alignment],
+    inside: impl Fn(usize) -> bool + Sync,
+) -> Vec<u64> {
+    (0..reads.len())
+        .into_par_iter()
+        .with_min_len(4096)
+        .fold(
+            || (Vec::new(), Vec::new()),
+            |(mut votes, mut expected), i| {
+                let s = reads.read(i);
+                for (from, to, at) in alignments[i].parts(s.len()) {
+                    expected.clear();
+                    predict(rf, at, s.len(), (from, to), &mut expected);
+                    if expected == s[from..to] {
+                        continue;
+                    }
+                    for (k, &e) in (from..to).zip(&expected) {
+                        let c = code_strict(s[k]);
+                        if s[k] == e || c > 3 {
+                            continue;
+                        }
+                        let (p, c) = if at.rc {
+                            (s.len() - 1 - k, 3 - c)
+                        } else {
+                            (k, c)
+                        };
+                        let p = at.pos as usize + p;
+                        if inside(p) {
+                            votes.push((p as u64) << 2 | u64::from(c));
+                        }
+                    }
+                }
+                (votes, expected)
+            },
+        )
+        .flat_map_iter(|(votes, _)| votes)
         .collect()
 }
 

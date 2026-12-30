@@ -62,6 +62,7 @@ mod bases;
 mod copies;
 mod decoder;
 mod encoder;
+mod external;
 mod histogram;
 mod index;
 mod kmer;
@@ -81,6 +82,8 @@ pub use decoder::{Added, Ahead, ChunkLiterals, ReferenceDecoder};
 pub use encoder::{
     CHUNK_SPOTS, ChunkBases, EncodedChunk, Encoder, FIRST_CHUNK_SPOTS, Params, PendingChunk,
 };
+#[doc(hidden)]
+pub use external::external_digest;
 pub use histogram::Histogram;
 pub use index::Index;
 #[doc(hidden)]

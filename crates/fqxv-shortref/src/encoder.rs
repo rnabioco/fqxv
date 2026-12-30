@@ -1,7 +1,9 @@
+#![allow(clippy::print_stderr)]
 //! Building the reference while coding reads against it, a chunk at a time.
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
 
 use fqxv_bytes::write_varint;
 use rayon::prelude::*;
@@ -11,6 +13,7 @@ use crate::assemble::{Member, assemble, assemble_owned, scaffold};
 use crate::bases;
 use crate::copies::{self, Source};
 use crate::histogram::Histogram;
+use crate::external::{self, External, Mode};
 use crate::index::Index;
 use crate::kmer::K;
 use crate::map::{FREE, LITERAL, MISMATCH, map_reads, remap};
@@ -276,6 +279,26 @@ struct Joins {
     bridge_ends: Vec<usize>,
 }
 
+/// Where sequence of the external reference ends in the current one. For the meter.
+pub(crate) static EXT_END: AtomicUsize = AtomicUsize::new(0);
+
+/// log2 of the bases that share a count of depth.
+const DEPTH_SHIFT: usize = 4;
+
+/// PROTOTYPE: what the encoder keeps for an external reference.
+#[derive(Debug)]
+struct Outside {
+    ext: &'static External,
+    /// End of its sequence within the reference.
+    end: usize,
+    /// Bases of the learned reads that differ from it: `position << 2 | base`.
+    votes: Vec<u64>,
+    /// Learned reads over the middle of each stretch.
+    depth: Vec<AtomicU16>,
+    /// The frame that opens the archive.
+    frame: Option<Vec<u8>>,
+}
+
 /// Builds a shared reference from reads and codes them against it.
 ///
 /// Feed it chunks in file order with [`encode_chunk`](Encoder::encode_chunk), and
@@ -310,6 +333,7 @@ pub struct Encoder {
     learning: bool,
     /// Spots the reference was built from that are still to be coded.
     known_spots: u64,
+    outside: Option<Outside>,
 }
 
 impl Encoder {
@@ -323,7 +347,41 @@ impl Encoder {
         {
             return Err(Error::Input("encoder parameters out of range"));
         }
+        let outside = external::get().map(|ext| Outside {
+            ext,
+            end: if ext.mode == Mode::Source {
+                PAD
+            } else {
+                ext.rf.end()
+            },
+            votes: Vec::new(),
+            depth: Vec::new(),
+            frame: None,
+        });
+        let seeded = outside.as_ref().filter(|o| o.ext.mode != Mode::Source);
+        if let Some(o) = seeded {
+            let rf = o.ext.rf.clone();
+            let index = Index::build(&rf, params.index_sample_bits);
+            let mut depth = Vec::new();
+            depth.resize_with((rf.len() >> DEPTH_SHIFT) + 1, || AtomicU16::new(0));
+            EXT_END.store(o.end, Relaxed);
+            return Ok(Encoder {
+                starts: Vec::new(),
+                joins: Joins::default(),
+                spots: 0,
+                rewrites: 0,
+                rewritten_len: rf.len(),
+                unstored: rf.end(),
+                learning: false,
+                known_spots: 0,
+                params,
+                rf,
+                index,
+                outside: outside.map(|o| Outside { depth, ..o }),
+            });
+        }
         Ok(Encoder {
+            outside,
             rf: Reference::new(),
             index: Index::new(params.index_sample_bits),
             starts: Vec::new(),
@@ -443,6 +501,9 @@ impl Encoder {
             blocks.push(own);
             matches.push(whole);
         }
+        if external::metering() {
+            external::print_tally();
+        }
         Ok(PendingChunk {
             extend,
             copies,
@@ -464,6 +525,7 @@ impl Encoder {
         self.grow(reads, errors, &mut alignments);
         self.spots += reads.spots() as u64;
         self.note_joins(reads, &alignments);
+        self.note_votes(reads, &alignments);
         let patches = self.patch(reads, &alignments);
         Ok((alignments, patches))
     }
@@ -499,8 +561,138 @@ impl Encoder {
         Ok(())
     }
 
+    /// Note where reads differ from the external reference, and how many lie on it.
+    fn note_votes(&mut self, reads: &Reads, alignments: &[Alignment]) {
+        let Some(o) = self.outside.as_mut().filter(|o| !o.depth.is_empty()) else {
+            return;
+        };
+        let (end, depth) = (o.end, &o.depth);
+        let mut votes = patch::differences(&self.rf, reads, alignments, |p| (PAD..end).contains(&p));
+        o.votes.append(&mut votes);
+        let half = 1 << (DEPTH_SHIFT - 1);
+        (0..reads.len()).into_par_iter().with_min_len(4096).for_each(|i| {
+            let len = reads.read(i).len();
+            for (from, to, at) in alignments[i].parts(len) {
+                let (lo, hi) = if at.rc { (len - to, len - from) } else { (from, to) };
+                let (lo, hi) = (at.pos as usize + lo, at.pos as usize + hi);
+                // Whatever is touched counts as used, by the lowest bit's worth at least.
+                for b in lo >> DEPTH_SHIFT..=(hi.max(lo + 1) - 1) >> DEPTH_SHIFT {
+                    let mid = (b << DEPTH_SHIFT) + half;
+                    let n = if (lo..hi).contains(&mid) { 2 } else { 1 };
+                    // Sequence past the external reference is not counted.
+                    let Some(d) = depth.get(b) else { break };
+                    d.update(Relaxed, Relaxed, |x| x.saturating_add(n));
+                }
+            }
+        });
+    }
+
+    /// Correct the external sequence where the learned reads outvote it.
+    fn settle_votes(&mut self) {
+        let Some(o) = &mut self.outside else { return };
+        let mut votes = std::mem::take(&mut o.votes);
+        if external::number("FQXV_EXT_VOTE", 1) == 0 {
+            return;
+        }
+        votes.par_sort_unstable();
+        let (mut changed, mut mixed) = (0u64, 0u64);
+        for at in votes.chunk_by(|a, b| a >> 2 == b >> 2) {
+            let p = (at[0] >> 2) as usize;
+            let now = self.rf.seq.code(p);
+            let mut n = [0u32; 4];
+            for v in at {
+                n[(v & 3) as usize] += 1;
+            }
+            let others: u32 = (0..4).filter(|&b| b != now).map(|b| n[usize::from(b)]).sum();
+            // Edges add at most one to twice the depth.
+            let depth = u32::from(o.depth[p >> DEPTH_SHIFT].load(Relaxed)) / 2;
+            let agree = depth.saturating_sub(others);
+            let best = (0..4).filter(|&b| b != now).max_by_key(|&b| n[usize::from(b)]);
+            let Some(best) = best else { continue };
+            let m = n[usize::from(best)];
+            if m >= agree + 2 {
+                self.rf.seq.set_code(p, best);
+                changed += 1;
+            } else if m >= 3 && m * 5 >= depth {
+                mixed += 1;
+            }
+        }
+        eprintln!("EXT votes={} changed={changed} mixed_sites={mixed}", votes.len());
+    }
+
+    /// Drop the external sequence no learned read lies on.
+    fn keep_used(&mut self) {
+        let Some(o) = &mut self.outside else { return };
+        let gap = external::number("FQXV_EXT_GAP", 256);
+        let mut kept: Vec<(usize, usize)> = Vec::new();
+        for (b, d) in o.depth.iter().enumerate() {
+            if d.load(Relaxed) == 0 {
+                continue;
+            }
+            let (a, e) = (b << DEPTH_SHIFT, (b + 1) << DEPTH_SHIFT);
+            let (a, e) = (a.max(PAD), e.min(o.end));
+            match kept.last_mut() {
+                Some(k) if a <= k.1 + gap => k.1 = e,
+                _ if a < e => kept.push((a, e)),
+                _ => {}
+            }
+        }
+        let mut new = Reference::new();
+        new.open();
+        for &(a, e) in &kept {
+            new.seq.extend_from(&self.rf.seq, a, e - a);
+        }
+        let end = new.seq.len();
+        let (from, to) = (o.end, self.rf.end());
+        new.seq.extend_from(&self.rf.seq, from, to - from);
+        new.close();
+        for s in &mut self.starts {
+            *s = (*s as usize - from + end) as u32;
+        }
+        eprintln!("EXT kept_pieces={} kept_bases={} novel_bases={}", kept.len(), end - PAD, to - from);
+        o.end = end;
+        EXT_END.store(end, Relaxed);
+        self.rf = new;
+        self.index = Index::new(self.params.index_sample_bits);
+        self.index = Index::build(&self.rf, self.params.index_sample_bits);
+    }
+
+    /// Settle the reference and code it as copies of the external one.
+    fn end_outside(&mut self) {
+        let Some(ext) = self.outside.as_ref().map(|o| o.ext) else {
+            return;
+        };
+        external::reset_tally();
+        if ext.mode != Mode::Source {
+            self.settle_votes();
+            if ext.mode == Mode::Used {
+                self.keep_used();
+            }
+            if let Some(o) = &mut self.outside {
+                o.depth = Vec::new();
+            }
+        }
+        let index = Index::build(&ext.rf, self.params.index_sample_bits);
+        let mut out = Vec::new();
+        write_varint(&mut out, (self.rf.end() - PAD) as u64);
+        let new = (PAD, self.rf.end());
+        copies::encode(&self.rf.seq, new, Source::Other(&ext.rf), &index, &mut out)
+            .expect("prototype");
+        self.unstored = self.rf.end();
+        eprintln!(
+            "EXT reference_bases={} contigs={} frame={}",
+            self.rf.end() - PAD,
+            self.starts.len(),
+            out.len()
+        );
+        if let Some(o) = &mut self.outside {
+            o.frame = Some(out);
+        }
+    }
+
     /// Complete the reference that [`learn`](Encoder::learn) built.
     pub fn end_learning(&mut self) {
+        self.learning |= self.outside.is_some();
         if self.learning {
             // This is the rewrite, if one is due.
             self.rewrite_due();
@@ -508,6 +700,8 @@ impl Encoder {
             self.learning = false;
             self.known_spots = self.spots;
             self.unstored = PAD;
+            external::reset_tally();
+            self.end_outside();
         }
     }
 
@@ -515,6 +709,7 @@ impl Encoder {
     fn grow(&mut self, reads: &Reads, errors: &[u32], alignments: &mut [Alignment]) {
         let error = |i: usize| errors.get(i).copied().unwrap_or(0);
         let part = (self.params.assembly_memory / BYTES_PER_NOVEL_BASE).max(1);
+        let splits = external::number("FQXV_EXT_SPLIT", 0) != 0;
         for kind in [SHARED, SINGLE] {
             if kind.min_reads == 1 && self.spots >= self.params.single_read_spots {
                 break;
@@ -527,7 +722,8 @@ impl Encoder {
                     .into_par_iter()
                     .filter(|&i| {
                         !reads.is_tag(i)
-                            && kind.applies(&alignments[i], reads.read(i).len())
+                            && (kind.applies(&alignments[i], reads.read(i).len())
+                                || splits && kind.min_reads > 1 && far_split(&alignments[i]))
                             && error(i) < kind.max_errors
                     })
                     .collect();
@@ -552,7 +748,9 @@ impl Encoder {
                 let g = reads.group();
                 remap(&self.rf, &self.index, reads, alignments, |spot, al| {
                     al.iter().enumerate().any(|(j, a)| {
-                        !reads.is_tag(j) && kind.applies(a, reads.read(spot * g + j).len())
+                        !reads.is_tag(j)
+                            && (kind.applies(a, reads.read(spot * g + j).len())
+                                || splits && kind.min_reads > 1 && far_split(a))
                     })
                 });
             }
@@ -591,6 +789,12 @@ impl Encoder {
                 let (p, q) = (x.main()?, y.main()?);
                 let (lp, lq) = (reads.read(i * g + a).len(), reads.read(i * g + b).len());
                 if template_length(p, lp, q, lq).is_some() {
+                    return None;
+                }
+                if self.outside.is_some()
+                    && (self.contig_at(p.pos as usize).is_none()
+                        || self.contig_at(q.pos as usize).is_none())
+                {
                     return None;
                 }
                 Some([p, q].map(|p| u64::from(p.pos) << 1 | u64::from(p.rc)))
@@ -640,6 +844,9 @@ impl Encoder {
     /// # Errors
     /// If the new reference could not be coded.
     pub fn rewrite(&mut self) -> Result<Option<Vec<u8>>> {
+        if let Some(frame) = self.outside.as_mut().and_then(|o| o.frame.take()) {
+            return Ok(Some(frame));
+        }
         // A reference just learned is new, and not stored yet.
         if self.learning || self.known_spots > 0 || !self.rewrite_due() {
             return Ok(None);
@@ -679,6 +886,11 @@ impl Encoder {
         self.index = Index::new(self.params.index_sample_bits);
         let contigs = self.merged();
         let mut new = Reference::new();
+        if let Some(o) = self.outside.as_ref().filter(|o| o.end > PAD) {
+            new = self.rf.clone();
+            new.seq.truncate(o.end);
+            new.close();
+        }
         let mut starts = Vec::with_capacity(contigs.len());
         let room = self.params.max_reference - new.len();
         push_contigs(&mut new, &mut starts, &contigs, room);
@@ -731,6 +943,14 @@ impl Encoder {
             })
             .collect();
         scaffold(merged.contigs, &links)
+    }
+}
+
+/// Whether a read is split with its parts apart, as across a splice junction.
+fn far_split(a: &Alignment) -> bool {
+    match (a.main(), a.first()) {
+        (Some(m), Some((_, f))) => m.rc != f.rc || m.pos.abs_diff(f.pos) >= 64,
+        _ => false,
     }
 }
 
