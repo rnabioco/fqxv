@@ -11,7 +11,7 @@ From a clean scratch directory, in the repo root:
 ```bash
 # once per checkout: the environment
 srun -p rna -c 4 --mem 16G -t 1:00:00 -J fqxv-env --comment fqxv-env pixi install -e bench
-# every panel dataset (about 30 GB; a few minutes), then the optional baseline tools
+# every panel dataset (about 44 GB; a few minutes), then the optional baseline tools
 srun -p rna -c 16 --mem 32G -t 8:00:00 -J fqxv-fetch --comment fqxv-fetch \
   env FQXV_FETCH_JOBS=5 FQXV_FETCH_THREADS=3 pixi run -e bench bash bench/scripts/fetch.sh
 srun -p rna -c 8 --mem 16G -t 1:00:00 -J fqxv-tools --comment fqxv-tools pixi run -e bench build-tools
@@ -54,13 +54,14 @@ Setting `SCRATCH` moves all of them. The pixi `bench` environment is not on scra
 
 The source of truth is [`panels/datasets.tsv`](panels/datasets.tsv); what each file must be
 on disk (bytes, reads, MD5) is in [`panels/files.tsv`](panels/files.tsv). Sizes below are
-the uncompressed FASTQ (both mates for paired runs), about 30 GB in all.
+the uncompressed FASTQ (both mates for paired runs), about 44 GB in all.
 
 | label | accession | instrument | reads | quality | GB | good for |
 | --- | --- | --- | --- | --- | --- | --- |
 | `ecoli_miseq` | SRR2627175 | MiSeq | paired | full-range | 2.5 | DNA resequencing; variant concordance and BAM round trip |
 | `rnaseq_novaseq` | DRR174812 | NovaSeq 6000 | paired | binned | 11.2 | binned Illumina RNA-seq; decode scaling, `docs4m` |
 | `rnaseq_fullrange` | SRR453566 | GAIIx | paired | full-range | 3.7 | full-range Illumina; release check, `docs4m` |
+| `ath_novaseqx` | ERR13510779 | NovaSeq X | paired | binned (4 values) | 13.7 | current Illumina: Arabidopsis genomic DNA, 2x151 |
 | `ecoli_promethion` | ecoli_promethion (first 120k reads of ERR14126979) | PromethION, R10.4.1 | single | up to Q50 | 2.7 | current Nanopore: Dorado SUP 5.0.0, original read names |
 | `ecoli_ont` | DRR205413 | MinION | single | full-range | 0.6 | old, noisy Nanopore (~14 kb mean); release check, decode scaling |
 | `ecoli_hifi` | ecoli_hifi (first 120k reads of SRR11434954) | Sequel II | single | 93 symbols | 3.1 | full-range HiFi quality, ~300x depth |

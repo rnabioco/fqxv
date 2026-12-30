@@ -7,5 +7,6 @@
 SRR2627175	MiSeq	full-range	small
 DRR174812	NovaSeq6000	binned	medium
 SRR453566	GAIIx	full-range	small
+ERR13510779	NovaSeqX	binned	medium
 DRR205413	ONT-MinION	full-range	small
 SRR11434954	HiFi-SequelII	full-range	large
