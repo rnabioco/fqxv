@@ -579,9 +579,9 @@ fn match_candidate(lens: &[u32], seq: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 /// Whether to code the k-mer graph candidate (see [`SEQ_METHOD_GRAPH`]).
-/// On PacBio the graph is 16 to 33% larger than the match model: reads there have
-/// few errors of their own, and following one copy costs less than leaving the graph's
-/// k-mers at each variant.
+/// Not on PacBio: there it is larger than the match model on both Revio sets measured, and
+/// at 300x Sequel II, where it is smaller, it saves 0.4% of the archive for nearly twice
+/// the time both ways.
 pub(crate) fn graph_wanted(platform: Platform, params: &Params) -> bool {
     params.sequence_graph && matches!(platform, Platform::Nanopore)
 }

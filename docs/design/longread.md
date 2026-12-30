@@ -113,7 +113,7 @@ Where that leaves the two streams:
 1. **Quality: fqxv leads everywhere.** The binary-decomposition
    context-mixing coder is smaller than CoLoRd's on `ecoli_hifi` (601.4M vs
    649.0M, 7.3%), on both Revio sets, and on ONT (156.0M vs 163.3M).
-2. **Sequence: CoLoRd led except at ordinary HiFi coverage.** On ONT that is over: since
+2. **Sequence: CoLoRd led except at ordinary HiFi coverage.** On `ecoli_ont` that is over: since
    these tables, the [k-mer graph coder](#the-k-mer-graph-coder) has taken the default from
    34.4M to 23.8M and `-l 9` from 33.4M to 22.7M, against 28.2M. It still leads on
    `ecoli_hifi` 10.2M vs 9.0M. On Revio WGS, once the largest gap, fqxv is ahead since
@@ -481,6 +481,18 @@ the others are ERR15516490 (305 Mbase) and `ecoli_promethion` (1.35 Gbase):
 | | `-l 9`, before | 37.8M | 423.0M | 149 s, 12.9 GB | 118 s, 4.6 GB |
 | | `-l 9` | **27.1M** | **412.3M** | 195 s, 18.5 GB | 197 s, 7.3 GB |
 
+CoLoRd for comparison, `-p ratio -q org` and then its lossy default beside `--quality-bin ont`
+(the qualities kept differ, so the lossy sizes are not at matched fidelity):
+
+| | sequence, fqxv / `-l 9` / CoLoRd | archive, fqxv / CoLoRd | lossy, fqxv / CoLoRd |
+| --- | ---: | ---: | ---: |
+| `ecoli_ont` | 23.8M / **22.7M** / 28.2M | **181.5M** / 191.6M | **67.6M** / 76.8M |
+| ERR15516490 | **11.7M** / 12.9M / 16.6M | **151.8M** / 168.7M | **39.9M** / 49.9M |
+| `ecoli_promethion` | 29.8M / **27.1M** / 27.4M | **418.3M** / 448.3M | **65.0M** / 72.7M |
+
+What is left of the gap is on `ecoli_promethion`, where the default's 21 blocks each learn the
+genome anew.
+
 Compression can get faster, because the graph beats the tiler by so much on the first block
 that the tiler is not run on the rest.
 
@@ -490,11 +502,11 @@ help, which is worst at `-l 9` with its 256 MiB blocks. `-l 9` has it all the sa
 it, its archives would be larger than the default's on all three files. `--fast` leaves it
 out. Per block, both directions take a table of 4 to 8 bytes a base and about 40 MB.
 
-**Not on PacBio.** With few errors, following one copy costs less. On Revio WGS every
-full-size block was 16 to 33% larger than with the match model (0.20 to 0.59 against 0.17
-to 0.50 bits/base), and the first 268 Mbase of `ecoli_hifi` and the amplicon set came to
-0.076 and 0.066 bits/base, against 0.053 and 0.063 for whole archives by default. So it is not
-coded there.
+**Not on PacBio.** With few errors, following one copy usually costs less. The sizes are for
+the default's grouped blocks. On the two Revio sets the graph is 5 to 33% larger than the
+match model in every block. At the 300x of `ecoli_hifi` it is 26% smaller, and would
+take the sequence from 10.2M to 7.6M, below CoLoRd's 9.0M. But that is 0.4% of the archive,
+for 239 s instead of 124 s to compress and 145 s instead of 83 s to decompress.
 
 **What did not help.** *k* of 14 or less is far worse, 20 or more slightly worse at this
 table size. A table of twice or four times the size saves 2%, one of half costs 6 to 9%.
