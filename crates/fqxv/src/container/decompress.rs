@@ -36,7 +36,7 @@ pub struct DecodeOptions {
     /// encrypted archive are not limited.
     ///
     /// Of the budget, half may go to copies of the quality model, and no more
-    /// than 8 GiB if none is given here. That part holds for encrypted archives too.
+    /// than 16 GiB if none is given here. That part holds for encrypted archives too.
     pub memory: Option<u64>,
 }
 

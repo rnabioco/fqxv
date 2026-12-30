@@ -19,9 +19,12 @@ use super::*;
 use std::path::Path;
 
 /// Memory for copies of quality models when no budget is asked for, in bytes: a little
-/// over sixteen copies of the largest model, so that up to 16 threads are not held back.
+/// over 32 copies of the largest model, so that up to 32 threads are not held back.
 /// More threads get no more.
-const DEFAULT_COPY_ROOM: u64 = 8 << 30;
+///
+/// A copy counts at its full size, which it reaches only if every context occurs. Those
+/// of real reads take about half of that.
+const DEFAULT_COPY_ROOM: u64 = 16 << 30;
 
 /// The share of a budget that may go to copies of quality models.
 const COPY_SHARE: u64 = 2;

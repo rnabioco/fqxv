@@ -255,7 +255,7 @@ pub struct Params {
     /// start (Linux only; no limit elsewhere). It does not change the archive.
     ///
     /// Of the budget, half may go to copies of the quality model, and no more
-    /// than 8 GiB if none is given here.
+    /// than 16 GiB if none is given here.
     pub memory: Option<u64>,
     /// What to record about the origin of the input: names and checksums of the source
     /// files, and metadata of the user's own. Asked for when all of the input has been

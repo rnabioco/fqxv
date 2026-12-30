@@ -136,8 +136,10 @@ serial). It is the same kind of coder, a mixture of binary context models, with 
   `--quality-bin`), a quality is coded as "the most frequent one? the second?"
   rather than bit by bit, which is smaller and about twice as fast.
 
-The model takes 430 to 500 MiB per concurrently coded chunk for a full-range alphabet
-(modes 3-6: 336 MiB), and about 34 MiB for Revio's seven levels. Full-range alphabets
+The model takes up to 430 to 500 MiB per concurrently coded chunk for a full-range alphabet
+(modes 3-6: 336 MiB), and about 34 MiB for Revio's seven levels. With a full-range alphabet
+most of a context's counters are stored only once the context occurs, which on Nanopore a
+third of them do, so a copy there takes about 200 MiB. Full-range alphabets
 decode at roughly half the speed of modes 3-6.
 
 ### Lossy regime
