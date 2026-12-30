@@ -95,6 +95,8 @@ else
   META="$RESULTS_DIR/meta.tsv"
 fi
 
+# shellcheck source=./data.sh
+. "$HERE/data.sh"
 # shellcheck source=./common.sh
 . "$HERE/common.sh"
 
@@ -256,6 +258,13 @@ for row in "${rows[@]}"; do
   [[ -n "${FQXV_ONLY_DATASET:-}" && "$label" != "$FQXV_ONLY_DATASET" ]] && continue
   # Read-class filter (shared with submit_parallel.sh): FQXV_ONLY=long|short.
   [[ -n "${FQXV_ONLY:-}" && "$(fqxv_read_class "$plat_col")" != "$FQXV_ONLY" ]] && continue
+
+  # A partial or wrong-sized input gives a plausible ratio for the wrong file.
+  state="$(data_state "$DATA_DIR" "$acc")"
+  if [[ "$state" == bad* && "${FQXV_SKIP_DATA_CHECK:-0}" != 1 ]]; then
+    echo "error: $label in $DATA_DIR is $state (run fetch.sh $acc, or FQXV_SKIP_DATA_CHECK=1)" >&2
+    exit 1
+  fi
 
   # Resolve input (R1, or R1+R2 concatenated). Single-end runs land under one of
   # two names and `--split split-3` alone does not decide which: sracha writes

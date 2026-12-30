@@ -99,6 +99,8 @@ minimap2 = ">=2.31,<3"
 
 [feature.bench.tasks]
 # Clone + build the from-source baselines (PgRC, fqzcomp5) into $SCRATCH tools.
+# Environment, tools and data: what is missing and the command that fixes it.
+check = { cmd = "bash bench/scripts/check.sh", description = "Check the benchmark environment, tools and data" }
 build-tools = { cmd = "bash bench/scripts/build_tools.sh", description = "Build PgRC and fqzcomp5 from source" }
 # Print quality-score alphabet + basic stats for a FASTQ (binned vs full-range check)
 qstats = { cmd = "seqkit stats -a", description = "Quality/length stats for a FASTQ" }

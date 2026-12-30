@@ -30,12 +30,12 @@
 # Slower or larger only shows in the table: whether it matters is for a person.
 set -euo pipefail
 
-# platform, accession (all in panels/datasets.tsv, so fetch.sh stages them), files
+# platform, accession (all in panels/datasets.tsv, so fetch.sh stages them)
 PANEL="\
-illumina SRR453566   SRR453566_1.fastq SRR453566_2.fastq
-hifi     SRR36938642 SRR36938642.fastq
-ont      DRR205413   DRR205413.fastq
-mgi      SRR11412616 SRR11412616.fastq"
+illumina SRR453566
+hifi     SRR36938642
+ont      DRR205413
+mgi      SRR11412616"
 
 compare() {  # OLD NEW
   awk -F'\t' '
@@ -81,15 +81,17 @@ REPS="${FQXV_REPS:-1}"
 ONLY="${FQXV_CHECK_ONLY:-}"
 
 [[ -x "$FQXV_BIN" ]] || { echo "error: no fqxv binary at $FQXV_BIN" >&2; exit 1; }
+# shellcheck source=./data.sh
+. "$ROOT/bench/scripts/data.sh"
 [[ -x /usr/bin/time ]] || { echo "error: needs GNU time at /usr/bin/time" >&2; exit 1; }
 
 # Find every input before spending an hour on the first.
 missing=0
-while read -r platform acc files; do
+while read -r platform acc; do
   [[ -z "$ONLY" || " $ONLY " == *" $platform "* ]] || continue
-  for f in $files; do
-    [[ -f "$DATA_DIR/$f" ]] || { echo "missing: $DATA_DIR/$f (scripts/fetch.sh $acc)" >&2; missing=1; }
-  done
+  state="$(data_state "$DATA_DIR" "$acc")"
+  [[ "$state" == ok ]] ||
+    { echo "$acc in $DATA_DIR is $state (run: bench/scripts/fetch.sh $acc)" >&2; missing=1; }
 done <<<"$PANEL"
 [[ $missing == 0 ]] || exit 1
 
@@ -129,10 +131,9 @@ timed() {
 same_reads() { cmp -s <(sed '3~4s/.*/+/' "$1") "$2"; }
 
 failed=0
-while read -r platform acc files; do
+while read -r platform acc; do
   [[ -z "$ONLY" || " $ONLY " == *" $platform "* ]] || continue
-  inputs=()
-  for f in $files; do inputs+=("$DATA_DIR/$f"); done
+  mapfile -t inputs < <(data_inputs "$DATA_DIR" "$acc")
   for mode in default fast; do
     echo "==> $platform $acc $mode ($(date +%T))"
     flags=()

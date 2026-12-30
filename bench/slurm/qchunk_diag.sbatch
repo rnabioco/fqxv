@@ -21,10 +21,8 @@
 # tilechunk sweep two extra tile encodes per ONT block — this belongs in its own
 # allocation, never a shared build session.
 #
-# From a worktree (bench/.pixi is gitignored, so worktrees lack it), point
-# FQXV_PIXI_BIN at a checkout that has the env, for stage_hifi's sracha/seqkit:
-#   FQXV_PIXI_BIN=~/devel/rnabioco/fqxv/bench/.pixi/envs/default/bin \
-#     sbatch bench/slurm/qchunk_diag.sbatch
+# A missing ecoli_hifi is fetched with `pixi run -e bench`; from a worktree, stage it
+# first (bench/DATA.md).
 set -euo pipefail
 
 BENCH="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -43,10 +41,7 @@ if [[ -z "${FQXV_BIN:-}" ]]; then
   (cd "$ROOT" && cargo build --release -p fqxv-cli)
 fi
 
-# Stage the HiFi dataset unless it is already there (stage_hifi.sh is
-# idempotent; FQXV_PIXI_BIN passes through for worktree submissions).
-if [[ ! -s "$DATA_DIR/ecoli_hifi.fastq" ]]; then
-  bash "$BENCH/scripts/stage_hifi.sh"
-fi
+# Stage the HiFi dataset unless it is already there whole (fetch.sh checks).
+pixi run -e bench --manifest-path "$ROOT/pixi.toml" bash "$BENCH/scripts/fetch.sh" ecoli_hifi
 
 bash "$BENCH/scripts/qchunk_diag.sh"

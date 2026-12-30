@@ -1,0 +1,7 @@
+# Datasets that are the first N reads of a longer run. `name` is what datasets.tsv and the
+# file on disk are called. `sracha get --max-spot-id N` cuts the run, so every fetch gets
+# the same reads. `defline` is `run` for sracha's header (`@<run>.<spot> <name> length=N`)
+# or `original` for the read name as the submitter had it.
+# name	run	reads	defline
+ecoli_hifi	SRR11434954	120000	run
+ecoli_promethion	ERR14126979	120000	original

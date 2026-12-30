@@ -117,7 +117,8 @@ row="$(grep -v '^#' "$HERE/../panels/datasets.tsv" | awk -v L="$DATASET" '$2==L{
 acc="$(awk '{print $1}' <<<"$row")"; src="$(awk '{print $7}' <<<"$row")"
 [[ "$src" != "-" && -n "$src" ]] || { echo "dataset '$DATASET' has no reference (col 7)"; exit 1; }
 [[ -x "$FQXV_BIN" ]] || { echo "fqxv binary missing: $FQXV_BIN" >&2; exit 1; }
-r1="$DATA_DIR/${acc}_1.fastq"; [[ -f "$r1" ]] || r1="$DATA_DIR/${acc}.fastq"
+. "$HERE/data.sh"
+r1="$(data_inputs "$DATA_DIR" "$acc" | head -n1)"
 [[ -f "$r1" ]] || { echo "reads missing for $acc (run fetch.sh $acc)" >&2; exit 1; }
 
 w="$WORK/$DATASET"; mkdir -p "$w"

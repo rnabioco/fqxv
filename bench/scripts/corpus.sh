@@ -29,7 +29,9 @@
 # Subcommands:
 #   sample [-n N] [-s SEED] [-p PLATFORM]   write a fresh accession list (ENA);
 #                                           no -p = fan out across CORPUS_PLATFORMS
-#   fetch                                   sracha get every accession (login-node OK: IO bound)
+#   fetch                                   fetch.sh every accession (in a Slurm allocation)
+#
+# Without a `sample`, fetch/run/sbatch use the committed list, panels/corpus.tsv.
 #   run                                     compress/round-trip all fetched (COMPUTE NODE — srun/sbatch)
 #   sbatch                                  submit `run` as a slurm array (one accession per task)
 #   summary                                 print pass/fail tally + failing accessions + bits/base
@@ -42,8 +44,7 @@
 #      Sequel IIe" for HiFi — set empty to include CLR).
 #
 # Typical flow:
-#   pixi run bash corpus.sh sample                 # -> $CORPUS_DIR/accessions.txt
-#   pixi run bash corpus.sh fetch                  # login node
+#   pixi run bash corpus.sh fetch                  # in an allocation
 #   sbatch --export=ALL corpus.sh_sbatch ...       # or: pixi run bash corpus.sh sbatch
 #   pixi run bash corpus.sh summary
 set -uo pipefail
@@ -60,6 +61,13 @@ ACC_LIST="$CORPUS_DIR/accessions.txt"
 META_FILE="$CORPUS_DIR/metadata.tsv"
 RESULTS_TSV="$CORPUS_DIR/results.tsv"
 RESULTS_LOCK="$CORPUS_DIR/results.lock"
+
+# The list `sample` wrote in this corpus directory, or else the committed one. Either has
+# the accession in the first column.
+[[ -f "$ACC_LIST" ]] || ACC_FALLBACK="$HERE/../panels/corpus.tsv"
+accessions() { awk 'NF && !/^#/ {print $1}' "${ACC_FALLBACK:-$ACC_LIST}"; }
+# shellcheck source=./data.sh
+. "$HERE/data.sh"
 
 FQXV_BIN="${FQXV_BIN:-${CARGO_TARGET_DIR:-$(cd "$HERE/../.." && pwd)/target}/release/fqxv}"
 THREADS="${FQXV_THREADS:-16}"
@@ -89,7 +97,6 @@ ensure_fqdigest() {
     rustc -O --edition 2024 "$FQDIGEST_SRC" -o "$FQDIGEST"
   fi
 }
-ensure_fqdigest
 
 record_digest() {  # file...
   "$FQDIGEST" "$@"
@@ -101,13 +108,10 @@ record_digest_binned() {  # scheme file...
   "$FQDIGEST" --bin "$scheme" "$@"
 }
 
-# Discover the FASTQ inputs sracha wrote for an accession: numbered members
-# (_1/_2/_3/_4, interleaved per spot) if present, else the bare single-end file.
+# The FASTQ of an accession: the mates if present (unpaired reads in _0 are left out,
+# as interleaving them with the mates would pair the wrong reads), else the single file.
 inputs_for() {  # accession -> echoes space-separated paths (empty if none)
-  local acc="$1" f found=()
-  for f in "$DATA_DIR/${acc}"_[0-9].fastq; do [[ -f "$f" ]] && found+=("$f"); done
-  if [[ ${#found[@]} -eq 0 && -f "$DATA_DIR/${acc}.fastq" ]]; then found=("$DATA_DIR/${acc}.fastq"); fi
-  echo "${found[@]:-}"
+  data_inputs "$DATA_DIR" "$1" | paste -sd' ' -
 }
 
 compress_args() {  # mode -> echoes fqxv compress flags
@@ -180,19 +184,17 @@ process_accession() {
   : > "$log"
   CUR_BASES=0   # reset so a failed fetch cannot inherit the previous accession's count
 
-  # Fetch if not already present (idempotent; fetch subcommand pre-populates).
+  # Fetch if it is not there whole (the fetch subcommand does the same for all of them).
   local inputs
-  inputs=$(inputs_for "$acc")
-  if [[ -z "$inputs" ]]; then
-    echo "=== sracha get $acc ===" >> "$log"
-    if ! sracha get "$acc" --output-dir "$DATA_DIR" --threads "$FETCH_THREADS" \
-            --split split-3 --no-gzip --no-progress >> "$log" 2>&1; then
+  if [[ "$(data_state "$DATA_DIR" "$acc")" != ok ]]; then
+    echo "=== fetch.sh $acc ===" >> "$log"
+    if ! FQXV_DATA_DIR="$DATA_DIR" bash "$HERE/fetch.sh" "$acc" >> "$log" 2>&1; then
       echo "  $acc: ERROR_FETCH"
-      record "$acc" "-" "ERROR_FETCH" "sracha get failed" "" ""
+      record "$acc" "-" "ERROR_FETCH" "fetch.sh failed" "" ""
       return
     fi
-    inputs=$(inputs_for "$acc")
   fi
+  inputs=$(inputs_for "$acc")
   if [[ -z "$inputs" ]]; then
     echo "  $acc: ERROR_FETCH (no fastq produced)"
     record "$acc" "-" "ERROR_FETCH" "no fastq after get" "" ""
@@ -384,26 +386,21 @@ case "$cmd" in
     cat "$META_FILE" >&2
     ;;
   fetch)
-    [[ -f "$ACC_LIST" ]] || { echo "no $ACC_LIST — run 'corpus.sh sample' first" >&2; exit 1; }
-    mapfile -t accs < <(awk 'NF && !/^#/' "$ACC_LIST")
-    echo "==> fetching ${#accs[@]} accession(s) to $DATA_DIR"
-    for acc in "${accs[@]}"; do
-      if [[ -n "$(inputs_for "$acc")" ]]; then echo "  [skip] $acc"; continue; fi
-      echo "  [get ] $acc"
-      sracha get "$acc" --output-dir "$DATA_DIR" --threads "$FETCH_THREADS" \
-        --split split-3 --no-gzip --no-progress || echo "  [FAIL] $acc" >&2
-    done
+    echo "==> accessions from ${ACC_FALLBACK:-$ACC_LIST}"
+    mapfile -t accs < <(accessions)
+    FQXV_DATA_DIR="$DATA_DIR" bash "$HERE/fetch.sh" "${accs[@]}"
     ;;
   run)
+    ensure_fqdigest
     [[ -x "$FQXV_BIN" ]] || { echo "no fqxv binary at $FQXV_BIN" >&2; exit 1; }
     [[ -f "$RESULTS_TSV" ]] || printf 'accession\tmode\tstatus\tnote\tbytes\tsecs\tbits_per_base\n' > "$RESULTS_TSV"
     if [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]]; then
-      acc=$(awk 'NF && !/^#/' "$ACC_LIST" | sed -n "${SLURM_ARRAY_TASK_ID}p")
+      acc=$(accessions | sed -n "${SLURM_ARRAY_TASK_ID}p")
       [[ -z "$acc" ]] && { echo "no accession at index $SLURM_ARRAY_TASK_ID" >&2; exit 1; }
       echo "# array task $SLURM_ARRAY_TASK_ID on $(hostname) -> $acc"
       process_accession "$acc"
     else
-      mapfile -t accs < <(awk 'NF && !/^#/' "$ACC_LIST")
+      mapfile -t accs < <(accessions)
       # Skip accessions already fully recorded (all modes present & none pending).
       i=0
       for acc in "${accs[@]}"; do
@@ -414,7 +411,8 @@ case "$cmd" in
     fi
     ;;
   sbatch)
-    total=$(awk 'NF && !/^#/' "$ACC_LIST" | wc -l)
+    ensure_fqdigest   # once here, not by every array task at once
+    total=$(accessions | wc -l)
     [[ "$total" -ge 1 ]] || { echo "no accessions in $ACC_LIST" >&2; exit 1; }
     printf 'accession\tmode\tstatus\tnote\tbytes\tsecs\tbits_per_base\n' > "$RESULTS_TSV"
     # No %concurrency cap: let Slurm schedule every array task as resources free

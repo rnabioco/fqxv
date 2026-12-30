@@ -4,6 +4,24 @@ Where the benchmark data lives, how to get it, and how to run on it. The harness
 (tools, suites, the `rt` column, release check) is described in [README.md](README.md).
 Commands run from the repo root.
 
+## Quick start
+
+From a clean scratch directory, in the repo root:
+
+```bash
+# once per checkout: the environment
+srun -p rna -c 4 --mem 16G -t 1:00:00 -J fqxv-env --comment fqxv-env pixi install -e bench
+# every panel dataset (about 30 GB; a few minutes), then the optional baseline tools
+srun -p rna -c 16 --mem 32G -t 8:00:00 -J fqxv-fetch --comment fqxv-fetch \
+  env FQXV_FETCH_JOBS=5 FQXV_FETCH_THREADS=3 pixi run -e bench bash bench/scripts/fetch.sh
+srun -p rna -c 8 --mem 16G -t 1:00:00 -J fqxv-tools --comment fqxv-tools pixi run -e bench build-tools
+# what is still missing, with the command for each gap
+pixi run -e bench check
+```
+
+`check` only looks (at file sizes, `PATH` and the tools directory), so it can run anywhere.
+It exits 1 on any gap. `--platform`, `--corpus` and `--deep` (MD5s too) narrow or widen it.
+
 ## Rules on the cluster
 
 - Fetching, building, compressing and timing each run in their own Slurm allocation, named
@@ -26,7 +44,7 @@ Everything defaults to `${SCRATCH:-$HOME/scratch}/fqxv`:
 | `tools/{bin,lib,src}/` | `fqzcomp5`, `PgRC`, `fqdigest`, `bamcmp` | `FQXV_TOOLS_DIR` |
 | `results/` | the default results directory | `FQXV_RESULTS_DIR` |
 | `results-<date>-<commit or tag>/` | a kept run (a naming habit, not set by any script) | `FQXV_RESULTS_DIR` |
-| `corpus/` | robustness corpus, only if you make one (below) | `FQXV_CORPUS_DIR` |
+| `corpus/` | robustness corpus, only if you fetch it (below) | `FQXV_CORPUS_DIR` |
 | `<topic>/` | your own throwaway work, e.g. an A/B | |
 
 Setting `SCRATCH` moves all of them. The pixi `bench` environment is not on scratch: it is
@@ -34,15 +52,17 @@ Setting `SCRATCH` moves all of them. The pixi `bench` environment is not on scra
 
 ## Datasets
 
-The source of truth is [`panels/datasets.tsv`](panels/datasets.tsv). Sizes are the
-uncompressed FASTQ on disk (both mates for paired runs), about 27 GB in all.
+The source of truth is [`panels/datasets.tsv`](panels/datasets.tsv); what each file must be
+on disk (bytes, reads, MD5) is in [`panels/files.tsv`](panels/files.tsv). Sizes below are
+the uncompressed FASTQ (both mates for paired runs), about 30 GB in all.
 
 | label | accession | instrument | reads | quality | GB | good for |
 | --- | --- | --- | --- | --- | --- | --- |
 | `ecoli_miseq` | SRR2627175 | MiSeq | paired | full-range | 2.5 | DNA resequencing; variant concordance and BAM round trip |
 | `rnaseq_novaseq` | DRR174812 | NovaSeq 6000 | paired | binned | 11.2 | binned Illumina RNA-seq; decode scaling, `docs4m` |
 | `rnaseq_fullrange` | SRR453566 | GAIIx | paired | full-range | 3.7 | full-range Illumina; release check, `docs4m` |
-| `ecoli_ont` | DRR205413 | MinION | single | full-range | 0.6 | the only Nanopore set (~14 kb mean) |
+| `ecoli_promethion` | ecoli_promethion (first 120k reads of ERR14126979) | PromethION, R10.4.1 | single | up to Q50 | 2.7 | current Nanopore: Dorado SUP 5.0.0, original read names |
+| `ecoli_ont` | DRR205413 | MinION | single | full-range | 0.6 | old, noisy Nanopore (~14 kb mean); release check, decode scaling |
 | `ecoli_hifi` | ecoli_hifi (first 120k reads of SRR11434954) | Sequel II | single | 93 symbols | 3.1 | full-range HiFi quality, ~300x depth |
 | `hifi_revio_wgs` | SRR36938642 | Revio | single | 7 symbols | 2.7 | current HiFi: the sequence stream dominates |
 | `hifi_revio_amplicon` | SRR37533400 | Revio | single | 7 symbols | 1.3 | many near-identical long reads |
@@ -50,8 +70,16 @@ uncompressed FASTQ on disk (both mates for paired runs), about 27 GB in all.
 | `mgi_mirna_22bp` | SRR11412616 | BGISEQ-500 | single | full-range | 2.1 | 22 bp reads: names dominate |
 
 A HiFi result measured only on `ecoli_hifi` is mostly a statement about full-range Sequel II
-quality coding, so check Revio too. Quality alphabet of any file:
-`pixi run -e bench qstats <file.fastq>`.
+quality coding, so check Revio too; likewise `ecoli_ont` says little about current Nanopore
+data. Quality alphabet of any file: `pixi run -e bench qstats <file.fastq>`.
+
+`ecoli_promethion` is E. coli DSM 18039 (K-12 MG1655) from BioProject PRJEB74343. 1.35 Gbase,
+N50 16.5 kb, longest read 642 kb. `panels/last_run.tsv` has no row for it yet, so its first
+parallel run asks for the default 32 GB and 2 h per cell.
+
+The two subsets are defined in [`panels/subsets.tsv`](panels/subsets.tsv): the first N reads
+of a run, cut by `sracha get --max-spot-id`. The whole run is still downloaded (17.6 GB of
+`.sra` for HiFi), to the fetch's staging directory, and removed.
 
 Not in the panel:
 
@@ -59,47 +87,47 @@ Not in the panel:
   the job's `/tmp` on every run (needs ~120 GB there, 64 GB of memory) and keeps no copy.
 - **`.sra` comparison**: [`panels/sra_panel.tsv`](panels/sra_panel.tsv); the full HiFi run is
   marked `large` and skipped.
-- **Robustness corpus**: random ENA runs, not a fixed set; `bash bench/scripts/corpus.sh
-  sample`, then `fetch` (see [README.md](README.md)). `sample -s SEED` seeds the draw.
+- **Robustness corpus**: 48 runs, 12 each of Illumina, Nanopore, PacBio HiFi and BGI/MGI,
+  listed in [`panels/corpus.tsv`](panels/corpus.tsv) with their read and base counts (9.7
+  Gbase in all). The list is the December 2026 pre-release draw, not the set behind the
+  July results, which was never committed. See [README.md](README.md) for running it.
+
+  ```bash
+  srun -p rna -c 16 --mem 32G -t 8:00:00 -J fqxv-corpus-fetch --comment fqxv-corpus-fetch \
+    env FQXV_FETCH_JOBS=8 FQXV_FETCH_THREADS=2 pixi run -e bench bash bench/scripts/fetch.sh --corpus
+  ```
+
 - **Synthetic reads**: `tools/fqsim.rs`, no download.
 
-## Set up
+## Fetching
 
-First look at what is there: `ls -lh ${SCRATCH:-$HOME/scratch}/fqxv/{data,tools/bin}`.
-`fetch.sh` and `submit_parallel.sh` skip an accession that already has a
-`<accession>*.fastq` in the data directory. To use someone else's copy, set `FQXV_DATA_DIR`
-to it (read access is enough for benchmarking).
+`fetch.sh` takes labels or accessions, `--platform illumina|nanopore|hifi|mgi`, `--corpus`,
+or nothing (the whole panel). Run it in an allocation, as in the quick start.
 
 ```bash
-pixi install -e bench        # once per checkout, in an allocation
-
-# fetch: everything missing, or name the accessions
-srun -p rna -c 8 --mem 16G -t 8:00:00 -J fqxv-fetch --comment fqxv-fetch \
-  pixi run -e bench bash bench/scripts/fetch.sh [ACCESSION ...]
-
-# optional: fqzcomp5 and PgRC from source (without it fqzcomp5 records rt=miss)
-srun -p rna -c 8 --mem 16G -t 1:00:00 -J fqxv-tools --comment fqxv-tools \
-  pixi run -e bench build-tools
+pixi run -e bench bash bench/scripts/fetch.sh ecoli_promethion
+pixi run -e bench bash bench/scripts/fetch.sh --platform nanopore
 ```
 
-There is no per-platform fetch flag; pass that platform's accessions:
+A dataset counts as present only if its files are whole: both mates, at the sizes in
+`files.tsv` (corpus runs: the read count in `corpus.tsv`). Anything else is fetched again,
+and a download is checked, MD5 included, before it appears in the data directory.
+`submit_parallel.sh` and `release_check.sh` use the same test, and `run_bench.sh` stops on
+a wrong-sized input (`FQXV_SKIP_DATA_CHECK=1` to use one anyway). Single-end runs may be
+named `<acc>.fastq` or `<acc>_0.fastq`; every script takes either.
 
-| platform | `fetch.sh` arguments |
-| --- | --- |
-| Illumina | `SRR2627175 DRR174812 SRR453566` |
-| Nanopore | `DRR205413` |
-| PacBio HiFi | `ecoli_hifi SRR36938642 SRR37533400` |
-| BGI/MGI | `DRR732136 SRR11412616` |
+The expected sizes go with the `sracha` pinned in `pixi.lock` (0.12.0), which writes the
+headers. If an upgrade changes them, fetches fail on size: fetch into an empty directory
+with the old version to compare, then rewrite the rows from
+`bench/scripts/check.sh --manifest <dir>`.
 
-`ecoli_hifi` downloads a ~44 GB run and keeps only the subsample. Single-end runs may be
-named `<acc>.fastq` or `<acc>_0.fastq`; `release_check.sh` expects `<acc>.fastq`.
-(`scripts/stage_hifi.sh` is an older way to get `ecoli_hifi`; use `fetch.sh`.)
+To use someone else's copy, set `FQXV_DATA_DIR` to it (read access is enough).
 
 **From a git worktree**, do not install a second environment. Borrow the main checkout's:
 
 ```bash
 MAIN=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
-export PATH="$MAIN/.pixi/envs/bench/bin:$PATH"          # fetch.sh, run_bench.sh
+export PATH="$MAIN/.pixi/envs/bench/bin:$PATH"          # fetch.sh, check.sh, run_bench.sh
 export FQXV_ENV="$MAIN/.pixi/envs/bench"                # submit_parallel.sh
 ```
 
@@ -136,25 +164,18 @@ FQXV_BIN=$OLD FQXV_CHECK_ONLY=ont sbatch bench/slurm/release_check.sbatch
 FQXV_BIN=$NEW FQXV_CHECK_ONLY=ont sbatch bench/slurm/release_check.sbatch   # after the first ends
 ```
 
-`FQXV_CHECK_ONLY` takes `illumina`, `hifi`, `ont` and `mgi`. For any other file, keep the
-two binaries on scratch and run both in one job:
+`FQXV_CHECK_ONLY` takes `illumina`, `hifi`, `ont` and `mgi`. For any other file, use
+`ab.sh`, which submits its own job and prints size, time, memory and round trip for both:
 
 ```bash
-srun -p rna -c 16 --mem 64G -t 1:00:00 -J fqxv-ab --comment fqxv-ab bash -c '
-  set -euo pipefail
-  d=$(mktemp -d /tmp/fqxv-ab.XXXXXX); trap "rm -rf $d" EXIT
-  cp "$1" $d/in.fastq
-  for bin in "$2" "$3"; do
-    echo "== $bin"
-    /usr/bin/time -f "compress %e s, %M KB" "$bin" compress $d/in.fastq -o $d/a.fqxv -f -q --threads 16
-    stat -c "%s bytes" $d/a.fqxv
-    /usr/bin/time -f "decompress %e s, %M KB" "$bin" decompress $d/a.fqxv -Z -q --threads 16 |
-      cmp - <(sed "3~4s/.*/+/" $d/in.fastq) && echo "round trip ok"
-  done' _ "${SCRATCH:-$HOME/scratch}/fqxv/data/DRR205413.fastq" "$OLD" "$NEW"
+bench/scripts/ab.sh $OLD $NEW ${SCRATCH:-$HOME/scratch}/fqxv/data/ecoli_promethion.fastq [--fast]
 ```
 
-Add compress flags (`--fast`, `--quality-bin ont`) after `compress`; with lossy quality the
-`cmp` is expected to fail. To build a side, compile on the compute node's `/tmp` and copy
+The binaries and the file must be on scratch, not `/tmp`. `FQXV_REPS=3` takes the fastest of
+three alternating runs. `FQXV_SRUN_OPTS="--overlap --jobid=N -c 16"` uses an allocation you
+already hold.
+
+To build a side, compile on the compute node's `/tmp` and copy
 the binary out:
 
 ```bash

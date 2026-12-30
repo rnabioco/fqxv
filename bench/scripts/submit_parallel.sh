@@ -42,6 +42,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/toolsets.sh"
 # shellcheck source=./cluster.sh
 . "$HERE/cluster.sh"
+# shellcheck source=./data.sh
+. "$HERE/data.sh"
 
 BASE="${SCRATCH:-$HOME/scratch}/fqxv"
 R="${FQXV_RESULTS_DIR:-$BASE/results}"
@@ -108,7 +110,7 @@ export FQXV_BIN
 declare -A FETCHED
 need() {  # accession -> DEP: the build, and the download if the reads are not there
   local acc="$1"
-  if ! compgen -G "$FQXV_DATA_DIR/$acc*.fastq" > /dev/null && [[ -z "${FETCHED[$acc]:-}" ]]; then
+  if [[ -z "${FETCHED[$acc]:-}" && "$(data_state "$FQXV_DATA_DIR" "$acc")" != ok ]]; then
     submit "fetch-$acc" "" 8 02:00:00 --mem=16G "${SHARED[@]}" -- "scripts/fetch.sh $acc"
     FETCHED[$acc]="$JID"
   fi
