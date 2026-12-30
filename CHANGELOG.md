@@ -20,6 +20,177 @@ be announced as a breaking change; see the
 
 <!-- towncrier release notes start -->
 
+## [0.10.0] - 2026-12-30
+
+### Changed
+- **Long reads are not slowed by the copy limit on small-memory machines** (#304). The
+  copies of the quality model may now take half of a memory budget, not a quarter, up to
+  the same limit as without one. Archives are unchanged.
+- **Smaller archives of Nanopore reads** (#419). UUIDs in read names are stored as 16 bytes, or
+    next to nothing if they were seen before, and long lists of numbers, such as move tables, are
+    coded in streams of their own. Files of 125-base RNA reads came out 39% smaller, tRNA reads with a run
+    id in the name 24%, and those with move tables 52% and 55%. cDNA reads of 2 kb with Dorado tags gained 12%, and
+    reads of 3.7 kb with only a UUID 5%.
+    Compression of these files takes no longer than before.
+    An archive that uses this sets a new feature bit (`NAME_UNITS`), so fqxv 0.9 and earlier ask for an
+    upgrade. Names without UUIDs or lists are coded as before, and every older archive still
+    decodes. In the library, `Params::name_units` set to `Some(false)` turns it off.
+- **A summary that says what the archive holds** (#466). `compress` now names the platform and
+  whether the archive is lossless, and points out whatever differs from the default: a platform that was given or could
+  not be told, rounded quality, discarded order or names, encryption. The block count moved to `-v`, together with the
+  shared reference, read grouping, quality table and threads. `decompress` adds a note if its output
+  differs from the original reads.
+- **Errors that name the file and say what to do** (#466). Input that is not FASTQ is reported with the file and the number
+  of the read, files with different numbers of reads with the one that ends first, and gzipped input that is cut short or damaged as such.
+  `compress` recognizes archives and zstd, bzip2 and xz files. For a damaged archive `decompress` suggests `--recover`, and for an
+  encrypted one it names `--password-file` and `FQXV_PASSWORD`. `--level` must be 1 to 9; other values used to be
+  taken as the nearest. A missing input, and `--no-gzip` or `--mate-style` without `--split`, are usage errors with exit
+  status 2. The library has new error variants for these: `InvalidFastq`, `Input`, `UnequalInputs` and
+  `PartialSpot`.
+- **Tidier logs, help and progress** (#466). Warnings read `warning: …` everywhere, and redirected logs have no
+  color codes. Help is wrapped at the width of the terminal, up to 100 columns, with the global options in a section of their own. `info` lists what the
+  archive holds before how it is coded. The progress bar says when all input is read and coding goes on,
+  and `verify` and `info --stats` show that they are working.
+
+### Fixed
+- **A damaged header could make the memory estimate allocate about 1 GiB** (#407). Before
+  decoding a long-read block, fqxv reads from its quality header how much memory it needs.
+  That step built the array of read lengths the header declares, which a few bytes can put
+  at about 268 million reads. It now adds the lengths up without building the array.
+- `--rm-source` help now says what its comparison ignores: text after the `+` of a separator line, and a missing final newline.
+- **Reported size of a reordered archive** (#437). The compressed size reported for the
+  whole-file reorder layout (`--order any`/`shuffle`) left out the name-template frame;
+  it now equals the number of bytes written. Archive bytes are unchanged.
+- **Output size after decompressing a reordered archive** (#439). Decompressing the
+  whole-file reorder layout (`--order any`/`shuffle`) to one output reported 0 bytes
+  written, so the summary left out the output size and speed. It now reports the bytes
+  written, as every other layout and the split output already did.
+- **CLI reports that were wrong or missing** (#466).
+
+  - `decompress --recover` warns when the end of the archive is missing, and fails, without
+    writing an output file, when no reads could be recovered.
+  - `info` says when an archive is incomplete: an `INCOMPLETE` row, `"complete": false` in
+    `--json`, a warning with `--tsv`.
+  - `verify` says `NOT CHECKED` instead of `CORRUPT` when only the passphrase is wrong or
+    missing, and `--json` has a `verdict`. The exit status is still 1.
+  - One unreadable file no longer stops an `info` or `verify` batch. Errors name the file,
+    and the exit status is 1.
+  - `compress` warns that Windows line endings are not kept.
+  - `compress -o -` is an error instead of writing a file named `-`.
+  - A reader of stdout that stops early (`| head`) ends the run quietly with status 141
+    instead of a panic or an error.
+  - `SIGTERM` and `SIGHUP` remove unfinished output files, as Ctrl-C does, and exit with 130.
+- **Illumina reads named `/3` or `/4`** (#439). A file whose read names all end in `/3`
+  or `/4`, such as an index read of a four-file run, was recorded with an unknown platform,
+  while the same names ending in `/1` or `/2` were recorded as Illumina. All four suffixes
+  are now recognised. For short reads only the platform tag and the header checksum change.
+  Reads longer than 500 bases with such names are now coded as Illumina, as `/1` and `/2`
+  already were, instead of having their platform guessed from their qualities.
+- **One definition of MB, and correct speed for piped input** (#466). `info` and `--estimate` called
+  1,048,576 bytes a MB and the summaries 1,000,000; all sizes are decimal now, and summaries no longer repeat them
+  in MiB. This changes `file_size_human` in `info --json`; every byte count is as before. The speed of compressing standard
+  input was measured against the archive, and the ratio left out. Both now use the bytes read.
+  An archive larger than its input is reported as `5458.0% larger` and not as `-5458.0% saved`.
+
+### Performance
+- **Long reads take less memory, and the copies of the quality model no longer grow with
+  the thread count** (#304). The copies that parallel segments code on come out of one
+  allowance for all threads, 16 GiB unless the machine or a memory budget allows less.
+  PacBio reads with unbinned qualities are also coded faster and in less memory, as their
+  grouped and ungrouped archives are now written one after the other. Archives are byte
+  for byte the same.
+- **Short reads with binned qualities take less space by default** (#382). Where qualities
+  are coded from a table, the table now also goes by where a read differs from the shared
+  reference, if that is smaller. Archives are 0.02 to 1.9% smaller on four sets, most on
+  an RNA-seq and a yeast run. Compression takes 8 to 15% longer and decompression no
+  longer. Such archives set a new feature bit, at which 0.9.0 and earlier ask for an
+  upgrade; `--order any` and `--order shuffle` are unchanged. In Python,
+  `SequenceReader.qualities` and `SequenceReader.sequences_and_qualities` read these
+  qualities one block at a time.
+- **10x-style pairs compress better** (#418). Where one read of a spot is under 32 bases
+  on average and another is not, as with a barcode and UMI read beside cDNA, the short
+  read is now stored as it is instead of being placed in and added to the shared
+  reference. The format does not change, and 0.9.0 reads the new archives.
+- **Faster default compression of short reads** (#422). The read-name encoder now reuses
+  its buffers instead of allocating for every name, so threads no longer wait on each
+  other for memory. Archives are byte for byte the same.
+- **Gzipped output is compressed on all threads.** `decompress` to a `.gz` file (including
+  `--split`) used a single compression thread whatever `--threads` said. The files written
+  are byte for byte the same.
+- **Long reads compress faster by default** (#428). The grouped archive and the ungrouped one it
+  is compared with are now coded at the same time on the same threads, when the machine
+  has memory for both. The archive written is byte for byte the same.
+- **Faster default compression of short reads** (#430). What a chunk adds to the shared
+  reference and the bases it stores as they are, are now coded at the same time, and so are
+  the two models tried on small parts of either. About 5% less time at 16 threads, for the
+  same bytes.
+- **Default compression of short reads takes up to a quarter less time** (#431). Building the
+  shared reference no longer waits for names and qualities to be coded, and a block coded
+  without the reference, to compare, is given up early where the reference is likely to do
+  better. At 16 threads a GAIIx run takes 15.2 s instead of 20.6 s and a NovaSeq run 22.1 s
+  instead of 30.2 s, together with #430. The archive written is byte for byte the same.
+- `fqxv info --stats` counts each block's bases and qualities on the thread that decodes
+  it, instead of counting the whole output on one thread. Its output is unchanged.
+- **Faster decoding of long reads stored against a consensus** (#439). These blocks now decode their sequences in 25 to 40% less time, because each read is rebuilt directly from its edit stream instead of through a list of edits. Archives are unchanged.
+- **Faster decompression of archives coded block by block**, such as those written
+  with `--fast` or `--level`. The thread that takes up a block now decodes its
+  sequence itself, so a finished block is no longer held back behind another one.
+  About 10% less wall time at 8 and 16 threads on two short-read sets; no change to
+  the archive or the output.
+- **Faster decompression of short reads.** The line count behind the progress display
+  uses `memchr`, and the AVX2 quality decoders also use BMI1, BMI2, LZCNT and POPCNT
+  where the CPU has them. At 16 threads on one Xeon node, decompression took 8 to 11%
+  less wall time on NovaSeq, 14 to 18% less on HiSeq and 3% less on Nanopore. Archives
+  and output are unchanged.
+- **Long reads with many quality levels take less memory, and use up to 32 threads**
+  (#304). The quality model now stores most of a context's counters only once the context
+  occurs, so the copies that parallel segments work on are much smaller, and the allowance
+  for them no longer holds back 17 to 32 threads. On a Nanopore run at 32 threads,
+  decompression peaks at 7.7 GB, where 0.9.0 took 16.7. Archives are byte for byte the same.
+- **Nanopore sequence decodes about 1% faster** (#471). A piece of a read coded against an
+  earlier one now takes only the part of that read it can use, not all of it.
+- **PacBio archives decompress faster by default** (#429). The default now codes PacBio
+  quality in segments that decode in parallel, as `--fast` and Nanopore already did.
+  Archives are slightly larger (+0.03% on a Revio set); `--level 9` keeps the old,
+  smaller layout. Releases from 0.9.0 read the new archives, and older ones ask for an
+  upgrade, as they do for every long-read archive 0.9.0 writes.
+
+### Security
+- **A few bytes could make the quality decoder take seconds and 1 GB of memory** (#407).
+  A stream of a dozen bytes could declare about 268 million empty reads, which cost no
+  quality and so passed the output bound. `fqxv_fqzcomp::decode_seq_bounded` now also
+  limits the read count: at most `max_quals` reads, or 2^20 if that is more. The
+  container's bound is far above that, so no archive is affected.
+- **A crafted reordered archive could crash the decoder** (#439). An archive marked as
+  keeping the read order that also carried a name template has no stored names, and
+  decompressing, splitting or verifying it aborted the process; reading only some
+  streams could return empty names. Every decoder now refuses it with an error. No
+  version of fqxv writes such an archive.
+- **A crafted read count could exhaust memory when no stream was decoded** (#462). Reading
+  an archive with no stream selected, or only the names of an `--order shuffle` archive that
+  makes them from a template, trusted the read count it states: a 39 KB file could ask for
+  308 GB, or deliver billions of empty reads. The count is now checked against the archive's
+  names stream or, in a reordered archive, the size of the bitmap that has a bit for each
+  read. Full decoding was not affected.
+- **Crafted counts in an archive could crash or stall a reader** (#463). An audit of the
+  counts and lengths that decoding takes from an archive found these, all fixed:
+  a contig back-reference in a reordered archive that indexed past the end of a list; a
+  long-read block that listed one read millions of times, each a full rebuild; read names
+  that repeated one long string without limit; an encrypted archive that asked for up to
+  4 TiB of memory to derive its key (at most 4 GiB is allowed now, and new archives have the
+  same limit); and, in Python, `fqxv.read_block` allocating whatever length the block stated.
+  Four sums of stored steps, which wrapped around on overflow, are now refused.
+- **Empty passphrases are refused** (#466). `compress --encrypt` accepted an empty passphrase
+  from `--password-file` or `FQXV_PASSWORD`. Archives made with one can still be read.
+- **Small crafted archives could take far more time or memory than their size suggests**
+  (#471). Decoding a long-read block no longer copies a whole neighbouring read for each
+  short reverse-strand piece coded against it, and all streams of the block share one limit
+  on their size instead of having one each. Recovery without a footer gives up on a file full
+  of false block markers. A footer must list blocks and reference frames in file order, and a
+  block may not reach into the next, so none is decoded twice. The slice list of a
+  shared-reference block is read once. Names made from a template in a reordered archive are
+  no longer all held in memory. Valid archives decode as before.
+
 ## [0.9.0] - 2026-12-28
 
 ### Added
