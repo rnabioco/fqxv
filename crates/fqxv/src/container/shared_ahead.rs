@@ -26,13 +26,15 @@ const WAITING_PER_THREAD: usize = 256 << 20;
 const MAX_CHUNKS_WAITING: usize = 2;
 
 /// The queue's ranks, the most urgent first.
-const PARSE: usize = 0;
-const TRIAL: usize = 1;
-const TEXT: usize = 2;
+pub(super) const RECODE: usize = 0;
+const PARSE: usize = 1;
+const TRIAL: usize = 2;
+const TEXT: usize = 3;
 
 /// The queue that [`feed`] fills and [`gather_chunks`] sees to.
 pub(super) fn ahead_queue(threads: usize) -> WorkQueue<Job> {
-    WorkQueue::new(vec![usize::MAX, trials_at_once(threads), usize::MAX])
+    let trials = trials_at_once(threads);
+    WorkQueue::new(vec![usize::MAX, usize::MAX, trials, usize::MAX])
 }
 
 /// How many threads may code the first chunk without the reference while the encoder works
@@ -64,6 +66,7 @@ pub(super) enum Job {
     /// The sequence without the reference, which the archive does not have.
     Alone(usize, Arc<Qualities>),
     Trial(TrialJob),
+    Recode(Box<RecodeJob>),
 }
 
 /// What became of a [`Job`].
@@ -354,6 +357,12 @@ impl Room {
         !state.closed
     }
 
+    /// Wait until nothing more is wanted, as when writing is done.
+    pub(super) fn wait_closed(&self) {
+        let state = self.state.lock().expect("no panic while held");
+        drop(self.changed.wait_while(state, |s| !s.closed));
+    }
+
     fn is_closed(&self) -> bool {
         self.state.lock().expect("no panic while held").closed
     }
@@ -517,6 +526,7 @@ impl Setup<'_> {
                 }
                 return;
             }
+            Job::Recode(r) => return r.run(),
         };
         // The same.
         let _ = events.send(event);
