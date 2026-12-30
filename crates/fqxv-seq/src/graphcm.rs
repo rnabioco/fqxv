@@ -1617,11 +1617,37 @@ fn lanes_for(bases: usize) -> usize {
 /// [`Error::LengthMismatch`] if `lens` does not sum to `seq.len()`, and
 /// [`Error::Malformed`] above [`MAX_BASES`] or if the table cannot be allocated.
 pub fn encode(lens: &[u32], seq: &[u8]) -> Result<Vec<u8>> {
-    encode_on(lens, seq, has_fast_features())
+    encode_on(lens, seq, None, has_fast_features())
+}
+
+/// [`encode`] in one lane, whatever the size: what a block costs where lanes cost much
+/// ([`len_in_sample_lanes`]), on one thread.
+///
+/// # Errors
+/// As [`encode`].
+pub fn encode_in_one_lane(lens: &[u32], seq: &[u8]) -> Result<Vec<u8>> {
+    encode_on(lens, seq, Some(1), has_fast_features())
+}
+
+/// Lanes [`len_in_sample_lanes`] codes a sample in: enough that half of 16 Mbase is coded in all
+/// of them, and each doubling of the lanes costs about as much as the one before.
+const SAMPLE_LANES: usize = 8;
+
+/// The size of these reads' stream in eight lanes, however few bases there are, to hold
+/// against [`encode_in_one_lane`]'s: what lanes cost on them. [`decode`] may refuse such
+/// a stream, so it is not returned.
+///
+/// Whole-genome reads lose 0.2% for each doubling of the lanes. Amplicons, where every
+/// read is of a place the lanes are coding at that moment, lose ten times that.
+///
+/// # Errors
+/// As [`encode`].
+pub fn len_in_sample_lanes(lens: &[u32], seq: &[u8]) -> Result<usize> {
+    Ok(encode_on(lens, seq, Some(SAMPLE_LANES), has_fast_features())?.len())
 }
 
 /// [`encode`], with the code compiled for AVX2 if `fast`, which the CPU must then have.
-fn encode_on(lens: &[u32], seq: &[u8], fast: bool) -> Result<Vec<u8>> {
+fn encode_on(lens: &[u32], seq: &[u8], lanes: Option<usize>, fast: bool) -> Result<Vec<u8>> {
     let total: usize = lens.iter().map(|&l| l as usize).sum();
     if total != seq.len() {
         return Err(Error::LengthMismatch {
@@ -1633,7 +1659,7 @@ fn encode_on(lens: &[u32], seq: &[u8], fast: bool) -> Result<Vec<u8>> {
         return Err(Error::Malformed("graphcm: too many bases"));
     }
     let bits = table_bits(total);
-    let n = lanes_for(total);
+    let n = lanes.unwrap_or_else(|| lanes_for(total));
     let mut out = vec![VERSION, K as u8, bits as u8, n as u8];
     write_lens(&mut out, lens);
     write_exceptions(&mut out, seq);
@@ -1894,8 +1920,8 @@ mod tests {
         }
         let (lens, seq) = reads(11, 5_000, 60, 1_000, 12);
         assert!(lanes_for(seq.len()) > 4);
-        let fast = encode_on(&lens, &seq, true).unwrap();
-        assert!(fast == encode_on(&lens, &seq, false).unwrap());
+        let fast = encode_on(&lens, &seq, None, true).unwrap();
+        assert!(fast == encode_on(&lens, &seq, None, false).unwrap());
         for way in [false, true] {
             let (l, s) = decode_on(&fast, way).unwrap();
             assert!(l == lens && s == seq);
@@ -1923,6 +1949,25 @@ mod tests {
         }
         // Lanes share what they learn, so many of them still code at depth.
         assert!(one.len() * 6 < seq.len(), "{} bytes", one.len());
+    }
+
+    /// A block that would have many lanes is coded in one on request, and decodes; the
+    /// sample's lanes are counted for a block too small to have any.
+    #[test]
+    fn one_lane_on_request() {
+        let (lens, seq) = reads(5, 30_000, 300, 1_500, 10);
+        assert_eq!(lanes_for(seq.len()), MAX_LANES);
+        let one = encode_in_one_lane(&lens, &seq).unwrap();
+        assert_eq!(one[3], 1);
+        let (l, s) = decode(&one).unwrap();
+        assert!(l == lens && s == seq);
+        assert!(one.len() <= encode(&lens, &seq).unwrap().len());
+
+        let (lens, seq) = reads(6, 3_000, 2, 1_000, 10);
+        assert_eq!(lanes_for(seq.len()), 1);
+        let one = encode_in_one_lane(&lens, &seq).unwrap();
+        assert!(one == encode(&lens, &seq).unwrap());
+        assert!(len_in_sample_lanes(&lens, &seq).unwrap() > one.len());
     }
 
     /// Reads of every length against the rounds: shorter than one, and across many.

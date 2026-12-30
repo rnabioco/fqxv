@@ -217,10 +217,11 @@ pub struct Params {
     /// ([`crate::feature::SEQUENCE_GRAPH`]). Default `false`; [`Params::for_level`] sets
     /// it at level 9, and so does the CLI by default.
     pub sequence_graph: bool,
-    /// Code long Nanopore reads with the k-mer graph coder alone, in blocks of up to
-    /// 1 GiB of sequence. The library sets this itself, where
-    /// [`Params::sequence_graph`] is on and that coder is far ahead of the others on
-    /// the first reads; set by hand it skips that test. Default `false`.
+    /// Code long Nanopore reads with the k-mer graph coder alone, in lanes and in blocks
+    /// of up to 1 GiB of sequence. The library sets this itself, where
+    /// [`Params::sequence_graph`] is on, that coder is far ahead of the others on the
+    /// first reads and lanes cost it little there; set by hand it skips that test.
+    /// Without it the graph coder codes a block in one lane. Default `false`.
     #[doc(hidden)]
     pub sequence_graph_alone: bool,
     /// Per-block raw-sequence byte budget; 0 (the default) means auto.

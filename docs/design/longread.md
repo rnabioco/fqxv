@@ -529,12 +529,23 @@ Without the last two, 16 lanes cost 1.9% on the grouped blocks of `ecoli_ont`. W
 the sequence, which is 0.02% of the archive.
 
 With lanes a block no longer bounds the threads, so the container can make it large.
-Where the graph coder is on and every other candidate is at least 15% behind it on the
-first reads (16 MiB of a group of overlapping reads, or the first 64 MiB of a stream),
+Where the graph coder is on, every other candidate is at least 15% behind it on the
+first reads (16 MiB of a group of overlapping reads, or the first 64 MiB of a stream) and
+eight lanes cost at most 1% there,
 the file is coded by it alone, with order-k as the floor: blocks of up to 1 GiB of bases,
 and one block for a file of up to 1.5 GiB (`Params::sequence_graph_alone`). The other
 codecs are not run, and the qualities of such a block are cut into more segments, one for
-every 24 MiB. Anything else is coded as before.
+every 24 MiB. Anything else is coded as before, and there the graph coder codes a block
+in one lane.
+
+**Lanes are not for amplicons.** On 16 MiB blocks of the 12 Nanopore runs of the
+robustness corpus, eight lanes add 0.04 to 0.33% to the graph stream of the whole-genome
+and RNA runs and 2.3 to 10% to that of nine of the ten amplicon runs. One of them, whole
+(208 Mbase), is 9.34M in one lane, 1.6% more in two, 5.9% in eight and 11.3% in 26.
+Sharing the models after every round still leaves 6%, and rounds of 1024 or 65536 bases
+5%, so neither the models nor the age of the table explains it; it is not understood.
+Before the test on the sample, three of those runs were 0.5 to 1.2% larger than without
+lanes.
 
 The constants were tuned on whole files, and kept where all three agreed: 32 hypotheses
 instead of 12 (1.7%), a longer doubt about a k-mer's favourite (`UNSURE`, 0.5%), and

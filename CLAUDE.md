@@ -115,8 +115,9 @@ ones. Build understanding bottom-up:
   k-mer table of all earlier reads (`Params::sequence_graph`, `feature::SEQUENCE_GRAPH`; on at
   level 9 and by default, not with `--fast`); its AVX2 build must write the same bytes. A
   block of 16 Mbase or more is coded in up to 32 lanes at once, whose bytes must not depend
-  on the threads (the module doc says how); where that coder is far ahead on the first
-  reads, the container gives it blocks of up to 1 GiB (`Params::sequence_graph_alone`).
+  on the threads (the module doc says how). The container asks for lanes, and gives that
+  coder blocks of up to 1 GiB, only where it is far ahead on the first reads and lanes cost
+  little there (`Params::sequence_graph_alone`): on amplicons they cost 2 to 10%.
 - **`fqxv-reorder`** (→ dna, rans, seq) — PgRC2/SPRING-class read reordering
   (minimizer clustering, reverse-complement aware) for cross-read redundancy.
   `lib.rs` holds only the crate-common core (`Error`, `IntMap`, decode limits),
