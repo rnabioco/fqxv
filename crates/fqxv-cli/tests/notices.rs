@@ -134,3 +134,62 @@ fn all_cores_by_default() {
     let default = threads.split("[default: ").nth(1).unwrap();
     assert!(default.starts_with("0]"), "{default}");
 }
+
+#[test]
+fn losing_q93_warns() {
+    use std::process::Stdio;
+
+    /// What a warning about Q93 says.
+    const LOST: &str = "does not keep Q93";
+
+    let (with, without) = (tmp("notices-q93.fastq"), tmp("notices-noq93.fastq"));
+    let archive = tmp("notices-q93.fqxv");
+    // Names hold `~` in both, which is not a quality.
+    let text = |last: char| -> String {
+        (0..200)
+            .map(|i| format!("@r~{i}\nACGTACGTTGCA\n+\n!+5?II!+5?I{last}\n"))
+            .collect()
+    };
+    std::fs::write(&with, text('~')).unwrap();
+    std::fs::write(&without, text('I')).unwrap();
+    let out = archive.to_str().unwrap();
+    let said = |inputs: &[&PathBuf], extra: &[&str]| {
+        let inputs: Vec<&str> = inputs.iter().map(|p| p.to_str().unwrap()).collect();
+        let args = [&["compress", "-f", "-o", out][..], &inputs, extra].concat();
+        fqxv(&args)
+    };
+
+    for table in ["ont", "bin8", "bin4", "bin2"] {
+        let told = said(&[&with], &["--quality-bin", table]);
+        assert_eq!(told.matches(LOST).count(), 1, "{table}: {told}");
+        assert!(told.contains(&format!("warning: the {table} quality table")));
+        assert!(told.contains("use --quality-bin hifi"), "{told}");
+        assert!(!said(&[&without], &["--quality-bin", table]).contains(LOST));
+    }
+    assert!(!said(&[&with], &["--quality-bin", "hifi"]).contains(LOST));
+    assert!(!said(&[&with], &[]).contains(LOST));
+    assert!(!said(&[&with], &["--quality-bin", "lossless"]).contains(LOST));
+    assert_eq!(said(&[&with], &["--quality-bin", "ont", "-q"]), "");
+    // Q93 in the second of two inputs only.
+    assert!(said(&[&without, &with], &["--quality-bin", "ont"]).contains(LOST));
+    let max_lossy = ["--max-lossy", "--platform", "nanopore"];
+    assert!(said(&[&with], &max_lossy).contains(LOST));
+    assert!(!said(&[&with], &["--max-lossy", "--platform", "pacbio"]).contains(LOST));
+
+    // Piped input, which cannot be peeked at.
+    let piped = |file: &PathBuf, extra: &[&str]| {
+        let done = Command::new(FQXV)
+            .args(["compress", "-", "-f", "-o", out])
+            .args(extra)
+            .stdin(Stdio::from(std::fs::File::open(file).unwrap()))
+            .output()
+            .expect("spawn fqxv");
+        let told = String::from_utf8(done.stderr).unwrap();
+        assert!(done.status.success(), "{told}");
+        told
+    };
+    assert!(piped(&with, &["--quality-bin", "ont"]).contains(LOST));
+    assert!(piped(&with, &max_lossy).contains(LOST));
+    assert!(!piped(&without, &["--quality-bin", "ont"]).contains(LOST));
+    assert!(!piped(&with, &["--quality-bin", "hifi"]).contains(LOST));
+}

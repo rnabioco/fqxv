@@ -491,6 +491,13 @@ mean |Δ| 42.84, 99.4% of bases changed). `hifi` keeps Q93 as its own level. On
 ONT data the `ont` and `hifi` tables are byte-identical, since ONT never reaches
 Q93.
 
+If a table other than `hifi` is used on input that holds Q93 (`~`), `compress`
+warns that those values are lost, and suggests `--quality-bin hifi`. This covers
+`--max-lossy` too, which can pick `ont` or `bin2` for such input, for instance
+with `--platform nanopore`. It is a warning only: the archive is written and the
+exit status does not change. `--quiet` hides it, and `--estimate`, which writes
+nothing, does not give it.
+
 On the `ecoli_ont` benchmark, `--quality-bin ont` cuts the quality stream from
 157.7 MB to 43.7 MB (3.6×) — the whole archive, with `--fast`, from 3.08× to 7.33× — at mean
 |Δ| 3.35. Cutpoints should ultimately be
