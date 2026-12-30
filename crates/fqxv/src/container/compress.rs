@@ -166,6 +166,13 @@ pub struct Params {
     /// (greedy single reference); the CLI raises it at the top effort levels and by
     /// default.
     pub tile_max_refs: usize,
+    /// Offer Nanopore blocks the k-mer graph coder (`fqxv_seq::graphcm`), which codes
+    /// their sequence a quarter to a third smaller than the tiler. It takes some 0.5 us a
+    /// base, on one thread per block, to write and again to read. Releases up to 0.10
+    /// cannot read an archive of long Nanopore reads written with it
+    /// ([`crate::feature::SEQUENCE_GRAPH`]). Default `false`; [`Params::for_level`] sets
+    /// it at level 9, and so does the CLI by default.
+    pub sequence_graph: bool,
     /// Per-block raw-sequence byte budget; 0 (the default) means auto.
     ///
     /// Blocks are cut at whichever comes first — `block_reads` reads or this many
@@ -307,6 +314,7 @@ impl Default for Params {
             platform: None,
             tile_band: 256,
             tile_max_refs: 1,
+            sequence_graph: false,
             block_seq_bytes: 0,
             quality_chunks: 0,
             quality_chunks_nanopore_only: false,
@@ -343,6 +351,9 @@ impl Params {
     /// - The tiler, which only Nanopore reads use, tries more references for each read
     ///   from level 7 on (about -14% sequence for 1.5 times its time at 7, -19% at 8), and
     ///   level 9 widens its band too.
+    /// - Level 9 also offers Nanopore reads the k-mer graph coder
+    ///   ([`Params::sequence_graph`]): a quarter to 40% off their sequence, for three
+    ///   times the time to decode.
     /// - Level 9 keeps long reads in the largest blocks with serial quality. That saves a
     ///   few hundredths of a percent on PacBio and a percent or two on Nanopore, but
     ///   decodes no faster on 32 threads than on 2 (#273, #278). The lower levels leave
@@ -371,6 +382,7 @@ impl Params {
             quality_chunks,
             tile_band,
             tile_max_refs,
+            sequence_graph: level >= 9,
             ..Params::default()
         }
     }
@@ -1351,8 +1363,10 @@ pub(crate) fn write_plain_layout<W: Write>(
         let head = ge.min(gs + NAMES_SAMPLE.next_multiple_of(usize::from(group_size.max(1))));
         params.settle_names(|| source.build(gs, head))?;
     }
-    let params = &params;
     let ctxmix = source.any_takes_ctxmix(ranges);
+    // Every long block takes that mode, and only those are offered the graph coder.
+    params.sequence_graph &= ctxmix;
+    let params = &params;
     // The quality table, fitted to an even sample of the whole input, and the first
     // block's quality coded from it: only if that block pays for the table.
     let g = usize::from(group_size.max(1));
@@ -2017,6 +2031,8 @@ where
     let ctxmix = first
         .as_ref()
         .is_some_and(|b| takes_ctxmix(b.lens.iter().copied()));
+    // The header says whether blocks may be in the graph coder too.
+    params.sequence_graph &= ctxmix;
     // A quality table has to be in the archive before the first block too. With
     // `static_quality` it is fitted to that block below, while the reader goes on
     // parsing, and kept only if the block's own saving pays for it.

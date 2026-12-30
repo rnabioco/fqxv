@@ -1620,6 +1620,81 @@ fn match_model_block_wins_and_roundtrips_through_the_container() {
 }
 
 #[test]
+fn graph_block_wins_and_roundtrips_through_the_container() {
+    // Noisy overlaps on both strands, over several blocks.
+    let input = both_strands(&deep_longread_fastq(300, 2000, 60, 40_000, 10));
+    let mk = |threads, sequence_graph| Params {
+        threads,
+        block_reads: 100,
+        platform: Some(Platform::Nanopore),
+        sequence_graph,
+        ..Params::default()
+    };
+    let archive = compress_bytes(&input, mk(4, true));
+    assert_eq!(first_block_seq_method(&archive), SEQ_METHOD_GRAPH);
+    let bit = crate::feature::SEQUENCE_GRAPH;
+    assert_ne!(features_of(&archive) & bit, 0);
+    assert!(
+        archive == compress_bytes(&input, mk(1, true)),
+        "thread count"
+    );
+    let mut out = Vec::new();
+    decompress(&archive[..], &mut out, 4).expect("decompress");
+    assert!(out == input, "archive must round-trip");
+
+    // Older releases can read what is written without it, and it is not for other reads.
+    let without = compress_bytes(&input, mk(4, false));
+    assert_ne!(first_block_seq_method(&without), SEQ_METHOD_GRAPH);
+    assert_eq!(features_of(&without) & bit, 0);
+    assert!(archive.len() < without.len());
+    let pacbio = Params {
+        platform: Some(Platform::PacBio),
+        ..mk(4, true)
+    };
+    let pacbio = compress_bytes(&input, pacbio);
+    assert_ne!(first_block_seq_method(&pacbio), SEQ_METHOD_GRAPH);
+    assert_eq!(features_of(&pacbio) & bit, 0);
+}
+
+#[test]
+fn graph_bit_is_set_only_for_long_reads_and_goes_with_other_layouts() {
+    let bit = crate::feature::SEQUENCE_GRAPH;
+    let long = both_strands(&deep_longread_fastq(300, 2000, 60, 40_000, 10));
+    let short = both_strands(&deep_longread_fastq(600, 150, 60, 30_000, 100));
+    let nanopore = Params {
+        threads: 2,
+        block_reads: 100,
+        platform: Some(Platform::Nanopore),
+        sequence_graph: true,
+        ..Params::default()
+    };
+    let check = |input: &[u8], params: Params, set: bool, what: &str| {
+        let mut archive = Vec::new();
+        compress_auto(input, &mut archive, params.clone()).unwrap();
+        assert_eq!(features_of(&archive) & bit != 0, set, "{what}, buffered");
+        for archive in [archive, compress_bytes(input, params)] {
+            let mut out = Vec::new();
+            decompress(&archive[..], &mut out, 2).unwrap();
+            assert!(out == input, "{what}");
+        }
+    };
+    check(&long, nanopore.clone(), true, "long");
+    check(&short, nanopore.clone(), false, "short");
+    let grouped = Params {
+        group_reads: true,
+        ..nanopore.clone()
+    };
+    check(&long, grouped, true, "grouped");
+    let shared = Params {
+        shared_reference: Some(SharedReference::default()),
+        static_quality: true,
+        ..nanopore
+    };
+    check(&short, shared.clone(), false, "short, shared reference");
+    check(&long, shared, true, "long, shared reference asked for");
+}
+
+#[test]
 fn tile_wanted_includes_pacbio() {
     for p in [Platform::Nanopore, Platform::PacBio] {
         assert!(tile_wanted(p), "{p:?} must be offered the tiler");

@@ -19,7 +19,8 @@
 //!     table frames below are there. Bit7 (UNORDERED) comes only with bit3: the spots
 //!     of each chunk are sorted by position, and their names are not the original ones.
 //!     Bit9 (QUALITY_MATCH) comes only with bits 3 and 5: the table is for quality streams
-//!     that go by where the reads match the reference.
+//!     that go by where the reads match the reference. Bit10 (SEQUENCE_GRAPH) covers
+//!     sequence method byte 7.
 //! [1] sequence context order (k)
 //! [1] quality binning tag
 //! [1] flags (bit0: '+' normalized; bit1: reordered; bit2: order preserved;

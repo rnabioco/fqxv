@@ -21,6 +21,7 @@ Where each lever stands:
 | Raw-LZMA sequence method | **shipped** — ordinary-coverage long reads (Revio WGS: seq 1.39 → 0.68 bits/base, archive 9.7× → 17×). |
 | Multi-reference tiling + anchor-restricted coding (Nanopore, PacBio) | **shipped** — best-of-N references at `-l9`/`--max`, align only inter-anchor gaps (#231); ONT seq 1.15 → 0.89 bits/base. On ordinary-coverage HiFi (Revio WGS) seq 0.68 → 0.56 bits/base (#301). |
 | Match model (`fqxv_seq::matchcm`) | **shipped** — a base-by-base coder that follows the best earlier match on either strand. Ordinary-coverage HiFi (Revio WGS) seq 0.56 → 0.46 bits/base; offered on every platform. See [The match model](#the-match-model). |
+| K-mer graph coder (`fqxv_seq::graphcm`, Nanopore) | **shipped** — a base-by-base coder that predicts from all earlier reads, not one. ONT seq 0.915 → 0.633 bits/base by default, below CoLoRd's 0.750. See [The k-mer graph coder](#the-k-mer-graph-coder). |
 | Grouping overlapping reads into blocks (`--max`) | **shipped** — Revio WGS seq 0.46 → 0.17 bits/base, archive 22.2× → 36.3×, now 38.5×. See [Grouping reads into blocks](#grouping-reads-into-blocks). |
 
 The rest of this note is the analysis that set those priorities; it is written
@@ -112,7 +113,9 @@ Where that leaves the two streams:
 1. **Quality: fqxv leads everywhere.** The binary-decomposition
    context-mixing coder is smaller than CoLoRd's on `ecoli_hifi` (601.4M vs
    649.0M, 7.3%), on both Revio sets, and on ONT (156.0M vs 163.3M).
-2. **Sequence: CoLoRd leads except at ordinary HiFi coverage.** ONT 33.4M vs 28.2M,
+2. **Sequence: CoLoRd led except at ordinary HiFi coverage.** On ONT that is over: since
+   these tables, the [k-mer graph coder](#the-k-mer-graph-coder) has taken the default from
+   34.4M to 23.8M and `-l 9` from 33.4M to 22.7M, against 28.2M. It still leads on
    `ecoli_hifi` 10.2M vs 9.0M. On Revio WGS, once the largest gap, fqxv is ahead since
    reads are grouped (29.2M vs 31.3M).
 
@@ -316,6 +319,7 @@ length over 500 bp) codes several candidates and keeps the **smallest**:
 | raw large-window LZMA | `3` | blocks of up to 4 Mbases on every platform *but* Nanopore |
 | multi-reference tiling | `4` | Nanopore and PacBio |
 | match model | `5` | always |
+| k-mer graph | `7` | Nanopore, by default and at `-l 9` |
 
 Order-k is always among them, so no long-read codec can regress a block. The
 platform gates are not merely "throw the loser away": a candidate that cannot win
@@ -439,6 +443,63 @@ ordinary-coverage HiFi. It loses where one consensus covers everything (300× Hi
 and on older, noisy Nanopore data, where few 20-mers survive the error rate. Memory in both
 directions is at most two bytes per base of the block. The decoder runs the same model
 as the encoder, so it is slower than the LZMA and tiling decoders.
+
+### The k-mer graph coder
+
+**Where the bits went.** On `ecoli_ont` the tiler codes each read against one other raw read,
+so it pays for the errors of both, about one edit every ten bases, and ignores the rest of
+the coverage. Of the 0.868 bits/base of the deeper `-l 9` block, 0.38 were the lengths of
+the matches between edits, 0.20 the edit types, 0.09 inserted and 0.07 substituted bases,
+0.07 indel lengths and 0.06 bases without a tile.
+
+`fqxv_seq::graphcm` (method `7`) pays mostly for the errors of the read being coded. Encoder
+and decoder count, for every 18-mer on either strand, which bases followed it in the reads
+so far. Predicting from those counts is a vote of the whole coverage. The difficulty is
+that an error breaks the next 18 k-mers of the read. So the coder does not look up the
+read's own k-mer but the genome's: after an unexpected base it follows up to 12 hypotheses
+(substituted, inserted, deleted, a variant), each with a cost, and the bases that follow
+settle which one was right. After each read the cheapest path is counted into the table. A
+base is coded as up to three yes/no decisions, "is it the likeliest one?" and so on,
+mixed from the graph, sequencing-error contexts and two order-k models. No positions,
+strands or edit scripts are stored.
+
+16 threads, whole files, every archive decompressed and compared; `ecoli_ont` is DRR205413,
+the others are ERR15516490 (305 Mbase) and `ecoli_promethion` (1.35 Gbase):
+
+| | | sequence | archive | compress | decompress |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `ecoli_ont` | default, before | 34.4M | 192.2M | 48 s, 7.3 GB | 17 s, 4.7 GB |
+| | default | **23.8M** | **181.5M** | 106 s, 8.4 GB | 57 s, 4.7 GB |
+| | `-l 9`, before | 33.4M | 189.4M | 85 s, 3.9 GB | 113 s, 1.3 GB |
+| | `-l 9` | **22.7M** | **178.7M** | 197 s, 5.2 GB | 272 s, 1.6 GB |
+| ERR15516490 | default, before | 19.7M | 159.7M | 122 s, 8.9 GB | 17 s, 5.0 GB |
+| | default | **11.7M** | **151.8M** | 95 s, 9.2 GB | 41 s, 4.9 GB |
+| | `-l 9`, before | 22.2M | 161.3M | 85 s, 4.6 GB | 127 s, 1.3 GB |
+| | `-l 9` | 12.9M | 152.0M | 138 s, 5.9 GB | 218 s, 1.7 GB |
+| `ecoli_promethion` | default, before | 39.8M | 428.2M | 298 s, 14.5 GB | 53 s, 9.8 GB |
+| | default | **29.8M** | **418.3M** | 238 s, 15.4 GB | 95 s, 9.6 GB |
+| | `-l 9`, before | 37.8M | 423.0M | 149 s, 12.9 GB | 118 s, 4.6 GB |
+| | `-l 9` | **27.1M** | **412.3M** | 195 s, 18.5 GB | 197 s, 7.3 GB |
+
+Compression can get faster, because the graph beats the tiler by so much on the first block
+that the tiler is not run on the rest.
+
+**It is slow to read.** Decoding does all the work of encoding, 0.4 to 0.6 µs a base on one
+thread per block, and the qualities wait for the bases. More threads than blocks do not
+help, which is worst at `-l 9` with its 256 MiB blocks. `-l 9` has it all the same: without
+it, its archives would be larger than the default's on all three files. `--fast` leaves it
+out. Per block, both directions take a table of 4 to 8 bytes a base and about 40 MB.
+
+**Not on PacBio.** With few errors, following one copy costs less. On Revio WGS every
+full-size block was 16 to 33% larger than with the match model (0.20 to 0.59 against 0.17
+to 0.50 bits/base), and the first 268 Mbase of `ecoli_hifi` and the amplicon set came to
+0.076 and 0.066 bits/base, against 0.053 and 0.063 for whole archives by default. So it is not
+coded there.
+
+**What did not help.** *k* of 14 or less is far worse, 20 or more slightly worse at this
+table size. A table of twice or four times the size saves 2%, one of half costs 6 to 9%.
+A beam of 8 costs 2% and one of 4 costs 11%; 16 saves 0.5%. Counting k-mers only once
+they have been seen twice costs 5%.
 
 ### Order-k as a floor
 

@@ -90,11 +90,18 @@ which is slower but gives the same archive. To use less than what is available, 
 
 **Nanopore is an exception to "smallest".** By default its archives are laid out as
 `--fast` lays them out, in 64 MiB blocks whose qualities are coded in eight segments,
-so that they decode on many threads. On a 0.6 GB run the default's archive was 1.4%
-larger than that of `--level 9`, and decoded in 19 s on 16 threads against 111 s
-([Decode scaling](../decode-scaling.md)). The default still searches harder for overlaps
+so that they decode on many threads. On a 0.6 GB run the default's archive was 1.6%
+larger than that of `--level 9`, and decoded in 57 s on 16 threads against 272 s. The default still searches harder for overlaps
 than `--fast` and groups reads. `--level 9` writes the larger blocks and unsegmented
 qualities, but does not group reads.
+
+**Nanopore archives decode more slowly than those of `--fast`.** The
+default and `--level 9` code Nanopore sequence with a
+[k-mer graph](../design/longread.md#the-k-mer-graph-coder), which has to be rebuilt to
+read it. On three *E. coli* runs it took 25 to 40% off the sequence and 2 to 6% off the
+default's archive, and decoding took 1.8 to 3.5 times as long: 57 s instead of 17 s for the 0.6 GB run,
+95 s instead of 53 s for a 2.7 GB one, on 16 threads. With binned qualities, where
+sequence is most of the archive, the archive of the 0.6 GB run shrank by 14%. `--fast` does not use it.
 
 `--order shuffle` is [smaller still](#discarding-order-and-names) for short reads, by
 discarding their order and names.
@@ -104,7 +111,8 @@ discarding their order and names.
     fqxv 0.8 and older refuse most archives this release writes, with an "upgrade fqxv"
     error. `--fast` does not avoid that: most Illumina runs and all long reads need this
     release there too. fqxv 0.9 refuses those of most Nanopore runs,
-    and most default archives of short reads with binned qualities.
+    and most default archives of short reads with binned qualities. fqxv 0.10 refuses
+    Nanopore archives, except those written with `--fast`.
     Upgrade everywhere the archives will be read.
     [Which archives 0.8 can read](#reading-archives-with-fqxv-08) has the
     details. This release reads every archive that older ones wrote.

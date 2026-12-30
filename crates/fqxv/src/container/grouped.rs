@@ -746,6 +746,10 @@ fn write_grouped<W: Write>(
     let ctxmix = blocks
         .iter()
         .any(|reads| takes_ctxmix(reads.iter().map(|&i| input.records[i as usize].seq)));
+    let params = &Params {
+        sequence_graph: params.sequence_graph && ctxmix,
+        ..params.clone()
+    };
     let seal = seal_for(params)?.map(|(cipher, header)| match order {
         Some(_) => (cipher.for_grouped_archive(), header),
         None => (cipher, header),

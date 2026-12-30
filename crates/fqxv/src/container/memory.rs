@@ -46,7 +46,8 @@ impl BlockCost {
     ///
     /// Two bytes a base are the reads. The other term is the sequence candidates, which
     /// are coded one after another: six bytes a base for the indexes of the overlap
-    /// codecs, or the hashed order-k table where that is larger.
+    /// codecs, or the hashed order-k table where that is larger. The graph coder runs
+    /// beside those, with its table and a byte a base.
     pub(crate) fn to_encode(block: &RawBlock, params: &Params, platform: Platform) -> Option<Self> {
         if !is_long_read(&block.lens) {
             return None;
@@ -56,13 +57,18 @@ impl BlockCost {
             0 => 0,
             bits => 12 * bases.min(1 << bits.min(32)),
         };
+        let graph = if graph_wanted(platform, params) {
+            bases + fqxv_seq::graphcm::table_bytes(block.seq.len())
+        } else {
+            0
+        };
         let mut seen = [false; 256];
         block.qual.iter().for_each(|&q| seen[usize::from(q)] = true);
         let copy = fqxv_fqzcomp::long_read_model_bytes(seen.iter().filter(|&&s| s).count());
         let segments = resolve_quality_chunking(params, platform)
             .map_or(0, |c| c.segments.saturating_sub(1) as u64);
         Some(BlockCost::new(
-            2 * bases + hashed.max(6 * bases),
+            2 * bases + hashed.max(6 * bases) + graph,
             copy,
             segments,
         ))
@@ -84,11 +90,17 @@ impl BlockCost {
     /// Five bytes a base cover the sequence, its codec's index, the qualities and the
     /// text made of them.
     fn to_decode(payload: &[u8]) -> Option<Self> {
-        let [.., qual] = payload_stream_locs(payload, 0).ok()?;
+        let [_, seq, qual] = payload_stream_locs(payload, 0).ok()?;
         let at = usize::try_from(qual.offset).ok()? - FRAME_HEAD_LEN;
         let m = fqxv_fqzcomp::decode_memory(payload.get(at..at + qual.len as usize)?)?;
+        let seq_at = usize::try_from(seq.offset).ok()? - FRAME_HEAD_LEN;
+        // The other sequence decoders stay within what the block takes anyway.
+        let graph = match payload.get(seq_at) {
+            Some(&SEQ_METHOD_GRAPH) => fqxv_seq::graphcm::table_bytes(m.bases),
+            _ => 0,
+        };
         Some(BlockCost::new(
-            payload.len() as u64 + 5 * m.bases as u64,
+            payload.len() as u64 + 5 * m.bases as u64 + graph,
             m.model,
             m.copies as u64,
         ))

@@ -346,6 +346,8 @@ where
             return drive(writer, params, group_size, platform, next);
         }
     };
+    // Not defined beside a shared reference, whose reads are short.
+    params.sequence_graph = false;
     if params.reorder {
         let group = usize::from(group_size.max(1));
         if params.encrypt.is_some() {

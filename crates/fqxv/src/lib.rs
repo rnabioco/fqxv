@@ -163,6 +163,10 @@ pub mod feature {
     /// for that. A reader without this would refuse such a stream as damaged; the bit has
     /// it ask for an upgrade.
     pub const QUALITY_MATCH: u64 = 1 << 9;
+    /// Sequence streams may be in method byte 7, the k-mer graph coder for Nanopore
+    /// reads. The stream says so itself; the bit is there so that releases without it
+    /// refuse the archive at the header, not at the first such block.
+    pub const SEQUENCE_GRAPH: u64 = 1 << 10;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
@@ -177,7 +181,8 @@ pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE
     | feature::COMPACT_NAMES
     | feature::UNORDERED
     | feature::NAME_UNITS
-    | feature::QUALITY_MATCH;
+    | feature::QUALITY_MATCH
+    | feature::SEQUENCE_GRAPH;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]

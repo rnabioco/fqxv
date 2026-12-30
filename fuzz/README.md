@@ -20,6 +20,7 @@ explore the raw byte space with coverage feedback (finding cases mutation won't)
 | `tokenizer` | `fqxv_tokenizer::decode`, and the round trip of `encode`, `encode_compact` and `encode_units` |
 | `seq` | `fqxv_seq::decode` |
 | `matchcm` | `fqxv_seq::matchcm::decode` |
+| `graphcm` | `fqxv_seq::graphcm::decode` |
 | `fqzcomp` | `fqxv_fqzcomp::decode` |
 | `reorder` | `fqxv_reorder::decode_clustered_auto` + `GlobalReference::{decode,decode_blocked,decode_lzma,decode_packed}` |
 | `lroverlap` | `fqxv_lroverlap` decoders |

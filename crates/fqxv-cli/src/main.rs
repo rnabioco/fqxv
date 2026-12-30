@@ -231,7 +231,8 @@ enum Command {
         ///
         /// Skips the search for redundancy across short reads and grouping of long
         /// reads that the default does. On deeply sequenced short reads the archive
-        /// is often two to three times the size. Still lossless. The same as
+        /// is often two to three times the size. Nanopore archives decompress two to
+        /// three times as fast as the default's. Still lossless. The same as
         /// `--level 5`.
         #[arg(long)]
         fast: bool,

@@ -423,11 +423,14 @@ pub(crate) fn write_header<W: Write>(
     // The clustered layouts write their own header.
     debug_assert!(!params.reorder || features & crate::feature::UNORDERED != 0);
     // The plain layout needs nothing beyond the base format for its major (unless
-    // encrypted): any per-block codec choice (e.g. the long-read overlap codec) is
+    // encrypted): most per-block codec choices (e.g. the long-read overlap codec) are
     // recorded by the sequence stream's method byte and rejected per block on
-    // decode, not gated here.
+    // decode, not gated here. The graph coder is, wherever a block may be offered it.
     let mut ext = params.descriptive_ext(group_size);
     let mut required_features = features | params.names_feature();
+    if graph_wanted(platform, params) {
+        required_features |= crate::feature::SEQUENCE_GRAPH;
+    }
     if let Some(enc) = encryption {
         required_features |= crate::feature::ENCRYPTED;
         ext.extend_from_slice(&encode_encryption_ext(enc));
@@ -899,7 +902,10 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     // Grouping is defined only for the plain single-end layout, encrypted or not. A
     // writer that combines it with anything else is newer than this build.
     let any_names = crate::feature::COMPACT_NAMES | crate::feature::NAME_UNITS;
-    let beside_grouping = crate::feature::QUALITY_CTXMIX | crate::feature::ENCRYPTED | any_names;
+    let beside_grouping = crate::feature::QUALITY_CTXMIX
+        | crate::feature::SEQUENCE_GRAPH
+        | crate::feature::ENCRYPTED
+        | any_names;
     if required_features & crate::feature::GROUPED != 0
         && (required_features & !beside_grouping != crate::feature::GROUPED
             || prefix[16] != FLAG_PLUS_NORMALIZED
@@ -956,6 +962,7 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
             others & !crate::feature::GLOBAL_REFERENCE == 0
         } else {
             let beside_table = crate::feature::QUALITY_CTXMIX
+                | crate::feature::SEQUENCE_GRAPH
                 | crate::feature::ENCRYPTED
                 | crate::feature::SHARED_REFERENCE
                 | crate::feature::UNORDERED
