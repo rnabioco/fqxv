@@ -40,11 +40,11 @@ Best lossless ratio per platform, against the strongest alternative for that dat
 [^ont]: With `--level 9`. The default gives 3.14×, just behind CoLoRd, because it keeps a
     layout that decodes on many threads.
 
-Measured on `main` after v0.8.1 (`31aa27f`); v0.8.1 gives less on every row. The Illumina
+Measured on `main` after v0.9.0 (`166f3af`). The Illumina
 rows use `--order shuffle`, which discards read order and
 replaces names by numbers (mates stay together). SPRING
 reorders too, but keeps the names. The default keeps order and names and is still ahead of
-SPRING on NovaSeq (27.5×), GAIIx (10.5×) and MiSeq (7.6×), and compresses faster. The long-read rows keep both too, and compare with CoLoRd's platform mode at its
+SPRING on NovaSeq (27.8×), GAIIx (10.5×) and MiSeq (7.6×), and compresses faster. The long-read rows keep both too, and compare with CoLoRd's platform mode at its
 best-ratio preset (`-p ratio -q org`). Fully order-preserving and `--fast` numbers are in
 the [benchmarks](docs/benchmarks.md); those tables measure 4M-read subsets, so they
 report lower ratios than the whole-file runs above. The full per-dataset matrix is
@@ -58,8 +58,8 @@ CoLoRd needs less memory. The default compresses faster than it on two of the fo
 and `--fast` on all four. See the [benchmarks](docs/benchmarks.md#long-read-speed).
 
 **The default's ratio costs memory and time.** On a 30x human genome, 32 threads, it made
-a 10.1 GB archive with a peak of 42.8 GB of memory in about 17 minutes; `--fast` made a
-31.6 GB one with 9.5 GB in about 5 (one run each). Use `--fast` on smaller
+a 10.0 GB archive with a peak of 35 GB of memory in about 22 minutes; `--fast` made a
+31.6 GB one with 9.8 GB in about 5 (one run each). Use `--fast` on smaller
 machines.
 
 Pure Rust, no external or C compressor.

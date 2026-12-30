@@ -72,8 +72,8 @@ preserved for the split.
 **The default** writes the smallest archive that gives everything back. It codes
 short reads against a [reference assembled from them](../design/shared-reference.md)
 and [groups long reads that overlap](#grouping-long-reads), and keeps either only if
-it is smaller. A 30x human genome comes to 10.1 GB against 31.6 GB with `--fast`, but
-needed 43 GB of memory and about 17 minutes on 32 threads, where `--fast` needed 9.5 GB and
+it is smaller. A 30x human genome comes to 10.0 GB against 31.6 GB with `--fast`, but
+needed 35 GB of memory and about 22 minutes on 32 threads, where `--fast` needed 9.8 GB and
 about 5 minutes ([Benchmarks](../benchmarks.md#what-the-default-costs)). Spots of more than four
 reads are [reordered](../design/reordering.md) instead, which holds the whole input
 in memory; their order is restored.
@@ -91,7 +91,7 @@ which is slower but gives the same archive. To use less than what is available, 
 **Nanopore is an exception to "smallest".** By default its archives are laid out as
 `--fast` lays them out, in 64 MiB blocks whose qualities are coded in eight segments,
 so that they decode on many threads. On a 0.6 GB run the default's archive was 1.4%
-larger than that of `--level 9`, and decoded in 19 s on 16 threads against 111 s
+larger than that of `--level 9`, and decoded in 19 s on 16 threads against 110 s
 ([Decode scaling](../decode-scaling.md)). The default still searches harder for overlaps
 than `--fast` and groups reads. `--level 9` writes the larger blocks and unsegmented
 qualities, but does not group reads.
@@ -442,9 +442,9 @@ Neither order nor names can be recovered. It keeps both, however,
   reference to pay. The warning appears all the same, as this shows only during
   compression; `fqxv info` on the archive says whether order was kept.
 
-Compression took 0.7 to 1.0 times as long as the default on four of those sets, and 3 times on
-22-base miRNA. A 30x human genome came to 8.82 GB against 10.13 GB, in 20 minutes against 17 on
-32 threads, and needed 38 GB of memory against 43. On inputs of more than about 25 million spots reads are held back until the shared
+Compression took 1.0 to 1.3 times as long as the default on four of those sets, and 3 times on
+22-base miRNA. A 30x human genome came to 8.82 GB against 10.02 GB, in about 22 minutes and 35 GB of memory for
+either on 32 threads. On inputs of more than about 25 million spots reads are held back until the shared
 reference is built, as by default, so nothing is written before that. The whole input is held only for
 single-end reads that average less than 32 bases or do not overlap, which are clustered.
 

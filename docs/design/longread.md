@@ -97,22 +97,21 @@ high-Q, low error):
 
 | tool | total | seq | qual | seq bits/base |
 | --- | --- | --- | --- | --- |
-| fqxv (default) | **611.0M** | 10.2M | **600.5M** | 0.053 |
-| fqxv `--fast` (shared ref) | 614.6M | 12.2M | 601.0M | 0.064 |
+| fqxv (default) | **611.9M** | 10.2M | 601.4M | 0.053 |
+| fqxv `--fast` (shared ref) | 614.6M | 12.2M | **601.0M** | 0.064 |
 | CoLoRd `-p ratio` | 658.3M | **9.0M** | 649.0M | 0.046 |
 | CoLoRd (default) | 661.3M | 9.7M | 651.2M | 0.050 |
 
 The two Revio sets are in [Benchmarks](../benchmarks.md#long-reads-ont-pacbio).
 
-Measured 2026-12-28 at `31aa27f` (CoLoRd's streams 2026-12-26). `--fast`, and the default on Nanopore, code quality in
-chunks that decode in parallel (`docs/design/parallel-decode.md`); the other rows are serial. The
-default has since come to chunk PacBio too.
+Measured 2026-12-29 at `166f3af` (CoLoRd's streams 2026-12-26). `--fast` and the default code quality in
+chunks that decode in parallel (`docs/design/parallel-decode.md`); `-l 9` is serial.
 
 Where that leaves the two streams:
 
 1. **Quality: fqxv leads everywhere.** The binary-decomposition
-   context-mixing coder is smaller than CoLoRd's on `ecoli_hifi` (600.5M vs
-   649.0M, 7.5%), on both Revio sets, and on ONT (156.0M vs 163.3M).
+   context-mixing coder is smaller than CoLoRd's on `ecoli_hifi` (601.4M vs
+   649.0M, 7.3%), on both Revio sets, and on ONT (156.0M vs 163.3M).
 2. **Sequence: CoLoRd leads except at ordinary HiFi coverage.** ONT 33.4M vs 28.2M,
    `ecoli_hifi` 10.2M vs 9.0M. On Revio WGS, once the largest gap, fqxv is ahead since
    reads are grouped (29.2M vs 31.3M).
@@ -413,8 +412,8 @@ included (16 threads, Xeon Gold 6240R, one run each):
 | `hifi_revio_wgs` | 311 | 240 | 715 | 412 |
 | `ecoli_ont` | 49 | 48 | 234 | 226 |
 
-Overlap search (#380) and alignment (#381) have become faster since. At `31aa27f` the same
-runs took 97, 57, 74 and 21 s with `--fast` and 160, 131, 148 and 64 s by default.
+Overlap search (#380) and alignment (#381) have become faster since. At `166f3af` the same
+runs took 98, 57, 75 and 21 s with `--fast` and 137, 89, 110 and 57 s by default.
 
 **The layout is thinned by depth.** A layout needs about 40× of each locus and starves
 far above that, so the reference is built from every n-th read. The depth is how often
