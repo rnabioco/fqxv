@@ -80,6 +80,18 @@ fqxv_read_class() {
   esac
 }
 
+# The platform family of a datasets.tsv platform column, or of the name a user types
+# (`fetch.sh --platform`, `check.sh --platform`).
+data_platform() {
+  case "$1" in
+    hifi | pacbio | SequelII | Sequel* | Revio | *[Hh]iFi* | PacBio*) echo hifi ;;
+    nanopore | ont | MinION | GridION | PromethION | *[Nn]anopore* | ONT) echo nanopore ;;
+    mgi | bgi | BGISEQ* | MGISEQ* | DNBSEQ* | *[Mm][Gg][Ii]*) echo mgi ;;
+    illumina | MiSeq | NovaSeq* | GAIIx | HiSeq* | NextSeq* | *[Ii]llumina*) echo illumina ;;
+    *) echo "$1" ;;
+  esac
+}
+
 # Union of every set, order-preserving and de-duplicated. Used where a
 # platform-independent list is needed (documentation, `build_tools.sh` probes).
 # PgRC is intentionally absent from all sets: it is a sequence-only read

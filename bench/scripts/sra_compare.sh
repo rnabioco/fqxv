@@ -132,6 +132,7 @@ do_run() {
     # per-spot interleaved — the real archive) or the single file (long read).
     local r1="$DATA_DIR/${acc}_1.fastq" r2="$DATA_DIR/${acc}_2.fastq"
     [[ -f "$r1" ]] || r1="$DATA_DIR/${acc}.fastq"
+    [[ -f "$r1" ]] || r1="$DATA_DIR/${acc}_0.fastq"
     if [[ ! -f "$r1" ]]; then echo "  [skip] $acc: $DATA_DIR/${acc}[_1].fastq missing (run fetch.sh)"; continue; fi
     local -a inputs; local fastq_bytes
     if [[ -f "$r2" ]]; then

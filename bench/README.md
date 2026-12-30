@@ -8,12 +8,13 @@ live in a pixi env; data and results live on `$SCRATCH` (never in the repo).
 ```
 bench/
   scripts/   the drivers        submit_parallel.sh, run_bench.sh, corpus.sh, edgecases.sh, sra_compare.sh,
-                               release_check.sh, bam_identity.sh, concordance.sh, fetch.sh, report.py, …
+                               release_check.sh, bam_identity.sh, concordance.sh, fetch.sh, check.sh, ab.sh, report.py, …
   slurm/     batch job files    job.sbatch (what submit_parallel.sh submits), bench.sbatch, release_check.sbatch, …
-  panels/    input tables       datasets.tsv (ratio matrix), sra_panel.tsv (vs .sra), last_run.tsv (sizes requests)
+  panels/    input tables       datasets.tsv (ratio matrix), files.tsv (expected files), subsets.tsv, corpus.tsv,
+                               sra_panel.tsv (vs .sra), last_run.tsv (sizes requests)
   tools/     rustc helpers      fqdigest.rs (round-trip digest), bamcmp.rs (BAM digests),
                                fqsim.rs (synthetic per-platform FASTQ)
-  DATA.md    scratch layout, datasets, fetching, quick A/B
+  DATA.md    scratch layout, datasets, fetching, checking, quick A/B
   RESULTS.md headline numbers
 ```
 
@@ -392,16 +393,16 @@ Modes: `default` (`--fast`), `max` (fqxv's default mode), and `bin8`
 `FAIL_COMPRESS` / `FAIL_DECOMPRESS` / `ERROR_FETCH`.
 
 ```bash
-pixi run -e bench bash scripts/corpus.sh sample -n 20 -s 42   # random ENA accessions -> $CORPUS_DIR/accessions.txt
+pixi run -e bench bash scripts/corpus.sh fetch                # the committed 48 runs (in an allocation)
 pixi run -e bench bash scripts/corpus.sh build-digest         # compile fqdigest (fast round-trip hash; optional)
-pixi run -e bench bash scripts/corpus.sh fetch                # sracha get every accession (login node — I/O bound)
 pixi run -e bench bash scripts/corpus.sh sbatch               # fan out as a slurm array (COMPUTE) — one accession/task
 pixi run -e bench bash scripts/corpus.sh summary              # pass/fail tally + failures + bits/base by mode
 pixi run -e bench bash scripts/corpus.sh diff OLD.tsv [NEW]   # bits/base delta between two runs
 ```
 
-`sample` draws random Illumina runs by default (`-p all` for every platform);
-seed the shuffle for a reproducible corpus. Everything lands under
+The runs are listed in [`panels/corpus.tsv`](panels/corpus.tsv). `corpus.sh sample` draws a
+new random list into `$CORPUS_DIR/accessions.txt` instead (`-s` seeds the shuffle), and
+that file takes over for as long as it is there. Everything lands under
 `FQXV_CORPUS_DIR` (default `$SCRATCH/fqxv/corpus`): `data/`, per-accession
 `logs/`, and `results.tsv`. On a **`FAIL_*`** the offending archive is kept in
 `work/<acc>/` for post-mortem (`fqxv info`, re-decompress with `-v`).
@@ -410,9 +411,8 @@ seed the shuffle for a reproducible corpus. Everything lands under
 (sum of per-record hashes — commutative, so read order doesn't matter) in one
 O(n) streaming pass with bounded memory, replacing a slow `awk | sort | md5sum`
 (~4× faster, and it sidesteps awk's per-byte quality-binning loop entirely).
-`scripts/corpus.sh` uses it when built and falls back to the awk pipeline otherwise, so
-results are identical either way. Build it once with `corpus.sh build-digest`
-(needs `rustc` on PATH; the harness never builds on the login node otherwise).
+`scripts/corpus.sh` builds it when it first runs (needs `rustc` on PATH), or with
+`corpus.sh build-digest`.
 
 ## Synthetic input (`tools/fqsim.rs`)
 

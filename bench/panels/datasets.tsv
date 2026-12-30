@@ -1,5 +1,5 @@
 # fqxv benchmark datasets — short-read Illumina, spanning both quality regimes.
-# Fetched with `sracha` (see fetch.sh). Columns:
+# Fetched with `sracha` (see fetch.sh; expected sizes are in files.tsv). Columns:
 #   accession  label  platform  layout  quality  approx_gz  reference
 # `reference` is a genome FASTA URL used only by concordance.sh (the downstream
 # variant-call fidelity check); `-` = no reference (skipped). Only DNA
@@ -11,20 +11,26 @@ SRR453566	rnaseq_fullrange	GAIIx	paired	full-range	500MB	-
 # ERR10213669 dropped: reference-compressed cSRA, not reconstructable by sracha.
 # Add a plain (unaligned) human NovaSeq run here if a binned-human sample is wanted.
 # Long-read (Oxford Nanopore) — single-end, wide quality range (Phred ~0-90),
-# ~14 kb mean read length. sracha writes this as DRR205413.fastq (no _1 suffix);
-# run_bench.sh falls back to that name for single-end layouts.
+# ~14 kb mean read length. Single-end runs may be <acc>.fastq or <acc>_0.fastq;
+# every script takes either (scripts/data.sh).
 DRR205413	ecoli_ont	MinION	single	full-range	260MB	-
 # Long-read (PacBio HiFi) — E. coli E2348/69, same DNA as the Wick 2021
 # comparison (BioProject PRJNA602597, run SRR11434954, HiFi/CCS). The full run
-# is ~23 Gbp (~5000x); longread_hifi.sbatch subsamples it to ~120k reads
-# (~1.5 Gbp, still ~300x) into $DATA_DIR/ecoli_hifi.fastq. Narrow high-Q, low
+# is ~23 Gbp (~5000x); fetch.sh keeps the first 120k reads (panels/subsets.tsv,
+# ~1.5 Gbp, still ~300x) as $DATA_DIR/ecoli_hifi.fastq. Narrow high-Q, low
 # error — the regime where the cross-read DNA lever matters most.
 ecoli_hifi	ecoli_hifi	SequelII	single	full-range	subsampled	-
+# --- Oxford Nanopore PromethION ----------------------------------------------
+# E. coli DSM 18039 (K-12 MG1655), R10.4.1, Dorado SUP 5.0.0 (ENA ERR14126979,
+# BioProject PRJEB74343). Per-base qualities up to Q50, original read names. The first
+# 120k of 185k reads, about 1.3 Gbase (panels/subsets.tsv).
+# No `reference`: concordance.sh is for short paired reads.
+ecoli_promethion	ecoli_promethion	PromethION	single	full-range	subsampled	-
 # --- Promoted from the robustness corpus (bench/scripts/corpus.sh) -----------
 # The corpus runs 48 real ENA accessions across 4 platforms but only ever
 # recorded PASS/FAIL, so its ratio data went unused. These four close the
-# coverage gaps the curated panel above cannot see. They are already staged in
-# $CORPUS_DIR/data; fetch.sh will re-fetch them into $DATA_DIR on demand.
+# coverage gaps the curated panel above cannot see. fetch.sh puts them in
+# $FQXV_DATA_DIR with the rest of the panel.
 #
 # PacBio Revio. ecoli_hifi above is Sequel II with a 93-symbol full-range
 # quality alphabet, and ~640MB of its 656MB archive is quality — so the

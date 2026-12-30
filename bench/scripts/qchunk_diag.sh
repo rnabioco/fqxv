@@ -16,7 +16,7 @@
 #
 # Datasets (all single-stream):
 #   DRR205413    ONT MinION      staged by fetch.sh
-#   ecoli_hifi   PacBio HiFi     staged by stage_hifi.sh (SRR11434954 head)
+#   ecoli_hifi   PacBio HiFi     staged by fetch.sh (SRR11434954 head)
 #   novaseq_4m   NovaSeq control first 4M reads of DRR174812_1 (MODE_POS path)
 #
 # Meant to run inside a dedicated sbatch (slurm/qchunk_diag.sbatch), never in a
@@ -146,7 +146,10 @@ emit_tilechunk() { # <dataset> <log>
 
 for ds in $DATASETS; do
   case "$ds" in
-    DRR205413) in="$DATA_DIR/DRR205413.fastq" tile=1 ;;
+    DRR205413)
+      in="$DATA_DIR/DRR205413.fastq" tile=1
+      [[ -f "$in" ]] || in="$DATA_DIR/DRR205413_0.fastq"
+      ;;
     ecoli_hifi) in="$DATA_DIR/ecoli_hifi.fastq" tile=0 ;;
     novaseq_4m)
       # MODE_POS control: first 4M reads of the NovaSeq R1 (the benchdata-style
