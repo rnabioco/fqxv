@@ -24,11 +24,11 @@ illumina_ratio_gaiix	xz -9	other	6.15	6.15×
 illumina_ratio_gaiix	zstd -19	other	6.00	6.00×
 illumina_ratio_gaiix	gzip	other	3.77	3.77×
 illumina_speed_novaseq	gzip	other	383	383
-illumina_speed_novaseq	fqxv --fast	fqxv	355	355
-illumina_speed_novaseq	fqxv	fqxv	178	178
-illumina_speed_novaseq	fqxv --order shuffle	fqxv	152	152
+illumina_speed_novaseq	fqxv --fast	fqxv	357	357
+illumina_speed_novaseq	fqxv	fqxv	179	179
+illumina_speed_novaseq	fqxv --order shuffle	fqxv	156	156
 illumina_speed_novaseq	fqz_comp	other	115	115
-illumina_speed_novaseq	SPRING	other	103	103
+illumina_speed_novaseq	SPRING	other	104	104
 illumina_speed_novaseq	zstd -19	other	11	11
 illumina_speed_novaseq	xz -9	other	10	10
 longread_ratio	fqxv · HiFi Revio WGS	fqxv	38.46	38.46×
@@ -38,4 +38,6 @@ longread_ratio	CoLoRd · HiFi Revio amplicon	other	21.48	21.48×
 longread_ratio	fqxv · HiFi Sequel II	fqxv	5.07	5.07×
 longread_ratio	CoLoRd · HiFi Sequel II	other	4.71	4.71×
 longread_ratio	fqxv · ONT	fqxv	3.14	3.14×
+longread_ratio	fqxv --quality-bin ont · ONT (lossy)	fqxv	7.72	7.72× lossy
+longread_ratio	CoLoRd default · ONT (lossy)	other	7.87	7.87× lossy
 longread_ratio	CoLoRd · ONT	other	3.15	3.15×

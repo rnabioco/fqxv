@@ -12,7 +12,7 @@ one-crate-per-algorithm codecs plus a container format and CLI.
 ![fqxv compress and decompress demo](docs/images/readme.gif)
 
 **The on-disk format is stable at 1.0** — a number independent of the crate
-version (currently 0.9.x); the format and the software are versioned separately.
+version (currently 0.10.x); the format and the software are versioned separately.
 Archives written today stay readable by later releases: a reader accepts its own
 format major version and tolerates newer minors, additions it can safely ignore
 (a skippable header record) it skips, and anything it cannot — a required feature
@@ -40,7 +40,7 @@ Best lossless ratio per platform, against the strongest alternative for that dat
 [^ont]: With `--level 9`. The default gives 3.14×, just behind CoLoRd, because it keeps a
     layout that decodes on many threads.
 
-Measured on `main` after v0.9.0 (`166f3af`). The Illumina
+Measured with v0.10.0. The Illumina
 rows use `--order shuffle`, which discards read order and
 replaces names by numbers (mates stay together). SPRING
 reorders too, but keeps the names. The default keeps order and names and is still ahead of
@@ -85,7 +85,7 @@ Or download a prebuilt binary — every release attaches a static `fqxv`
 [GitHub Release](https://github.com/rnabioco/fqxv/releases):
 
 ```bash
-VER=v0.9.0   # the latest release tag
+VER=v0.10.0  # the latest release tag
 curl -LO https://github.com/rnabioco/fqxv/releases/download/$VER/fqxv-$VER-x86_64-unknown-linux-musl.tar.gz
 tar xzf fqxv-$VER-x86_64-unknown-linux-musl.tar.gz && mv fqxv ~/.local/bin/
 ```

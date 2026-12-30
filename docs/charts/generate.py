@@ -92,6 +92,7 @@ def spec_for(rows: list[dict], theme: dict[str, str]) -> dict:
                     "labelColor": theme["text"],
                     "labelFontSize": 13,
                     "labelPadding": 8,
+                    "labelLimit": 320,
                     "domain": False,
                     "ticks": False,
                 },
