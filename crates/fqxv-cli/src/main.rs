@@ -5,6 +5,7 @@ mod origin;
 mod output;
 mod password;
 mod progress;
+mod q93;
 mod report;
 mod sources;
 
@@ -13,7 +14,7 @@ use std::io::{self, IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Instant;
 
@@ -1014,6 +1015,19 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 ..base
             };
             warn_redundant_binning(&inputs, params.quality_binning);
+            // Set while compressing, if the table folds away Q93 that the input holds.
+            let q93_lost = Arc::new(AtomicBool::new(false));
+            let watched = !matches!(
+                params.quality_binning,
+                fqxv::QualityBinning::Lossless | fqxv::QualityBinning::BinHifi
+            );
+            let watch_q93 = |reader: Box<dyn Read + Send>| -> Box<dyn Read + Send> {
+                if watched {
+                    Box::new(q93::Q93Watch::new(reader, Arc::clone(&q93_lost)))
+                } else {
+                    reader
+                }
+            };
             // `--estimate` samples the input and reports a projected ratio/size
             // without writing an archive, so it short-circuits the whole compress
             // path (no output file is resolved or created).
@@ -1069,7 +1083,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                         (reader, counter)
                     }
                 };
-                let reader = warn_crlf(reader, &inputs[0])?;
+                let reader = watch_q93(warn_crlf(reader, &inputs[0])?);
                 let bar = progress::Bar::start(spin_msg, cli.quiet, Arc::clone(&counter), total);
                 let stats = match interleaved {
                     None => fqxv::compress_auto(reader, out, params)?,
@@ -1090,7 +1104,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                     .map(|p| {
                         let reader =
                             open_input_recorded(p, Arc::clone(&counter), recorder.as_ref())?;
-                        warn_crlf(reader, p)
+                        warn_crlf(reader, p).map(watch_q93)
                     })
                     .collect::<anyhow::Result<_>>()?;
                 let bar = progress::Bar::start(spin_msg, cli.quiet, Arc::clone(&counter), total);
@@ -1154,6 +1168,13 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                     .commit_durably(file)
                     .context("--rm-source: no input was deleted")?,
                 None => archive.commit()?,
+            }
+            if q93_lost.load(Ordering::Relaxed) {
+                warn!(
+                    "the {} quality table does not keep Q93 (`~`): the Q93 values in the input \
+                     are lost in the archive; use --quality-bin hifi to keep them",
+                    binning_levels(quality_binning).0
+                );
             }
 
             // User-facing summary: printed to stderr, gated only on `--quiet` and
