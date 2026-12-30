@@ -8,6 +8,9 @@
 SRR2627175	ecoli_miseq	MiSeq	paired	full-range	876MB	https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/005/845/GCF_000005845.2_ASM584v2/GCF_000005845.2_ASM584v2_genomic.fna.gz
 DRR174812	rnaseq_novaseq	NovaSeq6000	paired	binned	2.1GB	-
 SRR453566	rnaseq_fullrange	GAIIx	paired	full-range	500MB	-
+# NovaSeq X, 2x151 Arabidopsis thaliana genomic DNA (15.2M pairs, ENA ERR13510779,
+# BioProject PRJEB79146): the current Illumina instrument.
+ERR13510779	ath_novaseqx	NovaSeqX	paired	binned	2.0GB	https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/001/735/GCF_000001735.4_TAIR10.1/GCF_000001735.4_TAIR10.1_genomic.fna.gz
 # ERR10213669 dropped: reference-compressed cSRA, not reconstructable by sracha.
 # Add a plain (unaligned) human NovaSeq run here if a binned-human sample is wanted.
 # Long-read (Oxford Nanopore) — single-end, wide quality range (Phred ~0-90),

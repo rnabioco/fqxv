@@ -2,6 +2,26 @@
 # seconds, and the larger peak memory of the two. submit_parallel.sh sizes its requests
 # from this. merge.sh writes the new one to $FQXV_RESULTS_DIR/last_run.tsv: copy it here.
 dataset	tool	secs	rss_mb
+ath_novaseqx	fqxv	28	6677
+ath_novaseqx	fqxv9	97	12843
+ath_novaseqx	fqxv-bin2	76	7585
+ath_novaseqx	fqxv-bin4	82	8217
+ath_novaseqx	fqxv-bin8	85	8320
+ath_novaseqx	fqxv-max	77	12594
+ath_novaseqx	fqxv-paired	222	23383
+ath_novaseqx	fqxv-reorder	93	12120
+ath_novaseqx	fqxv-reorder-bin2	104	11283
+ath_novaseqx	fqxv-reorder-bin4	106	11932
+ath_novaseqx	fqxv-reorder-bin8	97	11887
+ath_novaseqx	fqxv-shuffle	74	10571
+ath_novaseqx	fqz_comp	145	78
+ath_novaseqx	fqzcomp5	199	5019
+ath_novaseqx	gzip	66	7
+ath_novaseqx	spring	222	5774
+ath_novaseqx	spring-binary	244	5778
+ath_novaseqx	spring-illbin	245	5764
+ath_novaseqx	xz9	540	14415
+ath_novaseqx	zstd19	690	2836
 ecoli_hifi	colord	261	3184
 ecoli_hifi	colord-lossy	163	3180
 ecoli_hifi	colord-ratio	426	3534

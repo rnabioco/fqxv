@@ -84,6 +84,8 @@ do_sizes() {
     fi
     local layout spots sra_bytes
     layout="$(cut -f3 <<<"$line")"; spots="$(cut -f5 <<<"$line")"; sra_bytes="$(cut -f6 <<<"$line")"
+    # An empty field would be lost when the row is read back: tabs there collapse.
+    spots="${spots:-NA}"
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$acc" "$plat" "$regime" "$layout" "$spots" "$sra_bytes" >> "$SIZES"
     echo "  $acc  $plat  .sra=$(numfmt --to=iec "$sra_bytes")  spots=$spots  layout=$layout"
   done
