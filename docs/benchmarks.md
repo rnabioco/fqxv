@@ -45,13 +45,12 @@ threads:
 
 | | Archive | Peak memory | Compress |
 | --- | ---: | ---: | ---: |
-| `fqxv` (default) | 10.02 GB | 35.3 GB | 21 min 58 s |
-| `fqxv --fast` | 31.65 GB | **9.8 GB** | **4 min 50 s** |
-| `fqxv --order shuffle` | **8.82 GB** | 34.7 GB | 21 min 31 s |
+| `fqxv` (default) | 10.02 GB | 35.2 GB | 15 min 5 s |
+| `fqxv --fast` | 31.65 GB | **10.1 GB** | **4 min 38 s** |
+| `fqxv --order shuffle` | **8.82 GB** | 36.2 GB | 21 min 57 s |
 
-The default's archive is 3.2× smaller than `--fast`'s, for 3.6× the memory and 4.5× the time. All three
-round trips matched. The default is slower here than at the previous revision (`31aa27f`, 10.13 GB):
-run in turn on one node, twice each, that build took 16 to 17 minutes and this one 22. **On a smaller machine, use `--fast`.**
+The default's archive is 3.2× smaller than `--fast`'s, for 3.5× the memory and 3.3× the time. All three
+round trips matched. These figures are from `5a24677`. **On a smaller machine, use `--fast`.**
 
 On the 4M-read subsets below the default peaks at 5.1 to 6.1 GB and `--fast` at 2.3 to
 2.5 GB.
