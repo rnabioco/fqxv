@@ -135,9 +135,14 @@ struct Line(#[expect(dead_code, reason = "accessed by pointer")] [u32; LINE]);
 
 /// Where the counters of a tree's nodes sit within a context's row.
 ///
-/// The top four levels fill the first cache line; each deeper subtree is stored
-/// contiguously, so coding a symbol touches at most two lines per table. Subtrees
+/// The top four levels fill one cache line, the head of the row; each deeper subtree is
+/// stored contiguously, so coding a symbol touches at most two lines per table. Subtrees
 /// that hold no symbol are not stored, which is why [`Layout::slot`] clamps.
+///
+/// Every context has a head, but the rest of its row, its tail, is stored only once the
+/// context occurs. In Nanopore reads two thirds of them never do, and the tails are most of
+/// a model, so that copies of one are much smaller. Node numbers start at 1; slot 0 of
+/// the head says where the tail is.
 #[derive(Clone, Copy)]
 struct Layout {
     /// Decisions of a balanced symbol.
@@ -146,8 +151,10 @@ struct Layout {
     low: u32,
     /// Index of the last stored subtree.
     last_subtree: usize,
-    /// Row length in slots: a power of two below one line, else whole lines.
-    row: usize,
+    /// Length of a head in slots: a power of two, one line at most.
+    head: usize,
+    /// Length of a tail in lines.
+    tail: usize,
     /// Exclusive bound of the tree's node numbers.
     nodes: usize,
 }
@@ -167,7 +174,8 @@ impl Layout {
                 depth,
                 low: 0,
                 last_subtree: 0,
-                row: nodes,
+                head: nodes,
+                tail: 0,
                 nodes,
             };
         }
@@ -177,12 +185,14 @@ impl Layout {
             depth,
             low,
             last_subtree,
-            row: (LINE + ((last_subtree + 1) << low)).next_multiple_of(LINE),
+            head: LINE,
+            tail: ((last_subtree + 1) << low).div_ceil(LINE),
             nodes,
         }
     }
 
-    /// Slot of `node`, which sits at `level` (the root is node 1 at level 0).
+    /// Slot of `node`, which sits at `level` (the root is node 1 at level 0): in the head
+    /// for the first four levels, in the tail for the others.
     #[inline(always)]
     fn slot(&self, node: usize, level: u32) -> usize {
         if level < 4 {
@@ -192,23 +202,30 @@ impl Layout {
             // A corrupt stream can walk to a subtree without symbols.
             let subtree = ((node >> below) - LINE).min(self.last_subtree);
             let local = (1 << below) | (node & ((1 << below) - 1));
-            LINE + (subtree << self.low) + local
+            (subtree << self.low) + local
         }
     }
 }
 
-/// Context table: one row of counters per context. A counter is a 22-bit
+/// Context table: one head of counters per context. A counter is a 22-bit
 /// probability above a 10-bit observation count.
 #[derive(Clone)]
 struct Tier {
     lines: Vec<Line>,
 }
 
+/// A line of counters that have seen nothing. As a head, it has no tail.
+const FRESH: Line = {
+    let mut line = [1 << 31; LINE];
+    line[0] = NO_TAIL;
+    Line(line)
+};
+const NO_TAIL: u32 = 0;
+
 impl Tier {
-    fn new(bits: u32, row: usize) -> Self {
-        const HALF: u32 = 1 << 31;
+    fn new(bits: u32, head: usize) -> Self {
         Tier {
-            lines: vec![Line([HALF; LINE]); ((1usize << bits) * row).div_ceil(LINE)],
+            lines: vec![FRESH; ((1usize << bits) * head).div_ceil(LINE)],
         }
     }
 
@@ -216,6 +233,41 @@ impl Tier {
     fn at(&self, i: usize) -> *const u32 {
         debug_assert!(i < self.lines.len() * LINE);
         self.lines.as_ptr().cast::<u32>().wrapping_add(i)
+    }
+}
+
+/// The tails of all tables, in the order in which their contexts first occurred.
+struct Tails {
+    lines: Vec<Line>,
+}
+
+impl Tails {
+    /// Room for every tail there can be is reserved at once: memory that is not written
+    /// to costs nothing, and what is there never has to move.
+    fn new(layout: &Layout) -> Self {
+        let contexts: usize = TIER_BITS.iter().map(|b| 1 << b).sum();
+        let mut lines = Vec::with_capacity((contexts + 1) * layout.tail);
+        // No tail is at 0, which is `NO_TAIL`.
+        lines.resize(layout.tail, FRESH);
+        Tails { lines }
+    }
+
+    /// Store another tail and return its first slot.
+    #[cold]
+    #[inline(never)]
+    fn add(&mut self, layout: &Layout) -> u32 {
+        let start = self.lines.len();
+        self.lines
+            .resize(start + layout.tail, Line([1 << 31; LINE]));
+        (start * LINE) as u32
+    }
+}
+
+impl Clone for Tails {
+    fn clone(&self) -> Self {
+        let mut lines = Vec::with_capacity(self.lines.capacity());
+        lines.extend_from_slice(&self.lines);
+        Tails { lines }
     }
 }
 
@@ -230,6 +282,7 @@ struct Context {
 #[derive(Clone)]
 pub(crate) struct Model {
     tiers: [Tier; TIERS],
+    tails: Tails,
     weights: [Vec<[i32; INPUTS]>; SETS],
     apm: Vec<u16>,
     layout: Layout,
@@ -238,10 +291,12 @@ pub(crate) struct Model {
     tables: &'static Tables,
 }
 
-/// Size of the tables of a [`Model`] for `k` symbols, leaving out its small ones.
+/// Size of the tables of a [`Model`] for `k` symbols when every context has occurred,
+/// leaving out its small ones.
 pub(crate) fn model_bytes(k: usize, tree: Tree) -> u64 {
     let rows: u64 = TIER_BITS.iter().map(|b| 1 << b).sum();
-    rows * Layout::new(k, tree).row as u64 * size_of::<u32>() as u64
+    let layout = Layout::new(k, tree);
+    rows * (layout.head * size_of::<u32>() + layout.tail * size_of::<Line>()) as u64
 }
 
 /// The coding direction: codes one decision whose probability of 1 is `p / 4096`.
@@ -280,7 +335,8 @@ impl Model {
             .map(|i| tables.squash((i - 16) * 128) as u16)
             .collect();
         Model {
-            tiers: core::array::from_fn(|t| Tier::new(TIER_BITS[t], layout.row)),
+            tiers: core::array::from_fn(|t| Tier::new(TIER_BITS[t], layout.head)),
+            tails: Tails::new(&layout),
             weights: core::array::from_fn(|s| vec![start; SET_CTX[s] * layout.nodes]),
             apm: map.repeat(layout.nodes),
             layout,
@@ -290,39 +346,73 @@ impl Model {
         }
     }
 
-    /// Fetch the lines a symbol will need: the first of each row, and the one that
-    /// holds the last decisions when the symbol is already known.
+    /// Fetch the heads a symbol will need.
     #[inline(always)]
-    fn prefetch(&self, c: &Context, symbol: Option<usize>) {
+    fn prefetch(&self, c: &Context) {
         for (tier, &row) in self.tiers.iter().zip(&c.rows) {
             prefetch(tier.at(row));
-            if let Some(sym) = symbol
-                && self.layout.low > 0
-            {
-                let line = LINE + ((sym >> self.layout.low) << self.layout.low);
-                prefetch(tier.at(row + line));
-            }
         }
     }
 
-    /// Code one decision at tree node `node` and learn from it.
+    /// The tails of a context, stored if it is new, with the line that holds the subtree
+    /// of `node`, at level 4, on its way.
+    #[inline(always)]
+    fn tails(&mut self, c: &Context, node: usize) -> [usize; TIERS] {
+        let slot = self.layout.slot(node, 4);
+        core::array::from_fn(|i| {
+            let link = self.tiers[i].at(c.rows[i]).cast_mut();
+            // SAFETY: `rows[i]` is the first slot of a head of table `i`, which is
+            // uniquely borrowed through `&mut self`.
+            let mut start = unsafe { *link };
+            if start == NO_TAIL {
+                start = self.tails.add(&self.layout);
+                // SAFETY: as above.
+                unsafe { *link = start };
+            }
+            prefetch(
+                self.tails
+                    .lines
+                    .as_ptr()
+                    .cast::<u32>()
+                    .wrapping_add(start as usize + slot),
+            );
+            start as usize
+        })
+    }
+
+    /// Code one decision at tree node `node` and learn from it. `rows` are the heads of
+    /// the context for the first four levels, its tails for the others.
     #[inline(always)]
     fn decision<C: BitCoder>(
         &mut self,
         io: &mut C,
         c: &Context,
+        rows: &[usize; TIERS],
         node: usize,
         level: u32,
         bit: u32,
     ) -> u32 {
         let t = self.tables;
         let slot = self.layout.slot(node, level);
+        // Both are uniquely borrowed through `&mut self`.
+        let cells: [*mut u32; TIERS] = core::array::from_fn(|i| {
+            let lines = if level < 4 {
+                &mut self.tiers[i].lines
+            } else {
+                &mut self.tails.lines
+            };
+            debug_assert!(rows[i] + slot < lines.len() * LINE);
+            lines
+                .as_mut_ptr()
+                .cast::<u32>()
+                .wrapping_add(rows[i] + slot)
+        });
         let mut counters = [0u32; TIERS];
         let mut inputs = [0i32; INPUTS];
         for i in 0..TIERS {
-            // SAFETY: `rows[i]` is a context index below the table's context count
-            // times the row length, and `slot` is below the row length.
-            counters[i] = unsafe { *self.tiers[i].at(c.rows[i] + slot) };
+            // SAFETY: `rows[i]` is the start of a head of table `i` or of a tail, as
+            // `level` asks for, and `slot` is below its length.
+            counters[i] = unsafe { *cells[i] };
             inputs[i] = t.stretch(counters[i] >> 20);
         }
         inputs[TIERS] = BIAS;
@@ -379,34 +469,45 @@ impl Model {
             let rate = i64::from(unsafe { *t.rate.get_unchecked(n as usize) });
             let p = (p + (((target - p) * rate) >> 16)).clamp(0, (1 << 22) - 1);
             let n = (n + 1).min(TIER_LIMIT[i]);
-            // SAFETY: as above; `lines` is uniquely borrowed through `&mut self`.
-            unsafe {
-                *self.tiers[i]
-                    .lines
-                    .as_mut_ptr()
-                    .cast::<u32>()
-                    .add(c.rows[i] + slot) = ((p as u32) << 10) | n;
-            }
+            // SAFETY: as above.
+            unsafe { *cells[i] = ((p as u32) << 10) | n };
         }
         bit
     }
 
-    /// Code one symbol (ignored when decoding) and return it. A corrupt stream can
-    /// yield a balanced symbol of `k` or more.
+    /// [`Model::tails`] for a symbol that is known, or `None` if it needs none.
     #[inline(always)]
-    fn symbol<C: BitCoder>(&mut self, io: &mut C, c: &Context, sym: usize) -> usize {
+    fn tails_ahead(&mut self, c: &Context, sym: usize) -> Option<[usize; TIERS]> {
+        (self.layout.low > 0).then(|| self.tails(c, LINE + (sym >> self.layout.low)))
+    }
+
+    /// Code one symbol (ignored when decoding) and return it. `tails` are those of the
+    /// context, if they have been looked up. A corrupt stream can yield a balanced
+    /// symbol of `k` or more.
+    #[inline(always)]
+    fn symbol<C: BitCoder>(
+        &mut self,
+        io: &mut C,
+        c: &Context,
+        tails: Option<[usize; TIERS]>,
+        sym: usize,
+    ) -> usize {
         match self.tree {
             Tree::Balanced => {
                 let mut node = 1usize;
+                let mut rows = c.rows;
                 for level in 0..self.layout.depth {
+                    if level == 4 {
+                        rows = tails.unwrap_or_else(|| self.tails(c, node));
+                    }
                     let bit = (sym >> (self.layout.depth - 1 - level)) & 1;
-                    node = 2 * node + self.decision(io, c, node, level, bit as u32) as usize;
+                    node = 2 * node + self.decision(io, c, &rows, node, level, bit as u32) as usize;
                 }
                 node - self.layout.nodes
             }
             Tree::Ranked => {
                 for rank in 0..self.k - 1 {
-                    if self.decision(io, c, rank + 1, 0, u32::from(sym == rank)) == 1 {
+                    if self.decision(io, c, &c.rows, rank + 1, 0, u32::from(sym == rank)) == 1 {
                         return rank;
                     }
                 }
@@ -446,7 +547,7 @@ struct Features<'a> {
     seq: &'a [u8],
     quant: &'a QCtx,
     mean_bucket: &'a [u8; 256],
-    row: usize,
+    head: usize,
     nodes: usize,
     pos: usize,
     /// Homopolymer run up to and including this base, and what is left after it.
@@ -467,7 +568,7 @@ impl<'a> Features<'a> {
         seq: &'a [u8],
         quant: &'a QCtx,
         mean_bucket: &'a [u8; 256],
-        row: usize,
+        head: usize,
         nodes: usize,
     ) -> Self {
         let window = seq
@@ -479,7 +580,7 @@ impl<'a> Features<'a> {
             seq,
             quant,
             mean_bucket,
-            row,
+            head,
             nodes,
             pos: 0,
             run: 1,
@@ -546,11 +647,11 @@ impl<'a> Features<'a> {
         let around = ((self.window >> 6) & 0xFFF) | ((self.q1 as u32) << 12);
         let behind = ((self.window >> 2) & 0xFFF) | (q1 << 12);
         let hash = |key: u32, t: usize| {
-            (u64::from(key).wrapping_mul(HASH) >> (64 - TIER_BITS[t])) as usize * self.row
+            (u64::from(key).wrapping_mul(HASH) >> (64 - TIER_BITS[t])) as usize * self.head
         };
         Context {
             rows: [
-                coarse as usize * self.row,
+                coarse as usize * self.head,
                 hash(geometry, 1),
                 hash(around, 2),
                 hash(behind, 3),
@@ -617,21 +718,32 @@ fn encode_reads(
         (q, quals) = quals.split_at(l as usize);
         (s, seq) = seq.split_at(l as usize);
         let Some(&first) = q.first() else { continue };
-        let (row, nodes) = (model.layout.row, model.layout.nodes);
-        let mut f = Features::new(s, alphabet.quant, &buckets, row, nodes);
-        // The next symbol's context is known before this one is coded, so its
-        // table lines can load meanwhile.
+        let (head, nodes) = (model.layout.head, model.layout.nodes);
+        let mut f = Features::new(s, alphabet.quant, &buckets, head, nodes);
+        // The contexts of later symbols are known before this one is coded, so what they
+        // need can load meanwhile: first the heads, and one symbol later, when those are
+        // there to say where the tails are, the tails.
+        let symbol = |b: u8| usize::from(dense[usize::from(b)]);
         let mut cur = f.context();
-        let mut sym = usize::from(dense[usize::from(first)]);
+        let mut tails = model.tails_ahead(&cur, symbol(first));
+        let mut next = Context::default();
+        if q.len() > 1 {
+            f.advance(first - alphabet.qmin);
+            next = f.context();
+            model.prefetch(&next);
+        }
         for (i, &b) in q.iter().enumerate() {
-            let (c, dv) = (cur, sym);
+            let (c, t) = (cur, tails);
             if let Some(&n) = q.get(i + 1) {
-                f.advance(b - alphabet.qmin);
-                cur = f.context();
-                sym = usize::from(dense[usize::from(n)]);
-                model.prefetch(&cur, Some(sym));
+                cur = next;
+                tails = model.tails_ahead(&cur, symbol(n));
+                if i + 2 < q.len() {
+                    f.advance(n - alphabet.qmin);
+                    next = f.context();
+                    model.prefetch(&next);
+                }
             }
-            model.symbol(&mut enc, &c, dv);
+            model.symbol(&mut enc, &c, t, symbol(b));
         }
     }
     enc.finish()
@@ -693,12 +805,12 @@ fn decode_reads(
         let (s, o);
         (s, seq) = seq.split_at(l);
         (o, out) = out.split_at_mut(l);
-        let (row, nodes) = (model.layout.row, model.layout.nodes);
-        let mut f = Features::new(s, alphabet.quant, &buckets, row, nodes);
+        let (head, nodes) = (model.layout.head, model.layout.nodes);
+        let mut f = Features::new(s, alphabet.quant, &buckets, head, nodes);
         for slot in o {
             let c = f.context();
-            model.prefetch(&c, None);
-            let sym = model.symbol(&mut dec, &c, 0);
+            model.prefetch(&c);
+            let sym = model.symbol(&mut dec, &c, None, 0);
             let b = *alphabet
                 .symbols
                 .get(sym)
@@ -722,14 +834,13 @@ mod tests {
             (9, Tree::Balanced),
             (50, Tree::Balanced),
         ] {
-            let lines: usize = Model::new(k, tree)
-                .tiers
-                .iter()
-                .map(|t| t.lines.len())
-                .sum();
+            let model = Model::new(k, tree);
+            let heads: usize = model.tiers.iter().map(|t| t.lines.len()).sum();
+            // The reserved tails, less the one that stands for none.
+            let tails = model.tails.lines.capacity() - model.layout.tail;
             assert_eq!(
                 model_bytes(k, tree),
-                (lines * size_of::<Line>()) as u64,
+                ((heads + tails) * size_of::<Line>()) as u64,
                 "k={k}"
             );
         }
@@ -738,14 +849,50 @@ mod tests {
     }
 
     #[test]
+    fn only_contexts_that_occur_have_tails() {
+        let symbols: Vec<u8> = (33..83).collect();
+        let (quant, _) = crate::build_quant_ctx(&symbols, &symbols, 33);
+        let alphabet = Alphabet {
+            symbols: &symbols,
+            qmin: 33,
+            qmax: 82,
+            tree: Tree::Balanced,
+            quant: &quant,
+        };
+        let mut model = alphabet.model();
+        let tail = model.layout.tail;
+        let code = |model: &mut Model, n: usize| {
+            encode(
+                model,
+                &alphabet,
+                &[n as u32],
+                &vec![40; n],
+                &vec![b'A'; n],
+                &|| (),
+            );
+            model.tails.lines.len() / tail - 1
+        };
+        let some = code(&mut model, 3);
+        assert!((TIERS..=3 * TIERS).contains(&some), "{some}");
+        // A copy has the same tails, room for the rest, and grows on its own.
+        let mut copy = model.clone();
+        assert_eq!(copy.tails.lines.capacity(), model.tails.lines.capacity());
+        assert!(code(&mut copy, 200) > some);
+        assert_eq!(model.tails.lines.len() / tail - 1, some);
+    }
+
+    #[test]
     fn layout_slots_are_distinct_and_in_row() {
         for k in 1..=94usize {
             let layout = Layout::new(k, Tree::Balanced);
-            let mut seen = vec![false; layout.row];
+            let mut seen = [vec![false; layout.head], vec![false; layout.tail * LINE]];
             for level in 0..layout.depth {
+                let seen = &mut seen[usize::from(level >= 4)];
                 for node in 1usize << level..2 << level {
                     let slot = layout.slot(node, level);
-                    assert!(slot < layout.row, "k={k} node={node}");
+                    assert!(slot < seen.len(), "k={k} node={node}");
+                    // Slot 0 of a head is not a counter.
+                    assert!(slot > 0 || level >= 4, "k={k} node={node}");
                     // Nodes above no symbol may share a slot; the others may not.
                     let first = (node << (layout.depth - level)) - layout.nodes;
                     if first < k {
@@ -755,7 +902,7 @@ mod tests {
                 }
             }
             let ranked = Layout::new(k.min(LINE), Tree::Ranked);
-            assert!(k.min(LINE) <= ranked.row && ranked.row <= LINE);
+            assert!(k.min(LINE) <= ranked.head && ranked.head <= LINE);
         }
     }
 
