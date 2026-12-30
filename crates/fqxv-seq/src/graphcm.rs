@@ -19,23 +19,39 @@
 //!   this one?" decisions are coded. Each is predicted by the graph, by contexts in which
 //!   sequencers err (the genome's bases here, homopolymers) and by two order-k models.
 //!
-//! Reads are independent of each other only through the table, which one call starts
-//! empty, so blocks stay independent. Coding uses integer arithmetic only; its two
+//! Reads depend on each other only through the table and the models, which one call
+//! starts empty, so blocks stay independent. Coding uses integer arithmetic only; its two
 //! tables come from additions, products and quotients that IEEE 754 defines exactly.
 //!
 //! # Stream
 //!
 //! ```text
-//! [1] version (1)
+//! [1] version (2)
 //! [1] k           k-mer length, 8..=31
 //! [1] table_bits  log2 of the table's entries
+//! [1] lanes       what the number of bases gives, 1..=32
 //! [ ] read lengths (`fqxv_bytes::write_lens`)
 //! [ ] exceptions  as in `matchcm`
-//! [ ] range-coded payload
+//! [v] length of each lane's payload
+//! [ ] the range-coded payloads
 //! ```
 //!
-//! Memory, both directions, is one byte per base, the table (four bytes per base, at
-//! most eight) and about 40 MB.
+//! # Lanes
+//!
+//! A block of 16 Mbase or more is coded as several streams at once, a lane each, so
+//! that it takes as many threads to write and to read. Which lane has which read
+//! follows from the read lengths alone (`schedule`): the next read goes to the lane
+//! that is free first, as if every lane coded at the same speed. Each lane has its own
+//! models and range coder, and all of them read one table, which changes only between
+//! rounds of 8192 bases a lane, when what the lanes counted is added lane by lane
+//! (`apply`). A lane counts the part of a read that is settled at the end of each round,
+//! so the others do not wait for the end of a long read. From time to time the lanes
+//! also merge what their models learnt (`share`). The first lane starts alone and the
+//! others join by doubling, each with a copy of its models. None of this depends on
+//! how many threads there are, or on which lane runs first.
+//!
+//! Memory, both directions, is two bytes per base, the table (four bytes per base, at
+//! most eight, and no more than 1 GiB) and 52 MB a lane.
 //!
 //! ```
 //! let lens = [8u32, 9];
@@ -54,7 +70,7 @@ use fqxv_range::{Decoder, Encoder, prefetch};
 use crate::matchcm::{read_exceptions, write_exceptions, zeroed};
 use crate::{ByteReader, Error, Result, log2_floor};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// Most bases one stream can hold.
 pub const MAX_BASES: usize = (1 << 31) - 1;
@@ -80,12 +96,15 @@ fn table_bits(bases: usize) -> u32 {
     bits.clamp(MIN_TABLE_BITS, MAX_TABLE_BITS)
 }
 
-/// Bytes of the table [`encode`] and [`decode`] use for a block of `bases`, which with
-/// one byte per base is nearly all of their memory.
+/// Bytes of the table and the models [`encode`] and [`decode`] use for a block of
+/// `bases`, which with two bytes per base is nearly all of their memory.
 #[must_use]
-pub fn table_bytes(bases: usize) -> u64 {
-    4 << table_bits(bases)
+pub fn model_bytes(bases: usize) -> u64 {
+    (4 << table_bits(bases)) + lanes_for(bases) as u64 * LANE_BYTES
 }
+
+/// What the models of one lane take, a little above the sum of their tables.
+const LANE_BYTES: u64 = 52 << 20;
 
 // --- range-coder direction ------------------------------------------------------
 
@@ -155,6 +174,32 @@ impl Counts {
     }
 }
 
+/// Parts of the table that can be updated at the same time.
+const SHARDS: usize = 64;
+
+/// Bases to count, by the part of the table they are in and in the order they are to be
+/// counted. An entry is the hash of the k-mer with the base in bits 16 and 17.
+struct Updates {
+    shards: Vec<Vec<u64>>,
+}
+
+impl Updates {
+    fn new() -> Self {
+        Updates {
+            shards: vec![Vec::new(); SHARDS],
+        }
+    }
+    #[inline(always)]
+    fn push(&mut self, kmer: u64, s: usize) {
+        let h = crate::matchcm::mix64(kmer);
+        self.shards[(h >> (64 - SHARDS.trailing_zeros())) as usize]
+            .push(h & !(3 << 16) | (s as u64) << 16);
+    }
+    fn len(&self) -> usize {
+        self.shards.iter().map(Vec::len).sum()
+    }
+}
+
 /// [`Counts`] by k-mer: buckets of four entries, each a 16-bit check above the counts.
 struct Table {
     slots: Vec<u32>,
@@ -193,12 +238,14 @@ impl Table {
         Counts(hit)
     }
 
-    /// Count base `s` after `kmer`. A new k-mer replaces the rarest of a full bucket, the
-    /// oldest of those that tie.
+    /// Apply an [`Updates`] entry to `slots`, the part of the table that starts at slot
+    /// `first`. A new k-mer replaces the rarest of a full bucket, the oldest of those
+    /// that tie.
     #[inline(always)]
-    fn count(&mut self, kmer: u64, s: usize) {
-        let (at, check) = self.place(kmer);
-        let bucket = &mut self.slots[at..at + WAYS];
+    fn count(slots: &mut [u32], first: usize, shift: u32, update: u64) {
+        let at = (update >> shift) as usize * WAYS - first;
+        let (check, s) = (update as u32 & 0xffff, (update >> 16) as usize & 3);
+        let bucket = &mut slots[at..at + WAYS];
         let (mut rarest, mut least) = (0, u32::MAX);
         for i in 0..WAYS {
             let n = Counts(bucket[i] as u16);
@@ -221,14 +268,14 @@ impl Table {
 /// Costs of the ways a read and the graph can part, in 1/16 bit. These are part of the
 /// format: the decoder has to rank hypotheses as the encoder did.
 mod cost {
-    pub(super) const SUBSTITUTED: u32 = 80;
-    pub(super) const INSERTED: u32 = 96;
+    pub(super) const SUBSTITUTED: u32 = 72;
+    pub(super) const INSERTED: u32 = 80;
     /// The inserted base repeats the one before it.
-    pub(super) const INSERTED_REPEAT: u32 = 72;
+    pub(super) const INSERTED_REPEAT: u32 = 56;
     pub(super) const DELETED: u32 = 66;
     /// The deleted base repeats the one before it.
-    pub(super) const DELETED_REPEAT: u32 = 48;
-    pub(super) const DELETED_TWO: u32 = 70;
+    pub(super) const DELETED_REPEAT: u32 = 28;
+    pub(super) const DELETED_TWO: u32 = 64;
     /// A base the graph has never seen here is right.
     pub(super) const NOVEL: u32 = 192;
     /// A base after a k-mer the graph does not have.
@@ -241,11 +288,11 @@ mod cost {
     pub(super) const HOPELESS: u32 = 192;
 }
 /// Most hypotheses kept.
-const BEAM: usize = 12;
+const BEAM: usize = 32;
 /// Of the last 16 bases, how many unexpected ones make the coder look elsewhere.
 const LOST_MISSES: u32 = 6;
 /// Counts below which the graph's favourite may be an error of the first reads.
-const UNSURE: u32 = 3;
+const UNSURE: u32 = 16;
 
 /// Steps of a path through the graph, above the genome's base in the low two bits.
 mod step {
@@ -301,7 +348,8 @@ struct Vote {
 struct Tracker {
     k: usize,
     mask: u64,
-    table: Table,
+    /// What the read has added to the graph, not counted yet.
+    out: Updates,
     /// Best first, never empty.
     beam: Vec<Hypothesis>,
     candidates: Vec<Candidate>,
@@ -317,6 +365,9 @@ struct Tracker {
     /// The path's k-mer and the read's at `learnt`.
     learnt_at: (u64, u64),
     path: Vec<u8>,
+    /// The newest steps of what was learnt last, newest first, and the bases they are.
+    tail: Vec<u8>,
+    tail_bases: usize,
     votes: Vec<Vote>,
     log2: &'static [u32; 64],
     /// `2^20 / n`.
@@ -348,11 +399,11 @@ const EXP2: [u32; 16] = [
 ];
 
 impl Tracker {
-    fn new(k: usize, bits: u32) -> Result<Self> {
-        Ok(Tracker {
+    fn new(k: usize) -> Self {
+        Tracker {
             k,
             mask: u64::MAX >> (64 - 2 * k),
-            table: Table::new(bits)?,
+            out: Updates::new(),
             beam: Vec::with_capacity(BEAM + 1),
             candidates: Vec::new(),
             limit: 0,
@@ -363,10 +414,12 @@ impl Tracker {
             learnt: 0,
             learnt_at: (0, 0),
             path: Vec::new(),
+            tail: Vec::new(),
+            tail_bases: 0,
             votes: Vec::new(),
             log2: log2_table(),
             inverse: core::array::from_fn(|n| (1 << 20) / (n as u32).max(1)),
-        })
+        }
     }
 
     fn start_read(&mut self) {
@@ -378,6 +431,8 @@ impl Tracker {
         self.parents.clear();
         self.steps.clear();
         (self.own, self.seen, self.learnt) = (0, 0, 0);
+        self.tail.clear();
+        self.tail_bases = 0;
         self.learnt_at = (0, 0);
     }
 
@@ -395,18 +450,18 @@ impl Tracker {
 
     /// Fill in what depends on `h.counts`.
     #[inline(always)]
-    fn look_ahead(&self, h: &mut Hypothesis) {
+    fn look_ahead(&self, t: &Table, h: &mut Hypothesis) {
         if !h.counts.is_empty() {
             h.top = h.counts.top();
             let kmer = self.after(h.kmer, h.top);
-            h.next = self.table.find(kmer);
-            self.table.prefetch(self.after(kmer, h.next.top()));
+            h.next = t.find(kmer);
+            t.prefetch(self.after(kmer, h.next.top()));
         }
     }
 
     /// Before a base is coded: if the track may be lost, take in the k-mer the read has.
     #[inline(always)]
-    fn relocate(&mut self, misses: u64) {
+    fn relocate(&mut self, t: &Table, misses: u64) {
         let best = self.beam[0];
         let lost = best.counts.is_empty();
         if self.seen < self.k || !(lost || (misses & 0xffff).count_ones() >= LOST_MISSES) {
@@ -415,7 +470,7 @@ impl Tracker {
         if self.beam.iter().any(|h| h.kmer == self.own) {
             return;
         }
-        let counts = self.table.find(self.own);
+        let counts = t.find(self.own);
         if counts.is_empty() {
             return;
         }
@@ -426,7 +481,7 @@ impl Tracker {
             counts,
             ..Hypothesis::default()
         };
-        self.look_ahead(&mut h);
+        self.look_ahead(t, &mut h);
         self.beam.push(h);
     }
 
@@ -479,7 +534,7 @@ impl Tracker {
 
     /// Move every hypothesis past base `b` of the read.
     #[inline(always)]
-    fn advance(&mut self, b: usize) {
+    fn advance(&mut self, t: &Table, b: usize) {
         let last = (self.own & 3) as usize;
         self.own = self.after(self.own, b);
         self.seen += 1;
@@ -495,17 +550,17 @@ impl Tracker {
                 counts: h.next,
                 ..h
             };
-            self.look_ahead(&mut h);
+            self.look_ahead(t, &mut h);
             self.beam[0] = h;
             return;
         }
-        self.branch(b, last, matched);
-        self.keep_best();
+        self.branch(t, b, last, matched);
+        self.keep_best(t);
     }
 
     /// Collect the candidates for after base `b`.
     #[inline(always)]
-    fn branch(&mut self, b: usize, last: usize, matched: u8) {
+    fn branch(&mut self, t: &Table, b: usize, last: usize, matched: u8) {
         const NONE: u8 = step::NONE;
         let (log2, mask) = (self.log2, self.mask);
         // Cost of `s` among `n`.
@@ -574,7 +629,7 @@ impl Tracker {
             }
             let second = h.next.top();
             let two = after(one, second);
-            let n = self.table.find(two);
+            let n = t.find(two);
             if n.of(b) > 0 {
                 let c = skipped + cost::DELETED_TWO + share(h.next, second) + share(n, b);
                 self.consider(Candidate {
@@ -589,13 +644,14 @@ impl Tracker {
 
     /// Make the cheapest candidates the beam.
     #[inline(always)]
-    fn keep_best(&mut self) {
+    fn keep_best(&mut self, t: &Table) {
         let mut candidates = std::mem::take(&mut self.candidates);
         // The best few, in order; the first of those that tie comes first.
         for i in 1..candidates.len() {
             let c = candidates[i];
-            let mut j = i.min(BEAM);
-            if i > BEAM && c.cost >= candidates[BEAM - 1].cost {
+            let beam = BEAM;
+            let mut j = i.min(beam);
+            if i > beam && c.cost >= candidates[beam - 1].cost {
                 continue;
             }
             while j > 0 && candidates[j - 1].cost > c.cost {
@@ -614,7 +670,7 @@ impl Tracker {
             for &s in c.steps.iter().take_while(|&&s| s != step::NONE) {
                 step = self.add_step(step, s);
             }
-            self.table.prefetch(c.kmer);
+            t.prefetch(c.kmer);
             self.beam.push(Hypothesis {
                 kmer: c.kmer,
                 cost: c.cost - best,
@@ -628,21 +684,20 @@ impl Tracker {
         }
         // All the first look-ups, then all the second, so that their misses overlap.
         for h in &mut self.beam {
-            h.counts = self.table.find(h.kmer);
+            h.counts = t.find(h.kmer);
             h.top = h.counts.top();
-            self.table
-                .prefetch((h.kmer << 2 | h.top as u64) & self.mask);
+            t.prefetch((h.kmer << 2 | h.top as u64) & self.mask);
         }
         for i in 0..self.beam.len() {
             let mut h = self.beam[i];
-            self.look_ahead(&mut h);
+            self.look_ahead(t, &mut h);
             self.beam[i] = h;
         }
     }
 
     /// Learn from the bases since the last time, the end of `read`, along the path of
     /// the best hypothesis.
-    fn learn(&mut self, read: &[u8]) {
+    fn learn(&mut self, t: &Table, read: &[u8]) {
         let best = self.beam[0];
         let mut path = std::mem::take(&mut self.path);
         path.clear();
@@ -653,23 +708,42 @@ impl Tracker {
         }
         let bases = &read[self.learnt..];
         self.count_along(
+            t,
             path.iter().rev().copied(),
             bases.iter().map(|b| b & 3),
             self.learnt_at,
             self.learnt,
             false,
         );
-        // The other strand: the same path backwards.
+        // The other strand: the same path backwards, and on through the bases that were
+        // too close to the end of what was learnt last time to be counted then.
+        let mut tail = std::mem::take(&mut self.tail);
         self.count_along(
-            path.iter().map(|&s| match s & step::KIND {
-                step::INSERTED | step::MOVED => s,
-                _ => s ^ 3,
-            }),
-            bases.iter().rev().map(|b| 3 - (b & 3)),
+            t,
+            path.iter()
+                .chain(tail.iter())
+                .map(|&s| match s & step::KIND {
+                    step::INSERTED | step::MOVED => s,
+                    _ => s ^ 3,
+                }),
+            read[self.learnt - self.tail_bases..]
+                .iter()
+                .rev()
+                .map(|b| 3 - (b & 3)),
             (0, 0),
             0,
             true,
         );
+        tail.clear();
+        self.tail_bases = 0;
+        for &s in &path {
+            if self.tail_bases == self.k {
+                break;
+            }
+            tail.push(s);
+            self.tail_bases += usize::from(s & step::KIND <= step::INSERTED);
+        }
+        self.tail = tail;
         self.path = path;
         self.learnt = read.len();
         self.learnt_at = (best.kmer, self.own);
@@ -684,6 +758,7 @@ impl Tracker {
     /// k-mer of the path and that of the read at the start, `known` bases into the read.
     fn count_along(
         &mut self,
+        t: &Table,
         path: impl Iterator<Item = u8>,
         mut read: impl Iterator<Item = u8>,
         (mut kmer, mut own): (u64, u64),
@@ -729,22 +804,24 @@ impl Tracker {
         // Bases left to count at the read's own k-mers as well.
         let mut unsure = 0;
         for (i, v) in votes.iter().enumerate() {
-            if let Some(ahead) = votes.get(i + 16) {
-                self.table.prefetch(ahead.kmer);
+            if let Some(ahead) = votes.get(i + 16)
+                && ahead.parted
+            {
+                t.prefetch(ahead.kmer);
             }
             let base = usize::from(v.base);
             if v.parted {
-                let n = self.table.find(v.kmer);
+                let n = t.find(v.kmer);
                 let top = n.of(n.top());
                 if top < UNSURE || 3 * n.of(base) >= top {
                     unsure = self.k + 1;
                 }
             }
-            self.table.count(v.kmer, base);
+            self.out.push(v.kmer, base);
             if unsure > 0 {
                 unsure -= 1;
                 if v.own != v.kmer {
-                    self.table.count(v.own, base);
+                    self.out.push(v.own, base);
                 }
             }
         }
@@ -848,6 +925,7 @@ struct Context {
     apm: usize,
 }
 
+#[derive(Clone)]
 struct Mixer {
     t: &'static Tables,
     /// 22-bit probabilities above 10-bit observation counts.
@@ -926,6 +1004,7 @@ impl Mixer {
 /// count as one more.
 type Freqs = [u16; 4];
 
+#[derive(Clone)]
 struct OrderK {
     freqs: Vec<Freqs>,
     /// Weight of one base, and the total at which all are halved.
@@ -965,6 +1044,7 @@ impl OrderK {
     }
 }
 
+/// What codes the reads of one lane.
 struct Model {
     tracker: Tracker,
     mixer: Mixer,
@@ -973,36 +1053,22 @@ struct Model {
 }
 
 impl Model {
-    fn new(k: usize, bits: u32) -> Result<Self> {
+    fn new(k: usize) -> Result<Self> {
         Ok(Model {
-            tracker: Tracker::new(k, bits)?,
+            tracker: Tracker::new(k),
             mixer: Mixer::new(),
             short: OrderK::new(3, 8, 1 << 14)?,
             long: OrderK::new(11, 16, 1 << 11)?,
         })
     }
 
-    /// Code every base of `bases`, which holds them (two bits each) when encoding and
-    /// gets them when decoding.
-    #[inline(always)]
-    fn run<C: Coder>(&mut self, io: &mut C, lens: &[u32], bases: &mut [u8]) {
-        let mut rest = bases;
-        for &len in lens {
-            let (read, after) = rest.split_at_mut(len as usize);
-            rest = after;
-            self.tracker.start_read();
-            let mut place = Place::default();
-            for i in 0..read.len() {
-                self.tracker.relocate(place.misses);
-                let known = usize::from(read[i] & 3);
-                let s = self.base(io, &mut place, known);
-                read[i] = s as u8;
-                self.tracker.advance(s);
-                if self.tracker.steps.len() >= MAX_STEPS {
-                    self.tracker.learn(&read[..=i]);
-                }
-            }
-            self.tracker.learn(read);
+    /// A model that has learnt what `other` has.
+    fn like(other: &Model) -> Self {
+        Model {
+            tracker: Tracker::new(other.tracker.k),
+            mixer: other.mixer.clone(),
+            short: other.short.clone(),
+            long: other.long.clone(),
         }
     }
 
@@ -1123,14 +1189,105 @@ struct Place {
     run: usize,
 }
 
-/// [`Model::run`], compiled for AVX2 where the CPU has it. Both give the same bytes.
-fn run<C: Coder>(model: &mut Model, io: &mut C, lens: &[u32], bases: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
-    if has_fast_features() {
-        // SAFETY: every feature `run_avx2` enables was just detected.
-        return unsafe { run_avx2(model, io, lens, bases) };
+// --- lanes ------------------------------------------------------------------------
+
+/// Tests and fuzzing have lanes in blocks they can code in a moment.
+const SMALL: bool = cfg!(any(test, fuzzing));
+/// Bases a lane codes between two updates of the table. The table a lane reads is
+/// older by this much, times the lanes, which costs nothing up to some 100 kb.
+const ROUND: usize = if SMALL { 64 } else { 8192 };
+/// Rounds the first lane codes alone, after which the others start with what it learnt.
+const WARM_UP: usize = if SMALL { 16 } else { (1 << 21) / ROUND };
+/// Bases of a block per lane, which bounds the lanes a header can ask for, and with
+/// them the memory: a lane's models take [`LANE_BYTES`].
+const LANE_BASES: usize = if SMALL { 1 << 12 } else { 8 << 20 };
+/// Most lanes. Each has about 0.02% more to code than half as many would.
+const MAX_LANES: usize = 32;
+/// Rounds after which the lanes first share what they learnt. It doubles each time.
+const SHARE_AFTER: usize = if SMALL { 8 } else { (1 << 17) / ROUND };
+
+/// One of the streams of a block: its reads are coded one after the other, at the same
+/// time as those of the other lanes. All lanes read the same table, which only changes
+/// between rounds, so what a lane codes does not depend on how far the others are.
+struct Lane<C> {
+    io: C,
+    model: Model,
+    place: Place,
+    /// Lengths of its reads, and their bases, two bits each, one after the other.
+    reads: Vec<u32>,
+    bases: Vec<u8>,
+    /// The read it is in, where that starts in `bases` and how far it is into it.
+    next: usize,
+    start: usize,
+    pos: usize,
+}
+
+impl<C: Coder> Lane<C> {
+    fn done(&self) -> bool {
+        self.next == self.reads.len()
     }
-    model.run(io, lens, bases);
+
+    /// Code the next `budget` bases, fewer if the lane ends.
+    #[inline(always)]
+    fn step(&mut self, t: &Table, mut budget: usize) {
+        let Lane {
+            io,
+            model,
+            place,
+            reads,
+            bases,
+            next,
+            start,
+            pos,
+        } = self;
+        while *next < reads.len() {
+            let len = reads[*next] as usize;
+            if *pos == 0 {
+                model.tracker.start_read();
+                *place = Place::default();
+            }
+            let n = budget.min(len - *pos);
+            let read = &mut bases[*start..*start + len];
+            for i in *pos..*pos + n {
+                model.tracker.relocate(t, place.misses);
+                let known = usize::from(read[i] & 3);
+                let s = model.base(io, place, known);
+                read[i] = s as u8;
+                model.tracker.advance(t, s);
+                if model.tracker.steps.len() >= MAX_STEPS {
+                    model.tracker.learn(t, &read[..=i]);
+                }
+            }
+            *pos += n;
+            budget -= n;
+            if *pos < len {
+                // Let the other lanes have what is settled of this read.
+                let tr = &mut model.tracker;
+                if tr.beam.len() == 1 && *pos - tr.learnt >= 2 * tr.k {
+                    tr.learn(t, &read[..*pos]);
+                }
+                return;
+            }
+            model.tracker.learn(t, read);
+            *start += len;
+            *next += 1;
+            *pos = 0;
+            if budget == 0 {
+                return;
+            }
+        }
+    }
+}
+
+/// [`Lane::step`], compiled for AVX2 where the CPU has it. Both give the same bytes.
+fn step<C: Coder>(lane: &mut Lane<C>, t: &Table, budget: usize, fast: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if fast {
+        // SAFETY: the caller detected every feature `step_avx2` enables.
+        return unsafe { step_avx2(lane, t, budget) };
+    }
+    let _ = fast;
+    lane.step(t, budget);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1141,14 +1298,318 @@ fn has_fast_features() -> bool {
         && std::is_x86_feature_detected!("lzcnt")
         && std::is_x86_feature_detected!("popcnt")
 }
+#[cfg(not(target_arch = "x86_64"))]
+fn has_fast_features() -> bool {
+    false
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
-fn run_avx2<C: Coder>(model: &mut Model, io: &mut C, lens: &[u32], bases: &mut [u8]) {
-    model.run(io, lens, bases);
+fn step_avx2<C: Coder>(lane: &mut Lane<C>, t: &Table, budget: usize) {
+    lane.step(t, budget);
+}
+
+/// The round in which lane `l` starts. The first codes the warm-up alone, and from then
+/// on the lanes double every half of that, so that there are never many more of them
+/// than there are reads behind them.
+fn start_round(l: usize) -> usize {
+    match l {
+        0 => 0,
+        _ => WARM_UP + (WARM_UP / 2).max(1) * log2_floor(l) as usize,
+    }
+}
+
+/// Which lane codes each read: the one that is free first, the lowest of those that
+/// tie. The first lane starts alone, the others after the warm-up. Returns the reads of
+/// each lane, in order.
+fn schedule(lens: &[u32], lanes: usize) -> Vec<Vec<u32>> {
+    let mut free: Vec<u64> = (0..lanes)
+        .map(|l| (start_round(l) * ROUND) as u64)
+        .collect();
+    let mut reads = vec![Vec::new(); lanes];
+    for (i, &len) in lens.iter().enumerate() {
+        let mut lane = 0;
+        for l in 1..lanes {
+            if free[l] < free[lane] {
+                lane = l;
+            }
+        }
+        free[lane] += u64::from(len);
+        reads[lane].push(i as u32);
+    }
+    reads
+}
+
+/// Updates ahead of the one being counted whose bucket is fetched.
+const AHEAD: usize = 8;
+
+/// Count what the lanes have added, lane by lane.
+fn apply<C: Send>(table: &mut Table, lanes: &mut [Lane<C>]) {
+    let total: usize = lanes.iter().map(|l| l.model.tracker.out.len()).sum();
+    if total == 0 {
+        return;
+    }
+    let shift = table.shift;
+    let part = table.slots.len() / SHARDS;
+    let outs: Vec<&Updates> = lanes.iter().map(|l| &l.model.tracker.out).collect();
+    let count = |(shard, slots): (usize, &mut [u32])| {
+        for out in &outs {
+            let updates = &out.shards[shard];
+            for (i, &u) in updates.iter().enumerate() {
+                // The table is far larger than the cache, and the updates are all over it.
+                if let Some(&ahead) = updates.get(i + AHEAD) {
+                    let at = (ahead >> shift) as usize * WAYS - shard * part;
+                    prefetch(slots.as_ptr().wrapping_add(at));
+                }
+                Table::count(slots, shard * part, shift, u);
+            }
+        }
+    };
+    if total < 1 << 14 {
+        table.slots.chunks_mut(part).enumerate().for_each(count);
+    } else {
+        use rayon::prelude::*;
+        table.slots.par_chunks_mut(part).enumerate().for_each(count);
+    }
+    for lane in lanes {
+        for shard in &mut lane.model.tracker.out.shards {
+            shard.clear();
+        }
+    }
+}
+
+/// What the lanes had in common when they last shared what they learnt.
+struct Common {
+    tiers: [Vec<u32>; TIERS],
+    short: Vec<Freqs>,
+    long: Vec<Freqs>,
+}
+
+impl Common {
+    fn of(m: &Model) -> Self {
+        Common {
+            tiers: m.mixer.tiers.clone(),
+            short: m.short.freqs.clone(),
+            long: m.long.freqs.clone(),
+        }
+    }
+}
+
+/// One counter of a context table for all lanes, from what each has seen since `base`.
+#[inline(always)]
+fn merge_counter(base: u32, lanes: &[u32]) -> u32 {
+    let (p0, n0) = (i64::from(base >> 10), i64::from(base & 1023));
+    if n0 == 1023 {
+        // Slow counters: the steps add up.
+        let moved: i64 = lanes.iter().map(|&e| i64::from(e >> 10) - p0).sum();
+        return ((p0 + moved).clamp(0, (1 << 22) - 1) as u32) << 10 | 1023;
+    }
+    // A counter is the mean of what it has seen and half an observation of its start.
+    let mut mass = p0 * (2 * n0 + 1);
+    let mut seen = n0;
+    for &e in lanes {
+        let (p, n) = (i64::from(e >> 10), i64::from(e & 1023));
+        mass += p * (2 * n + 1) - p0 * (2 * n0 + 1);
+        seen += n - n0;
+    }
+    let p = (mass / (2 * seen + 1)).clamp(0, (1 << 22) - 1);
+    (p as u32) << 10 | seen.min(1023) as u32
+}
+
+#[inline(always)]
+fn merge_freqs(base: Freqs, lanes: &[Freqs], max: u32) -> Freqs {
+    let mut f: [u32; 4] = base.map(u32::from);
+    for l in lanes {
+        for s in 0..4 {
+            f[s] += u32::from(l[s].saturating_sub(base[s]));
+        }
+    }
+    while f.iter().sum::<u32>() > max {
+        f = f.map(|x| x >> 1);
+    }
+    f.map(|x| x as u16)
+}
+
+/// Share between the lanes what each has learnt since the last time.
+fn share<C: Send>(common: &mut Common, lanes: &mut [Lane<C>]) {
+    use rayon::prelude::*;
+    const PART: usize = 1 << 14;
+    /// For every part of a table: that part of the common one and of each lane's.
+    fn parts<'a, T: Send>(
+        common: &'a mut [T],
+        lanes: impl Iterator<Item = &'a mut [T]>,
+    ) -> Vec<(&'a mut [T], Vec<&'a mut [T]>)> {
+        let mut out: Vec<(&mut [T], Vec<&mut [T]>)> =
+            common.chunks_mut(PART).map(|c| (c, Vec::new())).collect();
+        for lane in lanes {
+            for (part, o) in lane.chunks_mut(PART).zip(&mut out) {
+                o.1.push(part);
+            }
+        }
+        out
+    }
+    {
+        for t in 0..TIERS {
+            let all = parts(
+                &mut common.tiers[t],
+                lanes.iter_mut().map(|l| &mut l.model.mixer.tiers[t][..]),
+            );
+            all.into_par_iter().for_each(|(common, mut lanes)| {
+                let mut theirs = [0u32; MAX_LANES];
+                for i in 0..common.len() {
+                    let mut same = true;
+                    for (l, lane) in lanes.iter().enumerate() {
+                        theirs[l] = lane[i];
+                        same &= lane[i] == common[i];
+                    }
+                    if same {
+                        continue;
+                    }
+                    let merged = merge_counter(common[i], &theirs[..lanes.len()]);
+                    common[i] = merged;
+                    for lane in &mut lanes {
+                        lane[i] = merged;
+                    }
+                }
+            });
+        }
+    }
+    {
+        for which in 0..2 {
+            let max = if which == 0 {
+                lanes[0].model.short.max
+            } else {
+                lanes[0].model.long.max
+            };
+            let all = parts(
+                if which == 0 {
+                    &mut common.short
+                } else {
+                    &mut common.long
+                },
+                lanes.iter_mut().map(|l| {
+                    if which == 0 {
+                        &mut l.model.short.freqs[..]
+                    } else {
+                        &mut l.model.long.freqs[..]
+                    }
+                }),
+            );
+            all.into_par_iter().for_each(|(common, mut lanes)| {
+                let mut theirs = [[0u16; 4]; MAX_LANES];
+                for i in 0..common.len() {
+                    let mut same = true;
+                    for (l, lane) in lanes.iter().enumerate() {
+                        theirs[l] = lane[i];
+                        same &= lane[i] == common[i];
+                    }
+                    if same {
+                        continue;
+                    }
+                    let merged = merge_freqs(common[i], &theirs[..lanes.len()], max);
+                    common[i] = merged;
+                    for lane in &mut lanes {
+                        lane[i] = merged;
+                    }
+                }
+            });
+        }
+    }
+    let n = lanes.len() as i64;
+    {
+        for r in 0..lanes[0].model.mixer.weights.len() {
+            for i in 0..INPUTS {
+                let sum: i64 = lanes
+                    .iter()
+                    .map(|l| i64::from(l.model.mixer.weights[r][i]))
+                    .sum();
+                let mean = sum.div_euclid(n) as i32;
+                for l in lanes.iter_mut() {
+                    l.model.mixer.weights[r][i] = mean;
+                }
+            }
+        }
+    }
+    {
+        for i in 0..lanes[0].model.mixer.apm.len() {
+            let sum: i64 = lanes.iter().map(|l| i64::from(l.model.mixer.apm[i])).sum();
+            let mean = (sum / n) as u16;
+            for l in lanes.iter_mut() {
+                l.model.mixer.apm[i] = mean;
+            }
+        }
+    }
+}
+
+/// Code every lane to its end. `waiting` are the lanes that start after the warm-up.
+fn run<C: Coder + Send>(
+    table: &mut Table,
+    first: Lane<C>,
+    waiting: Vec<(C, Vec<u32>, Vec<u8>)>,
+    fast: bool,
+) -> Vec<Lane<C>> {
+    use rayon::prelude::*;
+    let mut lanes = vec![first];
+    let mut waiting = waiting.into_iter().peekable();
+    let mut rounds = 0;
+    let mut common = None;
+    // Rounds to the next time the lanes share what they learnt.
+    let mut interval = SHARE_AFTER;
+    let mut share_at = usize::MAX;
+    loop {
+        let starting = waiting.peek().is_some() && start_round(lanes.len()) == rounds;
+        if lanes.len() > 1 && (starting || rounds == share_at) {
+            if let Some(common) = &mut common {
+                share(common, &mut lanes);
+            }
+            if rounds == share_at {
+                interval *= 2;
+                share_at += interval;
+            }
+        }
+        while waiting.peek().is_some() && start_round(lanes.len()) == rounds {
+            let (io, reads, bases) = waiting.next().expect("peeked");
+            let model = Model::like(&lanes[0].model);
+            lanes.push(Lane {
+                io,
+                model,
+                place: Place::default(),
+                reads,
+                bases,
+                next: 0,
+                start: 0,
+                pos: 0,
+            });
+            if common.is_none() {
+                common = Some(Common::of(&lanes[0].model));
+            }
+            if waiting.peek().is_none() {
+                share_at = rounds + interval;
+            }
+        }
+        if lanes.iter().all(Lane::done) && waiting.peek().is_none() {
+            break;
+        }
+        if lanes.len() == 1 {
+            step(&mut lanes[0], table, ROUND, fast);
+        } else {
+            let t = &*table;
+            lanes
+                .par_iter_mut()
+                .for_each(|lane| step(lane, t, ROUND, fast));
+        }
+        apply(table, &mut lanes);
+        rounds += 1;
+    }
+    lanes
 }
 
 // --- framing ----------------------------------------------------------------------
+
+/// Lanes for a block of `bases`.
+fn lanes_for(bases: usize) -> usize {
+    (bases / LANE_BASES).clamp(1, MAX_LANES)
+}
 
 /// Encode per-read sequences.
 ///
@@ -1156,6 +1617,11 @@ fn run_avx2<C: Coder>(model: &mut Model, io: &mut C, lens: &[u32], bases: &mut [
 /// [`Error::LengthMismatch`] if `lens` does not sum to `seq.len()`, and
 /// [`Error::Malformed`] above [`MAX_BASES`] or if the table cannot be allocated.
 pub fn encode(lens: &[u32], seq: &[u8]) -> Result<Vec<u8>> {
+    encode_on(lens, seq, has_fast_features())
+}
+
+/// [`encode`], with the code compiled for AVX2 if `fast`, which the CPU must then have.
+fn encode_on(lens: &[u32], seq: &[u8], fast: bool) -> Result<Vec<u8>> {
     let total: usize = lens.iter().map(|&l| l as usize).sum();
     if total != seq.len() {
         return Err(Error::LengthMismatch {
@@ -1167,19 +1633,61 @@ pub fn encode(lens: &[u32], seq: &[u8]) -> Result<Vec<u8>> {
         return Err(Error::Malformed("graphcm: too many bases"));
     }
     let bits = table_bits(total);
-    let mut out = vec![VERSION, K as u8, bits as u8];
+    let n = lanes_for(total);
+    let mut out = vec![VERSION, K as u8, bits as u8, n as u8];
     write_lens(&mut out, lens);
     write_exceptions(&mut out, seq);
-    let mut bases: Vec<u8> = seq
+    let starts: Vec<usize> = lens
         .iter()
-        .map(|&b| match BASE_LUT[usize::from(b)] {
-            s @ 0..=3 => s,
-            _ => 0,
+        .scan(0, |at, &l| {
+            *at += l as usize;
+            Some(*at - l as usize)
         })
         .collect();
-    let mut enc = Encoder::new();
-    run(&mut Model::new(K, bits)?, &mut enc, lens, &mut bases);
-    out.extend_from_slice(&enc.finish());
+    let mut plans = schedule(lens, n).into_iter().map(|reads| {
+        let mut bases = Vec::new();
+        for &r in &reads {
+            let (at, len) = (starts[r as usize], lens[r as usize] as usize);
+            bases.extend(
+                seq[at..at + len]
+                    .iter()
+                    .map(|&b| match BASE_LUT[usize::from(b)] {
+                        s @ 0..=3 => s,
+                        _ => 0,
+                    }),
+            );
+        }
+        let lens: Vec<u32> = reads.iter().map(|&r| lens[r as usize]).collect();
+        (reads, Encoder::new(), lens, bases)
+    });
+    let mut orders = Vec::new();
+    let (reads, io, l, bases) = plans.next().expect("at least one lane");
+    orders.push(reads);
+    let first = Lane {
+        io,
+        model: Model::new(K)?,
+        place: Place::default(),
+        reads: l,
+        bases,
+        next: 0,
+        start: 0,
+        pos: 0,
+    };
+    let waiting = plans
+        .map(|(reads, io, l, bases)| {
+            orders.push(reads);
+            (io, l, bases)
+        })
+        .collect();
+    let mut table = Table::new(bits)?;
+    let lanes = run(&mut table, first, waiting, fast);
+    let payloads: Vec<Vec<u8>> = lanes.into_iter().map(|lane| lane.io.finish()).collect();
+    for p in &payloads {
+        fqxv_bytes::write_varint(&mut out, p.len() as u64);
+    }
+    for p in &payloads {
+        out.extend_from_slice(p);
+    }
     Ok(out)
 }
 
@@ -1188,11 +1696,17 @@ pub fn encode(lens: &[u32], seq: &[u8]) -> Result<Vec<u8>> {
 /// # Errors
 /// [`Error::Malformed`] on a truncated or inconsistent stream.
 pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
+    decode_on(src, has_fast_features())
+}
+
+/// [`decode`], with the code compiled for AVX2 if `fast`, which the CPU must then have.
+fn decode_on(src: &[u8], fast: bool) -> Result<(Vec<u32>, Vec<u8>)> {
     let mut r = ByteReader::new(src);
     if r.u8()? != VERSION {
         return Err(Error::Malformed("graphcm: unsupported version"));
     }
     let (k, bits) = (usize::from(r.u8()?), u32::from(r.u8()?));
+    let n = usize::from(r.u8()?);
     if !(8..=31).contains(&k) || !(MIN_TABLE_BITS..=MAX_TABLE_BITS).contains(&bits) {
         return Err(Error::Malformed("graphcm: parameters out of range"));
     }
@@ -1211,17 +1725,64 @@ pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     if bits > table_bits(total) {
         return Err(Error::Malformed("graphcm: table exceeds declared length"));
     }
-    let exceptions = read_exceptions(&mut r, total)?;
-    let mut seq: Vec<u8> = zeroed(total)?;
-    run(
-        &mut Model::new(k, bits)?,
-        &mut Decoder::new(r.rest()),
-        &lens,
-        &mut seq,
-    );
-    for b in &mut seq {
-        *b = SYM2BASE[usize::from(*b & 3)];
+    if n == 0 || n > lanes_for(total) {
+        return Err(Error::Malformed("graphcm: lanes out of range"));
     }
+    let exceptions = read_exceptions(&mut r, total)?;
+    let mut sizes = Vec::with_capacity(n);
+    for _ in 0..n {
+        sizes.push(
+            usize::try_from(r.varint()?)
+                .map_err(|_| Error::Malformed("graphcm: lane too large"))?,
+        );
+    }
+    let mut rest = r.rest();
+    let orders = schedule(&lens, n);
+    let mut plans = Vec::with_capacity(n);
+    for (reads, &size) in orders.iter().zip(&sizes) {
+        if size > rest.len() {
+            return Err(Error::Malformed("graphcm: lane exceeds payload"));
+        }
+        let (payload, after) = rest.split_at(size);
+        rest = after;
+        let l: Vec<u32> = reads.iter().map(|&r| lens[r as usize]).collect();
+        let bases: usize = l.iter().map(|&x| x as usize).sum();
+        plans.push((Decoder::new(payload), l, zeroed(bases)?));
+    }
+    let mut plans = plans.into_iter();
+    let (io, l, bases) = plans.next().expect("at least one lane");
+    let first = Lane {
+        io,
+        model: Model::new(k)?,
+        place: Place::default(),
+        reads: l,
+        bases,
+        next: 0,
+        start: 0,
+        pos: 0,
+    };
+    let mut table = Table::new(bits)?;
+    let lanes = run(&mut table, first, plans.collect(), fast);
+    drop(table);
+    let starts: Vec<usize> = lens
+        .iter()
+        .scan(0, |at, &l| {
+            *at += l as usize;
+            Some(*at - l as usize)
+        })
+        .collect();
+    let mut seq: Vec<u8> = zeroed(total)?;
+    for (lane, order) in lanes.iter().zip(&orders) {
+        let mut at = 0;
+        for &r in order {
+            let (to, len) = (starts[r as usize], lens[r as usize] as usize);
+            for (out, &b) in seq[to..to + len].iter_mut().zip(&lane.bases[at..at + len]) {
+                *out = SYM2BASE[usize::from(b & 3)];
+            }
+            at += len;
+        }
+    }
+    drop(lanes);
     for (at, run, byte) in exceptions {
         seq[at..at + run].fill(byte);
     }
@@ -1332,24 +1893,54 @@ mod tests {
             return;
         }
         let (lens, seq) = reads(11, 5_000, 60, 1_000, 12);
-        let mut bases: Vec<u8> = seq.iter().map(|&b| BASE_LUT[usize::from(b)]).collect();
-        let bits = table_bits(seq.len());
-        let mut fast = Encoder::new();
-        run(
-            &mut Model::new(K, bits).unwrap(),
-            &mut fast,
-            &lens,
-            &mut bases,
-        );
-        let mut slow = Encoder::new();
-        let mut model = Model::new(K, bits).unwrap();
-        model.run(&mut slow, &lens, &mut bases);
-        let coded = fast.finish();
-        assert!(coded == slow.finish());
-        let mut back = vec![0; seq.len()];
-        let mut model = Model::new(K, bits).unwrap();
-        model.run(&mut Decoder::new(&coded), &lens, &mut back);
-        assert!(back == bases);
+        assert!(lanes_for(seq.len()) > 4);
+        let fast = encode_on(&lens, &seq, true).unwrap();
+        assert!(fast == encode_on(&lens, &seq, false).unwrap());
+        for way in [false, true] {
+            let (l, s) = decode_on(&fast, way).unwrap();
+            assert!(l == lens && s == seq);
+        }
+    }
+
+    /// The lanes of a block give the same bytes however many threads code them, and
+    /// they are decoded with any number.
+    #[test]
+    fn lanes_do_not_depend_on_threads() {
+        let (lens, seq) = reads(5, 30_000, 300, 1_500, 10);
+        assert_eq!(lanes_for(seq.len()), MAX_LANES);
+        let pool = |n| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+        };
+        let one = pool(1).install(|| encode(&lens, &seq).unwrap());
+        for threads in [2, 5] {
+            let coded = pool(threads).install(|| encode(&lens, &seq).unwrap());
+            assert!(coded == one, "{threads} threads");
+            let (l, s) = pool(threads).install(|| decode(&coded).unwrap());
+            assert!(l == lens && s == seq);
+        }
+        // Lanes share what they learn, so many of them still code at depth.
+        assert!(one.len() * 6 < seq.len(), "{} bytes", one.len());
+    }
+
+    /// Reads of every length against the rounds: shorter than one, and across many.
+    #[test]
+    fn reads_across_rounds_and_lanes() {
+        let (mut lens, seq) = reads(21, 8_000, 40, 3_000, 15);
+        // Cut the same bases into reads of other lengths.
+        let total = seq.len();
+        roundtrip(&lens, &seq);
+        lens = vec![1; total];
+        roundtrip(&lens, &seq);
+        lens = vec![(total / 2) as u32, 0, (total - total / 2) as u32];
+        roundtrip(&lens, &seq);
+        lens = (0..total)
+            .step_by(ROUND + 1)
+            .map(|at| (total - at).min(ROUND + 1) as u32)
+            .collect();
+        roundtrip(&lens, &seq);
     }
 
     /// The tables are part of the format.
@@ -1382,27 +1973,41 @@ mod tests {
     /// is allocated.
     #[test]
     fn oversized_claims_are_refused() {
-        let header = |p: [u8; 3], lens: &[u32]| {
+        let header = |p: [u8; 4], lens: &[u32]| {
             let mut s = p.to_vec();
             write_lens(&mut s, lens);
             fqxv_bytes::write_varint(&mut s, 0);
+            for _ in 0..p[3] {
+                fqxv_bytes::write_varint(&mut s, 4);
+            }
             s.extend_from_slice(&[0; 8]);
             s
         };
-        let good = [VERSION, 18, 12];
+        let good = [VERSION, 18, 12, 1];
         assert!(decode(&header(good, &[100])).is_ok());
         assert!(decode(&header(good, &[u32::MAX])).is_err());
         assert!(decode(&header(good, &[1 << 30; 4])).is_err());
         for bad in [
-            [2, 18, 12],
-            [VERSION, 7, 12],
-            [VERSION, 32, 12],
-            [VERSION, 18, 11],
-            [VERSION, 18, 13],
-            [VERSION, 18, 29],
+            [1, 18, 12, 1],
+            [3, 18, 12, 1],
+            [VERSION, 7, 12, 1],
+            [VERSION, 32, 12, 1],
+            [VERSION, 18, 11, 1],
+            [VERSION, 18, 13, 1],
+            [VERSION, 18, 29, 1],
+            // More lanes than the bases allow, each of which would get its own models.
+            [VERSION, 18, 12, 0],
+            [VERSION, 18, 12, 2],
+            [VERSION, 18, 12, 255],
         ] {
             assert!(decode(&header(bad, &[100])).is_err(), "{bad:?}");
         }
+        // Fewer lanes than the bases allow are read, and their payloads may not run
+        // past the end.
+        let (lens, seq) = reads(3, 4_000, 20, 1_000, 12);
+        let coded = encode(&lens, &seq).unwrap();
+        assert!(coded[3] > 1);
+        assert!(decode(&coded[..coded.len() - 1]).is_err());
     }
 
     proptest! {

@@ -4,7 +4,7 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, Mutex, mpsc};
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 
 /// One block of parsed FASTQ records. Header text is packed into a single arena
 /// (`header_buf` + cumulative `header_ends`) rather than a `Vec` per record — the
@@ -199,6 +199,11 @@ pub(crate) fn write_block<W: Write>(
         Some(c) => c.seal_block(block_index, &payload),
         None => payload,
     };
+    // No reader takes more, so say so now. It would take a block of the largest size
+    // whose qualities do not compress at all.
+    if on_disk.len() as u64 > MAX_BLOCK_PAYLOAD {
+        return Err(Error::Malformed("block payload length exceeds the maximum"));
+    }
     index.entries.push((index.offset, n_reads as u32));
     // Record each coded stream's absolute (offset, len, crc) for the footer's
     // column-projection index, before `index.offset` advances past this block.
@@ -883,6 +888,21 @@ impl PlainCandidates {
         contenders: Contenders,
         against: Option<usize>,
     ) -> Result<Self> {
+        if params.sequence_graph_alone
+            && let Some(graph) = graph_candidate(lens, seq, platform, params)?
+        {
+            // Order-k stays as the floor: it stops where it is past the graph coder.
+            let limit = graph.len().max(against.unwrap_or(0));
+            return Ok(Self {
+                overlap: None,
+                order_k: OrderK::encode(lens, seq, params, limit)?,
+                lzma: None,
+                tile: None,
+                matched: None,
+                graph: Some(graph),
+                contenders,
+            });
+        }
         let matched = match_candidate(lens, seq)?;
         Self::encode_with(lens, seq, params, platform, contenders, against, matched)
     }
@@ -996,6 +1016,51 @@ impl PlainCandidates {
         let left = contenders.after(against, overlap, tile, best.len());
         Ok((best, left))
     }
+}
+
+/// Bases of a grouped file's first reads that [`graph_alone`] codes.
+pub(crate) const GRAPH_ALONE_SAMPLE: usize = 16 << 20;
+
+/// Whether the k-mer graph coder is so far ahead on the first `sample` bases of `lens` that the
+/// file can do without the other long-read codecs ([`Params::sequence_graph_alone`]):
+/// every other candidate is [`hopeless`] beside it there.
+///
+/// The reads should be ones that overlap, as the first block of a grouped archive is:
+/// the first reads of a large genome say nothing about what a block of it will hold.
+pub(crate) fn graph_alone(
+    lens: &[u32],
+    seq: &[u8],
+    sample: usize,
+    params: &Params,
+    platform: Platform,
+) -> Result<bool> {
+    if !graph_wanted(platform, params) || !is_long_read(lens) {
+        return Ok(false);
+    }
+    let mut bases = 0;
+    let reads = lens
+        .iter()
+        .take_while(|&&l| {
+            bases += l as usize;
+            bases - l as usize <= sample
+        })
+        .count();
+    let lens = &lens[..reads];
+    let seq = &seq[..lens.iter().map(|&l| l as usize).sum()];
+    let c = PlainCandidates::encode(lens, seq, params, platform, Contenders::ALL, None)?;
+    let Some(graph) = c.graph.as_ref().map(Vec::len) else {
+        return Ok(false);
+    };
+    let others = [&c.overlap, &c.order_k.stream, &c.lzma, &c.tile, &c.matched];
+    debug!(
+        graph,
+        others = ?others.map(|o| o.as_ref().map(Vec::len)),
+        "the graph coder against overlap, order-k, lzma, tile and match"
+    );
+    Ok(others
+        .into_iter()
+        .flatten()
+        .all(|other| hopeless(other.len(), graph)))
 }
 
 /// Code a file's first block with every candidate, and say which codecs came close enough
@@ -1368,7 +1433,7 @@ pub(crate) fn fqz_quality(
         b,
         params,
         !matches!(platform, Platform::Nanopore),
-        super::compress::resolve_quality_chunking(params, platform),
+        super::compress::quality_chunking_for(params, platform, b.qual.len()),
         ctxmix,
     )
 }
@@ -1380,7 +1445,7 @@ pub(crate) fn fqz_quality_with_seq(
     platform: Platform,
     ctxmix: bool,
 ) -> fqxv_fqzcomp::Result<Vec<u8>> {
-    let chunking = super::compress::resolve_quality_chunking(params, platform);
+    let chunking = super::compress::quality_chunking_for(params, platform, b.qual.len());
     encode_quality(b, params, true, chunking, ctxmix)
 }
 
@@ -1787,9 +1852,11 @@ pub(crate) fn payload_stream_locs(payload: &[u8], block_offset: u64) -> Result<[
 }
 
 /// The most quality a stream in a block may declare. Writers close a block at
-/// [`MAX_BLOCK_SEQ_BYTES`] of sequence, and may run past it by the spot that crosses
-/// the line; twice the budget leaves that room.
-const MAX_BLOCK_QUALS: usize = 2 * MAX_BLOCK_SEQ_BYTES;
+/// [`GRAPH_BLOCK_SEQ_BYTES`](super::compress::GRAPH_BLOCK_SEQ_BYTES) of sequence at
+/// most, and may run past it by the spot that crosses the line; twice the budget leaves
+/// that room.
+const MAX_BLOCK_QUALS: usize = 2 * super::compress::GRAPH_BLOCK_SEQ_BYTES;
+const _: () = assert!(MAX_BLOCK_QUALS > super::compress::GRAPH_BLOCK_MOST_SEQ_BYTES);
 
 /// Decode a block's quality stream, given its bases if the stream is conditioned
 /// on them (`&[]` otherwise).

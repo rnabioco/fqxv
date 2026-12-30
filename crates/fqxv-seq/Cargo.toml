@@ -18,6 +18,7 @@ name = "seq"
 fqxv-bytes.workspace = true
 fqxv-dna.workspace = true
 fqxv-range.workspace = true
+rayon.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

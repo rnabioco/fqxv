@@ -467,6 +467,11 @@ parallelism — and 256 MiB left a typical single-flowcell ONT file at ~2 blocks
 with a decode curve flat in the thread count (issue #273). 64 MiB is the
 measured knee: +1.08% archive for 3.2× full decode at 8 threads on a 576 MB
 MinION file, the cost concentrated in the overlap codec's per-block coverage.
+Blocks that the k-mer graph coder codes alone (`Params::sequence_graph_alone`, which the
+writer settles on the first reads of a Nanopore file) are cut at 1 GiB, and a file of up
+to 1.5 GiB of bases is one block: that coder and the qualities of such a block are
+parallel within the block. A reader therefore takes blocks of up to 2 GiB of bases, and
+payloads of up to 2 GiB as before.
 The CLI's default takes this budget too; `--level 9` pins the cap back, and an explicit
 `--block-reads` also pins it so the read count alone governs. The budget is a
 pure function of input and parameters — platform comes from the caller or

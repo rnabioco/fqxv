@@ -58,7 +58,9 @@ The container and codecs were hardened for long reads already:
   group. The Nanopore budget is deliberately smaller: block count is the decode
   parallelism ceiling, and 256 MiB left typical single-flowcell ONT files at
   ~2 flat-decoding blocks (#273); 64 MiB is the measured knee (+1.08% size for
-  3.2× full decode at 8 threads).
+  3.2× full decode at 8 threads). Nanopore blocks that the k-mer graph coder codes alone
+  hold up to 1 GiB, or a whole file of up to 1.5 GiB
+  ([one block for the file](#lanes-and-one-block-for-the-file)).
 - The quality alphabet cap is the full Sanger range (`QMAX = 94`); the model is
   sized to the alphabet actually present, so narrow HiFi Q pays nothing for
   unused levels.
@@ -456,14 +458,15 @@ the matches between edits, 0.20 the edit types, 0.09 inserted and 0.07 substitut
 and decoder count, for every 18-mer on either strand, which bases followed it in the reads
 so far. Predicting from those counts is a vote of the whole coverage. The difficulty is
 that an error breaks the next 18 k-mers of the read. So the coder does not look up the
-read's own k-mer but the genome's: after an unexpected base it follows up to 12 hypotheses
+read's own k-mer but the genome's: after an unexpected base it follows up to 32 hypotheses
 (substituted, inserted, deleted, a variant), each with a cost, and the bases that follow
 settle which one was right. After each read the cheapest path is counted into the table. A
 base is coded as up to three yes/no decisions, "is it the likeliest one?" and so on,
 mixed from the graph, sequencing-error contexts and two order-k models. No positions,
 strands or edit scripts are stored.
 
-16 threads, whole files, every archive decompressed and compared; `ecoli_ont` is DRR205413,
+The first version (#486), with one thread a block and the default's 64 MiB blocks. 16
+threads, whole files, every archive decompressed and compared; `ecoli_ont` is DRR205413,
 the others are ERR15516490 (305 Mbase) and `ecoli_promethion` (1.35 Gbase):
 
 | | | sequence | archive | compress | decompress |
@@ -497,10 +500,82 @@ Compression can get faster, because the graph beats the tiler by so much on the 
 that the tiler is not run on the rest.
 
 **It is slow to read.** Decoding does all the work of encoding, 0.4 to 0.6 µs a base on one
-thread per block, and the qualities wait for the bases. More threads than blocks do not
-help, which is worst at `-l 9` with its 256 MiB blocks. `-l 9` has it all the same: without
-it, its archives would be larger than the default's on all three files. `--fast` leaves it
-out. Per block, both directions take a table of 4 to 8 bytes a base and about 40 MB.
+thread per block, and the qualities wait for the bases. More threads than blocks did not
+help, which was worst at `-l 9` with its 256 MiB blocks; the lanes below are what changed
+that. `--fast` leaves the coder out.
+
+#### Lanes and one block for the file
+
+The coder gains from every read of the same place, so the default's five blocks of
+`ecoli_ont`, each a part of the genome, cost 23.8M where one block costs 20.9M. One block
+used to mean one thread. Now a block of 16 Mbase or more is coded in up to 32 *lanes* at
+once (stream version 2):
+
+- Each lane has its own range coder, hypotheses and models. All lanes read one k-mer
+  table, which changes only between rounds of 8192 bases a lane, when what each lane
+  counted is added in lane order. So a lane's bytes do not depend on how far the others
+  are, and the stream is the same on any number of threads.
+- Which lane codes which read follows from the read lengths: the next read goes to the
+  lane that is free first, as if all coded at one speed.
+- A lane counts the settled part of a read after every round. Waiting for the end of the
+  read, as one lane does, left the others without a 100 kb read's bases for all of it:
+  a table 57 kb behind costs 0.1%, one 820 kb behind 1.4%.
+- The lanes merge what their models learnt at doubling intervals, and they start one
+  after another: the first alone for 2 Mbase, then two, four and so on, each with a copy
+  of the first one's models.
+
+Without the last two, 16 lanes cost 1.9% on the grouped blocks of `ecoli_ont`. With them
+16 lanes cost 0.4% there, and on the whole file each doubling of the lanes costs 0.2% of
+the sequence, which is 0.02% of the archive.
+
+With lanes a block no longer bounds the threads, so the container can make it large.
+Where the graph coder is on and every other candidate is at least 15% behind it on the
+first reads (16 MiB of a group of overlapping reads, or the first 64 MiB of a stream),
+the file is coded by it alone, with order-k as the floor: blocks of up to 1 GiB of bases,
+and one block for a file of up to 1.5 GiB (`Params::sequence_graph_alone`). The other
+codecs are not run, and the qualities of such a block are cut into more segments, one for
+every 24 MiB. Anything else is coded as before.
+
+The constants were tuned on whole files, and kept where all three agreed: 32 hypotheses
+instead of 12 (1.7%), a longer doubt about a k-mer's favourite (`UNSURE`, 0.5%), and
+five of the costs of a parting (about 1.5% together). Dropping hypotheses 256/16 bit behind
+the best instead of 192 saves another 0.2% and takes 28% longer, and was left out.
+
+16 threads on 12 cores, whole files, every archive decompressed and compared. ERR15516490
+was also written on 5 threads, byte for byte the same:
+
+| | | sequence | archive | compress | decompress |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `ecoli_ont` | default, #486 | 23.8M | 181.5M | 106 s, 8.4 GB | 57 s, 4.7 GB |
+| | default | **20.2M** | **177.1M** | 53 s, 6.2 GB | 49 s, 3.3 GB |
+| | `-l 9`, #486 | 22.7M | 178.7M | 197 s, 5.2 GB | 272 s, 1.6 GB |
+| | `-l 9` | **20.2M** | **176.0M** | 116 s, 4.8 GB | 152 s, 3.3 GB |
+| ERR15516490 | default, #486 | 11.7M | 151.8M | 91 s, 8.8 GB | 40 s, 4.9 GB |
+| | default | **11.4M** | **151.1M** | 39 s, 6.1 GB | 39 s, 3.7 GB |
+| | `-l 9`, #486 | 12.9M | 152.0M | 138 s, 5.9 GB | 218 s, 1.7 GB |
+| | `-l 9` | **11.4M** | **150.3M** | 117 s, 5.0 GB | 144 s, 3.2 GB |
+| `ecoli_promethion` | default, #486 | 29.8M | 418.3M | 256 s, 17.3 GB | 115 s, 9.4 GB |
+| | default | **21.6M** | **408.8M** | 124 s, 11.9 GB | 116 s, 6.7 GB |
+| | `-l 9`, #486 | 27.1M | 412.3M | 195 s, 18.5 GB | 197 s, 7.3 GB |
+| | `-l 9` | **21.6M** | **405.6M** | 372 s, 7.9 GB | 523 s, 5.8 GB |
+
+CoLoRd's sequence is 28.2M, 16.6M and 27.4M, so `ecoli_promethion` is no longer behind.
+
+`-l 9` codes a block's qualities as one stream, on one thread. With one block for
+`ecoli_promethion` instead of six that is 1.3 MB less quality and 2.7 times the time to
+read, where the two smaller files, of two blocks before, read faster for the lanes.
+
+A block this large is held whole: `ecoli_promethion` is one block of 1.35 Gbase, which
+takes 12 GB to write and 6.7 GB to read on any number of threads, where 64 MiB blocks
+took less on fewer threads. Reading is no faster than before on that file, because the
+bases still come before the qualities and the lanes get 7 times one thread out of
+12 cores, not 12: they wait for each other at every round, and they share the table.
+
+**What did not help here.** Qualities as a context for the bases save 8% of the
+sequence, but the bases are worth 10% of the quality stream as *its* context, and only one
+of the two can come first. Larger rounds, 16384 to 65536 bases, are up to 18% faster and
+cost 0.03 to 0.18%. A table above 2^28 entries is not reached; 2^26 costs 1.3% on a
+300 Mbase block. *k* of 16, 20, 22 and 24 cost 2.6, 0.9, 2.2 and 3.8% against 18.
 
 **Not on PacBio.** With few errors, following one copy usually costs less. The sizes are for
 the default's grouped blocks. On the two Revio sets the graph is 5 to 33% larger than the
