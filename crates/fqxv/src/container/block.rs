@@ -606,8 +606,14 @@ fn graph_candidate(
     {
         return Ok(None);
     }
+    // Lanes only where the first reads said they cost little ([`graph_alone`]).
+    let encode = if params.sequence_graph_alone {
+        fqxv_seq::graphcm::encode
+    } else {
+        fqxv_seq::graphcm::encode_in_one_lane
+    };
     let mut out = vec![SEQ_METHOD_GRAPH];
-    out.extend_from_slice(&fqxv_seq::graphcm::encode(lens, seq)?);
+    out.extend_from_slice(&encode(lens, seq)?);
     Ok(Some(out))
 }
 
@@ -1018,12 +1024,21 @@ impl PlainCandidates {
     }
 }
 
+/// The most that eight lanes may add to the sample's graph stream, in thousandths, for
+/// the file to be coded in lanes.
+const LANES_PERMILLE: usize = 10;
+
 /// Bases of a grouped file's first reads that [`graph_alone`] codes.
 pub(crate) const GRAPH_ALONE_SAMPLE: usize = 16 << 20;
 
 /// Whether the k-mer graph coder is so far ahead on the first `sample` bases of `lens` that the
 /// file can do without the other long-read codecs ([`Params::sequence_graph_alone`]):
-/// every other candidate is [`hopeless`] beside it there.
+/// every other candidate is [`hopeless`] beside it there, and lanes cost it little.
+///
+/// Blocks of 1 GiB are worth having only in lanes, so the two go together. On reads of
+/// whole genomes eight lanes add 0.3 to 0.7% to the sample. On amplicons, where all
+/// lanes code reads of the same place at once, they add several percent, and a whole
+/// file in 32 lanes was 7 to 15% larger than its 64 MiB blocks in one lane each.
 ///
 /// The reads should be ones that overlap, as the first block of a grouped archive is:
 /// the first reads of a large genome say nothing about what a block of it will hold.
@@ -1047,20 +1062,28 @@ pub(crate) fn graph_alone(
         .count();
     let lens = &lens[..reads];
     let seq = &seq[..lens.iter().map(|&l| l as usize).sum()];
-    let c = PlainCandidates::encode(lens, seq, params, platform, Contenders::ALL, None)?;
+    // The contest codes the sample in one lane, as `params` does not have the verdict yet.
+    let (c, lanes) = rayon::join(
+        || PlainCandidates::encode(lens, seq, params, platform, Contenders::ALL, None),
+        || fqxv_seq::graphcm::len_in_sample_lanes(lens, seq),
+    );
+    let c = c?;
     let Some(graph) = c.graph.as_ref().map(Vec::len) else {
         return Ok(false);
     };
+    let lanes = lanes?;
     let others = [&c.overlap, &c.order_k.stream, &c.lzma, &c.tile, &c.matched];
     debug!(
         graph,
         others = ?others.map(|o| o.as_ref().map(Vec::len)),
         "the graph coder against overlap, order-k, lzma, tile and match"
     );
-    Ok(others
+    debug!(graph, lanes, "the graph coder in one lane and in eight");
+    let ahead = others
         .into_iter()
         .flatten()
-        .all(|other| hopeless(other.len(), graph)))
+        .all(|other| hopeless(other.len(), graph));
+    Ok(ahead && lanes.saturating_mul(1000) <= graph.saturating_mul(1000 + LANES_PERMILLE))
 }
 
 /// Code a file's first block with every candidate, and say which codecs came close enough
