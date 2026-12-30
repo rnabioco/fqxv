@@ -366,6 +366,12 @@ pub(crate) const SEQ_METHOD_MATCH: u8 = 5;
 /// blocks ([`crate::feature::SHARED_REFERENCE`]). It takes a reader that follows
 /// that reference: [`decode_shared`], [`recover_shared`] or [`SequenceReader`].
 pub(crate) const SEQ_METHOD_SHARED: u8 = 6;
+/// K-mer graph coder (`fqxv_seq::graphcm`): each base is predicted from what followed the
+/// same place of the genome in all earlier reads of the block, and the coder keeps its
+/// place through errors. A tile or a copy pays for the errors of two reads, this mostly
+/// for those of one, which on Nanopore data is the larger part of the stream.
+/// Self-contained, coded where [`graph_wanted`], and kept only when it is the smallest.
+pub(crate) const SEQ_METHOD_GRAPH: u8 = 7;
 
 /// Which index a sketch is being built for.
 ///
@@ -569,6 +575,34 @@ fn match_candidate(lens: &[u32], seq: &[u8]) -> Result<Option<Vec<u8>>> {
     }
     let mut out = vec![SEQ_METHOD_MATCH];
     out.extend_from_slice(&fqxv_seq::matchcm::encode(lens, seq)?);
+    Ok(Some(out))
+}
+
+/// Whether to code the k-mer graph candidate (see [`SEQ_METHOD_GRAPH`]).
+/// Not on PacBio: there it is larger than the match model on both Revio sets measured, and
+/// at 300x Sequel II, where it is smaller, it saves 0.4% of the archive for nearly twice
+/// the time both ways.
+pub(crate) fn graph_wanted(platform: Platform, params: &Params) -> bool {
+    params.sequence_graph && matches!(platform, Platform::Nanopore)
+}
+
+/// The k-mer graph candidate, or `None` where it is not wanted or the block has more
+/// bases than one of its streams can hold. `FQXV_SEQ_NO_GRAPH` disables it, for A/B
+/// measurement and for tests that need a layout it would otherwise win.
+fn graph_candidate(
+    lens: &[u32],
+    seq: &[u8],
+    platform: Platform,
+    params: &Params,
+) -> Result<Option<Vec<u8>>> {
+    if !graph_wanted(platform, params)
+        || seq.len() > fqxv_seq::graphcm::MAX_BASES
+        || std::env::var_os("FQXV_SEQ_NO_GRAPH").is_some()
+    {
+        return Ok(None);
+    }
+    let mut out = vec![SEQ_METHOD_GRAPH];
+    out.extend_from_slice(&fqxv_seq::graphcm::encode(lens, seq)?);
     Ok(Some(out))
 }
 
@@ -826,6 +860,7 @@ pub(crate) struct PlainCandidates {
     lzma: Option<Vec<u8>>,
     pub(crate) tile: Option<Vec<u8>>,
     pub(crate) matched: Option<Vec<u8>>,
+    graph: Option<Vec<u8>>,
     /// What the block was coded with. A codec dropped by [`narrow_by_sample`] is gone
     /// from here as well as having no stream.
     contenders: Contenders,
@@ -873,11 +908,20 @@ impl PlainCandidates {
             contenders = narrow_by_sample(lens, seq, params, platform, contenders)?;
         }
         let want_lzma = lzma_wanted(platform) && (matched.is_none() || seq.len() <= LZMA_MAX_BASES);
-        let overlap = overlap_candidate(lens, seq, platform, contenders.overlap)?;
-        let lzma = lzma_candidate(lens, seq, want_lzma)?;
-        let tile = tile_candidate(lens, seq, platform, contenders.tile, params)?;
+        // The graph coder runs on one thread and takes the longest where it is coded at
+        // all, so the others go beside it.
+        let (graph, others) = rayon::join(
+            || graph_candidate(lens, seq, platform, params),
+            || -> Result<_> {
+                let overlap = overlap_candidate(lens, seq, platform, contenders.overlap)?;
+                let lzma = lzma_candidate(lens, seq, want_lzma)?;
+                let tile = tile_candidate(lens, seq, platform, contenders.tile, params)?;
+                Ok((overlap, lzma, tile))
+            },
+        );
+        let (graph, (overlap, lzma, tile)) = (graph?, others?);
         let diag = std::env::var_os("FQXV_DIAG_SEQ").is_some();
-        let limit = [&overlap, &lzma, &tile, &matched]
+        let limit = [&overlap, &lzma, &tile, &matched, &graph]
             .into_iter()
             .flatten()
             .map(Vec::len)
@@ -891,6 +935,7 @@ impl PlainCandidates {
             lzma,
             tile,
             matched,
+            graph,
             contenders,
         };
         if diag {
@@ -912,7 +957,7 @@ impl PlainCandidates {
         };
         let len = |c: &Option<Vec<u8>>| c.as_ref().map(Vec::len);
         eprintln!(
-            "[diag seq] {} reads, {} bases | overlap {} | order-k {} | hashed {} | lzma {} | tile {} | match {}",
+            "[diag seq] {} reads, {} bases | overlap {} | order-k {} | hashed {} | lzma {} | tile {} | match {} | graph {}",
             lens.len(),
             bases,
             show(len(&self.overlap)),
@@ -921,6 +966,7 @@ impl PlainCandidates {
             show(len(&self.lzma)),
             show(len(&self.tile)),
             show(len(&self.matched)),
+            show(len(&self.graph)),
         );
     }
 
@@ -933,6 +979,7 @@ impl PlainCandidates {
             self.lzma,
             self.tile,
             self.matched,
+            self.graph,
         ]
         .into_iter()
         .flatten()
@@ -1204,6 +1251,7 @@ pub(crate) fn decode_sequence_stream(
         SEQ_METHOD_OVERLAP => Ok(fqxv_lroverlap::decode(rest)?),
         SEQ_METHOD_TILE => Ok(fqxv_lroverlap::tile_decode(rest)?),
         SEQ_METHOD_MATCH => Ok(fqxv_seq::matchcm::decode(rest)?),
+        SEQ_METHOD_GRAPH => Ok(fqxv_seq::graphcm::decode(rest)?),
         SEQ_METHOD_OVERLAP_REF => {
             let reference = shared_ref.ok_or(Error::Malformed(
                 "shared-reference sequence block but no reference frame in the archive",

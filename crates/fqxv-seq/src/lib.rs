@@ -62,6 +62,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// [`lzma::decode`] code a whole `(lens, seq)` (the container's raw-LZMA sequence
 /// method); the raw byte core [`lzma::encode_raw`] / [`lzma::decode_raw`] is used
 /// by `fqxv-reorder`'s reference packer.
+pub mod graphcm;
 pub mod lzma;
 pub mod matchcm;
 

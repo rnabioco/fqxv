@@ -437,7 +437,7 @@ struct Model {
 /// A zero-filled vector that errors instead of aborting when it cannot be
 /// allocated. The pages are untouched until used, so a stream that lies about its
 /// size costs address space rather than memory.
-fn zeroed<T: Zeroable>(n: usize) -> Result<Vec<T>> {
+pub(crate) fn zeroed<T: Zeroable>(n: usize) -> Result<Vec<T>> {
     let too_large = Error::Malformed("matchcm: stream too large to allocate");
     let Ok(layout) = std::alloc::Layout::array::<T>(n) else {
         return Err(too_large);
@@ -455,13 +455,14 @@ fn zeroed<T: Zeroable>(n: usize) -> Result<Vec<T>> {
     Ok(unsafe { Vec::from_raw_parts(ptr.cast::<T>(), n, n) })
 }
 
-/// Integers, for which all-zero bytes are a valid value.
-trait Zeroable {}
+/// Integers and arrays of them, for which all-zero bytes are a valid value.
+pub(crate) trait Zeroable {}
 impl Zeroable for u8 {}
 impl Zeroable for u32 {}
+impl Zeroable for [u16; 4] {}
 
 #[inline]
-fn mix64(x: u64) -> u64 {
+pub(crate) fn mix64(x: u64) -> u64 {
     let mut z = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     z ^= z >> 29;
     z = z.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -811,7 +812,7 @@ pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
 
 /// Runs of equal non-ACGT bytes, each as its gap from the end of the previous run,
 /// its length and the byte.
-fn write_exceptions(out: &mut Vec<u8>, seq: &[u8]) {
+pub(crate) fn write_exceptions(out: &mut Vec<u8>, seq: &[u8]) {
     let mut runs: Vec<(usize, usize, u8)> = Vec::new();
     for (i, &b) in seq.iter().enumerate() {
         if BASE_LUT[usize::from(b)] <= 3 {
@@ -833,7 +834,10 @@ fn write_exceptions(out: &mut Vec<u8>, seq: &[u8]) {
 }
 
 /// `(position, length, byte)` runs, all inside `total` bases.
-fn read_exceptions(r: &mut ByteReader<'_>, total: usize) -> Result<Vec<(usize, usize, u8)>> {
+pub(crate) fn read_exceptions(
+    r: &mut ByteReader<'_>,
+    total: usize,
+) -> Result<Vec<(usize, usize, u8)>> {
     let n = r.varint()?;
     let mut runs = Vec::new();
     let mut end = 0usize;

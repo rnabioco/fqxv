@@ -154,7 +154,8 @@ it, or `--rm-source` to compare it with the source and then delete the source. R
 **Reading archives with an older fqxv.** fqxv 0.8 and older refuse most archives this
 release writes, with an "upgrade fqxv" error. `--fast` does not avoid that: most Illumina runs
 and all long reads need this release there too. fqxv 0.9 refuses those of most Nanopore runs,
-and most default archives of short reads with binned qualities.
+and most default archives of short reads with binned qualities. fqxv 0.10 refuses Nanopore
+archives, except those written with `--fast`.
 Upgrade everywhere the archives will be
 read. [Which archives 0.8 can read](docs/cli/compress.md#reading-archives-with-fqxv-08) has
 the details. This release reads every archive that older ones wrote.

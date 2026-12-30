@@ -83,7 +83,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [container, container_records, rans, tokenizer, seq, matchcm, fqzcomp, reorder, shortref, shortref_reference, qtable]
+        target: [container, container_records, rans, tokenizer, seq, matchcm, graphcm, fqzcomp, reorder, shortref, shortref_reference, qtable]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

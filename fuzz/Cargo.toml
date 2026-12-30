@@ -45,6 +45,13 @@ test = false
 [[bin]]
 bench = false
 doc = false
+name = "graphcm"
+path = "fuzz_targets/graphcm.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
 name = "matchcm"
 path = "fuzz_targets/matchcm.rs"
 test = false

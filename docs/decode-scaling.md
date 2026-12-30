@@ -86,6 +86,13 @@ on this file — memory parallelism, not cores, is the ceiling.
 serial quality; its curve was not measured here, but in the
 [benchmark matrix](benchmarks.md) it took 111 s at 16 threads where the default took 19 s.
 
+!!! note
+
+    These figures predate the [k-mer graph coder](design/longread.md#the-k-mer-graph-coder), which the
+    default and `--level 9` now use for Nanopore sequence. It decodes each block's bases on one
+    thread, at 0.4 to 0.6 µs a base, before the quality chunks can start. The file above then takes
+    57 s at 16 threads by default and 272 s with `--level 9`. `--fast` decodes as before.
+
 ## Why the curves look like this
 
 **The unit of `fqxv` decode parallelism is the block.** Blocks are independent

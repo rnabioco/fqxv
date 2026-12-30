@@ -17,7 +17,8 @@ seek to any of them without scanning the file.
                                  bit2 GROUPED, bit3 SHARED_REFERENCE,
                                  bit4 QUALITY_CTXMIX, bit5 STATIC_QUALITY,
                                  bit6 COMPACT_NAMES, bit7 UNORDERED,
-                                 bit8 NAME_UNITS, bit9 QUALITY_MATCH)
+                                 bit8 NAME_UNITS, bit9 QUALITY_MATCH,
+                                 bit10 SEQUENCE_GRAPH)
 [1]  sequence context order (k)
 [1]  quality binning tag        (0 lossless, 1 bin8, 2 bin4, 3 bin2,
                                  4 ont, 5 hifi)
@@ -240,6 +241,7 @@ self-describing and one file may mix codecs block to block:
 | `4` | multi-reference tiling against earlier raw reads (Nanopore, PacBio) |
 | `5` | match model: bases predicted from an earlier copy on either strand (`fqxv-seq`'s `matchcm`) |
 | `6` | short reads against the reference in the archive's reference frames (`fqxv-shortref`) |
+| `7` | k-mer graph: bases predicted from what followed the same k-mer in all earlier reads (`fqxv-seq`'s `graphcm`). Only in an archive with the `SEQUENCE_GRAPH` feature bit |
 
 The encoder codes several candidates and keeps the smallest, so the method byte
 records a measured outcome rather than a mode the user selected; order-k is always
@@ -890,7 +892,9 @@ one question: *what must an old reader do when it meets this?*
   the first block. `COMPACT_NAMES` gates a [name stream version](#name-stream-versions),
   for the same reason as `QUALITY_CTXMIX`, and `NAME_UNITS` another. `UNORDERED` gates another coding of positions,
   and tells a reader that order and names are not the original ones. `QUALITY_MATCH` gates another
-  way of coding quality from the table, and is refused without the two bits it builds on. (An unknown *flags* bit
+  way of coding quality from the table, and is refused without the two bits it builds on.
+  `SEQUENCE_GRAPH` gates [sequence method](#sequence-method-bytes) `7`, so that a release without it
+  refuses at the header and not at the first such block. (An unknown *flags* bit
   is refused the same way, as `UnsupportedFlags` — every flag changes how the
   archive is read, so a bit a reader does not act on must not be ignored — but the
   flags byte has only two free bits, so it is not an evolution mechanism. A new flag
@@ -936,9 +940,9 @@ plausible-looking newer archive now stops at a clear error instead of being
 mis-read as valid.
 
 **On major bumps.** A major bump is a last resort. The extension mechanisms are
-sized so it should not be needed: 54 unused `required_features` bits, a TLV
+sized so it should not be needed: 53 unused `required_features` bits, a TLV
 extension region that can hold up to 64 KiB of skippable or critical header
-records, and 249 unused sequence method-byte values. Between them, foreseeable
+records, and 248 unused sequence method-byte values. Between them, foreseeable
 evolution — new codecs, new metadata, new whole-file structures — fits inside
 format 1. Today a differing major is refused unconditionally, with no legacy read
 path; if a major bump ever does happen, the reader will keep a read path for
