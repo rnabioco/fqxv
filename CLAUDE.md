@@ -51,6 +51,8 @@ inline in `src/` under `#[cfg(test)]`, and ships a runnable `examples/*.rs`.
 The `bench/` directory is a **separate** benchmarking harness (pixi env, Slurm,
 `$SCRATCH` data) for comparing releases against the field (fqz_comp, SPRING,
 PgRC2, zstd, gzip) — it is not part of the Cargo build. See `bench/README.md`.
+Before fetching data or benchmarking, read `bench/DATA.md`: what is already on scratch,
+the datasets per platform, and the run commands.
 
 ## Working in parallel
 

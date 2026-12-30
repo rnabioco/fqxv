@@ -13,6 +13,7 @@ bench/
   panels/    input tables       datasets.tsv (ratio matrix), sra_panel.tsv (vs .sra), last_run.tsv (sizes requests)
   tools/     rustc helpers      fqdigest.rs (round-trip digest), bamcmp.rs (BAM digests),
                                fqsim.rs (synthetic per-platform FASTQ)
+  DATA.md    scratch layout, datasets, fetching, quick A/B
   RESULTS.md headline numbers
 ```
 
@@ -34,41 +35,8 @@ pixi install -e bench   # conda-forge + bioconda: sracha, spring, fqz_comp, colo
 
 ## 1. Fetch data
 
-`submit_parallel.sh` (below) downloads what is missing, one job per accession. By hand, in
-an allocation:
-
-```bash
-pixi run -e bench bash scripts/fetch.sh              # all accessions in datasets.tsv, raw .fastq to $SCRATCH/fqxv/data
-pixi run -e bench bash scripts/fetch.sh SRR453566    # just one
-```
-
-Datasets span both quality regimes (the thing a quality codec cares about), all
-four platforms fqxv compresses, and the read-length range from 22 bp to ~14 kb:
-
-| accession | label | platform | quality |
-| --- | --- | --- | --- |
-| SRR2627175 | ecoli_miseq | MiSeq | full-range |
-| ERR10213669 | human_novaseq_exome | NovaSeq 6000 | binned |
-| DRR174812 | rnaseq_novaseq | NovaSeq 6000 | binned |
-| SRR453566 | rnaseq_fullrange | GAIIx | full-range |
-| DRR205413 | ecoli_ont | MinION | full-range |
-| ecoli_hifi | ecoli_hifi | Sequel II | full-range (93-symbol) |
-| SRR36938642 | hifi_revio_wgs | Revio | binned (7-symbol) |
-| SRR37533400 | hifi_revio_amplicon | Revio | binned (7-symbol) |
-| DRR732136 | mgi_bgiseq_hard | BGISEQ-500 | full-range |
-| SRR11412616 | mgi_mirna_22bp | BGISEQ-500 | full-range |
-
-The bottom four were promoted from the robustness corpus, which had been
-recording ratio data nothing read. They close gaps the curated panel could not
-see, and the Revio pair is the important one: `ecoli_hifi` is a Sequel II run
-with a 93-symbol quality alphabet and ~640 MB of its 656 MB archive is quality,
-so a HiFi result measured only there is really a statement about full-range
-Sequel II quality coding. Every Revio run in the corpus has a **7-symbol**
-alphabet (Phred 3–40), which collapses the quality stream and leaves sequence
-dominant. Revio is the current PacBio instrument, so without those rows the HiFi
-claim is untested on the data the field actually produces.
-
-Check the quality alphabet of any file with `pixi run -e bench qstats <file.fastq>`.
+[DATA.md](DATA.md) has the scratch layout, the datasets, how to fetch them or reuse a copy,
+and a quick A/B on one file.
 
 ## 2. Run the benchmark
 
