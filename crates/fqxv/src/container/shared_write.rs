@@ -19,6 +19,10 @@ const MAX_CHUNK_LITERALS: u64 = MAX_LITERALS_WAITING_BASES / 2;
 /// A block that takes more than this many bits per ten bases against the reference is
 /// tried without it too. The context model needs about 19 for a large genome.
 const TRY_ALONE_ABOVE: u64 = 17;
+/// Chunks that may wait for their qualities to be coded again while the writer goes on with
+/// the next: that takes longer than the encoder needs for a chunk. This never changes what
+/// is written.
+const MAX_CHUNKS_RECODING: usize = 4;
 
 /// Settings of the shared-reference layout for short reads
 /// ([`crate::feature::SHARED_REFERENCE`]). They decide the bytes written; a reader needs
@@ -389,7 +393,10 @@ where
             let _close = CloseRoom(setup.room);
             let work = |job| setup.work(job, &events_tx);
             work_beside(pool, setup.queue, work, || {
-                gather_chunks(setup, &events_rx, chunk_tx)
+                gather_chunks(setup, &events_rx, chunk_tx)?;
+                // The writer has work for the queue until its end.
+                setup.room.wait_closed();
+                Ok(())
             })?
         });
         let chunks = Chunks {
@@ -421,7 +428,7 @@ fn write_part<W: Write>(ar: &mut Archive<'_, W>, part: &Part, seq: &[u8]) -> Res
 }
 
 /// Another thread failed, whose error is the one reported.
-const STOPPED: Error = Error::Malformed("compression stopped");
+pub(super) const STOPPED: Error = Error::Malformed("compression stopped");
 
 /// Code the sequence of each chunk and write the archive up to its footer.
 fn write_chunks<'a, W: Write>(
@@ -560,14 +567,17 @@ fn write_chunks<'a, W: Write>(
         info!(spots, size, bases, "built the reference");
     } else {
         let matches = coded.matches(matches, &parts);
-        recoder.chunk(pool, &mut parts, &matches)?;
+        recoder
+            .chunk(pool, setup.queue, &mut parts, matches)?
+            .finish(&mut parts)?;
         let ar = ar.insert(open.take().ok_or(STOPPED)?(true, recoder.table())?);
         coded.write(ar, &parts)?;
         drop((parts, coded));
     }
     // From here each chunk is finished and written while the next is encoded. The
     // encoder sees the chunks in order, on a thread of its own; this one writes, and
-    // hands over with no queue, so at most one chunk is being finished.
+    // takes over with no queue, so at most one chunk is being finished. A few more may
+    // wait for their qualities.
     std::thread::scope(|threads| {
         let (tx, rx) = sync_channel::<Encoded>(0);
         let encoding = threads.spawn(move || -> Result<()> {
@@ -593,22 +603,29 @@ fn write_chunks<'a, W: Write>(
         });
         // `rx` moves in, and is gone if writing fails.
         let written = (|| -> Result<()> {
+            // Coded but for their qualities, which are on their way.
+            let mut finished = VecDeque::new();
             for (rewrite, mut chunk, mut parts) in rx {
                 let matches = chunk.coded.matches();
                 let coded = chunk.finish(pool, &mut parts, group, false, within)?;
                 parts.iter_mut().try_for_each(Part::wait)?;
                 let matches = coded.matches(matches, &parts);
-                recoder.chunk(pool, &mut parts, &matches)?;
+                let recoding = recoder.chunk(pool, setup.queue, &mut parts, matches)?;
                 let ar = match &mut ar {
                     Some(ar) => ar,
                     None => ar.insert(open.take().ok_or(STOPPED)?(true, recoder.table())?),
                 };
-                if let Some(body) = rewrite {
-                    ar.reference_frame(FrameKind::Rewrite, &body)?;
+                finished.push_back((rewrite, coded, parts, recoding));
+                if finished.len() > MAX_CHUNKS_RECODING {
+                    finished
+                        .pop_front()
+                        .map_or(Ok(()), |c| write_finished(ar, c))?;
                 }
-                coded.write(ar, &parts)?;
             }
-            Ok(())
+            let Some(ar) = &mut ar else {
+                return Ok(());
+            };
+            finished.into_iter().try_for_each(|c| write_finished(ar, c))
         })();
         let encoded = encoding
             .join()
@@ -622,6 +639,19 @@ fn write_chunks<'a, W: Write>(
 /// A chunk on its way from the encoding thread to the writing one, with the rewrite
 /// frame that goes before it.
 type Encoded = (Option<Vec<u8>>, Pending, Vec<Part>);
+
+/// A chunk to be written once its qualities are there, with the rewrite frame that goes
+/// before it.
+type Finished = (Option<Vec<u8>>, Chunk, Vec<Part>, Recoding);
+
+fn write_finished<W: Write>(ar: &mut Archive<'_, W>, chunk: Finished) -> Result<()> {
+    let (rewrite, coded, mut parts, recoding) = chunk;
+    recoding.finish(&mut parts)?;
+    if let Some(body) = rewrite {
+        ar.reference_frame(FrameKind::Rewrite, &body)?;
+    }
+    coded.write(ar, &parts)
+}
 
 /// The coded sequence of a chunk.
 pub(super) struct Chunk {

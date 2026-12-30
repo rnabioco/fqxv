@@ -371,6 +371,11 @@ opens with `0x41` instead of `0x40`, and the archive sets `required_features` bi
   sequence is done, the streams coded from that table are decoded and coded again from one
   fitted to the first block's matches. That includes blocks for which the first table was
   passed over: the second does better on them than the adaptive coder on SRR31911293. Neither step runs the adaptive coder.
+- **It does so beside the encoder, for several chunks at once.** A block takes seconds, more
+  than the encoder needs for a whole chunk. As jobs of the thread pool the blocks were taken
+  up by threads in the middle of the encoder's steps, which then waited for them, and with
+  one chunk at a time they held up everything on large inputs. They go in the queue that
+  names and first codings go through, ahead of those.
 - **The first chunk decides.** The new table replaces the old if the chunk's qualities,
   with the table, take fewer bytes. Otherwise the archive is the bytes it would have been.
 - **Never larger than without a table.** The size of each block's adaptive stream is
