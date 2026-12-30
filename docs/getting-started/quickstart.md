@@ -22,8 +22,8 @@ compressed reads.fastq.gz -> reads.fqxv
   1.1s · 5.6 MB/s
 ```
 
-This writes the smallest lossless archive, which takes time and memory: about 43 GB
-for a 30x human genome, against 9.5 GB with `--fast`, whose archive is 3.1 times the size.
+This writes the smallest lossless archive, which takes time and memory: about 35 GB
+for a 30x human genome, against 9.8 GB with `--fast`, whose archive is 3.2 times the size.
 Use `--fast` on smaller machines. Set
 threads with `--threads` (default: all available cores):
 
