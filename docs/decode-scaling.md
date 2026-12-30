@@ -59,7 +59,7 @@ of `gzip`. Its archive is 24% smaller than that of `zstd -19 --long`, and 32 thr
 
     These Nanopore figures were measured before the default and `--level 9` changed how they
     [compress Nanopore sequence](design/longread.md#the-k-mer-graph-coder). The file above now
-    takes 57 s at 16 threads by default and 272 s with `--level 9`. `--fast` is unchanged.
+    takes 49 s at 16 threads by default and 152 s with `--level 9`. `--fast` is unchanged.
 
 ## Choosing for speed
 

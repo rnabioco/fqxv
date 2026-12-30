@@ -469,8 +469,40 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
     let (input, sketch) =
         SpooledInput::read(reader, &params.spool, params.encrypt.is_some(), &pool)?;
     let lens: Vec<u32> = input.records.iter().map(|r| r.seq).collect();
-    let budget = resolve_block_seq_bytes(&params, platform);
-    let blocks = pool.install(|| sketch.into_blocks(&lens, budget as u64));
+    let mut budget = resolve_block_seq_bytes(&params, platform);
+    let overlaps = pool.install(|| sketch.into_overlaps(&lens, budget as u64));
+    let grouped = |budget: usize| {
+        let overlaps = overlaps.as_ref()?;
+        pool.install(|| overlaps.blocks(&lens, budget as u64))
+    };
+    let mut blocks = grouped(budget);
+    // Reads that overlap say whether the k-mer graph coder can do without the others.
+    // If it can, the blocks may be as large as it takes them.
+    if graph_wanted(platform, &params) && !params.sequence_graph_alone {
+        let sample = match &blocks {
+            Some(blocks) => input.block(&blocks[0])?,
+            None => {
+                let ranges = block_ranges_from_lens(lens.iter().copied(), usize::MAX, budget, 1);
+                let (start, end) = ranges.first().copied().unwrap_or((0, 0));
+                input.block(&(start as u32..end as u32).collect::<Vec<_>>())?
+            }
+        };
+        let (lens, seq) = (&sample.lens, &sample.seq);
+        params.sequence_graph_alone =
+            pool.install(|| graph_alone(lens, seq, GRAPH_ALONE_SAMPLE, &params, platform))?;
+    }
+    if graph_wanted(platform, &params) && params.sequence_graph_alone {
+        info!("coding the sequence with the k-mer graph coder alone");
+        // A file that fits one block gets one.
+        let total: u64 = lens.iter().map(|&l| u64::from(l)).sum();
+        params.block_seq_bytes = match total <= GRAPH_BLOCK_MOST_SEQ_BYTES as u64 {
+            true => GRAPH_BLOCK_MOST_SEQ_BYTES,
+            false => GRAPH_BLOCK_SEQ_BYTES,
+        };
+        budget = resolve_block_seq_bytes(&params, platform);
+        blocks = grouped(budget);
+    }
+    drop(overlaps);
     let order = match &blocks {
         Some(blocks) if blocks.len() <= 1 << 16 => ReadOrder::new(blocks, lens.len()).encode()?,
         _ => None,

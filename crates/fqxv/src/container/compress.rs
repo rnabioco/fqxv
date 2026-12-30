@@ -30,12 +30,40 @@ pub(crate) const DEFAULT_BLOCK_READS: usize = 1 << 20;
 /// per-block ratio cost stays put.
 pub(crate) const LONGREAD_BLOCK_SEQ_BYTES: usize = 64 << 20;
 
+/// Per-block raw-sequence byte budget for Nanopore blocks that the k-mer graph coder
+/// codes alone ([`Params::sequence_graph_alone`]).
+///
+/// That coder gets better with every read of the same place of the genome, and codes
+/// and decodes a block on as many threads as there are, so its blocks need not be small
+/// for either. One block of DRR205413 (301 Mbase) takes 20.2 MB for the sequence, where
+/// five of 64 MiB took 23.8 MB and two of 256 MiB 22.7 MB.
+pub(crate) const GRAPH_BLOCK_SEQ_BYTES: usize = 1 << 30;
+
+/// What a file may hold and still be one block of [`GRAPH_BLOCK_SEQ_BYTES`]'s kind: two
+/// blocks of a small genome are each coded at half the depth, or the reads are grouped
+/// and the archive is written twice to see whether that pays.
+pub(crate) const GRAPH_BLOCK_MOST_SEQ_BYTES: usize = 3 << 29;
+
+/// Bases of file-order reads that say whether the graph coder can do without the other
+/// codecs, where the reads are not grouped: more than of reads that are known to
+/// overlap, because the first reads of a file are spread over the genome.
+const GRAPH_ALONE_STREAM_SAMPLE: usize = 64 << 20;
+
+/// Qualities per parallel segment of a block larger than any other platform's
+/// ([`quality_chunking_for`]).
+const GRAPH_QUALITY_SEGMENT: usize = 24 << 20;
+
 /// Resolve [`Params::block_seq_bytes`] against the resolved platform: 0 means
 /// auto (the platform default — [`LONGREAD_BLOCK_SEQ_BYTES`] for Nanopore,
 /// [`MAX_BLOCK_SEQ_BYTES`] otherwise); an explicit value is clamped to the hard
 /// cap. Platform is a pure function of the input and the caller's `Params`, so
 /// the budget — and with it the block boundaries — stays thread-count invariant.
 pub(crate) fn resolve_block_seq_bytes(params: &Params, platform: Platform) -> usize {
+    if params.sequence_graph && params.sequence_graph_alone && platform == Platform::Nanopore {
+        return params
+            .block_seq_bytes
+            .clamp(GRAPH_BLOCK_SEQ_BYTES, GRAPH_BLOCK_MOST_SEQ_BYTES);
+    }
     match params.block_seq_bytes {
         0 => match platform {
             Platform::Nanopore => LONGREAD_BLOCK_SEQ_BYTES,
@@ -89,6 +117,22 @@ pub(crate) fn resolve_quality_chunking(
         warmup,
         variant: fqxv_fqzcomp::ChunkVariant::WarmClone,
     })
+}
+
+/// [`resolve_quality_chunking`] for a block of `quals` qualities: a block above
+/// [`MAX_BLOCK_SEQ_BYTES`], which only [`Params::sequence_graph_alone`] makes, gets
+/// more segments, so that its qualities decode on as many threads as smaller blocks'.
+pub(crate) fn quality_chunking_for(
+    params: &Params,
+    platform: Platform,
+    quals: usize,
+) -> Option<fqxv_fqzcomp::QualityChunking> {
+    let mut chunking = resolve_quality_chunking(params, platform)?;
+    if quals > MAX_BLOCK_SEQ_BYTES {
+        let segments = quals.div_ceil(GRAPH_QUALITY_SEGMENT) + 1;
+        chunking.segments = chunking.segments.max(segments);
+    }
+    Some(chunking)
 }
 
 /// Compression parameters.
@@ -173,6 +217,12 @@ pub struct Params {
     /// ([`crate::feature::SEQUENCE_GRAPH`]). Default `false`; [`Params::for_level`] sets
     /// it at level 9, and so does the CLI by default.
     pub sequence_graph: bool,
+    /// Code long Nanopore reads with the k-mer graph coder alone, in blocks of up to
+    /// 1 GiB of sequence. The library sets this itself, where
+    /// [`Params::sequence_graph`] is on and that coder is far ahead of the others on
+    /// the first reads; set by hand it skips that test. Default `false`.
+    #[doc(hidden)]
+    pub sequence_graph_alone: bool,
     /// Per-block raw-sequence byte budget; 0 (the default) means auto.
     ///
     /// Blocks are cut at whichever comes first — `block_reads` reads or this many
@@ -315,6 +365,7 @@ impl Default for Params {
             tile_band: 256,
             tile_max_refs: 1,
             sequence_graph: false,
+            sequence_graph_alone: false,
             block_seq_bytes: 0,
             quality_chunks: 0,
             quality_chunks_nanopore_only: false,
@@ -1082,7 +1133,7 @@ fn compress_cut<R: Read + Send, W: Write>(
     mut input: Cutter<R>,
     g: usize,
     writer: W,
-    params: Params,
+    mut params: Params,
 ) -> Result<Stats> {
     // Keep whole spots together: round the block target down to a multiple of g.
     let block_reads = (params.block_reads / g).max(1) * g;
@@ -1094,7 +1145,7 @@ fn compress_cut<R: Read + Send, W: Write>(
     // Platform-resolved byte budget: must match `compress_buffered_plain`'s so an
     // explicit-Nanopore stream cuts the same blocks as the buffered path (#211's
     // byte-identical claim). A byte cut still lands on a spot boundary.
-    let seq_budget = resolve_block_seq_bytes(&params, platform);
+    let mut seq_budget = resolve_block_seq_bytes(&params, platform);
     let shared = shared_wanted(&params, g);
     // The shared reference is for short reads. Long reads keep the layouts that need the
     // whole input, so take all of it here. Nanopore codes the same either way, and streams.
@@ -1117,8 +1168,29 @@ fn compress_cut<R: Read + Send, W: Write>(
         .filter(|_| shared && params.block_seq_bytes == 0 && !drops_order(&params))
         .filter(|_| !is_long_read(&lens))
         .map(|s| (s.split_bases, s.min_blocks.max(1) as u64));
+    // Nanopore reads the k-mer graph coder may have: the first block says whether it can
+    // do without the other codecs, and if so that block and the others grow to what it
+    // takes them at.
+    let mut first = None;
+    if !shared && graph_wanted(platform, &params) && !params.sequence_graph_alone {
+        first = input.block(block_reads, seq_budget)?.map(TextBlock::parse);
+    }
+    if let Some(block) = &mut first {
+        let pool = build_pool_within(params.threads, params.memory)?;
+        let sample = seq_budget.min(GRAPH_ALONE_STREAM_SAMPLE);
+        if pool.install(|| graph_alone(&block.lens, &block.seq, sample, &params, platform))? {
+            info!("coding the sequence with the k-mer graph coder alone");
+            params.sequence_graph_alone = true;
+            seq_budget = resolve_block_seq_bytes(&params, platform);
+            let reads = block_reads.saturating_sub(block.n_reads());
+            let bases = seq_budget.saturating_sub(block.seq.len());
+            if let Some(more) = input.block(reads, bases)? {
+                block.append(more.parse());
+            }
+        }
+    }
     let mut before = 0u64;
-    let next = || {
+    let mut next = || {
         let budget = growing.map_or(seq_budget, |(least, blocks)| {
             let grown = least.max(before / blocks);
             usize::try_from(grown).map_or(seq_budget, |b| b.clamp(1, seq_budget))
@@ -1130,7 +1202,10 @@ fn compress_cut<R: Read + Send, W: Write>(
     let stats = if shared {
         compress_shared(writer, params, g, platform, next)?
     } else {
-        drive(writer, params, g, platform, next)?
+        drive(writer, params, g, platform, || match first.take() {
+            Some(block) => Ok(Some(Cut::Parsed(block))),
+            None => Ok(next()?.map(Cut::Text)),
+        })?
     };
     input.report();
     Ok(stats)

@@ -190,21 +190,45 @@ impl Sketch {
     /// `budget` bases unless a single read is. Returns each block's reads in file
     /// order, blocks ordered by their first read, or `None` when there is nothing to
     /// gain: a single block, or no overlaps.
+    #[cfg(test)]
     pub(crate) fn into_blocks(self, lens: &[u32], budget: u64) -> Option<Vec<Vec<u32>>> {
+        self.into_overlaps(lens, budget)?.blocks(lens, budget)
+    }
+
+    /// Which reads overlap, for [`Overlaps::blocks`] with `budget` or more. `None` when
+    /// those would give nothing.
+    pub(crate) fn into_overlaps(self, lens: &[u32], budget: u64) -> Option<Overlaps> {
         debug_assert_eq!(lens.len(), self.reads as usize);
-        let total: u64 = lens.iter().map(|&l| u64::from(l)).sum();
-        // A little slack lets whole clusters land where their neighbours are.
-        let n_blocks = total.div_ceil((budget - budget / 32).max(1)) as usize;
-        if n_blocks < 2 || lens.len() > MAX_READS {
+        if blocks_for(lens, budget) < 2 || lens.len() > MAX_READS {
             return None;
         }
         let graph = self.into_graph();
-        if graph.edges.is_empty() {
+        (!graph.edges.is_empty()).then_some(Overlaps(graph))
+    }
+}
+
+/// Blocks of `budget` bases for reads of the given lengths.
+fn blocks_for(lens: &[u32], budget: u64) -> usize {
+    let total: u64 = lens.iter().map(|&l| u64::from(l)).sum();
+    // A little slack lets whole clusters land where their neighbours are.
+    total.div_ceil((budget - budget / 32).max(1)) as usize
+}
+
+/// The overlaps between the reads of a [`Sketch`].
+pub(crate) struct Overlaps(Graph);
+
+impl Overlaps {
+    /// See [`Sketch::into_blocks`].
+    pub(crate) fn blocks(&self, lens: &[u32], budget: u64) -> Option<Vec<Vec<u32>>> {
+        let graph = &self.0;
+        let total: u64 = lens.iter().map(|&l| u64::from(l)).sum();
+        let n_blocks = blocks_for(lens, budget);
+        if n_blocks < 2 {
             return None;
         }
         let mut p = Packing {
             lens,
-            graph: &graph,
+            graph,
             block: vec![UNPLACED; lens.len()],
             fill: vec![0; n_blocks],
             budget,

@@ -1656,6 +1656,95 @@ fn graph_block_wins_and_roundtrips_through_the_container() {
     assert_eq!(features_of(&pacbio) & bit, 0);
 }
 
+/// A file coded by the graph coder alone is one block if it fits one. Whether it is
+/// coded so is for the reads to say (`graph_alone`): real Nanopore reads do, and these
+/// do not, whose only errors are substitutions.
+#[test]
+fn graph_alone_puts_the_file_in_one_block() {
+    let input = both_strands(&deep_longread_fastq(600, 2000, 60, 40_000, 10));
+    let blocks = |archive: &[u8]| {
+        let index = Index::read(io::Cursor::new(archive)).expect("index");
+        index.groups().len()
+    };
+    let mk = |threads, sequence_graph, group_reads| Params {
+        threads,
+        // Small enough for the reads to be grouped into several blocks.
+        block_seq_bytes: 200_000,
+        platform: Some(Platform::Nanopore),
+        sequence_graph,
+        sequence_graph_alone: sequence_graph,
+        group_reads,
+        ..Params::default()
+    };
+    for grouped in [true, false] {
+        let mut archive = Vec::new();
+        compress_auto(&input[..], &mut archive, mk(4, true, grouped)).unwrap();
+        assert_eq!(blocks(&archive), 1, "grouped: {grouped}");
+        assert_eq!(first_block_seq_method(&archive), SEQ_METHOD_GRAPH);
+        let mut one = Vec::new();
+        compress_auto(&input[..], &mut one, mk(1, true, grouped)).unwrap();
+        assert!(archive == one, "thread count, grouped: {grouped}");
+        let mut out = Vec::new();
+        decompress(&archive[..], &mut out, 3).expect("decompress");
+        assert!(out == input, "grouped: {grouped}");
+
+        // Without the graph coder the blocks are as small as was asked for.
+        let mut without = Vec::new();
+        compress_auto(&input[..], &mut without, mk(4, false, grouped)).unwrap();
+        assert!(blocks(&without) > 1, "grouped: {grouped}");
+        assert!(archive.len() < without.len());
+    }
+    // The stream of a file gets the same.
+    let archive = compress_bytes(&input, mk(4, true, false));
+    assert_eq!(blocks(&archive), 1);
+    assert!(archive == compress_bytes(&input, mk(1, true, false)));
+    let mut out = Vec::new();
+    decompress(&archive[..], &mut out, 3).expect("decompress");
+    assert!(out == input);
+}
+
+/// Reads that have nothing in common leave the graph coder no better than the others,
+/// and then nothing changes: the blocks, and every candidate in them.
+#[test]
+fn graph_alone_needs_the_graph_to_be_far_ahead() {
+    let input = deep_longread_fastq(300, 2000, 2000, 700_000, 10);
+    let mk = |sequence_graph| Params {
+        threads: 2,
+        block_seq_bytes: 200_000,
+        platform: Some(Platform::Nanopore),
+        sequence_graph,
+        ..Params::default()
+    };
+    let (lens, seq) = deep_longread_seq(300, 2000, 2000, 700_000, 10);
+    let far = graph_alone(&lens, &seq, usize::MAX, &mk(true), Platform::Nanopore).unwrap();
+    assert!(!far);
+    let with = compress_bytes(&input, mk(true));
+    let index = Index::read(io::Cursor::new(&with)).expect("index");
+    assert!(index.groups().len() > 1);
+    let mut out = Vec::new();
+    decompress(&with[..], &mut out, 2).expect("decompress");
+    assert!(out == input);
+}
+
+/// A block larger than any other platform's has more quality segments, so that it
+/// decodes on as many threads as several smaller blocks would.
+#[test]
+fn quality_segments_grow_with_the_block() {
+    let params = Params::default();
+    let segments = |quals| {
+        super::compress::quality_chunking_for(&params, Platform::Nanopore, quals)
+            .expect("chunked")
+            .segments
+    };
+    assert_eq!(segments(MAX_BLOCK_SEQ_BYTES), LONGREAD_QUALITY_CHUNKS);
+    assert_eq!(segments(1 << 30), (1 << 30) / (24 << 20) + 2);
+    let serial = Params {
+        quality_chunks: 1,
+        ..Params::default()
+    };
+    assert!(super::compress::quality_chunking_for(&serial, Platform::Nanopore, 1 << 30).is_none());
+}
+
 #[test]
 fn graph_bit_is_set_only_for_long_reads_and_goes_with_other_layouts() {
     let bit = crate::feature::SEQUENCE_GRAPH;

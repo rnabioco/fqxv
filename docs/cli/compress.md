@@ -84,12 +84,14 @@ to decode in parallel.
 fewer blocks at once if the machine or the Slurm job has less than that free. This is slower
 and gives the same archive. Lower `--threads` to use less memory.
 
-**Nanopore.** By default, Nanopore archives use smaller blocks than `--level 9` does, to
-decompress on more threads. `--level 9` gives an archive a percent or two smaller and
-does not group reads. Both code the sequence with a method that is [slow to
+**Nanopore.** `--level 9` gives an archive 0.5 to 0.8% smaller than the default, and
+decompresses its qualities on one thread per block: three to five times as long on 16
+threads. Both code the sequence with a method that is [slow to
 decompress](../design/longread.md#the-k-mer-graph-coder). On three *E. coli* runs it made the
-default archive 2 to 6% smaller, and decompression took 1.8 to 3.5 times as long (57 s
-against 17 s for a 0.6 GB run on 16 threads). `--fast` does not use it.
+default archive 5 to 8% smaller, and decompression took 2.2 to 2.9 times as long (49 s
+against 17 s for a 0.6 GB run on 16 threads). `--fast` does not use it. Where that method
+is used alone, a block of 1.35 Gbase takes 12 GB to compress and 7 GB to decompress,
+whatever the number of threads.
 
 `--order shuffle` makes short-read archives [smaller still](#discarding-order-and-names) by
 discarding their order and names.
@@ -345,7 +347,9 @@ block costs about 5 kB whatever it holds, so very small blocks make a much large
 blocks if they average under 26 kB.
 
 Long-read blocks are cut by the number of bases (64 MiB for Nanopore, up to 256 MiB
-otherwise), unless you give `--block-reads`. The details are in [Container
+otherwise), unless you give `--block-reads`. Nanopore reads that cover a genome many times
+go in blocks of up to 1 GiB of bases instead, and a file of up to 1.5 GiB is one block,
+which is compressed and decompressed on up to 32 threads. The details are in [Container
 format](../design/container.md#row-group-sizing-short-and-long-reads).
 
 ## Discarding order and names
