@@ -143,9 +143,10 @@
   will-change: background-position;
 }
 
-/* Keep the readable content above the drifting letter field. */
-[data-md-color-scheme="slate"] .md-content,
-[data-md-color-scheme="slate"] .md-sidebar {
+/* Keep the readable content above the drifting letter field. The sidebars are
+   left alone: the theme positions them (sticky, or a fixed drawer on small
+   screens) and already paints them above the field. */
+[data-md-color-scheme="slate"] .md-content {
   position: relative;
   z-index: 1;
 }
