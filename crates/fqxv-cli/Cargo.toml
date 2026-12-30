@@ -1,44 +1,44 @@
 [package]
 name = "fqxv-cli"
-description = "Command-line interface for the fqxv FASTQ archiver"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+description = "Command-line interface for the fqxv FASTQ archiver"
 repository.workspace = true
-authors.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
-
-[lints]
-workspace = true
 
 [[bin]]
 name = "fqxv"
 path = "src/main.rs"
 
 [dependencies]
-fqxv.workspace = true
-clap.workspace = true
 anyhow.workspace = true
-flate2.workspace = true
-noodles-bgzf.workspace = true
-rayon.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
-tabled.workspace = true
-indicatif.workspace = true
+clap.workspace = true
 ctrlc.workspace = true
-owo-colors.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+flate2.workspace = true
+fqxv.workspace = true
+indicatif.workspace = true
 md-5.workspace = true
 memchr.workspace = true
-xxhash-rust.workspace = true
+noodles-bgzf.workspace = true
+owo-colors.workspace = true
+rayon.workspace = true
 rpassword.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tabled.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+xxhash-rust.workspace = true
 
 [dev-dependencies]
 fqxv-fqzcomp.workspace = true
+
+[target."cfg(unix)".dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

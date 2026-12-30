@@ -1,17 +1,18 @@
 [package]
 name = "fqxv-shortref"
-description = "Shared-reference coding of short-read sequence for the fqxv FASTQ toolkit"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+description = "Shared-reference coding of short-read sequence for the fqxv FASTQ toolkit"
 repository.workspace = true
-authors.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[lints]
-workspace = true
+[[bench]]
+harness = false
+name = "shortref"
 
 [dependencies]
 fqxv-bytes.workspace = true
@@ -22,9 +23,8 @@ rayon.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
 criterion.workspace = true
+proptest.workspace = true
 
-[[bench]]
-name = "shortref"
-harness = false
+[lints]
+workspace = true

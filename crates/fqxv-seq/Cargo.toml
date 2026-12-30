@@ -1,17 +1,18 @@
 [package]
 name = "fqxv-seq"
-description = "Order-k adaptive context modeling of nucleotide sequences (2-bit ACGT symbols, range-coded) for the fqxv FASTQ toolkit"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+description = "Order-k adaptive context modeling of nucleotide sequences (2-bit ACGT symbols, range-coded) for the fqxv FASTQ toolkit"
 repository.workspace = true
-authors.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[lints]
-workspace = true
+[[bench]]
+harness = false
+name = "seq"
 
 [dependencies]
 fqxv-bytes.workspace = true
@@ -20,9 +21,8 @@ fqxv-range.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
 criterion.workspace = true
+proptest.workspace = true
 
-[[bench]]
-name = "seq"
-harness = false
+[lints]
+workspace = true

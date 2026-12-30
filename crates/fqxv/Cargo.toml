@@ -1,38 +1,38 @@
 [package]
 name = "fqxv"
-description = "Reference-free FASTQ archiver — container format library"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+description = "Reference-free FASTQ archiver — container format library"
 repository.workspace = true
-authors.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[lints]
-workspace = true
-
 [dependencies]
 fqxv-bytes.workspace = true
-fqxv-dna.workspace = true
-fqxv-rans.workspace = true
-fqxv-range.workspace = true
-fqxv-fqzcomp.workspace = true
-fqxv-tokenizer.workspace = true
-fqxv-seq.workspace = true
-fqxv-reorder.workspace = true
-fqxv-lroverlap.workspace = true
-fqxv-shortref.workspace = true
-fqxv-qtable.workspace = true
 fqxv-crypt.workspace = true
+fqxv-dna.workspace = true
+fqxv-fqzcomp.workspace = true
+fqxv-lroverlap.workspace = true
+fqxv-qtable.workspace = true
+fqxv-range.workspace = true
+fqxv-rans.workspace = true
+fqxv-reorder.workspace = true
+fqxv-seq.workspace = true
+fqxv-shortref.workspace = true
+fqxv-tokenizer.workspace = true
+memchr.workspace = true
+noodles-fastq.workspace = true
 rayon.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-noodles-fastq.workspace = true
-memchr.workspace = true
-xxhash-rust.workspace = true
 tracing.workspace = true
+xxhash-rust.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[lints]
+workspace = true

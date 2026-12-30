@@ -1,115 +1,115 @@
 [package]
 name = "fqxv-fuzz"
 version = "0.0.0"
-publish = false
 edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[[bin]]
+bench = false
+doc = false
+name = "container"
+path = "fuzz_targets/container.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "container_records"
+path = "fuzz_targets/container_records.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "rans"
+path = "fuzz_targets/rans.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "tokenizer"
+path = "fuzz_targets/tokenizer.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "seq"
+path = "fuzz_targets/seq.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "matchcm"
+path = "fuzz_targets/matchcm.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "fqzcomp"
+path = "fuzz_targets/fqzcomp.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "reorder"
+path = "fuzz_targets/reorder.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "lroverlap"
+path = "fuzz_targets/lroverlap.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "shortref"
+path = "fuzz_targets/shortref.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "shortref_reference"
+path = "fuzz_targets/shortref_reference.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "qtable"
+path = "fuzz_targets/qtable.rs"
+test = false
+
+[dependencies]
+fqxv = { path = "../crates/fqxv" }
+fqxv-fqzcomp = { path = "../crates/fqxv-fqzcomp" }
+fqxv-lroverlap = { path = "../crates/fqxv-lroverlap" }
+fqxv-qtable = { path = "../crates/fqxv-qtable" }
+fqxv-rans = { path = "../crates/fqxv-rans" }
+fqxv-reorder = { path = "../crates/fqxv-reorder" }
+fqxv-seq = { path = "../crates/fqxv-seq" }
+fqxv-shortref = { path = "../crates/fqxv-shortref" }
+fqxv-tokenizer = { path = "../crates/fqxv-tokenizer" }
+libfuzzer-sys = "0.4"
 
 # Standalone from the parent workspace: fuzzing needs a nightly toolchain and
 # sanitizer instrumentation, so it must not be pulled into the stable
 # `cargo build --workspace` / MSRV checks.
 [workspace]
 
-[package.metadata]
-cargo-fuzz = true
-
-[dependencies]
-libfuzzer-sys = "0.4"
-fqxv = { path = "../crates/fqxv" }
-fqxv-rans = { path = "../crates/fqxv-rans" }
-fqxv-tokenizer = { path = "../crates/fqxv-tokenizer" }
-fqxv-seq = { path = "../crates/fqxv-seq" }
-fqxv-fqzcomp = { path = "../crates/fqxv-fqzcomp" }
-fqxv-reorder = { path = "../crates/fqxv-reorder" }
-fqxv-lroverlap = { path = "../crates/fqxv-lroverlap" }
-fqxv-shortref = { path = "../crates/fqxv-shortref" }
-fqxv-qtable = { path = "../crates/fqxv-qtable" }
-
 [profile.release]
 debug = 1
 
 # One binary per public decode entry point. `decode` must never panic or abort on
 # any input — libFuzzer flags a panic/abort/OOM as a crash.
-
-[[bin]]
-name = "container"
-path = "fuzz_targets/container.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "container_records"
-path = "fuzz_targets/container_records.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "rans"
-path = "fuzz_targets/rans.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "tokenizer"
-path = "fuzz_targets/tokenizer.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "seq"
-path = "fuzz_targets/seq.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "matchcm"
-path = "fuzz_targets/matchcm.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fqzcomp"
-path = "fuzz_targets/fqzcomp.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "reorder"
-path = "fuzz_targets/reorder.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "lroverlap"
-path = "fuzz_targets/lroverlap.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "shortref"
-path = "fuzz_targets/shortref.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "shortref_reference"
-path = "fuzz_targets/shortref_reference.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "qtable"
-path = "fuzz_targets/qtable.rs"
-test = false
-doc = false
-bench = false

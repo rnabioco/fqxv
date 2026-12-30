@@ -6,82 +6,74 @@ members = ["crates/*"]
 
 [workspace.package]
 version = "0.9.0"
+authors = ["Jay Hesselberth <jay.hesselberth@gmail.com>"]
 edition = "2024"
 rust-version = "1.95"
-license = "MIT OR Apache-2.0"
 repository = "https://github.com/rnabioco/fqxv"
-authors = ["Jay Hesselberth <jay.hesselberth@gmail.com>"]
-keywords = ["fastq", "compression", "bioinformatics", "genomics", "rans"]
+license = "MIT OR Apache-2.0"
+keywords = ["bioinformatics", "compression", "fastq", "genomics", "rans"]
 categories = ["compression", "science"]
 
 [workspace.dependencies]
+fqxv = { path = "crates/fqxv", version = "0.9.0" }
 # Internal crates (path + version so they can be published independently).
 fqxv-align = { path = "crates/fqxv-align", version = "0.9.0" }
 fqxv-bytes = { path = "crates/fqxv-bytes", version = "0.9.0" }
-fqxv-dna = { path = "crates/fqxv-dna", version = "0.9.0" }
-fqxv-rans = { path = "crates/fqxv-rans", version = "0.9.0" }
-fqxv-range = { path = "crates/fqxv-range", version = "0.9.0" }
-fqxv-fqzcomp = { path = "crates/fqxv-fqzcomp", version = "0.9.0" }
-fqxv-tokenizer = { path = "crates/fqxv-tokenizer", version = "0.9.0" }
-fqxv-seq = { path = "crates/fqxv-seq", version = "0.9.0" }
-fqxv-reorder = { path = "crates/fqxv-reorder", version = "0.9.0" }
-fqxv-lroverlap = { path = "crates/fqxv-lroverlap", version = "0.9.0" }
-fqxv-shortref = { path = "crates/fqxv-shortref", version = "0.9.0" }
-fqxv-qtable = { path = "crates/fqxv-qtable", version = "0.9.0" }
 fqxv-crypt = { path = "crates/fqxv-crypt", version = "0.9.0" }
-fqxv = { path = "crates/fqxv", version = "0.9.0" }
+fqxv-dna = { path = "crates/fqxv-dna", version = "0.9.0" }
+fqxv-fqzcomp = { path = "crates/fqxv-fqzcomp", version = "0.9.0" }
+fqxv-lroverlap = { path = "crates/fqxv-lroverlap", version = "0.9.0" }
+fqxv-qtable = { path = "crates/fqxv-qtable", version = "0.9.0" }
+fqxv-range = { path = "crates/fqxv-range", version = "0.9.0" }
+fqxv-rans = { path = "crates/fqxv-rans", version = "0.9.0" }
+fqxv-reorder = { path = "crates/fqxv-reorder", version = "0.9.0" }
+fqxv-seq = { path = "crates/fqxv-seq", version = "0.9.0" }
+fqxv-shortref = { path = "crates/fqxv-shortref", version = "0.9.0" }
+fqxv-tokenizer = { path = "crates/fqxv-tokenizer", version = "0.9.0" }
 
-# Shared third-party deps, versions pinned once here.
-rayon = "1.10"
-tempfile = "3"
-thiserror = "2"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
-noodles-fastq = "0.24"
-noodles-bgzf = "0.53"
-memchr = "2"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
-flate2 = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-tabled = "0.22"
-indicatif = "0.18"
 ctrlc = { version = "3", features = ["termination"] }
+flate2 = "1"
+indicatif = "0.18"
 # fqxv-cli only: to leave SIGHUP ignored under `nohup`.
 libc = "0.2"
-owo-colors = "4"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
 # fqxv-cli only: checksums of the source files, to match lists that others publish.
 md-5 = "0.11"
+memchr = "2"
+noodles-bgzf = "0.53"
+noodles-fastq = "0.24"
+owo-colors = "4"
 # Python bindings (fqxv-python cdylib only). Features are selected per-crate;
 # fqxv-python re-enables `macros` (a dropped default) alongside abi3/extension-module.
 pyo3 = { version = "0.30", default-features = false }
 # Build-script half of pyo3, used by fqxv-python/build.rs for the macOS
 # extension-module link args. Keep in lockstep with the pyo3 version above.
 pyo3-build-config = "0.30"
+# Shared third-party deps, versions pinned once here.
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tabled = "0.22"
+tempfile = "3"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 # fqxv-crypt only: real cryptographic dependencies, a deliberate exception to
 # this workspace's clean-room policy (see THIRD-PARTY-NOTICES.md). No other
 # crate depends on these directly.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
-argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"
-zeroize = { version = "1", features = ["derive"] }
 # fqxv-cli only: hidden-terminal-input passphrase prompt.
 rpassword = "8"
+zeroize = { version = "1", features = ["derive"] }
 
+criterion = { version = "0.8", features = ["html_reports"] }
 # Dev/bench deps.
 proptest = "1"
-criterion = { version = "0.8", features = ["html_reports"] }
-
-[workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "forbid"
-missing_debug_implementations = "warn"
-missing_docs = "warn"
-unreachable_pub = "warn"
-# Set by `cargo fuzz`; `crc_holds` in `crates/fqxv/src/crc.rs` looks at it.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -91,17 +83,36 @@ cast_possible_truncation = "allow"
 # index loops read clearer than zipped iterators here.
 needless_range_loop = "allow"
 
-# Optimized release build: fat LTO + single codegen unit for maximum performance.
-[profile.release]
-opt-level = 3
-strip = true
-lto = "fat"
-panic = "abort"
-codegen-units = 1
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+# Set by `cargo fuzz`; `crc_holds` in `crates/fqxv/src/crc.rs` looks at it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "forbid"
+
+# `cargo bench` uses [profile.bench], which does NOT inherit [profile.release]
+# by default. Pin it so microbenchmarks measure the same codegen (fat LTO,
+# single codegen unit) that ships. strip=false keeps symbols for criterion.
+[profile.bench]
+inherits = "release"
+strip = false
 
 # Fast dev builds, but with optimized third-party crates so tests/benches run
 # at a reasonable speed.
 [profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.fqxv]
+opt-level = 2
+
+[profile.dev.package.fqxv-align]
+opt-level = 2
+
+[profile.dev.package.fqxv-bytes]
+opt-level = 2
+
+[profile.dev.package.fqxv-crypt]
 opt-level = 2
 
 # The `*` glob above optimizes external deps but NOT workspace members, so our own
@@ -113,39 +124,45 @@ opt-level = 2
 # opt-levels; only wall-clock moves.
 [profile.dev.package.fqxv-dna]
 opt-level = 2
-[profile.dev.package.fqxv-align]
-opt-level = 2
-[profile.dev.package.fqxv-bytes]
-opt-level = 2
-[profile.dev.package.fqxv-rans]
-opt-level = 2
-[profile.dev.package.fqxv-range]
-opt-level = 2
+
 [profile.dev.package.fqxv-fqzcomp]
 opt-level = 2
-[profile.dev.package.fqxv-tokenizer]
-opt-level = 2
-[profile.dev.package.fqxv-seq]
-opt-level = 2
-[profile.dev.package.fqxv-reorder]
-opt-level = 2
+
 [profile.dev.package.fqxv-lroverlap]
 opt-level = 2
-[profile.dev.package.fqxv-shortref]
-opt-level = 2
+
 [profile.dev.package.fqxv-qtable]
 opt-level = 2
-[profile.dev.package.fqxv-crypt]
-opt-level = 2
-[profile.dev.package.fqxv]
+
+[profile.dev.package.fqxv-range]
 opt-level = 2
 
-# `cargo bench` uses [profile.bench], which does NOT inherit [profile.release]
-# by default. Pin it so microbenchmarks measure the same codegen (fat LTO,
-# single codegen unit) that ships. strip=false keeps symbols for criterion.
-[profile.bench]
+[profile.dev.package.fqxv-rans]
+opt-level = 2
+
+[profile.dev.package.fqxv-reorder]
+opt-level = 2
+
+[profile.dev.package.fqxv-seq]
+opt-level = 2
+
+[profile.dev.package.fqxv-shortref]
+opt-level = 2
+
+[profile.dev.package.fqxv-tokenizer]
+opt-level = 2
+
+# Optimized release build: fat LTO + single codegen unit for maximum performance.
+[profile.release]
+opt-level = 3
+strip = true
+lto = "fat"
+panic = "abort"
+codegen-units = 1
+
+# Distribution profile used by the release workflow.
+[profile.dist]
 inherits = "release"
-strip = false
 
 # Release build with symbols preserved — for samply/perf/flamegraph on
 # release-speed code. Debuginfo split into a sidecar so the binary stays small.
@@ -156,7 +173,3 @@ split-debuginfo = "packed"
 strip = false
 lto = false
 codegen-units = 16
-
-# Distribution profile used by the release workflow.
-[profile.dist]
-inherits = "release"
