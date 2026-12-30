@@ -58,8 +58,8 @@ CoLoRd needs less memory. The default compresses faster than it on two of the fo
 and `--fast` on all four. See the [benchmarks](docs/benchmarks.md#long-read-speed).
 
 **The default's ratio costs memory and time.** On a 30x human genome, 32 threads, it made
-a 10.0 GB archive with a peak of 35 GB of memory in about 22 minutes; `--fast` made a
-31.6 GB one with 9.8 GB in about 5 (one run each). Use `--fast` on smaller
+a 10.0 GB archive with a peak of 35 GB of memory in about 15 minutes; `--fast` made a
+31.6 GB one with 10 GB in about 5 (one run each). Use `--fast` on smaller
 machines.
 
 Pure Rust, no external or C compressor.
