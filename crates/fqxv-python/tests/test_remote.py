@@ -9,8 +9,8 @@ Serves a locally-built ``.fqxv`` from an in-process HTTP server that honours
 * handles a too-short first tail with exactly one extra round trip, and
 * rejects a corrupted range via the per-stream CRC.
 
-Standard-library only (``http.server`` + ``urllib``); the async path is skipped
-when neither httpx nor aiohttp is importable.
+Standard-library only (``http.server`` + ``urllib``); ``test_async.py`` covers an async
+client.
 
 Run after ``maturin develop``:  pytest crates/fqxv-python/tests/test_remote.py
 """
