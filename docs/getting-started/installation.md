@@ -9,9 +9,17 @@
 `fqxv` is packaged on [Bioconda](https://bioconda.github.io/), which is the
 easiest way to get it.
 
-With [pixi](https://pixi.sh):
+With [pixi](https://pixi.sh), to install the command for your user:
 
 ```bash
+pixi global install -c conda-forge -c bioconda fqxv
+```
+
+To add it to a pixi project instead, the project has to list the `bioconda` channel, or
+`pixi add` fails with `requested unavailable channel`:
+
+```bash
+pixi workspace channel add bioconda
 pixi add bioconda::fqxv
 ```
 
@@ -32,6 +40,9 @@ Or declare it in a `pixi.toml` / `environment.yml`:
 
 ```toml
 # pixi.toml
+[workspace]
+channels = ["conda-forge", "bioconda"]
+
 [dependencies]
 fqxv = { version = "==0.9.0", channel = "bioconda" }
 ```
