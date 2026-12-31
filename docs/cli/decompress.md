@@ -1,15 +1,17 @@
 # fqxv decompress
 
 Restore FASTQ from a `.fqxv` archive to a file, to split mate files, or
-streamed to stdout for a pipe. Choose one destination (`-o`, `--split`, or `-Z`). A
-`decompress` with none of these is an error, to keep reads off your terminal.
+streamed to stdout for a pipe. Name a destination with `-o`, `--split` or `-Z`, or name
+none and the reads go to the current directory under the archive's name: `s.fqxv` gives
+`s_1.fastq.gz` and `s_2.fastq.gz` for paired reads (the recorded slot labels), and
+`s.fastq.gz` for single-end. An archive read from stdin needs a destination.
 
 ![fqxv decompress demo](../images/decompress.gif)
 
 ## Usage
 
 ```bash
-fqxv decompress <INPUT> (-o <OUTPUT> | --split <PREFIX> | -Z)
+fqxv decompress <INPUT> [-o <OUTPUT> | --split <PREFIX> | -Z]
 ```
 
 ## Arguments
@@ -26,7 +28,7 @@ fqxv decompress <INPUT> (-o <OUTPUT> | --split <PREFIX> | -Z)
 | `-Z, --stdout` | Stream interleaved, always-raw FASTQ to stdout (for piping into an aligner). Required to write to stdout. |
 | `--split <PREFIX>` | Restore separate per-spot files: `<PREFIX>_R1.fastq.gz … _R<G>.fastq.gz` (block-gzip by default), or the slot labels recorded in the archive. |
 | `--mate-style <auto\|r\|num>` | `--split` labels: `auto` → the recorded slot labels, else `_R1`,`_R2`,… (default); `r` → always `_R1`,`_R2`,…; `num` → always `_1`,`_2`,…. |
-| `--no-gzip` | Write plain `.fastq` for `--split` instead of the default `.fastq.gz`. |
+| `--no-gzip` | Write plain `.fastq` for `--split` and the default outputs instead of `.fastq.gz`. |
 | `--fasta` | Write FASTA instead of FASTQ. Quality scores are not decoded, which is much faster. For k-mer counters, classifiers and aligners that ignore base qualities. See [below](#sequence-only-decode-fasta). |
 | `--recover` | Best-effort decode of a corrupted archive: skip damaged blocks and write the rest. See [below](#recovering-a-corrupted-archive). |
 | `--any-order` | Let reads come out as they are stored. Only matters for long-read archives whose reads were grouped; see [below](#grouped-long-read-archives). |
@@ -37,7 +39,8 @@ fqxv decompress <INPUT> (-o <OUTPUT> | --split <PREFIX> | -Z)
 
 `--output`, `--split`, and `--stdout` are mutually exclusive, as are `--split` and
 `--recover`; `--fasta` cannot be combined with `--split` or `--recover`.
-`--mate-style` / `--no-gzip` apply only with `--split`, and are refused with `-o` or `-Z`.
+`--mate-style` / `--no-gzip` apply to `--split` and the default outputs, and are refused
+with `-o` or `-Z`.
 
 ## Examples
 

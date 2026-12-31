@@ -26,7 +26,7 @@ pub use container::{
     decompress_records, decompress_records_par, decompress_records_par_select,
     decompress_records_select, decompress_recover, decompress_split, estimate, expected_reads,
     inspect, peek, quality_needs_matches, quality_needs_sequence, quality_needs_table,
-    read_metadata, verify, verify_quick, verify_report, verify_roundtrip,
+    read_metadata, spot_name, verify, verify_quick, verify_report, verify_roundtrip,
 };
 pub use fqxv_crypt::KdfParams;
 pub use fqxv_fqzcomp::QualityBinning;

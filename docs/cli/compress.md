@@ -34,6 +34,7 @@ the same labels.
 | `--max-lossy` | Smallest archive, at the cost of quality detail: **changes the data**. Rounds quality scores to the coarsest table for the platform (2 levels for short reads, 4 for Nanopore, 5 for PacBio) and otherwise compresses as the default does. See [Choosing a mode](#choosing-a-mode). |
 | `--estimate [<FORMAT>]` | Predict the archive size and compression ratio from a sample of the input, then exit **without writing anything**. Bare `--estimate` prints the human report; `--estimate tsv` prints a two-line table (`file`, `input_bytes`, `est_fqxv_bytes`, `ratio`). Conflicts with `--verify`. See [Estimating compression](#estimating-compression). |
 | `--metadata <FILE>` | Store a JSON document of your own in the archive, compressed. `fqxv info` prints it. See [Source files and metadata](#source-files-and-metadata). |
+| `--allow-mismatched-names` | Compress files given together even if their first reads are named differently. Without it they are refused, since they are then usually not mates: two samples matched by one glob, for instance. |
 | `--threads <N>` | Worker threads (default 0 = all available cores). |
 
 ### Advanced options
