@@ -20,6 +20,7 @@ clap.workspace = true
 ctrlc.workspace = true
 flate2.workspace = true
 fqxv.workspace = true
+console.workspace = true
 indicatif.workspace = true
 md-5.workspace = true
 memchr.workspace = true
