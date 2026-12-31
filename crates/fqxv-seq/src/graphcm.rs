@@ -68,7 +68,7 @@ use fqxv_dna::{BASE_LUT, SYM2BASE};
 use fqxv_range::{Decoder, Encoder, prefetch};
 
 use crate::matchcm::{read_exceptions, write_exceptions, zeroed};
-use crate::{ByteReader, Error, Result, log2_floor};
+use crate::{ByteReader, Error, OVERRUN, Result, log2_floor};
 
 const VERSION: u8 = 2;
 
@@ -114,6 +114,10 @@ trait Coder {
     const ENCODES: bool;
     /// Code a binary event whose probability of `true` is `p / 65536`.
     fn flag(&mut self, p: u32, known: bool) -> bool;
+    /// Whether the stream ended before what has been read from it.
+    fn overrun(&self) -> bool {
+        false
+    }
 }
 
 impl Coder for Encoder {
@@ -134,6 +138,10 @@ impl Coder for Decoder<'_> {
     #[inline(always)]
     fn flag(&mut self, p: u32, _known: bool) -> bool {
         self.decode_bit(p, 16) == 1
+    }
+    #[inline]
+    fn overrun(&self) -> bool {
+        Decoder::overrun(self)
     }
 }
 
@@ -1227,7 +1235,8 @@ impl<C: Coder> Lane<C> {
         self.next == self.reads.len()
     }
 
-    /// Code the next `budget` bases, fewer if the lane ends.
+    /// Code the next `budget` bases, fewer if the lane ends. A lane whose stream has
+    /// ended before its bases is done.
     #[inline(always)]
     fn step(&mut self, t: &Table, mut budget: usize) {
         let Lane {
@@ -1240,6 +1249,9 @@ impl<C: Coder> Lane<C> {
             start,
             pos,
         } = self;
+        if io.overrun() {
+            *next = reads.len();
+        }
         while *next < reads.len() {
             let len = reads[*next] as usize;
             if *pos == 0 {
@@ -1790,6 +1802,9 @@ fn decode_on(src: &[u8], fast: bool) -> Result<(Vec<u32>, Vec<u8>)> {
     let mut table = Table::new(bits)?;
     let lanes = run(&mut table, first, plans.collect(), fast);
     drop(table);
+    if lanes.iter().any(|l| l.io.overrun()) {
+        return Err(OVERRUN);
+    }
     let starts: Vec<usize> = lens
         .iter()
         .scan(0, |at, &l| {
@@ -2016,6 +2031,42 @@ mod tests {
 
     /// Headers that ask for more than the stream can hold are refused before anything
     /// is allocated.
+    /// A payload may hold far fewer bases than the bound on bases per byte allows.
+    #[test]
+    fn a_payload_that_ends_early_is_refused() {
+        let mut coded = vec![VERSION, 18, 12, 1];
+        write_lens(&mut coded, &[1000, 3_000_000, 1000]);
+        fqxv_bytes::write_varint(&mut coded, 0);
+        fqxv_bytes::write_varint(&mut coded, 400);
+        coded.extend_from_slice(&[0x5a; 400]);
+        let e = decode(&coded).unwrap_err();
+        assert!(
+            matches!(e, Error::Malformed(m) if m.contains("payload ends")),
+            "{e}"
+        );
+
+        let (lens, seq) = reads(3, 4_000, 20, 1_000, 12);
+        let coded = encode(&lens, &seq).unwrap();
+        assert!(decode(&coded).is_ok());
+        // Take the last byte of the first lane.
+        let n = usize::from(coded[3]);
+        assert!(n > 1);
+        let mut at = Vec::new();
+        write_lens(&mut at, &lens);
+        let sizes = 4 + at.len() + 1;
+        let mut r = ByteReader::new(&coded[sizes..]);
+        let mut size: Vec<u64> = (0..n).map(|_| r.varint().unwrap()).collect();
+        let first = size[0] as usize;
+        size[0] -= 1;
+        let mut cut = coded[..sizes].to_vec();
+        for &s in &size {
+            fqxv_bytes::write_varint(&mut cut, s);
+        }
+        cut.extend_from_slice(&r.rest()[..first - 1]);
+        cut.extend_from_slice(&r.rest()[first..]);
+        assert!(decode(&cut).is_err());
+    }
+
     #[test]
     fn oversized_claims_are_refused() {
         let header = |p: [u8; 4], lens: &[u32]| {

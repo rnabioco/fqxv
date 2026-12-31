@@ -19,10 +19,10 @@
 //! Everything is integer arithmetic on tables that are built identically on both
 //! sides, so a stream decodes to the same bytes on any platform.
 
-use fqxv_range::{Decoder, Encoder, prefetch};
+use fqxv_range::{Decoder, Encoder, OVERRUN_CHECK, prefetch};
 
 use crate::binmix::QCtx;
-use crate::{Error, Result, base_code};
+use crate::{Error, OVERRUN, Result, base_code};
 
 /// Number of context tables.
 const TIERS: usize = 4;
@@ -807,7 +807,10 @@ fn decode_reads(
         (o, out) = out.split_at_mut(l);
         let (head, nodes) = (model.layout.head, model.layout.nodes);
         let mut f = Features::new(s, alphabet.quant, &buckets, head, nodes);
-        for slot in o {
+        for (i, slot) in o.iter_mut().enumerate() {
+            if i.is_multiple_of(OVERRUN_CHECK) && dec.overrun() {
+                return Err(OVERRUN);
+            }
             let c = f.context();
             model.prefetch(&c);
             let sym = model.symbol(&mut dec, &c, None, 0);
@@ -819,7 +822,7 @@ fn decode_reads(
             f.advance(b - alphabet.qmin);
         }
     }
-    Ok(())
+    crate::ended(&dec)
 }
 
 #[cfg(test)]

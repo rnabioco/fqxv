@@ -6841,3 +6841,38 @@ fn levels_keep_their_settings() {
         assert_eq!(of(level as u8), expected, "level {level}");
     }
 }
+
+/// Nine bytes can claim any number of bases, so what a block may hold bounds them too.
+#[test]
+fn an_order_k_stream_cannot_claim_more_than_a_block_holds() {
+    let claim = |lens: &[u32]| {
+        // Version, order and no hashed tier.
+        let mut s = vec![SEQ_METHOD_ORDERK, 1, 4, 0, 0];
+        fqxv_bytes::write_lens(&mut s, lens);
+        fqxv_bytes::write_varint(&mut s, 0); // no exceptions
+        s.resize(s.len() + (1 << 20), 0x5a);
+        decode_sequence_stream(&s, None).unwrap_err().to_string()
+    };
+    let e = claim(&[1 << 30, 1 << 30, 1]);
+    assert!(e.contains("more bases than expected"), "{e}");
+}
+
+/// A fuzzer's favourite: one length of a small block raised to hundreds of megabases.
+/// The decoders used to go on for minutes past the end of their payloads.
+#[test]
+fn a_block_whose_lengths_outrun_its_streams_is_refused() {
+    let lens = [100u32, 200_000_000, 100];
+    let mut seq = vec![SEQ_METHOD_ORDERK, 1, 4, 0, 0];
+    fqxv_bytes::write_lens(&mut seq, &lens);
+    fqxv_bytes::write_varint(&mut seq, 0);
+    seq.resize(seq.len() + 40_000, 0x5a);
+    let e = decode_sequence_stream(&seq, None).unwrap_err().to_string();
+    assert!(e.contains("payload ends"), "{e}");
+
+    // Version, no binning, positional contexts, two symbols.
+    let mut qual = vec![2, 0, 0, 2, b'#', b'F'];
+    fqxv_bytes::write_lens(&mut qual, &lens);
+    qual.resize(qual.len() + 80, 0x5a);
+    let e = decode_block_quality(&qual, &[]).unwrap_err().to_string();
+    assert!(e.contains("payload ends"), "{e}");
+}

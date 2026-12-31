@@ -29,7 +29,7 @@
 use fqxv_bytes::{read_varint, write_varint};
 use fqxv_range::{Decoder, Encoder};
 
-use crate::{Error, Result};
+use crate::{Error, OVERRUN, Result};
 
 // --- adaptive binary model over the range coder ------------------------------
 
@@ -788,6 +788,9 @@ pub fn decode_raw(buf: &[u8], n: usize) -> Result<Vec<u8>> {
         .map_err(|_| Error::Malformed("reflzma: output too large to allocate"))?;
 
     while out.len() < n {
+        if dec.overrun() {
+            return Err(OVERRUN);
+        }
         let pos = out.len();
         let prev_byte = if pos > 0 { out[pos - 1] } else { 0 };
         if m.is_match[state].decode(&mut dec) == 0 {
@@ -844,6 +847,9 @@ pub fn decode_raw(buf: &[u8], n: usize) -> Result<Vec<u8>> {
             let b = out[start + i];
             out.push(b);
         }
+    }
+    if dec.overrun() {
+        return Err(OVERRUN);
     }
     Ok(out)
 }
@@ -926,6 +932,15 @@ mod tests {
         let (out_lens, out_seq) = decode(&coded).expect("decode");
         assert_eq!(out_lens, lens, "lens mismatch");
         assert_eq!(out_seq, seq, "seq mismatch");
+    }
+
+    #[test]
+    fn a_payload_that_ends_early_is_refused() {
+        let seq = b"ACGTTGCAAC".repeat(50);
+        let coded = encode_raw(&seq);
+        assert_eq!(decode_raw(&coded, seq.len()).unwrap(), seq);
+        assert!(decode_raw(&coded[..coded.len() - 1], seq.len()).is_err());
+        assert!(decode_raw(&[0; 40], 1 << 24).is_err());
     }
 
     #[test]

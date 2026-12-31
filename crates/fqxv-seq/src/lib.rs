@@ -32,7 +32,7 @@
 
 use fqxv_bytes::{ReaderError, read_lens, write_lens, write_varint};
 use fqxv_dna::{BASE_LUT, SYM2BASE};
-use fqxv_range::{Decoder, Encoder, prefetch};
+use fqxv_range::{Decoder, Encoder, OVERRUN_CHECK, prefetch};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use thiserror::Error;
 
@@ -68,12 +68,12 @@ pub mod matchcm;
 
 const FORMAT_VERSION: u8 = 1;
 
-/// Loose upper bound on bases the range coder can emit per compressed byte, used
-/// as a decompression-bomb guard in [`decode`]. The adaptive model caps its
-/// total frequency at `1<<13`, so with 4 symbols the most-skewed base still
-/// costs ~0.0005 bits (~15k bases/byte is the true ceiling); this leaves a wide
-/// margin so legitimate streams never trip it.
-const MAX_BASES_PER_BYTE: usize = 1 << 18;
+/// Upper bound on bases per payload byte, the decompression-bomb guard. A model's total
+/// is at most `1 << 13`, of which the other four symbols keep one each, so a base costs
+/// at least 0.0007 bits (11.4k bases per byte).
+const MAX_BASES_PER_BYTE: usize = 1 << 14;
+/// What a decoder reports when a stream ends before the symbols it declares.
+const OVERRUN: Error = Error::Malformed("payload ends before the declared bases");
 /// Largest context order (4^11 contexts ≈ 4.2M models).
 const MAX_ORDER: usize = 11;
 /// Largest hashed high-order tier order. `2 * MAX_HASH_ORDER` bits must fit the
@@ -542,11 +542,9 @@ pub fn decode_bounded(
     if total > max_bases {
         return Err(Error::Malformed("more bases than expected"));
     }
-    // Decompression-bomb guard. The range model caps its total frequency at
-    // `1<<13`, so with 4 nucleotide symbols the coder emits at most ~15k bases
-    // per compressed byte. A header that declares far more output than the
-    // payload could possibly encode is malformed — reject before allocating or
-    // looping so a tiny stream can't request a terabyte-scale decode.
+    // Decompression-bomb guard, see `MAX_BASES_PER_BYTE`. A header that declares more
+    // output than the payload could possibly encode is malformed — reject before
+    // allocating or looping so a tiny stream can't request a terabyte-scale decode.
     let max_plausible = payload_len
         .saturating_mul(MAX_BASES_PER_BYTE)
         .saturating_add(MAX_BASES_PER_BYTE);
@@ -585,7 +583,10 @@ pub fn decode_bounded(
         .map_err(|_| Error::Malformed("declared total length too large to allocate"))?;
     let mut ctx = 0usize;
     for &l in &lens {
-        for _ in 0..l {
+        for i in 0..l as usize {
+            if i.is_multiple_of(OVERRUN_CHECK) && dec.overrun() {
+                return Err(OVERRUN);
+            }
             // The bases ahead are unknown, but the contexts they can lead to are
             // few: the 16 dense models two bases ahead are adjacent (three or
             // four cache lines), and the hashed tier has 4 slots one base ahead.
@@ -651,6 +652,9 @@ pub fn decode_bounded(
                 ctx = ((ctx << 2) | sym) & top_mask;
             }
         }
+    }
+    if dec.overrun() {
+        return Err(OVERRUN);
     }
     // Restore rarer non-ACGT bytes verbatim (N was already emitted).
     for (pos, byte) in exceptions {
@@ -1012,6 +1016,46 @@ mod tests {
         assert!(decode_bounded(&buf, 2, 12).is_ok());
         assert!(decode_bounded(&buf, 1, 12).is_err());
         assert!(decode_bounded(&buf, 2, 11).is_err());
+    }
+
+    /// One damaged length can claim gigabases, which used to be made up from what a model
+    /// predicts past the end of the payload.
+    #[test]
+    fn a_payload_that_ends_early_is_refused() {
+        let seq: Vec<u8> = (0..5000u32)
+            .map(|i| b"ACGT"[(i.wrapping_mul(0x9E37_79B9) >> 30) as usize])
+            .collect();
+        for buf in [
+            encode(&[2000, 3000], &seq, 6).unwrap(),
+            encode_hashed(&[2000, 3000], &seq, 4, 8, 10).unwrap(),
+        ] {
+            assert!(decode(&buf).is_ok());
+            assert!(decode(&buf[..buf.len() - 1]).is_err());
+            // The same stream with another second length.
+            let mut lens = Vec::new();
+            write_lens(&mut lens, &[2000, 3000]);
+            let mut claims = buf[..4].to_vec();
+            write_lens(&mut claims, &[2000, 1_000_000]);
+            claims.extend_from_slice(&buf[4 + lens.len()..]);
+            let e = decode(&claims).unwrap_err();
+            assert!(
+                matches!(e, Error::Malformed(m) if m.contains("payload ends")),
+                "{e}"
+            );
+        }
+    }
+
+    /// The densest stream there is stays within the bound on bases per byte.
+    #[test]
+    fn the_most_repetitive_block_decodes() {
+        let seq = vec![b'A'; 20_000_000];
+        for buf in [
+            encode(&[20_000_000], &seq, 11).unwrap(),
+            encode_hashed(&[20_000_000], &seq, 11, 16, 22).unwrap(),
+        ] {
+            assert!(seq.len() / buf.len() > 5_000, "{} bytes", buf.len());
+            assert!(decode(&buf).unwrap().1 == seq);
+        }
     }
 
     // #142: the model tables must be refit to the declared length on decode. A
