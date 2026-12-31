@@ -156,9 +156,13 @@ jobs:
       - run: cargo build -p fqxv-cli
       - name: Build and install the bindings
         run: |
-          uv pip install --system maturin pytest
+          uv pip install --system maturin pytest httpx mypy==2.5.0
           maturin build --out dist --manifest-path crates/fqxv-python/Cargo.toml
           uv pip install --system dist/*.whl
+      # `ty` reads `_fqxv.pyi` and takes it on trust. This compares it, and the rest of
+      # the package, with what the built module really exports.
+      - name: Check the stubs against the module
+        run: python -m mypy.stubtest fqxv --allowlist crates/fqxv-python/stubtest-allowlist.txt
       - name: Smoke-test the bindings
         env:
           FQXV_BIN: target/debug/fqxv
@@ -170,7 +174,7 @@ jobs:
           FQXV_BIN: target/debug/fqxv
         run: |
           uv venv -p 3.9 py39
-          uv pip install -p py39 pytest dist/*.whl
+          uv pip install -p py39 pytest httpx dist/*.whl
           py39/bin/python -m pytest crates/fqxv-python/tests/ -v
 
   compat:
