@@ -258,3 +258,34 @@ fn archives_do_not_depend_on_threads() {
     }
     assert!(made[0] == made[1]);
 }
+
+#[test]
+fn a_default_name_goes_to_the_current_directory_or_to_the_one_given() {
+    let d = dir("default-place");
+    for sub in ["in", "work", "out"] {
+        fs::create_dir(d.join(sub)).unwrap();
+    }
+    fs::write(d.join("in/x_1.fastq"), READS).unwrap();
+    fs::write(d.join("in/x_2.fastq"), READS).unwrap();
+    let inputs = ["compress", "../in/x_1.fastq", "../in/x_2.fastq"];
+    ok(&d.join("work"), &inputs);
+    assert!(d.join("work/x.fqxv").is_file());
+    assert!(!d.join("in/x.fqxv").exists());
+    ok(&d.join("work"), &[&inputs[..], &["-o", "../out"]].concat());
+    assert!(d.join("out/x.fqxv").is_file());
+}
+
+#[test]
+fn an_archive_among_the_inputs_is_named_before_the_output_is() {
+    let d = dir("archive-input");
+    fs::write(d.join("x_1.fastq"), READS).unwrap();
+    ok(&d, &["compress", "x_1.fastq"]);
+    // As `x_*` gives them: the old archive would also be the default output.
+    let out = fqxv(&d, &["compress", "x_1.fastq", "x_1.fqxv"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        said.contains("x_1.fqxv is already an fqxv archive"),
+        "{said}"
+    );
+}

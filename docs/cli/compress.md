@@ -26,7 +26,7 @@ the same labels.
 
 | Option | Description |
 | --- | --- |
-| `-o, --output <PATH>` | Output `.fqxv` path. Defaults to the name of the first input with the FASTQ/gzip extension replaced by `.fqxv` (`reads.fastq.gz` → `reads.fqxv`), alongside the input. Required when reading from stdin (`-`). An archive cannot be written to stdout, so `-o -` is refused. |
+| `-o, --output <PATH>` | Output `.fqxv` path. Defaults to, in the current directory, the name of the first input with the FASTQ/gzip extension replaced by `.fqxv` (`reads.fastq.gz` → `reads.fqxv`). Mate files that differ only in `1`, `R2`, `I1` and the like lose that part too (`s_1.fastq.gz s_2.fastq.gz` → `s.fqxv`), as does a `001` left at the end. If `-o` names a directory, the archive goes there under that default name. Required when reading from stdin (`-`). An archive cannot be written to stdout, so `-o -` is refused. |
 | `-f, --force` | Overwrite the output archive if it already exists. By default `compress` refuses to clobber an existing file and errors before doing any work. |
 | `--verify` | After writing the archive, re-read and fully decode it to confirm it round-trips before reporting success. Recommended before you delete the source FASTQ. See [Verifying on write](#verifying-on-write). |
 | `--rm-source` | Delete the input files, but only once the archive has been compared with them and flushed to disk. Implies `--verify`. See [Deleting the source](#deleting-the-source). |

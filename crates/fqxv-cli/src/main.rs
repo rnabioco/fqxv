@@ -213,11 +213,12 @@ enum Command {
         /// interleaved per spot. Order is preserved for `--split`.
         #[arg(num_args = 1.., required = true)]
         inputs: Vec<PathBuf>,
-        /// Output `.fqxv` path (default: alongside the input).
+        /// Output `.fqxv` path or directory (default: the current directory).
         ///
         /// Defaults to the first input's name with the FASTQ/gzip extension
         /// replaced by `.fqxv` (`reads.fastq.gz` -> `reads.fqxv`), written
-        /// alongside the input. Required when the input is stdin (`-`).
+        /// to the current directory, or into `-o` if that is a directory; mate files lose the part that tells them apart
+        /// (`s_1.fastq s_2.fastq` -> `s.fqxv`). Required when the input is stdin (`-`).
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Overwrite the output archive if it already exists.
@@ -877,11 +878,15 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             if encrypt && reorders {
                 anyhow::bail!("--encrypt does not support --order any/shuffle");
             }
+            // Before the output is named, or an archive caught by a glob such as
+            // `sample_*` is reported as a clash with the output name instead.
+            refuse_archive_inputs(&inputs)?;
             let output = match output {
+                Some(dir) if dir.is_dir() => Some(dir.join(default_archive_name(&inputs)?)),
                 Some(p) => Some(p),
                 // Nothing is written, so stdin needs no name.
                 None if estimate.is_some() => None,
-                None => Some(default_archive_name(&inputs[0])?),
+                None => Some(default_archive_name(&inputs)?),
             };
             // Before the inputs are first read, so that a later change is noticed.
             let sources = match &output {
@@ -2863,6 +2868,23 @@ fn warn_held_in_memory(inputs: &[PathBuf]) {
     warn!("reordering reads holds the whole input in memory: {least}, and often much more");
 }
 
+/// Refuse an fqxv archive among the inputs of `compress`. Only regular files are
+/// looked at, since a pipe can be read once; what cannot be read is left for the
+/// compression itself to report.
+fn refuse_archive_inputs(inputs: &[PathBuf]) -> anyhow::Result<()> {
+    for path in inputs {
+        if is_stdin(path) || !path.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let mut start = [0u8; 4];
+        let read = File::open(path).and_then(|mut f| f.read_exact(&mut start));
+        if read.is_ok() && &start == b"FQXV" {
+            errors::refuse_other_formats(path, &start)?;
+        }
+    }
+    Ok(())
+}
+
 fn open_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
     decode_input(raw_input(path)?, path, None)
 }
@@ -3639,25 +3661,87 @@ fn member_labels_for(inputs: &[PathBuf]) -> Vec<String> {
     labels
 }
 
-/// Derive the default archive name from the first input: strip a gzip suffix and a
-/// FASTQ extension, append `.fqxv`, and keep it in the input's directory
-/// (`path/to/reads.fastq.gz` -> `path/to/reads.fqxv`). Errors on stdin (`-`), which
-/// has no name to derive from.
-fn default_archive_name(first: &Path) -> anyhow::Result<PathBuf> {
+/// Derive the default archive name from the inputs: the first one's name without
+/// its gzip suffix and FASTQ extension, plus `.fqxv`, without its directory
+/// (`path/to/reads.fastq.gz` -> `reads.fqxv`). Several inputs
+/// whose names differ only in the mate token also lose that token
+/// (`s_1.fastq.gz s_2.fastq.gz` -> `s.fqxv`). Errors on stdin (`-`), which has no
+/// name to derive from.
+fn default_archive_name(inputs: &[PathBuf]) -> anyhow::Result<PathBuf> {
+    let first = &inputs[0];
     if first.as_os_str() == "-" {
-        anyhow::bail!("reading FASTQ from stdin (-) has no name to derive from; pass -o/--output");
+        anyhow::bail!(
+            "reading FASTQ from stdin (-) has no name to derive from; pass -o/--output with a file name"
+        );
     }
-    let name = first
+    let stems: Vec<String> = inputs.iter().map(|p| fastq_stem(p)).collect();
+    let shared = name_without_mate(&stems);
+    let base = shared.as_deref().unwrap_or(&stems[0]);
+    let base = if base.is_empty() { "out" } else { base };
+    Ok(PathBuf::from(format!("{base}.fqxv")))
+}
+
+/// A file name without its gzip suffix and FASTQ extension.
+fn fastq_stem(path: &Path) -> String {
+    let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let base = name.strip_suffix(".gz").unwrap_or(&name);
-    let base = base
-        .strip_suffix(".fastq")
+    base.strip_suffix(".fastq")
         .or_else(|| base.strip_suffix(".fq"))
-        .unwrap_or(base);
-    let base = if base.is_empty() { "out" } else { base };
-    Ok(first.with_file_name(format!("{base}.fqxv")))
+        .unwrap_or(base)
+        .to_string()
+}
+
+/// The name that mate files share: `stems` with the one `_` or `.` separated part
+/// that differs between them taken out, if that part is a mate token (`1`, `R2`,
+/// `I1`) and differs in every one. A `001` left at the end, as Illumina's tools
+/// write it, goes too. `None` when the names are not such a set.
+fn name_without_mate(stems: &[String]) -> Option<String> {
+    fn is_separator(c: char) -> bool {
+        c == '_' || c == '.'
+    }
+    fn is_mate(token: &str) -> bool {
+        let digit = token.strip_prefix(['R', 'r', 'I', 'i']).unwrap_or(token);
+        digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit()
+    }
+    if stems.len() < 2 {
+        return None;
+    }
+    // Each part keeps the separator that follows it.
+    let parts: Vec<Vec<&str>> = stems
+        .iter()
+        .map(|s| s.split_inclusive(is_separator).collect())
+        .collect();
+    let first = &parts[0];
+    if parts.iter().any(|p| p.len() != first.len()) {
+        return None;
+    }
+    let mut differing = (0..first.len()).filter(|&i| parts.iter().any(|p| p[i] != first[i]));
+    let at = differing.next()?;
+    if differing.next().is_some() {
+        return None;
+    }
+    let mut tokens: Vec<&str> = parts
+        .iter()
+        .map(|p| p[at].trim_end_matches(is_separator))
+        .collect();
+    if !tokens.iter().all(|t| is_mate(t)) {
+        return None;
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
+    if tokens.len() != stems.len() {
+        return None;
+    }
+    let mut name = first[..at].concat();
+    let after = first[at + 1..].concat();
+    if after != "001" {
+        name.push_str(&after);
+    }
+    let name = name.trim_end_matches(is_separator);
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
@@ -3692,6 +3776,35 @@ mod tests {
         0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, b'B', b'C', 0x02,
         0x00, 0x5f, 0x00,
     ];
+
+    #[test]
+    fn default_archive_name_drops_the_mate_token() {
+        let name = |inputs: &[&str]| {
+            let inputs: Vec<PathBuf> = inputs.iter().map(PathBuf::from).collect();
+            default_archive_name(&inputs).unwrap()
+        };
+        let cases: &[(&[&str], &str)] = &[
+            (&["d/s.fastq.gz"], "s.fqxv"),
+            (&["s_1.fastq.gz"], "s_1.fqxv"),
+            (&["d/s_1.fastq.gz", "d/s_2.fastq.gz"], "s.fqxv"),
+            (&["s.R1.fq", "s.R2.fq"], "s.fqxv"),
+            (
+                &["s_S1_L001_R1_001.fastq.gz", "s_S1_L001_R2_001.fastq.gz"],
+                "s_S1_L001.fqxv",
+            ),
+            (&["s_I1.fq", "s_R1.fq", "s_R2.fq"], "s.fqxv"),
+            (&["s_R1_trimmed.fq", "s_R2_trimmed.fq"], "s_trimmed.fqxv"),
+            // Not a set of mates: the first name stands.
+            (&["a.fastq", "b.fastq"], "a.fqxv"),
+            (&["a_1.fq", "b_2.fq"], "a_1.fqxv"),
+            (&["s_1.fq", "s_1.fq"], "s_1.fqxv"),
+            (&["s_L001.fq", "s_L002.fq"], "s_L001.fqxv"),
+            (&["1.fq", "2.fq"], "1.fqxv"),
+        ];
+        for (inputs, expected) in cases {
+            assert_eq!(name(inputs), PathBuf::from(expected), "{inputs:?}");
+        }
+    }
 
     #[test]
     fn detects_bgzf_header() {
