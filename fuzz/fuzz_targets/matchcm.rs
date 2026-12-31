@@ -11,7 +11,10 @@ fuzz_target!(|data: &[u8]| {
         let mut s = vec![1, 8 + k % 25, sample % 4, 12, 1 + order % 6];
         s.extend_from_slice(&[2, 1, 0xE8, 0x07, 0]);
         s.extend_from_slice(payload);
-        let decoded = fqxv_seq::matchcm::decode(&s);
-        assert_eq!(decoded.expect("valid header").1.len(), 2000);
+        match fqxv_seq::matchcm::decode(&s) {
+            Ok((_, seq)) => assert_eq!(seq.len(), 2000),
+            // The header is valid, so all that can be wrong is a payload too short for it.
+            Err(e) => assert!(e.to_string().contains("payload ends"), "{e}"),
+        }
     }
 });

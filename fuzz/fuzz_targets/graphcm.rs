@@ -23,7 +23,10 @@ fuzz_target!(|data: &[u8]| {
             s.push(len as u8);
         }
         s.extend_from_slice(payload);
-        let decoded = fqxv_seq::graphcm::decode(&s);
-        assert_eq!(decoded.expect("valid header").1.len(), 10_000);
+        match fqxv_seq::graphcm::decode(&s) {
+            Ok((_, seq)) => assert_eq!(seq.len(), 10_000),
+            // The header is valid, so all that can be wrong is a payload too short for it.
+            Err(e) => assert!(e.to_string().contains("payload ends"), "{e}"),
+        }
     }
 });
