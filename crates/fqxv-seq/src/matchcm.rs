@@ -51,9 +51,9 @@
 
 use fqxv_bytes::{read_lens, write_lens, write_varint};
 use fqxv_dna::{BASE_LUT, SYM2BASE};
-use fqxv_range::{Decoder, Encoder};
+use fqxv_range::{Decoder, Encoder, OVERRUN_CHECK};
 
-use crate::{ByteReader, Error, Result, log2_floor};
+use crate::{ByteReader, Error, OVERRUN, Result, log2_floor};
 
 const VERSION: u8 = 1;
 
@@ -152,6 +152,10 @@ trait Coder {
     fn flag(&mut self, p: u32, known: bool) -> bool;
     /// Code a base under frequencies `f`, of which at least one is nonzero.
     fn base(&mut self, f: [u32; 4], known: usize) -> usize;
+    /// Whether the stream ended before what has been read from it.
+    fn overrun(&self) -> bool {
+        false
+    }
 }
 
 impl Coder for Encoder {
@@ -191,6 +195,10 @@ impl Coder for Decoder<'_> {
         }
         self.decode(if s == 0 { 0 } else { c[s - 1] }, f[s]);
         s
+    }
+    #[inline]
+    fn overrun(&self) -> bool {
+        Decoder::overrun(self)
     }
 }
 
@@ -486,7 +494,8 @@ impl Model {
         })
     }
 
-    /// Code every base. Afterwards the history holds the block's bases.
+    /// Code every base. Afterwards the history holds the block's bases, unless the stream
+    /// has ended before them.
     fn run<C: Coder>(&mut self, io: &mut C, lens: &[u32]) {
         let k = self.p.k;
         let kmask = u64::MAX >> (64 - 2 * k);
@@ -507,6 +516,9 @@ impl Model {
 
             while self.hist.n < end {
                 let i = self.hist.n;
+                if (i - start).is_multiple_of(OVERRUN_CHECK) && io.overrun() {
+                    return;
+                }
                 let known = usize::from(self.hist.buf[i] & 3);
 
                 // 1. Predict and code.
@@ -799,7 +811,11 @@ pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     let exceptions = read_exceptions(&mut r, total)?;
 
     let mut model = Model::new(p, zeroed(total)?)?;
-    model.run(&mut Decoder::new(r.rest()), &lens);
+    let mut dec = Decoder::new(r.rest());
+    model.run(&mut dec, &lens);
+    if dec.overrun() {
+        return Err(OVERRUN);
+    }
     let mut seq = model.hist.buf;
     for b in &mut seq {
         *b = SYM2BASE[usize::from(*b & 3)];
@@ -973,6 +989,25 @@ mod tests {
 
     /// Headers that ask for more than the stream can hold are refused before
     /// anything is allocated.
+    /// A payload may hold far fewer bases than the bound on bases per byte allows.
+    #[test]
+    fn a_payload_that_ends_early_is_refused() {
+        let mut coded = vec![VERSION, 20, 2, 12, 6];
+        write_lens(&mut coded, &[1000, 3_000_000, 1000]);
+        write_varint(&mut coded, 0);
+        coded.extend_from_slice(&[0x5a; 400]);
+        let e = decode(&coded).unwrap_err();
+        assert!(
+            matches!(e, Error::Malformed(m) if m.contains("payload ends")),
+            "{e}"
+        );
+
+        let (lens, seq) = reads(5, 4_000, 20, 1_000, 2, 2);
+        let coded = encode(&lens, &seq).unwrap();
+        assert!(decode(&coded).is_ok());
+        assert!(decode(&coded[..coded.len() - 1]).is_err());
+    }
+
     #[test]
     fn oversized_claims_are_refused() {
         let header = |p: [u8; 5], lens: &[u32]| {

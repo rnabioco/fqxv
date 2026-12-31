@@ -11,9 +11,9 @@
 //! Fixed-point/integer throughout (12-bit probabilities, integer stretch/squash
 //! tables), so encode and decode are bit-identical across platforms.
 
-use fqxv_range::{Decoder, Encoder, prefetch};
+use fqxv_range::{Decoder, Encoder, OVERRUN_CHECK, prefetch};
 
-use crate::{Error, Result, base_code};
+use crate::{Error, OVERRUN, Result, base_code};
 
 /// Probability precision: 12-bit, `PONE` = 1.0. Also the range-coder total (< 2^16).
 const PBITS: u32 = 12;
@@ -559,6 +559,9 @@ pub(crate) fn decode_into<S: DecodeState>(
         let mut prev_base = u8::MAX;
         let mut run = 0usize;
         for pos in 0..l as usize {
+            if pos.is_multiple_of(OVERRUN_CHECK) && dec.overrun() {
+                return Err(OVERRUN);
+            }
             let base = sread[pos];
             let next = sread.get(pos + 1).copied().unwrap_or(u8::MAX);
             let next2 = sread.get(pos + 2).copied().unwrap_or(u8::MAX);
@@ -587,7 +590,7 @@ pub(crate) fn decode_into<S: DecodeState>(
             q1 = cv;
         }
     }
-    Ok(())
+    crate::ended(&dec)
 }
 
 /// Decode a whole (unchunked) binary-mixing payload into `out` under quantizer

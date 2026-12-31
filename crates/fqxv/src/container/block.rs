@@ -1334,7 +1334,8 @@ pub(crate) fn decode_sequence_stream(
         .split_first()
         .ok_or(Error::Malformed("empty sequence stream"))?;
     match method {
-        SEQ_METHOD_ORDERK => Ok(fqxv_seq::decode(rest)?),
+        // Quality is as long as sequence, so what bounds one bounds the other.
+        SEQ_METHOD_ORDERK => Ok(fqxv_seq::decode_bounded(rest, usize::MAX, MAX_BLOCK_QUALS)?),
         SEQ_METHOD_LZMA => Ok(fqxv_seq::lzma::decode(rest)?),
         SEQ_METHOD_OVERLAP => Ok(fqxv_lroverlap::decode(rest)?),
         SEQ_METHOD_TILE => Ok(fqxv_lroverlap::tile_decode(rest)?),

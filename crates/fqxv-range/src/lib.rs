@@ -131,9 +131,18 @@ impl Encoder {
     }
 }
 
+/// Symbols a decoder may take between two looks at [`Decoder::overrun`]. Few enough that
+/// what a stream claims past its end costs nothing, and enough that looking does not either.
+pub const OVERRUN_CHECK: usize = 1 << 12;
+
 /// Range decoder, the inverse of [`Encoder`]. Use [`Decoder::freq`] to find the
 /// target within `tot`, look up the symbol, then [`Decoder::decode`] to consume
 /// its interval.
+///
+/// Reading past the end of the input yields zero bytes rather than failing, and an
+/// adaptive model soon learns to take thousands of symbols from each. A valid stream is
+/// consumed exactly, so check [`overrun`](Decoder::overrun) every [`OVERRUN_CHECK`]
+/// symbols of an untrusted one.
 #[derive(Debug)]
 pub struct Decoder<'a> {
     low: u32,
@@ -166,6 +175,15 @@ impl<'a> Decoder<'a> {
         let b = self.buf.get(self.pos).copied().unwrap_or(0);
         self.pos += 1;
         b
+    }
+
+    /// Whether more input has been requested than the buffer holds. Never true for a
+    /// valid stream, at any point: the decoder takes a byte wherever the encoder wrote
+    /// one, and the four that [`Encoder::finish`] adds ahead of that.
+    #[inline]
+    #[must_use]
+    pub fn overrun(&self) -> bool {
+        self.pos > self.buf.len()
     }
 
     /// Return the target frequency in `[0, tot)` for the next symbol. The caller
@@ -480,6 +498,31 @@ mod tests {
         let mut m = SimpleModel::<N>::new();
         let out: Vec<usize> = (0..data.len()).map(|_| m.decode(&mut dec)).collect();
         assert_eq!(out, data, "range-coder round-trip mismatch");
+        // Decoders refuse a stream that overruns, so a valid one must end exactly here.
+        assert_eq!(dec.pos, bytes.len());
+        assert!(!dec.overrun());
+
+        let mut dec = Decoder::new(&bytes[..bytes.len() - 1]);
+        let mut m = SimpleModel::<N>::new();
+        for _ in data {
+            m.decode(&mut dec);
+        }
+        assert!(dec.overrun());
+    }
+
+    /// What `overrun` is for: past the end, a model takes thousands of symbols a byte.
+    #[test]
+    fn a_stream_that_claims_too_much_overruns_soon() {
+        for wire in [&[][..], &[0; 4], &[0xff; 4], &[0x5a; 40]] {
+            let mut dec = Decoder::new(wire);
+            let mut m = SimpleModel::<4>::new();
+            let mut n = 0;
+            while !dec.overrun() {
+                m.decode(&mut dec);
+                n += 1;
+            }
+            assert!(n <= 12_000 * (wire.len() + 1), "{n} symbols");
+        }
     }
 
     #[test]
@@ -686,6 +729,32 @@ mod tests {
                 .flat_map(|&(hi, n)| std::iter::repeat_n(if hi { 0xff } else { 0 }, n))
                 .collect();
             check_avx2::<64>(active, &[], &wire);
+        }
+
+        /// Whatever is coded, the decoder takes exactly the bytes the encoder wrote.
+        #[test]
+        fn a_valid_stream_is_consumed_exactly(
+            ops in proptest::collection::vec((1u32..=1 << 16, 0u32..1 << 16, 1u32..1 << 16), 0..2000),
+        ) {
+            // An interval out of `tot`, often a very likely one.
+            let ops = ops.into_iter().map(|(tot, cum, freq)| {
+                let cum = if freq % 2 == 0 { 0 } else { cum % tot };
+                (cum, if cum == 0 { (tot - 1).max(1) } else { 1 + freq % (tot - cum) }, tot)
+            });
+            let ops: Vec<_> = ops.collect();
+            let mut enc = Encoder::new();
+            for &(cum, freq, tot) in &ops {
+                enc.encode(cum, freq, tot);
+            }
+            let bytes = enc.finish();
+            let mut dec = Decoder::new(&bytes);
+            for &(cum, freq, tot) in &ops {
+                let target = dec.freq(tot);
+                proptest::prop_assert!(target >= cum && target - cum < freq);
+                dec.decode(cum, freq);
+                proptest::prop_assert!(!dec.overrun());
+            }
+            proptest::prop_assert_eq!(dec.pos, bytes.len());
         }
 
         /// `decode_bit` and `scale` are `freq` + `decode` without the divisions,

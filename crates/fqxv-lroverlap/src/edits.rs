@@ -308,6 +308,9 @@ impl<'a> EditReader<'a> {
         let mut last = 4u8; // preceding read base; 4 = none yet
         while produced < want {
             let code = self.op_models[self.op_ctx].decode(&mut self.op_dec);
+            if self.op_dec.overrun() {
+                return Err(Error::Corrupt);
+            }
             self.op_ctx = ((self.op_ctx << 2) | code) & (OP_CTXS - 1);
             self.seen[0] += 1;
             match code {
@@ -334,9 +337,7 @@ impl<'a> EditReader<'a> {
                 2 => {
                     let k = read_varint(&self.indel_lens, &mut self.indel_at);
                     let k = k.ok_or(Error::Corrupt)? as usize;
-                    // An insertion can't produce more bases than are still wanted. The
-                    // range decoder never runs out, so this is what bounds the loop
-                    // against a hostile length.
+                    // An insertion can't produce more bases than are still wanted.
                     if k > want - produced {
                         return Err(Error::Corrupt);
                     }
@@ -365,7 +366,10 @@ impl<'a> EditReader<'a> {
     /// Once every read is rebuilt into `seq`, check that the framed symbol counts were
     /// all used, and apply the exceptions.
     pub(crate) fn finish(self, seq: &mut [u8]) -> Result<(), Error> {
-        if self.seen != self.framed {
+        let overrun = [&self.op_dec, &self.sub_dec, &self.ins_dec]
+            .iter()
+            .any(|d| d.overrun());
+        if self.seen != self.framed || overrun {
             return Err(Error::Corrupt);
         }
         let mut ep = 0usize;
@@ -376,5 +380,40 @@ impl<'a> EditReader<'a> {
             *seq.get_mut(at as usize).ok_or(Error::Corrupt)? = b;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The op stream used to go on past its end, for as many reads as a header claims.
+    #[test]
+    fn scripts_past_the_end_of_the_ops_are_refused() {
+        let refr = b"ACGTTGCAACGTAGGT".repeat(8);
+        let script = [Op::Match(20), Op::Sub(b'A'), Op::Match(30), Op::Del(2)];
+        let ops = [&script[..], &[Op::Ins(b"GATTACA".to_vec()), Op::Match(9)]].concat();
+        let mut streams = EditStreams::default();
+        streams.push_script(&refr, &ops);
+        let mut coded = Vec::new();
+        streams.write(&mut coded, b"").unwrap();
+
+        let (mut pos, mut room) = (0, 1 << 20);
+        let mut r = EditReader::new(&coded, &mut pos, &mut room).unwrap();
+        let mut out = Vec::new();
+        r.replay(&refr, 67, &mut out).unwrap();
+        assert_eq!(out.len(), 67);
+        assert!(!r.op_dec.overrun() && !r.sub_dec.overrun() && !r.ins_dec.overrun());
+        let mut refused = false;
+        for _ in 0..100_000 {
+            // Give back what the scripts use up besides ops.
+            (r.runs_at, r.indel_at) = (0, 0);
+            out.clear();
+            if r.replay(&refr, 20, &mut out).is_err() && r.op_dec.overrun() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused);
     }
 }

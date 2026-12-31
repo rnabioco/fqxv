@@ -59,7 +59,7 @@ pub use copies::CopyRoom;
 use std::borrow::Cow;
 
 use fqxv_bytes::{ReaderError, read_lens_bounded, sum_lens, varint_len, write_lens, write_varint};
-use fqxv_range::{Decoder, Encoder, SimpleModel};
+use fqxv_range::{Decoder, Encoder, OVERRUN_CHECK, SimpleModel};
 use thiserror::Error;
 
 mod binmix;
@@ -437,6 +437,8 @@ pub fn selects_sequence_model(reads: usize, bases: usize) -> bool {
 /// is one byte per base and a container row group caps at 256 MiB of sequence — so
 /// it never rejects legitimate data; 16 GiB leaves a wide margin.
 const MAX_DECODED_QUALS: usize = 1 << 34;
+/// What a decoder reports when a stream ends before the symbols it declares.
+const OVERRUN: Error = Error::Malformed("payload ends before the declared qualities");
 /// Reads [`decode_seq_bounded`] accepts however small the caller's quality bound
 /// is. Past this, a stream may declare one read per quality byte of the bound:
 /// empty reads cost no quality, so the byte bound alone does not limit them.
@@ -761,6 +763,9 @@ unsafe fn decode_reads<const NM: usize, const AVX2: bool>(
         let mut prev_base = u8::MAX;
         let mut run = 0usize;
         for pos in 0..l as usize {
+            if pos.is_multiple_of(OVERRUN_CHECK) && dec.overrun() {
+                return Err(OVERRUN);
+            }
             let c = if seq_mode {
                 let base = sread[pos];
                 let next = sread.get(pos + 1).copied().unwrap_or(u8::MAX);
@@ -795,7 +800,12 @@ unsafe fn decode_reads<const NM: usize, const AVX2: bool>(
             q1 = cv;
         }
     }
-    Ok(())
+    ended(dec)
+}
+
+/// Check, after the last symbol, that the stream held them all.
+fn ended(dec: &Decoder<'_>) -> Result<()> {
+    if dec.overrun() { Err(OVERRUN) } else { Ok(()) }
 }
 
 fn dispatch_decode(
@@ -2050,7 +2060,8 @@ pub fn decode_seq_bounded(src: &[u8], seq: &[u8], max_quals: usize) -> Result<(V
     // repeated quality symbol codes to almost nothing (a 1-symbol alphabet costs
     // ~0 bits/symbol), so there is no finite "symbols per compressed byte" bound —
     // any ratio cap would reject legitimately compressible constant/low-entropy
-    // quality (including the lossy `--quality-bin` modes). The container caps a
+    // quality (including the lossy `--quality-bin` modes). The coders stop where the
+    // payload ends, which bounds the work (`Decoder::overrun`). The container caps a
     // block's read count and cross-checks it against the decoded content digest,
     // so a lying `total` can't turn into wrong output.
     //
@@ -3080,6 +3091,76 @@ mod tests {
         buf.push(1); // fixed = true
         write_varint(&mut buf, u32::MAX as u64); // each read u32::MAX long
         assert!(matches!(decode(&buf), Err(Error::Malformed(_))));
+    }
+
+    /// One damaged length can claim gigabytes of quality, which used to be made up from
+    /// what a model predicts past the end of the payload.
+    #[test]
+    fn a_payload_that_ends_early_is_refused() {
+        let (lens, seq, quals) = longread_fixture(6, 700);
+        // Four values fill their models, so no symbol falls outside the alphabet.
+        let quals: Vec<u8> = quals.iter().map(|q| b"#-:F"[usize::from(q % 4)]).collect();
+        let (syms, dense) = dense_alphabet(&quals).unwrap();
+        let (qmin, k) = (syms[0], syms.len());
+        let flat = binmix::QCtx::flat();
+        let pos = dispatch_encode(&lens, &quals, None, &dense, qmin, k);
+        let by_base = dispatch_encode(&lens, &quals, Some(&seq), &dense, qmin, k);
+        let mix = binmix::encode(&lens, &quals, &seq, &dense, qmin, k, &flat);
+        for (mode, payload) in [(MODE_POS, pos), (MODE_SEQ, by_base), (MODE_SEQ_BINMIX, mix)] {
+            let stream = |lens: &[u32], payload: &[u8]| {
+                let mut s = vec![FORMAT_VERSION, 0, mode, k as u8];
+                s.extend_from_slice(&syms);
+                write_lens(&mut s, lens);
+                s.extend_from_slice(payload);
+                s
+            };
+            let good = decode_seq(&stream(&lens, &payload), &seq).unwrap();
+            assert_eq!(good, (lens.clone(), quals.clone()), "mode {mode}");
+            let cut = stream(&lens, &payload[..payload.len() - 1]);
+            assert!(decode_seq(&cut, &seq).is_err(), "mode {mode}");
+
+            let mut lens = lens.clone();
+            lens[3] = 4_000_000;
+            let seq = vec![b'A'; lens.iter().map(|&l| l as usize).sum()];
+            let e = decode_seq(&stream(&lens, &payload), &seq).unwrap_err();
+            assert!(
+                matches!(e, Error::Malformed(m) if m.contains("payload ends")),
+                "mode {mode}: {e}"
+            );
+        }
+
+        // The mode with a segment table and a model of its own.
+        let model = |payload: &[u8]| {
+            let table = CtxmixTable {
+                tree: ctxmix::Tree::Balanced,
+                quant: binmix::QCtx::flat(),
+                qmin,
+                qmax: *syms.last().unwrap(),
+            };
+            let alphabet = table.alphabet(&syms);
+            let mut out = vec![0; seq.len()];
+            let mut model = alphabet.model();
+            ctxmix::decode(
+                &mut model,
+                &alphabet,
+                &lens,
+                payload,
+                &seq,
+                &mut out,
+                &|| (),
+            )
+        };
+        assert!(model(&[0x5a; 40]).is_err());
+    }
+
+    /// Quality of one value costs next to nothing, however much there is.
+    #[test]
+    fn constant_quality_decodes_from_a_few_bytes() {
+        let lens = vec![150u32; 100_000];
+        let quals = vec![b'?'; 15_000_000];
+        let coded = encode(&lens, &quals, QualityBinning::Lossless).unwrap();
+        assert!(coded.len() < 100);
+        assert!(decode(&coded).unwrap().1 == quals);
     }
 
     // --- chunked quality (MODE_SEQ_BINMIX_CHUNKED / _Q) ----------------------
