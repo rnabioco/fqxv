@@ -878,6 +878,9 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             if encrypt && reorders {
                 anyhow::bail!("--encrypt does not support --order any/shuffle");
             }
+            // Before the output is named, or an archive caught by a glob such as
+            // `sample_*` is reported as a clash with the output name instead.
+            refuse_archive_inputs(&inputs)?;
             let output = match output {
                 Some(dir) if dir.is_dir() => Some(dir.join(default_archive_name(&inputs)?)),
                 Some(p) => Some(p),
@@ -2863,6 +2866,23 @@ fn warn_held_in_memory(inputs: &[PathBuf]) {
         None => "at least twice the size of the uncompressed FASTQ".to_string(),
     };
     warn!("reordering reads holds the whole input in memory: {least}, and often much more");
+}
+
+/// Refuse an fqxv archive among the inputs of `compress`. Only regular files are
+/// looked at, since a pipe can be read once; what cannot be read is left for the
+/// compression itself to report.
+fn refuse_archive_inputs(inputs: &[PathBuf]) -> anyhow::Result<()> {
+    for path in inputs {
+        if is_stdin(path) || !path.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let mut start = [0u8; 4];
+        let read = File::open(path).and_then(|mut f| f.read_exact(&mut start));
+        if read.is_ok() && &start == b"FQXV" {
+            errors::refuse_other_formats(path, &start)?;
+        }
+    }
+    Ok(())
 }
 
 fn open_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
