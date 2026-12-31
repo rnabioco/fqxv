@@ -344,21 +344,61 @@ impl Encoder {
         })
     }
 
+    /// How many bases to set aside at the start of each member's reads: as `ask` says, one
+    /// number for each member, or found out from the reads.
+    fn leads(&self, reads: &Reads, ask: &str) -> [u8; MAX_GROUP] {
+        let mut out = [0u8; MAX_GROUP];
+        if ask != "auto" {
+            for (o, v) in out.iter_mut().zip(ask.split(',')) {
+                *o = v.parse().unwrap_or(0);
+            }
+            return out;
+        }
+        // Constant bases show by themselves.
+        out = tail::constant_leads(reads);
+        // Random ones only once reads are placed: they match nothing.
+        let n = reads.spots().min(1 << 21);
+        let spots: Vec<u32> = (0..n as u32).collect();
+        let (seq, lens) = reads.gather(&spots);
+        let Ok(mut some) = Reads::new(seq, &lens, reads.group()) else {
+            return out;
+        };
+        some.leads = out;
+        let params = Params {
+            note_matches: false,
+            rewrite_after: Vec::new(),
+            ..self.params.clone()
+        };
+        if let Ok(mut trial) = Encoder::new(params)
+            && let Ok((al, _)) = trial.take_in(&some, &[])
+        {
+            tail::random_leads(&trial.rf, &some, &al, &mut out);
+        }
+        out
+    }
+
     /// Find where the inserts of a batch end. Research prototype: `FQXV_TAILS=1` codes by
     /// it, `FQXV_OVERLAP=1` codes mates beside each other where they overlap, and
     /// `FQXV_MARK=1` only takes note for the meter.
     pub fn find_tails(&mut self, reads: &mut Reads) {
         let on = |k: &str| std::env::var_os(k).is_some();
         let (tails, overlap, mark) = (on("FQXV_TAILS"), on("FQXV_OVERLAP"), on("FQXV_MARK"));
-        if !(tails || overlap || mark) {
+        let lead = std::env::var("FQXV_LEAD").ok();
+        if !(tails || overlap || mark || lead.is_some()) {
             return;
         }
-        let templates = self.templates.get_or_insert_with(|| {
+        if self.templates.is_none() {
+            let leads = lead.map_or([0; MAX_GROUP], |v| self.leads(reads, &v));
+            reads.leads = leads;
             let found = if tails || mark { tail::learn(reads) } else { None };
-            let t = found.or(overlap.then(Templates::default))?;
-            Some(Arc::new(Templates { overlap, ..t }))
-        });
-        let Some(t) = templates else { return };
+            let any = overlap || leads != [0; MAX_GROUP];
+            let t = found.or(any.then(Templates::default));
+            self.templates = Some(t.map(|t| Arc::new(Templates { overlap, leads, ..t })));
+        }
+        let Some(Some(t)) = &self.templates else {
+            return;
+        };
+        reads.leads = t.leads;
         let start = std::time::Instant::now();
         let cuts = tail::find(reads, t);
         if meter::on() {
@@ -928,6 +968,7 @@ fn gather(
             templates: Arc::clone(&t.templates),
             cuts: cuts.copied().collect(),
         });
+        out.leads = reads.leads;
     }
     Ok((out, al))
 }

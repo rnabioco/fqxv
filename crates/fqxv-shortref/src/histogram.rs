@@ -153,6 +153,9 @@ impl Histogram {
         e.raw(u64::from(self.shift | u32::from(sorted | tails)), 8);
         if let Some(t) = &self.tails {
             e.raw(u64::from(t.overlap), 8);
+            for &l in &t.leads {
+                e.raw(u64::from(l), 8);
+            }
             for t in &t.of {
                 e.raw(t.len() as u64, 8);
                 for &b in t {
@@ -180,6 +183,9 @@ impl Histogram {
                 overlap: d.raw(8) != 0,
                 ..Templates::default()
             };
+            for l in &mut t.leads {
+                *l = d.raw(8) as u8;
+            }
             for t in &mut t.of {
                 for _ in 0..d.raw(8) {
                     t.push(SYM2BASE[d.raw(2) as usize & 3]);

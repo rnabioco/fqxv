@@ -39,6 +39,8 @@ pub struct Reads {
     pub(crate) tails: Option<Tails>,
     /// The same, for diagnostics only: nothing is coded by it.
     pub(crate) marks: Vec<u16>,
+    /// Bases at the start of each member's reads that are no part of the insert.
+    pub(crate) leads: [u8; MAX_GROUP],
 }
 
 /// The bytes of a read set that are not uppercase A/C/G/T/N.
@@ -90,6 +92,7 @@ impl Reads {
             odd,
             tails: None,
             marks: Vec::new(),
+            leads: [0; MAX_GROUP],
         })
     }
 
@@ -160,7 +163,7 @@ impl Reads {
         let g = self.group;
         let lens = spots.iter().flat_map(|&i| {
             let first = i as usize * g;
-            (first..first + g).map(|r| self.whole(r).len() as u32)
+            (first..first + g).map(|r| self.raw(r).len() as u32)
         });
         lens.collect()
     }
@@ -170,8 +173,15 @@ impl Reads {
     /// # Panics
     /// If `i` is out of range.
     #[inline]
-    pub(crate) fn whole(&self, i: usize) -> &[u8] {
+    pub(crate) fn raw(&self, i: usize) -> &[u8] {
         &self.seq[self.span(i..i + 1)]
+    }
+
+    /// Read `i` without what is set aside at its start, but with any tail.
+    #[inline]
+    pub(crate) fn whole(&self, i: usize) -> &[u8] {
+        let s = self.raw(i);
+        &s[usize::from(self.leads[i % self.group]).min(s.len())..]
     }
 
     /// Read `i` up to the end of its insert.

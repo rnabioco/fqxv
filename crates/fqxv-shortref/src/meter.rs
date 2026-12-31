@@ -9,7 +9,7 @@ use crate::model::Coder;
 
 pub(crate) const FIELDS: [&str; 13] = [
     "lengths", "n", "cut", "placements", "free_pos", "template", "long_short", "break",
-    "imperfect", "mismatch_flag", "substitute", "repeat", "literal_bases",
+    "imperfect", "mismatch_flag", "substitute", "repeat", "lead",
 ];
 pub(crate) const REGIONS: [&str; 3] = ["whole_reads", "tail_read_insert", "tail"];
 pub(crate) const TAGS: usize = FIELDS.len() * REGIONS.len();

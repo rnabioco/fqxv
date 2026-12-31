@@ -211,7 +211,10 @@ struct Models {
     mirrored: [Flag; 2],
     imperfect_tail: [Flag; 12],
     tail_mismatch: Vec<Flag>,
-    tail_substitute: [[Flag; 2]; 8],
+    tail_substitute: Vec<[Flag; 2]>,
+    /// By member, place and the base before, and if the mate's tail has it, whether it agrees.
+    lead: Vec<Tree>,
+    lead_as_mate: Flag,
     /// By whether the mate differs from the reference there, given an overlap.
     beside: Vec<Flag>,
     /// Whether a mismatch is the one the mate has.
@@ -257,7 +260,9 @@ impl Models {
             mirrored: [Flag::EVEN; 2],
             imperfect_tail: [Flag::EVEN; 12],
             tail_mismatch: vec![Flag::at(1500); 129 * 4 * 2],
-            tail_substitute: [[Flag::EVEN; 2]; 8],
+            tail_substitute: vec![[Flag::EVEN; 2]; 129 * 4],
+            lead: vec![Tree::new(2); MAX_GROUP * 32 * 4],
+            lead_as_mate: Flag::EVEN,
             beside: vec![Flag::at(1500); BESIDE_CONTEXTS],
             as_mate: Flag::EVEN,
         }
@@ -314,6 +319,9 @@ struct Slice<'a, C> {
     tails: Option<&'a Templates>,
     /// The insert of the first mate.
     first: Vec<u8>,
+    /// What it starts with before that, and what follows it.
+    first_lead: Vec<u8>,
+    first_tail: Vec<u8>,
     /// What the first mate says each base is, or 0 where they do not overlap.
     beside: Vec<u8>,
     /// Where the read being coded starts among those of [`Matches`].
@@ -328,6 +336,27 @@ impl<C: Coder> Slice<'_, C> {
     #[inline]
     fn tag(&mut self, field: usize) {
         self.coder.tag(field * 3 + self.region);
+    }
+
+    /// Code what a read starts with before its insert.
+    fn lead(&mut self, head: &mut [u8], j: usize, mate: Option<Mate>) {
+        self.tag(12);
+        let (c, m) = (&mut self.coder, &mut self.m);
+        let len = head.len();
+        let mut last = 0;
+        for (i, b) in head.iter_mut().enumerate() {
+            if *b == b'N' {
+                continue;
+            }
+            let code = u32::from(code_strict(*b) & 3);
+            let known = mate.and_then(|_| self.first_tail.get(len - 1 - i));
+            let known = known.filter(|&&b| b != b'N').map(|&b| complement(b));
+            *b = match known {
+                Some(k) if m.lead_as_mate.code(c, *b == k) => k,
+                _ => SYM2BASE[m.lead[(j * 32 + i.min(31)) * 4 + last].code(c, code) as usize & 3],
+            };
+            last = usize::from(code_strict(*b) & 3);
+        }
     }
 
     /// Code where a read's insert ends. `known` is that, or its length.
@@ -373,7 +402,11 @@ impl<C: Coder> Slice<'_, C> {
         let differs = !decoding && {
             let mut w = start;
             t.iter().enumerate().any(|(k, &b)| {
-                let e = w.expect(template, k);
+                let e = self.first_lead.len().checked_sub(k + 1).filter(|_| mate.is_some());
+                let e = match e.map(|i| self.first_lead[i]) {
+                    Some(b) if b != b'N' => complement(b),
+                    _ => w.expect(template, k),
+                };
                 if b != b'N' {
                     w.step(template, k, b);
                 }
@@ -387,7 +420,11 @@ impl<C: Coder> Slice<'_, C> {
             if *b == b'N' {
                 continue;
             }
-            let e = w.expect(template, k);
+            let e = self.first_lead.len().checked_sub(k + 1).filter(|_| mate.is_some());
+            let e = match e.map(|i| self.first_lead[i]) {
+                Some(b) if b != b'N' => complement(b),
+                _ => w.expect(template, k),
+            };
             last = differs && {
                 let x = if w.dark { 128 } else { k.min(127) };
                 let x = (x * 4 + (recent.count_ones() as usize).min(3)) * 2 + usize::from(last);
@@ -402,7 +439,7 @@ impl<C: Coder> Slice<'_, C> {
                 }
                 let e = usize::from(code_strict(e) & 3);
                 let step = (usize::from(code_strict(*b) & 3) + 4 - e) & 3;
-                let f = &mut m.tail_substitute[e + 4 * usize::from(w.dark)];
+                let f = &mut m.tail_substitute[(if w.dark { 128 } else { k.min(127) }) * 4 + e];
                 self.coder.tag(10 * 3 + self.region);
                 let step = if f[0].code(&mut self.coder, step == 1) {
                     1
@@ -552,7 +589,6 @@ impl<C: Coder> Slice<'_, C> {
         j: usize,
         cut: usize,
     ) -> Result<Mate> {
-        let whole = s.len();
         self.tag(1);
         let (c, m) = (&mut self.coder, &mut self.m);
         if m.has_n.code(c, s.contains(&b'N')) {
@@ -564,8 +600,15 @@ impl<C: Coder> Slice<'_, C> {
         }
         if let Some(m) = &mut self.matches {
             self.base = m.bases;
-            m.bases += whole;
+            m.bases += s.len();
         }
+        let lead = self.tails.map_or(0, |t| usize::from(t.leads[j])).min(s.len());
+        let (head, s) = s.split_at_mut(lead);
+        if lead > 0 {
+            self.lead(head, j, mate);
+            self.base += lead;
+        }
+        let whole = s.len();
         let tailed = self.tails.is_some_and(|t| !t.of[j].is_empty()) && whole <= MAX_PLACED;
         let cut = match tailed {
             true => self.cut(cut, whole, mate)?,
@@ -836,12 +879,20 @@ impl<C: Coder> Slice<'_, C> {
             rest = tail;
             let mate = pair.filter(|p| p.1 == j).and(first);
             self.mark = marks[j];
-            self.region = usize::from(marks[j] < widths[j]);
+            let bare = widths[j].saturating_sub(self.tails.map_or(0, |t| usize::from(t.leads[j])));
+            self.region = usize::from(marks[j] < bare);
             let done = self.read(s, known[j], mate, repeat.map(|r| r[j]), j, cuts[j])?;
             if pair.is_some_and(|p| p.0 == j) {
                 self.first.clear();
                 if self.tails.is_some() {
-                    self.first.extend_from_slice(&s[..done.len]);
+                    let lead = self.tails.map_or(0, |t| usize::from(t.leads[j])).min(s.len());
+                    self.first.extend_from_slice(&s[lead..lead + done.len]);
+                    self.first_lead.clear();
+                    self.first_lead.extend_from_slice(&s[..lead]);
+                    self.first_tail.clear();
+                    if done.tail.is_some() {
+                        self.first_tail.extend_from_slice(&s[lead + done.len..]);
+                    }
                 }
                 first = Some(done);
             }
@@ -1006,6 +1057,8 @@ fn encode_with<C: Sink>(
         matches: matched.then(Matches::default),
         tails: hist.tails.as_deref(),
         first: Vec::new(),
+        first_lead: Vec::new(),
+        first_tail: Vec::new(),
         beside: Vec::new(),
         base: 0,
         region: 0,
@@ -1022,9 +1075,10 @@ fn encode_with<C: Sink>(
         let al = &alignments[i * g..(i + 1) * g];
         seq.clear();
         for j in 0..g {
-            let r = reads.whole(i * g + j);
+            let r = reads.raw(i * g + j);
             lens[j] = r.len() as u32;
-            let at = |v: Option<&u16>| v.map_or(r.len(), |&c| r.len().min(usize::from(c)));
+            let len = reads.whole(i * g + j).len();
+            let at = |v: Option<&u16>| v.map_or(len, |&c| len.min(usize::from(c)));
             cuts[j] = at(reads.tails.as_ref().and_then(|t| t.cuts.get(i * g + j)));
             marks[j] = cuts[j].min(at(reads.marks.get(i * g + j)));
             if meter::on() {
@@ -1155,6 +1209,8 @@ pub fn decode_slice_matched(
         matches: matched.then(Matches::default),
         tails: hist.tails.as_deref(),
         first: Vec::new(),
+        first_lead: Vec::new(),
+        first_tail: Vec::new(),
         beside: Vec::new(),
         base: 0,
         region: 0,
