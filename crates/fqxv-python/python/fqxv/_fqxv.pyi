@@ -168,7 +168,7 @@ class SequenceReader:
 
 @final
 class Estimate:
-    """Projected compression of a FASTQ, estimated from a bounded leading sample."""
+    """Projected compression of a FASTQ. The byte counts are of the whole input."""
 
     @property
     def sample_reads(self) -> int: ...
@@ -235,10 +235,11 @@ def read_block(source: StrOrBytesPath, group: int) -> list[Record]: ...
 def estimate(
     source: StrOrBytesPath | Sequence[StrOrBytesPath],
     *,
-    level: int = ...,
+    level: int | None = ...,
     quality_binning: str = ...,
-    sample_reads: int = ...,
+    sample_reads: int | None = ...,
     threads: int = ...,
+    progress: bool | None = ...,
 ) -> Estimate: ...
 def verify(
     source: StrOrBytesPath, *, threads: int = ..., password: Password = ...

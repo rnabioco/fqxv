@@ -19,6 +19,10 @@
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use flate2::read::MultiGzDecoder;
 use pyo3::create_exception;
@@ -1253,24 +1257,59 @@ fn read_block(py: Python<'_>, source: &Bound<'_, PyAny>, group: usize) -> PyResu
     Ok(recs.into_iter().map(|inner| PyRecord { inner }).collect())
 }
 
-/// Open a FASTQ `source` (path or `bytes`) as a plain byte reader, transparently
-/// decompressing gzip — BGZF is gzip-framed, so `MultiGzDecoder` reads it too.
-/// Mirrors the CLI's input auto-detection (minus stdin). Unlike [`open_source`]
-/// this yields a forward-only stream, which is all [`estimate`] needs.
-fn open_fastq(obj: &Bound<'_, PyAny>) -> PyResult<Box<dyn Read + Send>> {
-    let mut raw: Box<dyn Read + Send> = if let Ok(b) = obj.cast::<PyBytes>() {
-        Box::new(Cursor::new(b.as_bytes().to_vec()))
-    } else {
-        let path: PathBuf = obj.extract().map_err(|_| {
-            PyTypeError::new_err("source must be bytes, a str path, or an os.PathLike")
-        })?;
-        Box::new(
-            File::open(&path)
-                .map_err(|e| PyIOError::new_err(format!("{}: {e}", path.display())))?,
-        )
+/// Counts the bytes taken from a source, on the scale of its size, and fails once
+/// `stop` is set, which ends the reading of an estimate that nobody waits for.
+struct Counted<R> {
+    inner: R,
+    count: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("the estimate was stopped"));
+        }
+        let n = self.inner.read(buf)?;
+        self.count.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// Open a FASTQ `source` (path or `bytes`), transparently decompressing gzip — BGZF is
+/// gzip-framed, so `MultiGzDecoder` reads it too. As the CLI's `--estimate` opens its
+/// inputs, so that the two take the same from them. Also returns the path, of a source
+/// that has one.
+fn open_fastq(
+    obj: &Bound<'_, PyAny>,
+    stop: &Arc<AtomicBool>,
+) -> PyResult<(fqxv_core::EstimateSource<'static>, Option<PathBuf>)> {
+    let (raw, bytes, path): (Box<dyn Read + Send>, Option<u64>, Option<PathBuf>) =
+        if let Ok(b) = obj.cast::<PyBytes>() {
+            let data = b.as_bytes().to_vec();
+            let len = data.len() as u64;
+            (Box::new(Cursor::new(data)), Some(len), None)
+        } else {
+            let path: PathBuf = obj.extract().map_err(|_| {
+                PyTypeError::new_err("source must be bytes, a str path, or an os.PathLike")
+            })?;
+            let file = File::open(&path)
+                .map_err(|e| PyIOError::new_err(format!("{}: {e}", path.display())))?;
+            let len = file
+                .metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len());
+            (Box::new(file), len, Some(path))
+        };
+    let consumed = Arc::new(AtomicU64::new(0));
+    let mut raw = Counted {
+        inner: raw,
+        count: Arc::clone(&consumed),
+        stop: Arc::clone(stop),
     };
-    // Peek the 2-byte gzip magic, then chain it back so nothing is consumed.
-    let mut magic = [0u8; 2];
+    // Peek at the first bytes, then chain them back so nothing is consumed.
+    let mut magic = [0u8; 18];
     let mut got = 0;
     while got < magic.len() {
         match raw
@@ -1281,12 +1320,104 @@ fn open_fastq(obj: &Bound<'_, PyAny>) -> PyResult<Box<dyn Read + Send>> {
             n => got += n,
         }
     }
+    let gzipped = got >= 2 && magic[..2] == [0x1f, 0x8b];
     let chained = Cursor::new(magic[..got].to_vec()).chain(raw);
-    Ok(if got == 2 && magic == [0x1f, 0x8b] {
+    let reader: Box<dyn Read + Send> = if gzipped {
         Box::new(MultiGzDecoder::new(chained))
     } else {
         Box::new(chained)
-    })
+    };
+    let source = fqxv_core::EstimateSource {
+        reader,
+        bytes,
+        consumed,
+    };
+    Ok((source, path))
+}
+
+/// How often a running estimate is looked in on, for signals and the progress line.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Write `text` to `sys.stderr`, which is where a notebook looks too. A stream that
+/// cannot be written to is no reason to fail, but `KeyboardInterrupt` raised here is.
+fn show(py: Python<'_>, text: &str) -> PyResult<()> {
+    let written = py
+        .import("sys")
+        .and_then(|sys| sys.getattr("stderr"))
+        .and_then(|err| {
+            err.call_method1("write", (text,))?;
+            err.call_method0("flush")
+        });
+    match written {
+        Err(e) if !e.is_instance_of::<PyException>(py) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `sys.stderr` is a terminal.
+fn stderr_is_terminal(py: Python<'_>) -> bool {
+    py.import("sys")
+        .and_then(|sys| sys.getattr("stderr")?.call_method0("isatty")?.extract())
+        .unwrap_or(false)
+}
+
+/// Run `work` on a thread of its own, so that Ctrl-C is answered at once and elapsed
+/// time can be shown. An interrupted estimate is left to run out: `stop` ends its
+/// reading, but a sample that is being compressed is finished first.
+fn watch<T: Send + 'static>(
+    py: Python<'_>,
+    progress: bool,
+    stop: &AtomicBool,
+    work: impl FnOnce() -> fqxv_core::Result<T> + Send + 'static,
+) -> PyResult<T> {
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        // Nobody listens after an interrupt.
+        let _ = done.send(work());
+    });
+    let mut result = result;
+    let started = Instant::now();
+    let mut shown = None;
+    let outcome = loop {
+        if progress {
+            let seconds = started.elapsed().as_secs();
+            if shown != Some(seconds) {
+                shown = Some(seconds);
+                if let Err(e) = show(py, &format!("\restimating... {seconds} s")) {
+                    break Err(e);
+                }
+            }
+        }
+        let receiver = &mut result;
+        match py.detach(move || receiver.recv_timeout(POLL)) {
+            Ok(done) => break done.map_err(map_err),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                break Err(FqxvError::new_err("the estimate stopped unexpectedly"));
+            }
+        }
+        if let Err(e) = py.check_signals() {
+            break Err(e);
+        }
+    };
+    if outcome.is_err() {
+        stop.store(true, Ordering::Relaxed);
+    }
+    if shown.is_some() {
+        let ended = if outcome.is_ok() {
+            "done in"
+        } else {
+            "stopped after"
+        };
+        let seconds = started.elapsed().as_secs();
+        let line = format!("\restimating... {ended} {seconds} s\n");
+        // The estimate's own error matters more than one from the last line.
+        let written = show(py, &line);
+        if outcome.is_ok() {
+            written?;
+        }
+    }
+    outcome
 }
 
 /// Parse a `quality_binning` name onto a [`QualityBinning`]. Names match the
@@ -1307,12 +1438,22 @@ fn parse_binning(s: &str) -> PyResult<QualityBinning> {
     })
 }
 
-/// Projected compression of a FASTQ, from a bounded leading sample — the result of
-/// [`estimate`]. The byte counts describe the sample;
-/// `ratio` is scale-invariant and holds for the whole file.
+/// Projected compression of a FASTQ — the result of [`estimate`]. `sample_reads` and
+/// `sample_bases` say what was compressed to make it; the byte counts are of the whole
+/// input.
 #[pyclass(name = "Estimate", frozen)]
 struct PyEstimate {
-    inner: fqxv_core::Estimate,
+    inner: fqxv_core::Projection,
+}
+
+impl PyEstimate {
+    fn compression_ratio(&self) -> f64 {
+        if self.inner.archive_bytes == 0 {
+            0.0
+        } else {
+            self.inner.raw_bytes as f64 / self.inner.archive_bytes as f64
+        }
+    }
 }
 
 #[pymethods]
@@ -1345,15 +1486,14 @@ impl PyEstimate {
     fn archive_bytes(&self) -> u64 {
         self.inner.archive_bytes
     }
-    /// `True` when the whole input fit in the sample, so the sizes are for the whole
-    /// file. They are still estimates.
+    /// `True` when the whole input fit in the sample and was compressed, so the sizes
+    /// are those of the archive.
     #[getter]
     fn exhausted(&self) -> bool {
-        self.inner.exhausted
+        self.inner.exact
     }
     /// Platform resolved from the sample: `"illumina"`, `"nanopore"`, `"pacbio"`,
-    /// `"mgi"`, or `"unknown"`. For a grouped estimate this is the shared platform
-    /// (the group is rejected up front if its inputs disagree).
+    /// `"mgi"`, or `"unknown"`.
     #[getter]
     fn platform(&self) -> &'static str {
         self.inner.platform.token()
@@ -1361,48 +1501,45 @@ impl PyEstimate {
     /// Uncompressed FASTQ bytes ÷ archive bytes. Scale-invariant; `0.0` if empty.
     #[getter]
     fn ratio(&self) -> f64 {
-        self.inner.ratio()
+        self.compression_ratio()
     }
     fn __repr__(&self) -> String {
         format!(
             "Estimate(sample_reads={}, archive_bytes={}, ratio={:.3}, exhausted={})",
             self.inner.sample_reads,
             self.inner.archive_bytes,
-            self.inner.ratio(),
-            self.inner.exhausted,
+            self.compression_ratio(),
+            self.inner.exact,
         )
     }
 }
 
-/// Estimate the archive size and ratio for a FASTQ `source` (path or `bytes`,
-/// gzip/BGZF transparently decoded) without writing anything — the library behind
-/// `fqxv compress --estimate`. Samples the leading `sample_reads` records (at most
-/// 300,000 reads or 256 MiB of sequence), codes the names, and predicts sequence and
-/// quality from their entropy at the given effort `level` and `quality_binning`.
-/// Redundancy across reads is not modelled, so an archive written by the CLI's default
-/// comes out this size or smaller.
+/// Estimate the size of the archive that `fqxv compress` would write for a FASTQ
+/// `source` (path or `bytes`, gzip/BGZF transparently decoded), without writing it: the
+/// library behind `fqxv compress --estimate`. It compresses the first reads and projects
+/// the whole input from them.
+///
+/// With no `level` it is the default of the command; `level` is its `--level` (5 is
+/// `--fast`). `sample_reads` lowers how many reads are compressed, from about a million.
 ///
 /// `source` may also be a list/tuple of sources — paired mates (R1/R2), 10x
-/// R1/R2/I1/I2, or sharded lanes — which all compress into one archive. Each is
-/// sampled with a split of the `sample_reads` cap and the per-stream sizes summed,
-/// mirroring how the CLI estimates grouped inputs. Interleaving is not modelled, so
-/// this too is a conservative lower bound (interleaved mates only compress better).
+/// R1/R2/I1/I2 — which compress into one archive.
+///
+/// A large input can take a minute. `progress` shows the time taken on `sys.stderr`;
+/// `None` does so where that is a terminal.
 #[pyfunction]
-#[pyo3(signature = (source, *, level = 5, quality_binning = "lossless", sample_reads = 1_048_576, threads = 0))]
+#[pyo3(signature = (source, *, level = None, quality_binning = "lossless", sample_reads = None, threads = 0, progress = None))]
 fn estimate(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
-    level: u8,
+    level: Option<u8>,
     quality_binning: &str,
-    sample_reads: usize,
+    sample_reads: Option<usize>,
     threads: usize,
+    progress: Option<bool>,
 ) -> PyResult<PyEstimate> {
+    let stop = Arc::new(AtomicBool::new(false));
     let binning = parse_binning(quality_binning)?;
-    let params = Params {
-        quality_binning: binning,
-        threads,
-        ..Params::for_level(level)
-    };
 
     // A list/tuple is a group of inputs feeding one archive (paired mates, etc.);
     // anything else (str/PathLike/bytes) is a single source. `bytes` and `str` are
@@ -1419,60 +1556,54 @@ fn estimate(
             "estimate() requires at least one source",
         ));
     }
-    // Keep the aggregate sample ~one cap by splitting it across the grouped inputs,
-    // as the CLI's run_estimate does.
-    let per_input = (sample_reads / sources.len()).max(1);
-
-    let mut agg: Option<fqxv_core::Estimate> = None;
-    // Grouped inputs interleave into one archive, so they must be the same platform
-    // (a real compress detects one platform per archive). Reject an accidental
-    // cross-platform mix rather than summing two differently-calibrated estimates;
-    // an Unknown input (SRA-renamed, no content signal) is compatible with any.
-    let mut group_platform: Option<Platform> = None;
-    for src in &sources {
-        let reader = open_fastq(src)?;
-        let est = py
-            .detach(|| fqxv_core::estimate(reader, params.clone(), per_input))
-            .map_err(map_err)?;
-        if est.platform != Platform::Unknown {
+    // Grouped inputs make one archive, which records one platform. Reject an accidental
+    // cross-platform mix; an Unknown input (SRA-renamed, no content signal) is
+    // compatible with any.
+    if sources.len() > 1 {
+        let mut group_platform: Option<Platform> = None;
+        for src in &sources {
+            let reader = open_fastq(src, &stop)?.0.reader;
+            let platform = py
+                .detach(|| fqxv_core::estimate(reader, Params::default(), 16))
+                .map_err(map_err)?
+                .platform;
+            if platform == Platform::Unknown {
+                continue;
+            }
             match group_platform {
-                None => group_platform = Some(est.platform),
-                Some(p) if p != est.platform => {
+                Some(p) if p != platform => {
                     return Err(FqxvError::new_err(format!(
                         "grouped sources span multiple platforms ({} and {}); \
                          estimate a single archive's mates together, not different datasets",
                         p.label(),
-                        est.platform.label(),
+                        platform.label(),
                     )));
                 }
-                Some(_) => {}
+                _ => group_platform = Some(platform),
             }
         }
-        agg = Some(match agg {
-            None => est,
-            Some(a) => fqxv_core::Estimate {
-                sample_reads: a.sample_reads + est.sample_reads,
-                sample_bases: a.sample_bases + est.sample_bases,
-                raw_bytes: a.raw_bytes + est.raw_bytes,
-                names_bytes: a.names_bytes + est.names_bytes,
-                seq_bytes: a.seq_bytes + est.seq_bytes,
-                qual_bytes: a.qual_bytes + est.qual_bytes,
-                archive_bytes: a.archive_bytes + est.archive_bytes,
-                // The aggregate covers the whole input only if every part was consumed.
-                exhausted: a.exhausted && est.exhausted,
-                // The group's shared platform (consistency checked above); carry the
-                // first known one so an Unknown mate doesn't erase it.
-                platform: if a.platform != Platform::Unknown {
-                    a.platform
-                } else {
-                    est.platform
-                },
-            },
-        });
     }
-    Ok(PyEstimate {
-        inner: agg.expect("sources is non-empty"),
-    })
+
+    let (opened, paths): (Vec<_>, Vec<_>) = sources
+        .iter()
+        .map(|src| open_fastq(src, &stop))
+        .collect::<PyResult<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let paths: Option<Vec<PathBuf>> = paths.into_iter().collect();
+    let params = Params {
+        quality_binning: binning,
+        threads,
+        member_labels: paths.map_or_else(Vec::new, |p| fqxv_core::member_labels(&p)),
+        ..Params::preset(level, opened.len())
+    };
+    let spots = sample_reads.map(|n| (n / opened.len()).max(1));
+    let progress = progress.unwrap_or_else(|| stderr_is_terminal(py));
+    let est = watch(py, progress, &stop, move || match spots {
+        Some(n) => fqxv_core::estimate_compressed_sampled(opened, None, params, n),
+        None => fqxv_core::estimate_compressed(opened, None, params),
+    })?;
+    Ok(PyEstimate { inner: est })
 }
 
 /// Verify an archive's integrity — header, footer, and the parallel whole-file CRC

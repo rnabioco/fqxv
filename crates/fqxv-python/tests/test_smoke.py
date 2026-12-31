@@ -176,7 +176,7 @@ def test_estimate_projects_size(fastq):
     assert est.exhausted
     assert est.archive_bytes > 0
     assert est.ratio > 0.0
-    # archive_bytes is the three streams plus per-block frame overhead.
+    # archive_bytes is the three streams plus the container around them.
     assert est.names_bytes + est.sequence_bytes + est.quality_bytes <= est.archive_bytes
 
 
@@ -193,13 +193,12 @@ def test_estimate_rejects_unknown_binning(fastq):
 
 
 def test_estimate_accepts_paired_sources(fastq):
-    """A list/tuple of mates estimates one archive: the per-stream sample sizes
-    sum, so a pair reports twice a single mate's reads and bytes."""
+    """A list/tuple of mates estimates one archive."""
     single = fqxv.estimate(fastq)
     pair = fqxv.estimate([fastq, fastq])
     assert pair.sample_reads == 2 * single.sample_reads
     assert pair.sample_bases == 2 * single.sample_bases
-    assert pair.archive_bytes == 2 * single.archive_bytes
+    assert pair.raw_bytes == 2 * single.raw_bytes
     assert pair.exhausted
     # A tuple is treated identically to a list.
     assert fqxv.estimate((fastq, fastq)).archive_bytes == pair.archive_bytes
@@ -355,30 +354,58 @@ def test_longread_quality_is_coded_against_sequence(longread_archive):
     assert [r.quality for r in block0] == [r.quality for r in local[: len(block0)]]
 
 
+def _cli_estimate(cli, level, paths):
+    """``archive_bytes`` of ``fqxv compress --estimate``, at `level` or by default."""
+    flags = [] if level is None else ["--level", str(level)]
+    out = subprocess.run(
+        [cli, "compress", *flags, "--estimate", "tsv", *paths],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    # "file\tinput_bytes\test_fqxv_bytes\tratio" then one data row.
+    return int(out[1].split("\t")[2])
+
+
 @pytest.mark.parametrize("fixture_name", ["fastq", "longread_fastq"])
-@pytest.mark.parametrize("level", [1, 5, 7, 8, 9])
+@pytest.mark.parametrize("level", [None, 1, 5, 7, 8, 9])
 def test_estimate_archive_bytes_matches_cli(request, fqxv_cli, fixture_name, level):
-    """`estimate` re-implements the CLI's ``level_to_*`` effort mapping; a copy that
-    drifts would silently mis-size. Lock them together: the projected archive size
-    must equal ``fqxv compress --level N --estimate tsv`` on the same input. The
-    fixtures are small enough that both fully consume them, so the size is exact.
-    The long-read fixture additionally exercises the tiler knobs (`level_to_tile`),
-    which short reads never touch."""
+    """`estimate` and the CLI share the library's settings and estimate. The fixtures
+    are small enough that both code them whole, so the sizes are exact."""
     fastq = request.getfixturevalue(fixture_name)
-    out = (
-        subprocess.run(
-            [fqxv_cli, "compress", "--level", str(level), "--estimate", "tsv", fastq],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        .stdout.strip()
-        .splitlines()
-    )
-    # TSV: "file\tinput_bytes\test_fqxv_bytes\tratio" then one data row.
-    cli_bytes = int(out[1].split("\t")[2])
+    cli_bytes = _cli_estimate(fqxv_cli, level, [fastq])
     py_bytes = fqxv.estimate(fastq, level=level).archive_bytes
-    assert py_bytes == cli_bytes, (
-        f"level {level} on {fixture_name}: python={py_bytes} cli={cli_bytes} — "
-        "the level_to_* mapping in fqxv-python drifted from fqxv-cli"
-    )
+    assert py_bytes == cli_bytes
+
+
+@pytest.mark.parametrize("level", [None, 5])
+def test_estimate_of_a_pair_matches_cli(tmp_path, fqxv_cli, level):
+    """Mates under mate names, whose slot labels the archive records."""
+    text = _write_fastq(tmp_path).read_bytes()
+    mates = [tmp_path / "s_R1.fastq", tmp_path / "s_R2.fastq"]
+    for mate in mates:
+        mate.write_bytes(text)
+    paths = [str(mate) for mate in mates]
+    cli_bytes = _cli_estimate(fqxv_cli, level, paths)
+    assert fqxv.estimate(paths, level=level).archive_bytes == cli_bytes
+
+
+def test_estimate_progress_goes_to_stderr_only_when_asked(fastq, capsys):
+    quiet = fqxv.estimate(fastq)
+    assert capsys.readouterr() == ("", "")
+    shown = fqxv.estimate(fastq, progress=True)
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.startswith("\restimating... ")
+    assert err.endswith(" s\n")
+    assert shown.archive_bytes == quiet.archive_bytes
+
+
+def test_estimate_progress_line_is_finished_on_error(tmp_path, capsys):
+    bad = tmp_path / "bad.fastq"
+    bad.write_text("not FASTQ\n")
+    with pytest.raises(fqxv.FqxvError):
+        fqxv.estimate(str(bad), progress=True)
+    err = capsys.readouterr().err
+    assert "stopped after" in err
+    assert err.endswith("\n")

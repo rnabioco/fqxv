@@ -79,6 +79,11 @@ pub struct SharedReference {
     /// follows by a template ([`crate::feature::READ_TAILS`]), where that makes the first
     /// chunk smaller. `false` is for readers that do not know of it.
     pub read_tails: bool,
+    /// Store the reference whether or not it pays on the first chunk. For
+    /// [`estimate_compressed`](crate::estimate_compressed), whose sample is too small to
+    /// tell.
+    #[doc(hidden)]
+    pub always: bool,
 }
 
 impl Default for SharedReference {
@@ -98,6 +103,7 @@ impl Default for SharedReference {
             trial_limit: 60,
             quality_matches: true,
             read_tails: true,
+            always: false,
         }
     }
 }
@@ -495,7 +501,7 @@ fn write_chunks<'a, W: Write>(
     if with >= without && pool.install(|| coded.complete(&parts, alone))? {
         without = coded.sizes().1;
     }
-    let shared = with < without;
+    let shared = with < without || settings.always;
     info!(with, without, shared, "tried a shared reference");
     if !shared {
         setup.plain.store(true, Ordering::Relaxed);

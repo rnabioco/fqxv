@@ -240,10 +240,12 @@ original order, `None` for every other archive.
 
 ## Estimating a compression ratio
 
-`fqxv.estimate()` projects the size of an archive from a **FASTQ** input (not an
-archive) from a sample at its start, like `fqxv compress --estimate`. It is usually within 1
-to 2% of a real `--fast` run. gzip/BGZF input is decoded transparently, and
-nothing is written.
+`fqxv.estimate()` predicts the size of the archive that `fqxv compress` would write for a
+**FASTQ** input (not an archive), without writing it. It is the same estimate as
+[`fqxv compress --estimate`](../cli/compress.md#estimating-compression), from the same
+code and settings: it compresses the first reads and projects the whole input from them.
+gzip/BGZF input is decoded transparently. It takes seconds to a minute and up to a few GB
+of memory on a large file.
 
 ```python
 est = fqxv.estimate("reads.fastq.gz")  # level=5 by default
@@ -255,20 +257,23 @@ est = fqxv.estimate(["R1.fastq.gz", "R2.fastq.gz"], level=9)
 
 `Estimate` carries `sample_reads`, `sample_bases`, `raw_bytes`, `names_bytes`,
 `sequence_bytes`, `quality_bytes`, `archive_bytes`, `exhausted`, `platform`, and
-`ratio`. The byte counts describe the sample; `ratio` (raw ÷ archive) is
-scale-invariant and holds for the whole file. `exhausted` is `True` when the whole
-input fit in the sample; the sizes are then for the whole file, but still estimates. `platform` is the lowercase token detected from the sample (`"illumina"`,
-`"nanopore"`, `"pacbio"`, `"mgi"`, `"unknown"`), which is not spelled like
-`Info.platform`, which is the human label.
+`ratio`. `sample_reads` and `sample_bases` say how much was compressed; the byte counts are
+projections for the whole input, and `ratio` is `raw_bytes` ÷ `archive_bytes`.
+`exhausted` is `True` when the whole input fit in the sample; the sizes are then those of
+the archive, but for a few hundred bytes about the source files. `platform` is the
+lowercase token detected from the sample (`"illumina"`, `"nanopore"`, `"pacbio"`, `"mgi"`,
+`"unknown"`), which is not spelled like `Info.platform`, which is the human label.
 
-Keyword arguments: `level` (1-9, default `5`), `quality_binning` (`"lossless"`,
-`"bin8"`, `"bin4"`, `"bin2"`, `"ont"`, `"hifi"`), `sample_reads` (default
-`1048576`), and `threads`. However high `sample_reads` is, the sample stops at 300,000
-reads or 256 MiB of sequence. A grouped estimate splits `sample_reads` across its
-inputs and rejects a cross-platform mix. The estimate is for
-`fqxv compress --level N` (level 5 is `--fast`). What the default mode of the command gains from
-redundancy across reads is not modelled, so a default archive comes out this size or
-smaller.
+Keyword arguments: `level` (1-9, or `None`, the default, for what `fqxv compress` does
+with no `--level`; `5` is `--fast`), `quality_binning` (`"lossless"`, `"bin8"`, `"bin4"`,
+`"bin2"`, `"ont"`, `"hifi"`), `sample_reads` (to compress fewer than the default of about
+a million reads, which is quicker and rougher), and `threads`. A list of sources is
+interleaved into one archive, and a cross-platform mix is rejected.
+
+`progress=True` shows the time taken on `sys.stderr` while it runs; the default, `None`,
+does so where that is a terminal. Ctrl-C raises `KeyboardInterrupt` at once. Threads of
+the interrupted estimate finish compressing the sample in the background, which can take
+some seconds more, unless the process exits first.
 
 ## Verifying an archive
 
@@ -400,7 +405,7 @@ except OSError as e:
 | `read_sequences(source, groups=None)` | `list[bytes]` | Sequences for the groups (or all) |
 | `read_qualities(source, groups=None)` | `list[bytes]` | Qualities for the groups (or all) |
 | `read_block(source, group)` | `list[Record]` | Decode one whole row group |
-| `estimate(source, *, level=5, quality_binning="lossless", sample_reads=1048576, threads=0)` | `Estimate` | Projected size/ratio from a FASTQ; `source` may be a list of mates |
+| `estimate(source, *, level=None, quality_binning="lossless", sample_reads=None, threads=0, progress=None)` | `Estimate` | Projected size/ratio from a FASTQ; `source` may be a list of mates |
 | `verify(source, *, threads=0, password=None)` | `None` | Raises if the archive is damaged. With `password=`, also detects blocks removed from the end |
 
 `password` is `bytes` (used verbatim) or `str` (UTF-8-encoded); see
