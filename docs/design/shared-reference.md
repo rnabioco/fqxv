@@ -349,6 +349,7 @@ both ways, which is where the added time goes. All archives were decoded and com
 | NovaSeq X RNA-seq, short inserts | 806.5 MB | **661.6 MB** (-18.0%) | 201 to 263 s | 22.8 to 25.7 GB |
 | DRR174812, NovaSeq 6000 RNA-seq | 402.1 MB | **390.4 MB** (-2.9%) | 74 to 120 s | 13.7 to 13.6 GB |
 | ERR13510779, NovaSeq X *Arabidopsis* DNA | 550.5 MB | **519.5 MB** (-5.6%) | 116 to 178 s | 28.0 to 28.4 GB |
+| SRR453566, GAIIx yeast RNA-seq | 357.9 MB | **346.4 MB** (-3.2%) | 18 to 31 s | 7.3 to 6.6 GB |
 
 ### Sampling for short reads
 
