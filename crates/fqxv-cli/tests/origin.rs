@@ -289,3 +289,50 @@ fn an_archive_among_the_inputs_is_named_before_the_output_is() {
         "{said}"
     );
 }
+
+#[test]
+fn files_of_different_runs_are_not_taken_for_mates() {
+    let d = dir("unrelated");
+    fs::write(d.join("a_1.fastq"), READS).unwrap();
+    fs::write(
+        d.join("b_1.fastq"),
+        "@c 1\nACGT\n+\nIIII\n@d 1\nGG\n+\nI#\n",
+    )
+    .unwrap();
+    let inputs = ["compress", "a_1.fastq", "b_1.fastq", "-o", "ab.fqxv"];
+    let out = fqxv(&d, &inputs);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(said.contains("are not mates"), "{said}");
+    assert!(!d.join("ab.fqxv").exists());
+    ok(&d, &[&inputs[..], &["--allow-mismatched-names"]].concat());
+    assert!(d.join("ab.fqxv").is_file());
+}
+
+#[test]
+fn decompress_writes_to_the_current_directory_unless_told_where() {
+    let d = dir("default-decode");
+    for sub in ["in", "work"] {
+        fs::create_dir(d.join(sub)).unwrap();
+    }
+    fs::write(d.join("in/x_1.fastq"), READS).unwrap();
+    fs::write(d.join("in/x_2.fastq"), READS).unwrap();
+    ok(&d.join("in"), &["compress", "x_1.fastq", "x_2.fastq"]);
+    ok(&d.join("in"), &["compress", "x_1.fastq", "-o", "one.fqxv"]);
+    let work = d.join("work");
+
+    ok(&work, &["decompress", "../in/x.fqxv", "--no-gzip"]);
+    assert_eq!(fs::read_to_string(work.join("x_1.fastq")).unwrap(), READS);
+    assert_eq!(fs::read_to_string(work.join("x_2.fastq")).unwrap(), READS);
+    // Nothing is overwritten unasked.
+    let out = fqxv(&work, &["decompress", "../in/x.fqxv", "--no-gzip"]);
+    assert!(!out.status.success());
+
+    ok(&work, &["decompress", "../in/one.fqxv"]);
+    assert!(work.join("one.fastq.gz").is_file());
+    ok(
+        &work,
+        &["decompress", "../in/one.fqxv", "--fasta", "--no-gzip"],
+    );
+    assert!(work.join("one.fasta").is_file());
+}

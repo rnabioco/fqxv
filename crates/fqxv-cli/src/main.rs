@@ -10,7 +10,7 @@ mod report;
 mod sources;
 
 use std::fs::File;
-use std::io::{self, IsTerminal, Read, Seek, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -358,6 +358,13 @@ enum Command {
         /// and where grouping long reads makes the archive smaller.
         #[arg(long, value_name = "N", help_heading = "Advanced")]
         block_reads: Option<usize>,
+        /// Compress files given together even if their first reads are named
+        /// differently.
+        ///
+        /// Without this they are refused, since they are then usually not mates:
+        /// for instance two samples matched by one glob.
+        #[arg(long, help_heading = "Advanced")]
+        allow_mismatched_names: bool,
         /// Force single-input interleaving, in members per spot.
         ///
         /// Auto-detected from read names by default, for 2 (paired, as from
@@ -462,8 +469,8 @@ enum Command {
         ///
         /// E.g. to pipe into an aligner:
         /// `fqxv decompress x.fqxv -Z | bwa mem -p ref -`. Required to write to
-        /// stdout — a bare `decompress` with no `-o`/`--split`/`-Z` errors rather
-        /// than flooding the terminal with reads.
+        /// stdout: with no `-o`/`--split`/`-Z`, files are written to the current
+        /// directory, named for the archive.
         #[arg(short = 'Z', long, conflicts_with_all = ["output", "split"])]
         stdout: bool,
         /// Restore separate per-spot mate files under `<prefix>`.
@@ -484,12 +491,13 @@ enum Command {
         /// `auto` (default) restores the slot labels the archive recorded, falling
         /// back to `_R1`,`_R2`,…; `r` forces `_R1`,`_R2`,… and `num` forces
         /// `_1`,`_2`,… regardless of what was recorded.
-        #[arg(long, value_enum, default_value_t = MateStyle::Auto, requires = "split", conflicts_with_all = ["output", "stdout"], value_name = "STYLE", help_heading = "Advanced")]
+        #[arg(long, value_enum, default_value_t = MateStyle::Auto, conflicts_with_all = ["output", "stdout"], value_name = "STYLE", help_heading = "Advanced")]
         mate_style: MateStyle,
-        /// Write plain `.fastq` for `--split` (default is `.fastq.gz`).
+        /// Write plain `.fastq` for `--split` and the default outputs (default is
+        /// `.fastq.gz`).
         ///
         /// For `-o FILE`, compression follows the file extension instead.
-        #[arg(long, requires = "split", conflicts_with_all = ["output", "stdout"], help_heading = "Advanced")]
+        #[arg(long, conflicts_with_all = ["output", "stdout"], help_heading = "Advanced")]
         no_gzip: bool,
         /// Best-effort recovery of a corrupted archive.
         ///
@@ -823,6 +831,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             max_lossy,
             max,
             interleaved,
+            allow_mismatched_names,
             order,
             no_rescue,
             keep_order,
@@ -877,6 +886,9 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             let reorders = order != ReadOrder::Preserve;
             if encrypt && reorders {
                 anyhow::bail!("--encrypt does not support --order any/shuffle");
+            }
+            if inputs.len() > 1 && !allow_mismatched_names {
+                refuse_unrelated_inputs(&inputs)?;
             }
             // Before the output is named, or an archive caught by a glob such as
             // `sample_*` is reported as a clash with the output name instead.
@@ -1253,9 +1265,6 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             // pre-check and the `--split` header peek); stdin can only be consumed
             // once, so those paths are gated off below.
             let stdin_input = is_stdin(&input);
-            if output.is_none() && split.is_none() && !stdout {
-                anyhow::bail!(NO_OUTPUT);
-            }
             if stdin_input && recover {
                 // Recovery rescans for block-sync markers, which needs to seek —
                 // stdin can't be rewound.
@@ -1271,6 +1280,10 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                     "--split can't read from stdin (it needs a second pass for the header); \
                      write the stream to a file first, or decode interleaved with -Z"
                 );
+            }
+            // Said before stdin is read: there is no name to write to.
+            if stdin_input && output.is_none() && !stdout && split.is_none() {
+                anyhow::bail!(NO_OUTPUT);
             }
             // What the header says, known without a password. stdin gives it once, so
             // those bytes are put back in front of the rest.
@@ -1290,6 +1303,17 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                         .with_context(|| format!("opening input {}", input.display()))?,
                 )?
             };
+            // With no destination named, write to the current directory under the
+            // archive's name: mate files for grouped reads, one file otherwise.
+            let (mut output, mut split) = (output, split);
+            if output.is_none() && split.is_none() && !stdout {
+                let stem = archive_stem(&input);
+                if header.group_size > 1 && !fasta && !recover {
+                    split = Some(PathBuf::from(stem));
+                } else {
+                    output = Some(default_fastq_name(&stem, fasta, !no_gzip));
+                }
+            }
             let note = report::departure_note(&header, !fasta, any_order).filter(|_| !cli.quiet);
             let mut open_in = || -> anyhow::Result<Box<dyn Read + Send>> {
                 if stdin_input {
@@ -2885,6 +2909,44 @@ fn refuse_archive_inputs(inputs: &[PathBuf]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuse input files whose first reads do not share a name: they are not mates,
+/// and would be interleaved as if they were. A glob that takes in two samples does
+/// this. Only regular files are looked at, since a pipe can be read once; the
+/// library warns about what gets past this.
+fn refuse_unrelated_inputs(inputs: &[PathBuf]) -> anyhow::Result<()> {
+    let mut first: Option<(&Path, Vec<u8>)> = None;
+    for path in inputs {
+        if is_stdin(path) || !path.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let mut line = Vec::new();
+        let read = open_input(path).and_then(|r| {
+            io::BufReader::new(r.take(1 << 16))
+                .read_until(b'\n', &mut line)
+                .map_err(anyhow::Error::from)
+        });
+        let def = line.trim_ascii_end().strip_prefix(b"@");
+        let (Ok(_), Some(def)) = (read, def) else {
+            continue;
+        };
+        let name = fqxv::spot_name(def).to_vec();
+        match &first {
+            None => first = Some((path, name)),
+            Some((other, expected)) if *expected != name => anyhow::bail!(
+                "{} and {} are not mates: their first reads are named \"{}\" and \"{}\". \
+                 Files given together are compressed as mates of one run, so give one sample \
+                 at a time, or pass --allow-mismatched-names if these are mates",
+                other.display(),
+                path.display(),
+                expected.escape_ascii(),
+                name.escape_ascii(),
+            ),
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 fn open_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
     decode_input(raw_input(path)?, path, None)
 }
@@ -3667,6 +3729,25 @@ fn member_labels_for(inputs: &[PathBuf]) -> Vec<String> {
 /// whose names differ only in the mate token also lose that token
 /// (`s_1.fastq.gz s_2.fastq.gz` -> `s.fqxv`). Errors on stdin (`-`), which has no
 /// name to derive from.
+/// An archive's file name without `.fqxv`.
+fn archive_stem(archive: &Path) -> String {
+    let name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match name.strip_suffix(".fqxv") {
+        Some(stem) if !stem.is_empty() => stem.to_string(),
+        _ => name,
+    }
+}
+
+/// The file `decompress` writes when it is not told where to.
+fn default_fastq_name(stem: &str, fasta: bool, gzip: bool) -> PathBuf {
+    let kind = if fasta { "fasta" } else { "fastq" };
+    let gz = if gzip { ".gz" } else { "" };
+    PathBuf::from(format!("{stem}.{kind}{gz}"))
+}
+
 fn default_archive_name(inputs: &[PathBuf]) -> anyhow::Result<PathBuf> {
     let first = &inputs[0];
     if first.as_os_str() == "-" {

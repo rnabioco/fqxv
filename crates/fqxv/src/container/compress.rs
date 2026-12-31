@@ -839,6 +839,15 @@ pub(crate) fn spot_base(def: &[u8]) -> &[u8] {
     split_mate(&def[..end]).0
 }
 
+/// The part of a definition line that the mates of a spot share: everything up to
+/// the first blank, without a `/1`..`/4` suffix. Public for the command line, which
+/// compares the first reads of its input files.
+#[doc(hidden)]
+#[must_use]
+pub fn spot_name(def: &[u8]) -> &[u8] {
+    spot_base(def)
+}
+
 /// Running tally of spots whose members disagree on their base name.
 ///
 /// With `G > 1` the layout is purely positional — member `i` of every spot is
