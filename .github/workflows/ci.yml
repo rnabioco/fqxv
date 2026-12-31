@@ -162,7 +162,7 @@ jobs:
       # `ty` reads `_fqxv.pyi` and takes it on trust. This compares it, and the rest of
       # the package, with what the built module really exports.
       - name: Check the stubs against the module
-        run: python -m mypy.stubtest fqxv
+        run: python -m mypy.stubtest fqxv --allowlist crates/fqxv-python/stubtest-allowlist.txt
       - name: Smoke-test the bindings
         env:
           FQXV_BIN: target/debug/fqxv

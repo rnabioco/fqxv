@@ -1,0 +1,6 @@
+# Differences that `mypy.stubtest` may report without failing CI.
+
+# Type aliases for annotations: the stub has them, the module does not.
+fqxv\._fqxv\.(Password|ReadSource|StrOrBytesPath|Streams)
+# pyo3 sets `__all__` on the module, and nothing types against it.
+fqxv\._fqxv\.__all__
