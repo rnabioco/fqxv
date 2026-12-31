@@ -7,37 +7,39 @@
 #   value  — the number the bar length encodes (sorted descending per chart)
 #   vlabel — the text drawn at the end of the bar
 chart	label	group	value	vlabel
-illumina_ratio_novaseq	fqxv --order shuffle	fqxv	28.9	28.9×
-illumina_ratio_novaseq	fqxv	fqxv	24.4	24.4×
+illumina_ratio_novaseq	fqxv --order shuffle	fqxv	29.2	29.2×
+illumina_ratio_novaseq	fqxv	fqxv	24.6	24.6×
 illumina_ratio_novaseq	SPRING	other	22.0	22.0×
 illumina_ratio_novaseq	fqxv --fast	fqxv	9.9	9.9×
 illumina_ratio_novaseq	fqz_comp	other	9.7	9.7×
 illumina_ratio_novaseq	zstd -19	other	9.5	9.5×
 illumina_ratio_novaseq	xz -9	other	9.0	9.0×
 illumina_ratio_novaseq	gzip	other	5.0	5.0×
-illumina_ratio_gaiix	fqxv --order shuffle	fqxv	13.10	13.10×
-illumina_ratio_gaiix	fqxv	fqxv	10.85	10.85×
+illumina_ratio_gaiix	fqxv --order shuffle	fqxv	13.28	13.28×
+illumina_ratio_gaiix	fqxv	fqxv	11.00	11.00×
 illumina_ratio_gaiix	SPRING	other	10.32	10.32×
 illumina_ratio_gaiix	fqxv --fast	fqxv	7.81	7.81×
 illumina_ratio_gaiix	fqz_comp	other	7.45	7.45×
 illumina_ratio_gaiix	xz -9	other	6.15	6.15×
 illumina_ratio_gaiix	zstd -19	other	6.00	6.00×
 illumina_ratio_gaiix	gzip	other	3.77	3.77×
-illumina_speed_novaseq	gzip	other	383	383
-illumina_speed_novaseq	fqxv --fast	fqxv	357	357
-illumina_speed_novaseq	fqxv	fqxv	179	179
-illumina_speed_novaseq	fqxv --order shuffle	fqxv	156	156
+illumina_speed_novaseq	gzip	other	380	380
+illumina_speed_novaseq	fqxv --fast	fqxv	353	353
 illumina_speed_novaseq	fqz_comp	other	115	115
+illumina_speed_novaseq	fqxv	fqxv	110	110
 illumina_speed_novaseq	SPRING	other	104	104
+illumina_speed_novaseq	fqxv --order shuffle	fqxv	97	97
 illumina_speed_novaseq	zstd -19	other	11	11
 illumina_speed_novaseq	xz -9	other	10	10
 longread_ratio	fqxv · HiFi Revio WGS	fqxv	38.46	38.46×
 longread_ratio	CoLoRd · HiFi Revio WGS	other	31.75	31.75×
-longread_ratio	fqxv · HiFi Revio amplicon	fqxv	23.89	23.89×
+longread_ratio	fqxv · HiFi Revio amplicon	fqxv	23.88	23.88×
 longread_ratio	CoLoRd · HiFi Revio amplicon	other	21.48	21.48×
 longread_ratio	fqxv · HiFi Sequel II	fqxv	5.07	5.07×
 longread_ratio	CoLoRd · HiFi Sequel II	other	4.71	4.71×
-longread_ratio	fqxv · ONT	fqxv	3.14	3.14×
-longread_ratio	fqxv --quality-bin ont · ONT (lossy)	fqxv	7.72	7.72× lossy
-longread_ratio	CoLoRd default · ONT (lossy)	other	7.87	7.87× lossy
-longread_ratio	CoLoRd · ONT	other	3.15	3.15×
+longread_ratio	fqxv · ONT PromethION	fqxv	6.61	6.61×
+longread_ratio	CoLoRd · ONT PromethION	other	6.03	6.03×
+longread_ratio	fqxv · ONT MinION	fqxv	3.41	3.41×
+longread_ratio	CoLoRd · ONT MinION	other	3.15	3.15×
+longread_ratio	fqxv --quality-bin ont · ONT MinION (lossy)	fqxv	9.45	9.45× lossy
+longread_ratio	CoLoRd default · ONT MinION (lossy)	other	7.87	7.87× lossy

@@ -21,7 +21,7 @@ Where each lever stands:
 | Raw-LZMA sequence method | **shipped** — ordinary-coverage long reads (Revio WGS: seq 1.39 → 0.68 bits/base, archive 9.7× → 17×). |
 | Multi-reference tiling + anchor-restricted coding (Nanopore, PacBio) | **shipped** — best-of-N references at `-l9`/`--max`, align only inter-anchor gaps (#231); ONT seq 1.15 → 0.89 bits/base. On ordinary-coverage HiFi (Revio WGS) seq 0.68 → 0.56 bits/base (#301). |
 | Match model (`fqxv_seq::matchcm`) | **shipped** — a base-by-base coder that follows the best earlier match on either strand. Ordinary-coverage HiFi (Revio WGS) seq 0.56 → 0.46 bits/base; offered on every platform. See [The match model](#the-match-model). |
-| K-mer graph coder (`fqxv_seq::graphcm`, Nanopore) | **shipped** — a base-by-base coder that predicts from all earlier reads, not one. ONT seq 0.915 → 0.633 bits/base by default, below CoLoRd's 0.750. See [The k-mer graph coder](#the-k-mer-graph-coder). |
+| K-mer graph coder (`fqxv_seq::graphcm`, Nanopore) | **shipped** — a base-by-base coder that predicts from all earlier reads, not one. ONT seq 0.915 → 0.538 bits/base by default, below CoLoRd's 0.750. See [The k-mer graph coder](#the-k-mer-graph-coder). |
 | Grouping overlapping reads into blocks (`--max`) | **shipped** — Revio WGS seq 0.46 → 0.17 bits/base, archive 22.2× → 36.3×, now 38.5×. See [Grouping reads into blocks](#grouping-reads-into-blocks). |
 
 The rest of this note is the analysis that set those priorities; it is written
@@ -90,10 +90,19 @@ wrong.
 
 | tool | total | seq | qual | seq bits/base |
 | --- | --- | --- | --- | --- |
-| fqxv `-l 9` (tiling + anchor-gap) | **189.4M** | 33.4M | **156.0M** | 0.887 |
-| CoLoRd `-p ratio` | 191.6M | **28.2M** | 163.3M | 0.750 |
-| fqxv (default) | 192.2M | 34.4M | 157.6M | 0.915 |
+| fqxv `-l 9` (k-mer graph) | **176.0M** | **20.2M** | **155.7M** | 0.538 |
+| fqxv (default) | 177.1M | **20.2M** | 156.8M | 0.538 |
+| CoLoRd `-p ratio` | 191.6M | 28.2M | 163.3M | 0.750 |
 | CoLoRd (default) | 197.9M | 31.4M | 166.5M | 0.833 |
+
+**`ecoli_promethion`** (ERR14126979 subset, R10.4.1, 1.35 Gbase, qualities up to Q50):
+
+| tool | total | seq | qual | seq bits/base |
+| --- | --- | --- | --- | --- |
+| fqxv `-l 9` (k-mer graph) | **405.6M** | **21.6M** | **382.2M** | 0.128 |
+| fqxv (default) | 408.8M | **21.6M** | 385.3M | 0.128 |
+| CoLoRd `-p ratio` | 448.3M | 27.4M | 419.0M | 0.163 |
+| CoLoRd (default) | 466.4M | 36.2M | 428.3M | 0.215 |
 
 **`ecoli_hifi`** (SRR11434954 subset, 1.55G bases, mean Q≈27, ~300× — narrow
 high-Q, low error):
@@ -101,25 +110,25 @@ high-Q, low error):
 | tool | total | seq | qual | seq bits/base |
 | --- | --- | --- | --- | --- |
 | fqxv (default) | **611.9M** | 10.2M | 601.4M | 0.053 |
-| fqxv `--fast` (shared ref) | 614.6M | 12.2M | **601.0M** | 0.064 |
+| fqxv `--fast` (shared ref) | 615.0M | 12.2M | **601.3M** | 0.063 |
 | CoLoRd `-p ratio` | 658.3M | **9.0M** | 649.0M | 0.046 |
 | CoLoRd (default) | 661.3M | 9.7M | 651.2M | 0.050 |
 
 The two Revio sets are in [Benchmarks](../benchmarks.md#long-reads-ont-pacbio).
 
-Measured 2026-12-30 with v0.10.0 (CoLoRd's streams 2026-12-26). `--fast` and the default code quality in
+Measured 2026-12-31 with v0.12.0. `--fast` and the default code quality in
 chunks that decode in parallel (`docs/design/parallel-decode.md`); `-l 9` is serial.
 
 Where that leaves the two streams:
 
 1. **Quality: fqxv leads everywhere.** The binary-decomposition
    context-mixing coder is smaller than CoLoRd's on `ecoli_hifi` (601.4M vs
-   649.0M, 7.3%), on both Revio sets, and on ONT (156.0M vs 163.3M).
-2. **Sequence: CoLoRd led except at ordinary HiFi coverage.** On `ecoli_ont` that is over: since
-   these tables, the [k-mer graph coder](#the-k-mer-graph-coder) has taken the default from
-   34.4M to 23.8M and `-l 9` from 33.4M to 22.7M, against 28.2M. It still leads on
-   `ecoli_hifi` 10.2M vs 9.0M. On Revio WGS, once the largest gap, fqxv is ahead since
-   reads are grouped (29.2M vs 31.3M).
+   649.0M, 7.3%), on both Revio sets, and on Nanopore (156.8M vs 163.3M on `ecoli_ont`,
+   385.3M vs 419.0M on `ecoli_promethion`).
+2. **Sequence: CoLoRd leads only on two HiFi sets.** With the [k-mer graph
+   coder](#the-k-mer-graph-coder) fqxv is ahead on both Nanopore sets, and on Revio WGS
+   since reads are grouped (29.2M vs 31.3M). CoLoRd still leads on `ecoli_hifi` (10.2M vs
+   9.0M) and the amplicon set (4.8M vs 3.8M).
 
 ### Quality contexts
 
@@ -154,14 +163,15 @@ Measured vs `colord-lossy` (CoLoRd's default lossy quality for the platform:
 
 | dataset | tool | total | ratio | seq | qual | Δqual mae |
 | --- | --- | --- | --- | --- | --- | --- |
-| ONT | colord-lossy | **76.8M** | 7.87 | 31.4M | 45.3M | 2.64 |
-| ONT | fqxv-binont | 82.3M | 7.33 | 38.6M (47%) | 43.7M (53%) | 3.35 |
-| HiFi | fqxv-binhifi | **107.1M** | 28.9 | 12.2M (11%) | 93.4M (87%) | 14.33 |
+| ONT | fqxv `--quality-bin ont` (default) | **63.9M** | 9.45 | — | — | 3.35 |
+| ONT | colord-lossy | 76.8M | 7.87 | 31.4M | 45.3M | 2.64 |
+| ONT | fqxv-binont (`--fast`) | 82.3M | 7.33 | 38.6M (47%) | 43.7M (53%) | 3.35 |
+| HiFi | fqxv-binhifi (`--fast`) | **107.1M** | 28.9 | 12.2M (11%) | 93.4M (87%) | 14.33 |
 | HiFi | colord-lossy | 132.1M | 23.5 | 9.7M (7%) | 122.1M (92%) | 6.27 |
 
-On ONT binning removes the stream fqxv is competitive on (quality) and leaves
-sequence relatively larger, so CoLoRd's lossy archive is ~7% smaller and also
-closer to the original qualities. The HiFi rows are **not at matched fidelity**:
+On ONT the default's lossy archive is 17% smaller than CoLoRd's, but CoLoRd's stays closer
+to the original qualities. With `--fast`, which has no k-mer graph coder, sequence is large
+enough that CoLoRd's archive is ~7% smaller. The HiFi rows are **not at matched fidelity**:
 `binhifi` is smaller, but CoLoRd's default 5-level averaged table has less than
 half the mean error.
 
@@ -420,8 +430,8 @@ included (16 threads, Xeon Gold 6240R, one run each):
 | `hifi_revio_wgs` | 311 | 240 | 715 | 412 |
 | `ecoli_ont` | 49 | 48 | 234 | 226 |
 
-Overlap search (#380) and alignment (#381) have become faster since. In v0.10.0 the same
-runs took 102, 57, 75 and 22 s with `--fast` and 141, 91, 112 and 57 s by default.
+Overlap search (#380) and alignment (#381) have become faster since. In v0.12.0 the same
+runs took 98, 57, 75 and 21 s with `--fast` and 140, 91, 111 and 63 s by default.
 
 **The layout is thinned by depth.** A layout needs about 40× of each locus and starves
 far above that, so the reference is built from every n-th read. The depth is how often
@@ -673,7 +683,7 @@ left to gain. Grouping reads by overlap under `--max` reaches 0.17 there.
 ## Benchmark
 
 Long-read runs are rows of the main parallel matrix rather than separate job
-files — see `bench/README.md`. Both datasets live in `bench/panels/datasets.tsv`
+files — see `bench/README.md`. The datasets live in `bench/panels/datasets.tsv`
 and are compared against CoLoRd (`-q org`, lossless; the platform's mode, at
 default and `-p ratio`) plus gzip/zstd/xz:
 
@@ -682,6 +692,8 @@ default and `-p ratio`) plus gzip/zstd/xz:
 - **`ecoli_hifi`** — the narrow-Q / low-error regime where the DNA lever matters
   most, subsampled from SRR11434954 (E. coli E2348/69 HiFi) to ~120k reads /
   ~1.5 Gbp (~300×) by `bench/scripts/fetch.sh`.
+- **`ecoli_promethion`** — a current PromethION R10.4.1 run (ERR14126979, first 120k reads,
+  1.35 Gbase).
 
 The lossy binning tables are matrix points too, compared against `colord-lossy`.
 Submit the matrix with `bench/scripts/submit_parallel.sh`. The `fqxv-lroverlap`

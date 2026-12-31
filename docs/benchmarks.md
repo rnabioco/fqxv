@@ -19,13 +19,13 @@ The default spends memory and time to get a smaller archive. On a 30x human geno
 
 | | Archive | Peak memory | Compress |
 | --- | ---: | ---: | ---: |
-| `fqxv` (default) | 10.02 GB | 35.2 GB | 15 min 5 s |
-| `fqxv --fast` | 31.65 GB | **10.1 GB** | **4 min 38 s** |
-| `fqxv --order shuffle` | **8.82 GB** | 36.2 GB | 21 min 57 s |
+| `fqxv` (default) | 9.97 GB | 37.9 GB | 18 min 7 s |
+| `fqxv --fast` | 31.65 GB | **10.2 GB** | **4 min 41 s** |
+| `fqxv --order shuffle` | **8.77 GB** | 39.3 GB | 23 min 2 s |
 
-The default archive is 3.2× smaller than the `--fast` one, for 3.5× the memory and 3.3× the
+The default archive is 3.2× smaller than the `--fast` one, for 3.7× the memory and 3.9× the
 time. **On a smaller machine, use `--fast`.** On the 4M-read sets below the default peaks at
-5.2 to 6.1 GB and `--fast` at 2.3 to 2.5 GB.
+5.1 to 6.4 GB and `--fast` at 2.3 to 2.5 GB.
 
 ## NovaSeq 6000, binned quality (DRR174812), 4M reads, 572 Mbase
 
@@ -36,21 +36,21 @@ time. **On a smaller machine, use `--fast`.** On the 4M-read sets below the defa
 
 | Tool | Ratio | Compress | Decompress | Compress memory | Lossless | Deterministic |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`fqxv --order shuffle`** | **28.9×** | 156 MB/s | 531 MB/s | 5.6 GB | seq+qual (renumbered) | **yes** |
-| **`fqxv`** (default) | 24.4× | 179 MB/s | 589 MB/s | 6.1 GB | **yes (order-preserving)** | **yes** |
-| SPRING | 22.0× | 104 MB/s | 260 MB/s | 5.8 GB | reordered | — |
-| `fqxv --fast` | 9.9× | 357 MB/s | 228 MB/s | 2.5 GB | **yes** | **yes** |
+| **`fqxv --order shuffle`** | **29.2×** | 97 MB/s | 540 MB/s | 5.4 GB | seq+qual (renumbered) | **yes** |
+| **`fqxv`** (default) | 24.6× | 110 MB/s | 552 MB/s | 6.4 GB | **yes (order-preserving)** | **yes** |
+| SPRING | 22.0× | 104 MB/s | 242 MB/s | 5.8 GB | reordered | — |
+| `fqxv --fast` | 9.9× | 353 MB/s | 208 MB/s | 2.5 GB | **yes** | **yes** |
 | fqz_comp | 9.7× | 115 MB/s | 78 MB/s | 0.1 GB | **no** | — |
 | zstd -19 | 9.5× | 11 MB/s | 750 MB/s | 3.9 GB | yes | — |
-| xz -9 | 9.0× | 10 MB/s | **777 MB/s** | 6.8 GB | yes | — |
-| gzip | 5.0× | **383 MB/s** | 380 MB/s | <0.1 GB | yes | — |
+| xz -9 | 9.0× | 10 MB/s | **773 MB/s** | 6.8 GB | yes | — |
+| gzip | 5.0× | **380 MB/s** | 380 MB/s | <0.1 GB | yes | — |
 
 ![NovaSeq compress throughput: fqxv vs the field](images/illumina_speed_novaseq.dark.png)
 ![NovaSeq compress throughput: fqxv vs the field](images/illumina_speed_novaseq.light.png)
 
 *Compress throughput in MB/s (higher is faster); fqxv modes in teal. `--fast` runs at 93% of
-the speed of gzip (`pigz`) for twice its ratio. The default is 1.7× as fast as SPRING, 1.6× as
-fast as fqz_comp, and 16 to 18× as fast as zstd -19 and xz -9.*
+the speed of gzip (`pigz`) for twice its ratio. The default is about as fast as SPRING and
+fqz_comp, and 10 to 11× as fast as zstd -19 and xz -9.*
 
 ## GAIIx, full-range quality (SRR453566), 4M reads, 385 Mbase
 
@@ -61,28 +61,30 @@ fast as fqz_comp, and 16 to 18× as fast as zstd -19 and xz -9.*
 
 | Tool | Ratio | Compress | Decompress | Compress memory | Lossless | Deterministic |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`fqxv --order shuffle`** | **13.10×** | 195 MB/s | 392 MB/s | 3.0 GB | seq+qual (renumbered) | **yes** |
-| **`fqxv`** (default) | 10.85× | 256 MB/s | 379 MB/s | 5.2 GB | **yes (order-preserving)** | **yes** |
-| SPRING | 10.32× | 97 MB/s | 213 MB/s | 4.7 GB | reordered | — |
-| `fqxv --fast` | 7.81× | 382 MB/s | 256 MB/s | 2.3 GB | **yes** | **yes** |
-| fqz_comp | 7.45× | 111 MB/s | 84 MB/s | 0.1 GB | **no** | — |
-| xz -9 | 6.15× | 7 MB/s | 545 MB/s | 6.2 GB | yes | — |
-| zstd -19 | 6.00× | 13 MB/s | **637 MB/s** | 3.4 GB | yes | — |
-| gzip | 3.77× | **416 MB/s** | 287 MB/s | <0.1 GB | yes | — |
+| **`fqxv --order shuffle`** | **13.28×** | 119 MB/s | 390 MB/s | 4.4 GB | seq+qual (renumbered) | **yes** |
+| **`fqxv`** (default) | 11.00× | 148 MB/s | 375 MB/s | 5.1 GB | **yes (order-preserving)** | **yes** |
+| SPRING | 10.32× | 96 MB/s | 242 MB/s | 4.7 GB | reordered | — |
+| `fqxv --fast` | 7.81× | 386 MB/s | 247 MB/s | 2.3 GB | **yes** | **yes** |
+| fqz_comp | 7.45× | 109 MB/s | 85 MB/s | 0.1 GB | **no** | — |
+| xz -9 | 6.15× | 7 MB/s | 547 MB/s | 6.2 GB | yes | — |
+| zstd -19 | 6.00× | 12 MB/s | **634 MB/s** | 3.4 GB | yes | — |
+| gzip | 3.77× | **416 MB/s** | 286 MB/s | <0.1 GB | yes | — |
 
 ## What the short-read tables show
 
-- **The default is smaller than SPRING on both sets** (24.4× against 22.0×, and 10.85×
-  against 10.32×) and keeps read order. It compresses 1.7× as fast on NovaSeq and 2.6× as
-  fast on GAIIx, and decompresses 1.8 to 2.3× as fast.
-- **`--order shuffle` is the smallest**, 16 to 17% smaller than the default, in 1.2 to 1.3
+- **The default is smaller than SPRING on both sets** (24.6× against 22.0×, and 11.00×
+  against 10.32×) and keeps read order. It compresses about as fast on NovaSeq and 1.5× as
+  fast on GAIIx, and decompresses 1.6 to 2.3× as fast.
+- **`--order shuffle` is the smallest**, 16 to 17% smaller than the default, in 1.1 to 1.2
   times the time and with less memory. SPRING keeps read names, which cost it 12.4 MB on the
   GAIIx set and almost nothing on NovaSeq. The lead of shuffle is larger than that.
+- **On NovaSeq X** (15.2M Arabidopsis reads, ERR13510779, whole R1 file) the default is 21.7×
+  and `--order shuffle` 28.0×, against 16.1× for SPRING.
 - **SPRING is still smaller on some data.** It wins on an MGI/BGISEQ set
   ([`bench/RESULTS.md`](https://github.com/rnabioco/fqxv/blob/main/bench/RESULTS.md)). On
   22 bp miRNA reads the default (10.23×) is behind SPRING (12.22×) and fqz_comp (12.94×),
   and `--order shuffle` is the smallest at 15.14×.
-- **The default decompresses faster than `--fast`**, 1.5× on GAIIx and 2.6× on NovaSeq, and
+- **The default decompresses faster than `--fast`**, 1.5× on GAIIx and 2.7× on NovaSeq, and
   faster than gzip on both. zstd and xz are faster still (see [Decode
   scaling](decode-scaling.md)).
 - **`--fast` trades size for speed**: a smaller archive than fqz_comp, zstd and xz, at over
@@ -102,13 +104,6 @@ in the mode for the platform (`compress-ont` or `compress-pbhifi`), at its defau
 and at `-p ratio`, its best-ratio preset. Sizes are in MB (10⁶ bytes); totals include read
 names, and bits/base counts sequence only.
 
-!!! note
-
-    The Nanopore figures on this page were measured with v0.10.0. The default and `--level 9`
-    have since changed how they [compress Nanopore
-    sequence](design/longread.md#the-k-mer-graph-coder): archives are 2 to 6% smaller and
-    decompress 1.8 to 3.5 times as slowly. `--fast` is unchanged.
-
 ![Long-read compression ratio: fqxv vs CoLoRd](images/longread_ratio.dark.png)
 ![Long-read compression ratio: fqxv vs CoLoRd](images/longread_ratio.light.png)
 
@@ -123,21 +118,28 @@ basecaller):
 
 | Tool | Ratio | Total | Sequence | Quality | Sequence bits/base |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `fqxv -l 9` | **3.19×** | **189.4M** | 33.4M | **156.0M** | 0.887 |
-| CoLoRd `-p ratio` | 3.15× | 191.6M | **28.2M** | 163.3M | **0.750** |
-| `fqxv` (default) | 3.14× | 192.2M | 34.4M | 157.6M | 0.915 |
+| `fqxv -l 9` | **3.43×** | **176.0M** | **20.2M** | **155.7M** | **0.538** |
+| `fqxv` (default) | 3.41× | 177.1M | **20.2M** | 156.8M | **0.538** |
+| CoLoRd `-p ratio` | 3.15× | 191.6M | 28.2M | 163.3M | 0.750 |
 | `fqxv --fast` | 3.08× | 196.4M | 38.6M | 157.7M | 1.025 |
 | CoLoRd (default) | 3.05× | 197.9M | 31.4M | 166.5M | 0.833 |
 
-On Nanopore the default is not the smallest mode. It gives up 1.4% to `-l 9` in order to
-decompress on many threads.
+**`ecoli_promethion`** (first 120,000 reads of ERR14126979, PromethION R10.4.1, 1.35 Gbase):
+
+| Tool | Ratio | Total | Sequence | Quality | Sequence bits/base |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `fqxv -l 9` | **6.66×** | **405.6M** | **21.6M** | **382.2M** | **0.128** |
+| `fqxv` (default) | 6.61× | 408.8M | **21.6M** | 385.3M | **0.128** |
+| `fqxv --fast` | 6.10× | 443.3M | 54.6M | 386.8M | 0.324 |
+| CoLoRd `-p ratio` | 6.03× | 448.3M | 27.4M | 419.0M | 0.163 |
+| CoLoRd (default) | 5.80× | 466.4M | 36.2M | 428.3M | 0.215 |
 
 **`ecoli_hifi`** (SRR11434954 subset, Sequel II, 1.55 Gbase, mean Q≈27, ~300×):
 
 | Tool | Ratio | Total | Sequence | Quality | Sequence bits/base |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `fqxv` (default) | **5.07×** | **611.9M** | 10.2M | 601.4M | 0.053 |
-| `fqxv --fast` | 5.04× | 614.6M | 12.2M | 601.0M | 0.064 |
+| `fqxv --fast` | 5.04× | 615.0M | 12.2M | 601.3M | 0.063 |
 | CoLoRd `-p ratio` | 4.71× | 658.3M | **9.0M** | 649.0M | **0.046** |
 | CoLoRd (default) | 4.69× | 661.3M | 9.7M | 651.2M | 0.050 |
 
@@ -148,14 +150,14 @@ decompress on many threads.
 | `fqxv` (default) | **38.46×** | **71.3M** | **29.2M** | **40.5M** | **0.173** |
 | CoLoRd `-p ratio` | 31.75× | 86.4M | 31.3M | 53.2M | 0.186 |
 | CoLoRd (default) | 26.17× | 104.8M | 43.4M | 59.5M | 0.257 |
-| `fqxv --fast` | 23.01× | 119.2M | 77.2M | 40.5M | 0.457 |
+| `fqxv --fast` | 23.00× | 119.2M | 77.2M | 40.5M | 0.457 |
 
 **`hifi_revio_amplicon`** (SRR37533400, Revio, 604 Mbase):
 
 | Tool | Ratio | Total | Sequence | Quality | Sequence bits/base |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `fqxv` (default) | **23.89×** | **53.3M** | 4.8M | **45.8M** | 0.063 |
-| `fqxv --fast` | **23.89×** | **53.3M** | 4.8M | **45.8M** | 0.063 |
+| `fqxv` (default) | **23.88×** | **53.4M** | 4.8M | **45.8M** | 0.063 |
+| `fqxv --fast` | **23.88×** | **53.4M** | 4.8M | **45.8M** | 0.063 |
 | CoLoRd `-p ratio` | 21.48× | 59.3M | **3.8M** | 52.0M | **0.050** |
 | CoLoRd (default) | 20.08× | 63.5M | 4.3M | 55.6M | 0.057 |
 
@@ -165,31 +167,37 @@ amplicon set.
 
 In summary:
 
-- **On PacBio HiFi fqxv is smaller than CoLoRd on all three sets**: by 17% on Revio WGS, 10%
-  on the amplicon set and 7% on `ecoli_hifi`, against `-p ratio`. On Nanopore the default is
-  0.3% larger, and `-l 9` is 1.1% smaller.
+- **fqxv is smaller than CoLoRd on all five sets.** Against `-p ratio`, the default is
+  smaller by 17% on Revio WGS, 10% on the amplicon set, 7% on `ecoli_hifi`, 8% on MinION and
+  9% on PromethION.
 - **fqxv stores quality scores smaller on every set**: by 7.3% on `ecoli_hifi`, 12% on the
-  amplicon set, 24% on Revio WGS and 3.5% on ONT.
-- **CoLoRd stores sequence smaller on three of the four sets.** The exception is Revio WGS,
-  where grouping overlapping reads takes the sequence from 77.2M to 29.2M.
+  amplicon set, 24% on Revio WGS, 3.9% on MinION and 8.0% on PromethION.
+- **fqxv stores sequence smaller on both Nanopore sets and on Revio WGS**, and CoLoRd on
+  `ecoli_hifi` and the amplicon set. On Revio WGS, grouping overlapping reads takes the
+  sequence from 77.2M to 29.2M. On Nanopore the [k-mer graph
+  coder](design/longread.md#the-k-mer-graph-coder) is what `--fast` leaves out.
 
 ### Long-read speed
 
 Compress seconds and peak memory, 16 threads:
 
-| Tool | `ecoli_ont` | `ecoli_hifi` | `hifi_revio_wgs` | `hifi_revio_amplicon` |
-| --- | ---: | ---: | ---: | ---: |
-| `fqxv` (default) | 57 s, 7.8 GB | 141 s, 10.4 GB | 112 s, 14.1 GB | 91 s, 5.9 GB |
-| `fqxv --fast` | **22 s**, 6.6 GB | **102 s**, 15.3 GB | **75 s**, 10.8 GB | **57 s**, 5.0 GB |
-| CoLoRd `-p ratio` | 48 s, **3.2 GB** | 301 s, **3.7 GB** | 94 s, **4.1 GB** | 167 s, **2.9 GB** |
+| Tool | `ecoli_ont` | `ecoli_promethion` | `ecoli_hifi` | `hifi_revio_wgs` | `hifi_revio_amplicon` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `fqxv` (default) | 63 s, 7.0 GB | 143 s, 12.3 GB | 140 s, 10.5 GB | 111 s, 14.4 GB | 91 s, 5.9 GB |
+| `fqxv --fast` | **21 s**, 6.7 GB | **92 s**, 13.0 GB | **98 s**, 15.4 GB | **75 s**, 10.8 GB | **57 s**, 5.0 GB |
+| CoLoRd `-p ratio` | 48 s, **3.2 GB** | 429 s, **5.3 GB** | 301 s, **3.7 GB** | 93 s, **4.2 GB** | 167 s, **2.9 GB** |
 
-**`--fast` compresses faster than the best-ratio preset of CoLoRd on all four sets, and the default
-on two of them.** fqxv takes 1.8 to 4.1 times the memory. The default priority of CoLoRd,
-`-p memory`, is quicker than its `-p ratio` and was not timed under the same conditions.
+**`--fast` compresses faster than the best-ratio preset of CoLoRd on all five sets, and the
+default on three of them.** fqxv takes 1.7 to 4.2 times the memory. The default priority of
+CoLoRd, `-p memory`, is quicker than its `-p ratio` and was not timed under the same conditions.
+
+**Default Nanopore archives are slow to decompress**: 55 s for the MinION run and 131 s for the
+PromethION run on 16 threads, against 18 s and 60 s for `--fast` and 32 s and 94 s for CoLoRd
+`-p ratio`.
 
 **On HiFi, whether the default is worth its time depends on coverage.** On Revio WGS, at
 ordinary coverage, its archive is 40% smaller than that of `--fast` for 1.5 times the time.
-On the high-coverage and amplicon sets it gains 0.4% and nothing for 1.4 to 1.6× the time, so
+On the high-coverage and amplicon sets it gains 0.5% and nothing for 1.4 to 1.6× the time, so
 use `--fast` there.
 
 ## Lossy quality
@@ -201,32 +209,35 @@ paired runs), so they differ from the 4M-read tables above. The mean absolute er
 
 | Short-read set | lossless | `bin8` | `bin4` | `bin2` |
 | --- | ---: | ---: | ---: | ---: |
-| NovaSeq 6000 (DRR174812) | 27.76× | 27.76× (0.21) | 27.76× (2.85) | 41.44× (0.67) |
-| GAIIx (SRR453566) | 10.53× | 17.98× (1.18) | 31.30× (2.61) | 35.66× (3.47) |
+| NovaSeq 6000 (DRR174812) | 28.18× | 28.18× (0.21) | 28.18× (2.85) | 42.37× (0.67) |
+| NovaSeq X (ERR13510779) | 21.69× | 21.69× (0.13) | 21.69× (0.00) | 22.68× (3.20) |
+| GAIIx (SRR453566) | 10.67× | 18.41× (1.18) | 32.62× (2.61) | 37.39× (3.47) |
 
-The NovaSeq run already has only four quality values. `bin8` and `bin4` change some of them
-but merge none, so there they lose accuracy without making the archive smaller.
+Both NovaSeq runs already have only four quality values, so `bin8` and `bin4` do not make
+their archives smaller, and where they change a value they only lose accuracy.
 
 | Long-read set | table | lossless | binned | mean \|Δ\| |
 | --- | --- | ---: | ---: | ---: |
-| `ecoli_ont` | `ont` | 3.14× | 7.72× | 3.35 |
+| `ecoli_ont` | `ont` | 3.41× | 9.45× | 3.35 |
+| `ecoli_promethion` | `ont` | 6.61× | 47.72× | 10.18 |
 | `ecoli_hifi` | `hifi` | 5.07× | 29.87× | 14.33 |
 | `hifi_revio_wgs` | `hifi` | 38.46× | 56.72× | 4.83 |
-| `hifi_revio_amplicon` | `hifi` | 23.89× | 48.47× | 4.56 |
+| `hifi_revio_amplicon` | `hifi` | 23.88× | 48.47× | 4.56 |
 
 `ont` and `hifi` differ only in Q93, which `hifi` keeps as its own level. Use the table for
 your platform (see [Lossy quality binning](cli/compress.md#lossy-quality-binning)).
 
-Compared with the default lossy quality of CoLoRd, on `ecoli_ont` the CoLoRd archive is 2%
-smaller (76.8M against 78.2M) and keeps more detail (mean \|Δ\| 2.64 against 3.35). On
-`ecoli_hifi` CoLoRd keeps far more detail than `hifi` (mean \|Δ\| 6.3 against 14.3) in a
-larger archive (132.1M against 103.8M).
+Compared with the default lossy quality of CoLoRd, on Nanopore the fqxv archive is smaller
+and CoLoRd keeps more detail: 63.9M against 76.8M on `ecoli_ont` (mean \|Δ\| 3.35 against
+2.64), and 56.6M against 72.7M on `ecoli_promethion` (10.18 against 4.46). On `ecoli_hifi`
+CoLoRd keeps far more detail than `hifi` (mean \|Δ\| 6.3 against 14.3) in a larger archive
+(132.1M against 103.8M).
 
 ## Storage vs the native NCBI `.sra`
 
 Public FASTQ usually comes from NCBI as `.sra`, which is already compressed. A lossless
 `.fqxv` archive from the default mode is smaller than the `.sra` on every platform, about
-half its size on average (geometric mean 0.47).
+43% of its size on average (geometric mean).
 
 ![fqxv vs native sra: archive size by run](images/sra_vs_native.dark.png)
 ![fqxv vs native sra: archive size by run](images/sra_vs_native.light.png)
@@ -261,13 +272,12 @@ With quality binning no read moved; only the quality strings changed.
 
 ## How these were measured
 
-- Measured 2026-12-30 with v0.10.0 (commit `ac46eb3`), except the 30x genome (commit
-  `5a24677`), the CoLoRd `-p balanced` ratios (2026-12-24) and the CoLoRd stream sizes
-  (2026-12-26).
+- Measured 2026-12-31 with v0.12.0 (commit `6e5302c`), except the CoLoRd `-p balanced` ratios
+  (2026-12-24).
 - Every time and memory figure is one run, alone on its node (Xeon Gold 6240R), reading and
   writing local disk.
 - The Illumina tables use the first 4M reads and 44 threads. Ratios are higher on whole files,
   which [`bench/RESULTS.md`](https://github.com/rnabioco/fqxv/blob/main/bench/RESULTS.md)
-  reports, along with MiSeq, MGI/BGISEQ and miRNA data.
+  reports, along with NovaSeq X, MiSeq, MGI/BGISEQ and miRNA data.
 - Tool versions are those of `pixi.lock` for the `bench` environment. The scripts are in
   [`bench/`](https://github.com/rnabioco/fqxv/tree/main/bench).

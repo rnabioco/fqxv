@@ -35,16 +35,18 @@ number of threads.
 
 ## How small
 
-Compression ratio of the default lossless mode on whole files, against gzip (v0.10.0):
+Compression ratio of the default lossless mode on whole files, against gzip (v0.12.0):
 
 | Data | fqxv | gzip |
 | --- | ---: | ---: |
-| Illumina NovaSeq (binned quality) | 27.8× | 5.0× |
-| Illumina GAIIx (full-range quality) | 10.5× | 3.7× |
+| Illumina NovaSeq 6000 (binned quality) | 28.2× | 5.0× |
+| Illumina NovaSeq X (*Arabidopsis* WGS, binned quality) | 21.7× | 6.2× |
+| Illumina GAIIx (full-range quality) | 10.7× | 3.7× |
 | Illumina MiSeq (*E. coli* WGS) | 7.6× | 2.9× |
 | PacBio HiFi (Revio WGS) | 38.5× | 9.3× |
 | PacBio HiFi (*E. coli*, Sequel II, ~300×) | 5.1× | 2.3× |
-| Oxford Nanopore (MinION) | 3.14× | 1.9× |
+| Oxford Nanopore (MinION) | 3.4× | 1.9× |
+| Oxford Nanopore (PromethION) | 6.6× | 2.6× |
 
 Your ratios depend on platform, coverage and quality encoding. `fqxv compress --estimate`
 predicts the size for your own file. [Benchmarks](benchmarks.md) compares other tools.
@@ -56,8 +58,8 @@ with 32 threads:
 
 | Mode | Archive | Peak memory | Compress |
 | --- | ---: | ---: | ---: |
-| default | 10.02 GB | 35.2 GB | 15 min 5 s |
-| `--fast` | 31.65 GB | 10.1 GB | 4 min 38 s |
+| default | 9.97 GB | 37.9 GB | 18 min 7 s |
+| `--fast` | 31.65 GB | 10.2 GB | 4 min 41 s |
 
 Use `--fast` on smaller machines. See [Choosing a mode](cli/compress.md#choosing-a-mode).
 
