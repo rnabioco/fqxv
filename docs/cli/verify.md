@@ -38,7 +38,7 @@ every output format, so it drops cleanly into scripts and CI. The verdict is one
 | Verdict | `--json` | Meaning | Exit status |
 | --- | --- | --- | --- |
 | `OK` | `ok` | Every check passed. | `0` |
-| `NOT CHECKED` | `not_checked` | No damage was found, but the passphrase is wrong, or `--source` needs one, or (in a batch) the file could not be opened. | `1` |
+| `NOT CHECKED` | `not_checked` | No damage was found, but the passphrase is wrong, or `--source` needs one, or (in a batch) the file could not be opened, or it is neither named `.fqxv` nor an archive. | `1` |
 | `CORRUPT` | `corrupt` | A check failed. | `1` |
 
 ```text
@@ -146,10 +146,13 @@ gives back the original data, without the original at hand:
 fqxv verify sample.fqxv --source
 ```
 
-The result is a `source fastq` row. It is `ok` with `skipped` and the reason where the archive was not meant to
+The result is a `source fastq` row. It reads `skipped`, with the reason, where the archive was not meant to
 give the same text: when no hashes were recorded, with lossy quality or discarded order, or when the
 source had something fqxv does not keep, such as text after the `+`. An encrypted
-archive needs `--password-file`.
+archive needs `--password-file`. A skipped check does not change the verdict or the exit status;
+`--json` marks it with `"skipped": true`.
+
+`--source` is a switch and takes no file names.
 
 ## Encryption
 
@@ -157,10 +160,10 @@ Every check above works on an [encrypted](compress.md#encryption) archive withou
 passphrase. With `--password-file`, `verify` also runs a `footer auth tag` check, which shows
 that the passphrase is right and that no blocks were removed from the end of the archive. The
 other checks cannot show that, because someone who can write to the file can recompute them.
-Without a passphrase the row reads `ok`, with a note that it was skipped:
+Without a passphrase the row reads `skipped`:
 
 ```text
-│ footer auth tag │ ok     │ skipped (no passphrase supplied) │
+│ footer auth tag │ skipped │ skipped (no passphrase supplied) │
 ```
 
 With the wrong passphrase that row is `not checked` and the verdict is `NOT CHECKED`, unless
