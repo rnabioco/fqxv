@@ -103,6 +103,8 @@ pub struct Projection {
     /// The sizes are of the whole input. `false` if its size is not known and it did
     /// not fit in the sample: they are of the sample then.
     pub whole: bool,
+    /// Platform that the archive would record.
+    pub platform: Platform,
 }
 
 /// One input as it is read.
@@ -132,6 +134,26 @@ pub fn estimate_compressed(
     params: Params,
 ) -> Result<Projection> {
     estimate_within(sources, interleaved, params, Limits::default())
+}
+
+/// [`estimate_compressed`] with a sample of at most `spots` spots, rounded up to a
+/// multiple of 12 for a single input. For the Python bindings, which let the caller ask
+/// for less.
+///
+/// # Errors
+/// As [`estimate_compressed`].
+#[doc(hidden)]
+pub fn estimate_compressed_sampled(
+    sources: Vec<EstimateSource<'_>>,
+    interleaved: Option<u8>,
+    params: Params,
+    spots: usize,
+) -> Result<Projection> {
+    let limits = Limits {
+        sample_spots: spots.clamp(1, SAMPLE_SPOTS),
+        ..Limits::default()
+    };
+    estimate_within(sources, interleaved, params, limits)
 }
 
 /// How much is read. Tests make it little.
@@ -306,7 +328,12 @@ fn estimate_within(
         archive_bytes: archive.len() as u64,
         exact,
         whole: true,
+        platform: info.platform,
     };
+    // No reads, no archive to speak of.
+    if reads == 0 {
+        out.archive_bytes = 0;
+    }
     if exact {
         return Ok(out);
     }
@@ -518,7 +545,7 @@ mod tests {
     #[test]
     fn empty_input_has_no_reads() {
         let est = estimate_compressed(vec![source(b"", true)], None, params()).unwrap();
-        assert_eq!(est.reads, 0);
+        assert_eq!((est.reads, est.archive_bytes), (0, 0));
     }
 
     #[test]

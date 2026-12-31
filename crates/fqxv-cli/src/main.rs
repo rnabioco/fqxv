@@ -77,9 +77,6 @@ Examples:
 /// explains the release/development distinction.
 const VERSION: &str = env!("FQXV_VERSION");
 
-/// Most reads per spot the shared reference takes, so that the default can use it.
-const MAX_SHARED_SPOT: usize = 4;
-
 /// Reference-free FASTQ archiver for short-read data.
 #[derive(Debug, Parser)]
 #[command(name = "fqxv", version = VERSION, about, long_about = None, styles = STYLES, after_help = EXAMPLES, max_term_width = 100)]
@@ -743,19 +740,6 @@ fn spool_options(dir: Option<PathBuf>) -> fqxv::SpoolOptions {
     }
 }
 
-/// The library's settings for `level`, or for the default if `best`.
-///
-/// The default is level 9, but cuts long reads for parallel decoding as the lower levels
-/// do. Level 9 itself gives that up for the last percent or two (#273).
-fn level_params(level: u8, best: bool) -> fqxv::Params {
-    let mut params = fqxv::Params::for_level(level);
-    if best {
-        params.block_seq_bytes = 0;
-        params.quality_chunks = 0;
-    }
-    params
-}
-
 /// Resolve the `--threads` budget to a concrete worker count: 0 means all
 /// available cores, and any explicit request is clamped to what physically
 /// exists so we never oversubscribe. Mirrors the library's compression pool
@@ -877,19 +861,21 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             // picks by the input — a shared reference for short reads, grouping for
             // long ones — and keeps it only if it is smaller. `--fast` and `--level`
             // turn that off.
-            let best = max || !(fast || level.is_some());
-            let level = if best { 9 } else { level.unwrap_or(5) };
+            let level = (!max && (fast || level.is_some())).then(|| level.unwrap_or(5));
+            let best = level.is_none();
             let order = if max { ReadOrder::Preserve } else { order };
             let asked = order;
             let interleaved = interleaved.filter(|_| inputs.len() == 1);
             // The shared reference keeps read order. Spots wider than it takes reorder
             // instead and restore the order, which cannot be encrypted.
             let spot = interleaved.map_or(inputs.len(), usize::from);
+            // The settings of the mode; what follows changes only what a flag names.
+            let base = fqxv::Params::preset(level, spot);
             let keeps = best && order == ReadOrder::Preserve;
             // It serves for the other orders too, unless clustering is asked for.
-            let shares =
-                (keeps || order != ReadOrder::Preserve && !no_rescue) && spot <= MAX_SHARED_SPOT;
-            let order = if keeps && !shares && !encrypt {
+            let asks = order != ReadOrder::Preserve && !no_rescue && spot <= fqxv::MAX_SHARED_SPOT;
+            let shares = keeps && base.shared_reference.is_some() || asks;
+            let order = if keeps && base.reorder && !encrypt {
                 ReadOrder::Any
             } else {
                 order
@@ -1011,7 +997,6 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             let user_metadata = metadata.as_deref().map(origin::read_user_metadata);
             let user_metadata = user_metadata.transpose()?;
             let block_reads = block_reads.filter(|&n| n > 0);
-            let base = level_params(level, best);
             let params = fqxv::Params {
                 // An explicit --block-reads overrides the level's block size,
                 // decoupling random-access granularity from effort. A zero is
@@ -1032,16 +1017,13 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 rescue: !no_rescue && reorders,
                 regenerate_names: order == ReadOrder::Shuffle,
                 name_prefix,
-                // The library compares the result with the ungrouped archive and
-                // keeps the smaller, at more than twice the time.
-                group_reads: best,
                 spool: spool_options(temp_dir.clone()),
                 threads: cli.threads,
                 platform: platform.map(Into::into),
                 // Record which slot each input came from, so `--split` can restore
                 // the original per-slot names instead of renumbering positionally.
                 // Empty unless every input yields a distinct slot token.
-                member_labels: member_labels_for(&inputs),
+                member_labels: fqxv::member_labels(&inputs),
                 encrypt: encrypt_spec,
                 shared_reference: (shared_reference || shares).then(|| {
                     let mut s = fqxv::SharedReference::default();
@@ -3683,55 +3665,6 @@ fn split_path(
     PathBuf::from(format!("{}_{}.{}", prefix.display(), label, ext))
 }
 
-/// Extract the per-slot label from an input file name — the `R1`/`I2`/`2` token a
-/// FASTQ file carries just before its extension (`sample_R1.fastq.gz` -> `R1`,
-/// `SRR000001_2.fastq` -> `2`). Returns `None` when the name has no such token, so
-/// the caller can decline to record labels rather than invent them.
-fn slot_label_of(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    // Strip the extensions the archive's own naming uses, longest first.
-    let stem = name
-        .strip_suffix(".fastq.gz")
-        .or_else(|| name.strip_suffix(".fq.gz"))
-        .or_else(|| name.strip_suffix(".fastq"))
-        .or_else(|| name.strip_suffix(".fq"))
-        .unwrap_or(name);
-    let tok = stem.rsplit('_').next()?;
-    if tok.is_empty() || tok.len() > 15 || tok == stem {
-        return None;
-    }
-    // `R1`/`I2`-style or a bare slot number; anything else is part of the sample
-    // name, not a slot, and must not be mistaken for one.
-    let (head, digits) =
-        tok.split_at(tok.len() - tok.chars().rev().take_while(|c| c.is_ascii_digit()).count());
-    if digits.is_empty() || !matches!(head, "" | "R" | "I" | "r" | "i") {
-        return None;
-    }
-    Some(tok.to_string())
-}
-
-/// Per-slot labels for a grouped compress, or empty when they can't all be
-/// derived. All-or-nothing on purpose: a half-labeled archive would name some
-/// members from the input and others positionally, which is more confusing than
-/// naming them all positionally. Duplicates are rejected for the same reason —
-/// two members sharing a label would collide on `--split`.
-fn member_labels_for(inputs: &[PathBuf]) -> Vec<String> {
-    if inputs.len() < 2 {
-        return Vec::new();
-    }
-    let labels: Vec<String> = inputs.iter().filter_map(|p| slot_label_of(p)).collect();
-    if labels.len() != inputs.len() {
-        return Vec::new();
-    }
-    let mut seen: Vec<&str> = labels.iter().map(String::as_str).collect();
-    seen.sort_unstable();
-    seen.dedup();
-    if seen.len() != labels.len() {
-        return Vec::new();
-    }
-    labels
-}
-
 /// Derive the default archive name from the inputs: the first one's name without
 /// its gzip suffix and FASTQ extension, plus `.fqxv`, without its directory
 /// (`path/to/reads.fastq.gz` -> `reads.fqxv`). Several inputs
@@ -3864,17 +3797,6 @@ fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_level_9_gives_up_parallel_long_read_decoding() {
-        let layout = |level, best| {
-            let p = level_params(level, best);
-            (p.block_seq_bytes, p.quality_chunks)
-        };
-        assert_eq!(layout(9, true), (0, 0));
-        assert_eq!(layout(5, false), (0, 0));
-        assert_eq!(layout(9, false), (usize::MAX, 1));
-    }
-
     /// A real 18-byte BGZF block header (from `bgzip`): gzip magic, deflate,
     /// FEXTRA, then the `BC` subfield carrying BSIZE.
     const BGZF_HEADER: [u8; 18] = [
@@ -3914,44 +3836,6 @@ mod tests {
     #[test]
     fn detects_bgzf_header() {
         assert!(is_bgzf(&BGZF_HEADER));
-    }
-
-    #[test]
-    fn derives_slot_labels_from_file_names() {
-        for (name, want) in [
-            ("sample_R1.fastq.gz", Some("R1")),
-            ("sample_R2.fq", Some("R2")),
-            ("SRR000001_2.fastq", Some("2")),
-            ("SRR000001_4.fastq.gz", Some("4")),
-            ("x_I1.fq.gz", Some("I1")),
-            // No separator, so no slot token — the whole stem is the sample name.
-            ("reads.fastq", None),
-            // A trailing word is part of the name, not a slot.
-            ("sample_trimmed.fastq", None),
-            // A bare stem with nothing after the separator.
-            ("sample_.fastq", None),
-        ] {
-            assert_eq!(
-                slot_label_of(Path::new(name)).as_deref(),
-                want,
-                "name={name}"
-            );
-        }
-    }
-
-    /// All-or-nothing: one unlabelable input means no labels at all, and duplicate
-    /// labels are refused because two members would collide on `--split`.
-    #[test]
-    fn member_labels_are_all_or_nothing() {
-        let p = |s: &str| PathBuf::from(s);
-        assert_eq!(
-            member_labels_for(&[p("a_R1.fastq"), p("a_R2.fastq")]),
-            vec!["R1".to_string(), "R2".to_string()]
-        );
-        assert!(member_labels_for(&[p("a_R1.fastq"), p("plain.fastq")]).is_empty());
-        assert!(member_labels_for(&[p("a_R1.fastq"), p("b_R1.fastq")]).is_empty());
-        // Single-end records nothing — there is no slot ambiguity to preserve.
-        assert!(member_labels_for(&[p("a_R1.fastq")]).is_empty());
     }
 
     #[test]

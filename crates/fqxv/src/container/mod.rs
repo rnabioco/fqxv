@@ -223,6 +223,7 @@ mod packed_bases;
 mod packed_quality;
 mod parity;
 mod parse;
+mod preset;
 mod project;
 mod random_access;
 mod records;
@@ -292,7 +293,8 @@ pub use estimate::{Estimate, estimate};
 pub use grouped::decode_read_order;
 pub use inspect::{ContentStats, Info, Platform, QUAL_MAX, inspect, peek};
 pub use metadata::{Checksum, Metadata, MetadataSource, SourceFile, read_metadata};
-pub use project::{EstimateSource, Projection, estimate_compressed};
+pub use preset::{MAX_SHARED_SPOT, member_labels};
+pub use project::{EstimateSource, Projection, estimate_compressed, estimate_compressed_sampled};
 pub use random_access::{
     BlockContents, GroupLoc, Index, Stream, SuffixParse, decode_block_contents,
     decode_block_contents_with_table, decode_names, decode_quality, decode_quality_with_seq,
