@@ -122,9 +122,9 @@ def test_bad_selection_raises(archive):
     with pytest.raises(ValueError, match="unknown stream"):
         fqxv.open(archive, streams=("names", "nonsense"))
     with pytest.raises(TypeError):
-        fqxv.open(archive, streams=123)
+        fqxv.open(archive, streams=123)  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError):
-        fqxv.open(archive, streams=(1, 2))
+        fqxv.open(archive, streams=(1, 2))  # ty: ignore[invalid-argument-type]
 
 
 # --------------------------------------------------------------------------- #

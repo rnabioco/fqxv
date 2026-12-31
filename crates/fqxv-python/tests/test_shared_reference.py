@@ -11,7 +11,7 @@ import pytest
 
 import fqxv
 import fqxv.remote as remote
-from test_remote import _RangeHandler
+from test_remote import _RangeServer
 
 FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "fqxv/tests/fixtures"
 # The first was written before frames had parity. `static` and `matched` have a quality table, which
@@ -86,7 +86,9 @@ def test_quality_table_beside_the_reference():
     with pytest.raises(fqxv.FqxvError):
         fqxv.decode_qualities_bytes(data[start:end])
     # What the remote reader does: bases from the reader, the table from the archive.
-    start_t, end_t = index.quality_table_ranges()[1]
+    table_ranges = index.quality_table_ranges()
+    assert table_ranges is not None
+    start_t, end_t = table_ranges[1]
     table = data[start_t:end_t]
     index.verify_quality_table(table)
     reader = fqxv.SequenceReader(index, data[: fqxv.SequenceReader.MAX_HEADER])
@@ -119,7 +121,9 @@ def test_quality_beside_matches():
     seqs, quals = reader.sequences_and_qualities(0, fetch)
     assert quals == want[:first] and seqs == fqxv.read_sequences(path, groups=[0])
     # The bases alone are not enough, and would give wrong qualities.
-    table = data[slice(*index.quality_table_ranges()[0])]
+    table_ranges = index.quality_table_ranges()
+    assert table_ranges is not None
+    table = data[slice(*table_ranges[0])]
     with pytest.raises(fqxv.FqxvError, match="SequenceReader"):
         index.decode_qualities_with_table(coded, seqs, table)
 
@@ -132,11 +136,10 @@ def test_quality_beside_matches():
 
 @pytest.mark.parametrize("archive", ARCHIVES[1:], ids=lambda p: p.stem)
 def test_remote(archive):
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
-    httpd.directory = str(FIXTURES)
+    httpd = _RangeServer(str(FIXTURES))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
-        host, port = httpd.server_address
+        host, port = httpd.server_address[:2]
         url = f"http://{host}:{port}/{archive.name}"
         whole = fields(fqxv.open(archive))
         arc = remote.open_index(url, tail=16)

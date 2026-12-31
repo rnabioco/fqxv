@@ -85,6 +85,7 @@ def test_read_metadata(tmp_path, fqxv_cli):
     archive = _build_fixture(fqxv_cli, tmp_path)
     raw = (tmp_path / "tiny.fastq").read_bytes()
     meta = fqxv.read_metadata(archive)
+    assert meta is not None
     assert len(meta["sources"][0].pop("fastq_xxh128")) == 32
     assert meta == {
         "sources": [

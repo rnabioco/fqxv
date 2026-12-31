@@ -1,0 +1,9 @@
+# `uvx ty check` from the repository root.
+
+[environment]
+# The `fqxv` package, which would otherwise be taken for the Rust crate directory `crates/fqxv`.
+extra-paths = ["crates/fqxv-python/python"]
+
+[analysis]
+# Test and chart dependencies, which `uvx ty` does not have in its environment.
+allowed-unresolved-imports = ["pytest", "vl_convert"]

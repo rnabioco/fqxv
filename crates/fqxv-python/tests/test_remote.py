@@ -74,11 +74,20 @@ def _parse_range(header, total):
     return start, min(end, total - 1)
 
 
+class _RangeServer(ThreadingHTTPServer):
+    """Serves the files of one directory through :class:`_RangeHandler`."""
+
+    def __init__(self, directory):
+        super().__init__(("127.0.0.1", 0), _RangeHandler)
+        self.directory = directory
+
+
 class _RangeHandler(BaseHTTPRequestHandler):
-    def log_message(self, *_args):
+    def log_message(self, format, *args):
         pass
 
     def _path(self):
+        assert isinstance(self.server, _RangeServer)
         return pathlib.Path(self.server.directory) / os.path.basename(self.path)
 
     def do_HEAD(self):
@@ -119,11 +128,10 @@ class _RangeHandler(BaseHTTPRequestHandler):
 @pytest.fixture(scope="session")
 def server(archive):
     directory = os.path.dirname(archive)
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
-    httpd.directory = directory
+    httpd = _RangeServer(directory)
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
-    host, port = httpd.server_address
+    host, port = httpd.server_address[:2]
     yield f"http://{host}:{port}/{os.path.basename(archive)}"
     httpd.shutdown()
 
@@ -266,11 +274,10 @@ def longread_archive(tmp_path_factory, fqxv_cli):
 @pytest.fixture(scope="session")
 def longread_server(longread_archive):
     directory = os.path.dirname(longread_archive)
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
-    httpd.directory = directory
+    httpd = _RangeServer(directory)
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
-    host, port = httpd.server_address
+    host, port = httpd.server_address[:2]
     yield f"http://{host}:{port}/{os.path.basename(longread_archive)}"
     httpd.shutdown()
 
@@ -305,6 +312,7 @@ def test_primitives_drive_a_manual_projection(server, archive):
 
     index, need = fqxv.parse_index_suffix(get("bytes=-65536"), size)
     assert need is None
+    assert index is not None
     names = []
     for g in range(index.num_groups):
         start, end = index.stream_range(g, "names")

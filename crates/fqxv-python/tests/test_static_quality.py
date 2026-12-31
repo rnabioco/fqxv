@@ -128,7 +128,9 @@ def test_a_block_that_needs_no_table_is_read_without_it(mixed_archive, tmp_path)
     want = [(r.name, r.sequence, r.quality) for r in fqxv.read_block(mixed_archive, 2)]
     assert len(want) == 8000
     data = bytearray(open(mixed_archive, "rb").read())
-    for start, end in fqxv.open_index(mixed_archive).quality_table_ranges():
+    table_ranges = fqxv.open_index(mixed_archive).quality_table_ranges()
+    assert table_ranges is not None
+    for start, end in table_ranges:
         data[(start + end) // 2] ^= 0x20
     path = str(tmp_path / "both.fqxv")
     with open(path, "wb") as fh:
