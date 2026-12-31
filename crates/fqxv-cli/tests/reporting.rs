@@ -345,3 +345,20 @@ mod signals {
         run(&["verify", d.join("s.fqxv").to_str().unwrap()]);
     }
 }
+
+#[test]
+fn verify_does_not_call_a_fastq_corrupt() {
+    let dir = dir("verify_not_archive");
+    std::fs::write(dir.join("a.fq"), "@r\nACGT\n+\nIIII\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fqxv"))
+        .current_dir(&dir)
+        .args(["verify", "a.fq", "--source"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("a.fq is not an fqxv archive; --source takes no file names"),
+        "{said}"
+    );
+}

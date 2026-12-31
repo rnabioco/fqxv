@@ -106,7 +106,7 @@ fn explain_archive(path: &Path, recover: bool, error: &Error) -> Option<String> 
     })
 }
 
-fn has_magic(path: &Path) -> bool {
+pub(crate) fn has_magic(path: &Path) -> bool {
     let mut magic = [0u8; 4];
     File::open(path)
         .and_then(|mut f| f.read_exact(&mut magic))

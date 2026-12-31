@@ -2401,6 +2401,9 @@ fn render_content_stats(cs: &fqxv::ContentStats) -> String {
 struct VerifyCheckJson {
     name: String,
     ok: bool,
+    /// The check passed without comparing anything; `detail` says why.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    skipped: bool,
     detail: String,
 }
 
@@ -2453,10 +2456,8 @@ fn print_verify(
             .and_then(|()| File::open(&path).with_context(|| format!("opening input {shown}")))
             .map_err(|e| (fqxv::Verdict::NotChecked, format!("{e:#}")))
             .and_then(|mut f| {
-                let mut report = fqxv::verify_report(&f, quick, opts.clone()).map_err(|e| {
-                    let why = format!("{shown} is not a readable fqxv archive: {e}");
-                    (fqxv::Verdict::Corrupt, why)
-                })?;
+                let mut report = fqxv::verify_report(&f, quick, opts.clone())
+                    .map_err(|e| unreadable(&path, source, &e))?;
                 // Damage has been reported by now, and would only be so again.
                 if source && report.passed() {
                     let found = origin::check_sources(&mut f, opts);
@@ -2493,6 +2494,39 @@ fn print_verify(
         std::process::exit(1);
     }
     written
+}
+
+/// Why `path` gave no report. A file that does not claim to be an archive, such as a
+/// FASTQ named by mistake, is not called corrupt.
+fn unreadable(path: &Path, source: bool, error: &fqxv::Error) -> (fqxv::Verdict, String) {
+    let shown = path.display();
+    // A file too short to hold a header fails before its first bytes are looked at.
+    if path.extension().is_some_and(|e| e == "fqxv") || errors::has_magic(path) {
+        let why = format!("{shown} is not a readable fqxv archive: {error}");
+        return (fqxv::Verdict::Corrupt, why);
+    }
+    let hint = if source {
+        "; --source takes no file names, and compares with the hashes kept in the archive"
+    } else {
+        ""
+    };
+    let why = format!("{shown} is not an fqxv archive{hint}");
+    (fqxv::Verdict::NotChecked, why)
+}
+
+/// Whether a check passed only for want of anything to do: its detail says why.
+fn is_skipped(check: &fqxv::VerifyCheck) -> bool {
+    check.ok && check.detail.starts_with("skipped")
+}
+
+/// How a check's result reads in the table and in TSV.
+fn result_word(check: &fqxv::VerifyCheck) -> &'static str {
+    match (check.ok, check.locked) {
+        _ if is_skipped(check) => "skipped",
+        (true, _) => "ok",
+        (false, true) => "not checked",
+        (false, false) => "FAIL",
+    }
 }
 
 /// An archive and its report, or why there is none.
@@ -2549,7 +2583,10 @@ fn write_verify(
                             out,
                             "{prefix}{}\t{}\t{}",
                             c.name,
-                            if c.ok { "ok" } else { "fail" },
+                            match result_word(c) {
+                                "FAIL" | "not checked" => "fail",
+                                word => word,
+                            },
                             c.detail
                         )?;
                     }
@@ -2595,6 +2632,7 @@ fn verify_json_of(
                 .map(|c| VerifyCheckJson {
                     name: c.name.clone(),
                     ok: c.ok,
+                    skipped: is_skipped(c),
                     detail: c.detail.clone(),
                 })
                 .collect(),
@@ -2607,6 +2645,7 @@ fn verify_json_of(
             checks: vec![VerifyCheckJson {
                 name: "readable".to_string(),
                 ok: false,
+                skipped: false,
                 detail: e.clone(),
             }],
             failed_blocks: Vec::new(),
@@ -2628,16 +2667,7 @@ fn print_verify_human_one(
         "detail".to_string(),
     ]);
     for c in &report.checks {
-        table.push_record([
-            c.name.clone(),
-            match (c.ok, c.locked) {
-                (true, _) => "ok",
-                (false, true) => "not checked",
-                (false, false) => "FAIL",
-            }
-            .to_string(),
-            c.detail.clone(),
-        ]);
+        table.push_record([c.name.clone(), result_word(c).to_string(), c.detail.clone()]);
     }
     let mut table = table.build();
     table.with(Style::rounded());
