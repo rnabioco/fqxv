@@ -163,6 +163,8 @@ LZMA over the 2-bit-packed consensus — whichever comes out smaller.
   measured per-stream gap to CoLoRd, and the overlap codec that closes it.
 - [Shared reference for short reads](shared-reference.md) — coding short reads
   against a reference assembled from the file, which the default does.
+- [External reference](external-reference.md) — a proposal to code short reads against a
+  public genome that the user keeps; measured, not implemented.
 - [Static-table quality coding](static-quality.md) — coding four-value Illumina
   qualities from a table fitted to the file, sixteen reads at a time, which the default
   does.

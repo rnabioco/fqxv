@@ -32,6 +32,7 @@ nav = [
     { "Read Reordering" = "design/reordering.md" },
     { "Long-read Support" = "design/longread.md" },
     { "Shared Reference" = "design/shared-reference.md" },
+    { "External Reference (proposal)" = "design/external-reference.md" },
     { "Static-table Quality" = "design/static-quality.md" },
     { "Encryption" = "design/encryption.md" },
     { "Parallel Decode" = "design/parallel-decode.md" },
