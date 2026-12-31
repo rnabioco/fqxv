@@ -157,6 +157,22 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
             "multiblock",
         ],
     ),
+    // Reads that run into an adapter, with mates to tell and without.
+    (
+        "shared_tails_paired",
+        &[
+            "group:2",
+            "seq:6",
+            "frame:1",
+            "extended_again",
+            "tails_feature",
+            "multiblock",
+        ],
+    ),
+    (
+        "shared_tails_single",
+        &["group:1", "seq:6", "frame:1", "tails_feature"],
+    ),
     // The same with its spots in order of position.
     (
         "shared_unordered",
@@ -464,6 +480,9 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
     }
     if features & 256 != 0 {
         out.insert("units_feature".to_string());
+    }
+    if features & 2048 != 0 {
+        out.insert("tails_feature".to_string());
     }
     if features & 512 != 0 {
         out.insert("matched_feature".to_string());

@@ -1,6 +1,8 @@
 //! Coverage of the reference by one chunk's reads, which makes free-standing
 //! positions cheaper to code where coverage is uneven.
 
+use std::sync::Arc;
+
 use fqxv_range::wide::{Decoder, Encoder};
 use rayon::prelude::*;
 
@@ -9,6 +11,7 @@ use crate::model::{Coder, Tree};
 use crate::reads::Reads;
 use crate::reference::Reference;
 use crate::slice::free_positions;
+use crate::tail::Templates;
 use crate::{Error, Result};
 
 /// Weights sum to `2^TOTAL_BITS`.
@@ -33,10 +36,14 @@ pub struct Histogram {
     /// Whether the chunk's spots are in order of position. See
     /// [`Histogram::of_sorted`].
     sorted: bool,
+    /// What follows the inserts of reads, if they are coded by that (see [`crate::tail`]).
+    pub(crate) templates: Option<Arc<Templates>>,
 }
 
 /// Set in the first byte of a stored histogram if the chunk's spots are sorted.
 const SORTED: u8 = 0x80;
+/// Set there if inserts are coded apart from what follows them. The templates come next.
+const TAILS: u8 = 0x40;
 
 impl Histogram {
     /// Bins needed for a reference of `len` bases.
@@ -63,7 +70,10 @@ impl Histogram {
             .with_min_len(4096)
             .flat_map_iter(|i| free_positions(reads, alignments, i, false))
             .collect();
-        Self::build(rf, reads.len(), positions.into_iter())
+        Histogram {
+            templates: reads.templates(),
+            ..Self::build(rf, reads.len(), positions.into_iter())
+        }
     }
 
     /// As [`Histogram::of`], for a batch whose spots will be coded in order of
@@ -83,6 +93,7 @@ impl Histogram {
         let hist = Self::build(rf, positions.len(), positions.into_iter());
         Histogram {
             sorted: true,
+            templates: reads.templates(),
             ..hist
         }
     }
@@ -128,6 +139,7 @@ impl Histogram {
             levels,
             cum,
             sorted: false,
+            templates: None,
         }
     }
 
@@ -136,7 +148,11 @@ impl Histogram {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::new();
         let sorted = if self.sorted { SORTED } else { 0 };
-        e.raw(u64::from(self.shift | u32::from(sorted)), 8);
+        let tails = if self.templates.is_some() { TAILS } else { 0 };
+        e.raw(u64::from(self.shift | u32::from(sorted | tails)), 8);
+        if let Some(t) = &self.templates {
+            t.code(&mut e).expect("encoding does not fail");
+        }
         code_levels(&mut e, self.levels.len(), |i| self.levels[i], |_| Ok(()))
             .expect("encoding does not fail");
         e.finish()
@@ -150,7 +166,10 @@ impl Histogram {
         const BAD: Error = Error::Malformed("bad coverage histogram");
         let mut d = Decoder::new(src);
         let head = d.raw(8) as u8;
-        let (shift, sorted) = (u32::from(head & !SORTED), head & SORTED != 0);
+        let (shift, sorted) = (u32::from(head & !(SORTED | TAILS)), head & SORTED != 0);
+        let templates = (head & TAILS != 0)
+            .then(|| Templates::default().code(&mut d).map(Arc::new))
+            .transpose()?;
         if !(MIN_SHIFT..=MAX_SHIFT).contains(&shift) {
             return Err(BAD);
         }
@@ -166,6 +185,7 @@ impl Histogram {
         }
         Ok(Histogram {
             sorted,
+            templates,
             ..Self::from_levels(shift, levels)
         })
     }

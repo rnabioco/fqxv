@@ -904,7 +904,8 @@ fn write_unordered<W: Write>(
         setup.rest(pool, &sorted)?
     };
     drop(sorted);
-    let features = crate::feature::SHARED_REFERENCE | crate::feature::UNORDERED;
+    let features =
+        crate::feature::SHARED_REFERENCE | crate::feature::UNORDERED | tails_feature(&encoder);
     let table = table.get().and_then(Option::as_ref);
     let mut ar = Archive::new(writer, params, group_size, platform, features, None, table)?;
     coded.write(&mut ar, &parts)?;
@@ -979,8 +980,12 @@ fn build_first(
     // Names that count do so in all of these, or the last would say otherwise.
     let mut naming = Naming::default();
     while let Some(chunk) = next.take() {
-        let (reads, errors) = gather(pool, chunk.blocks.iter().map(Taken::piece), group)?;
-        pool.install(|| encoder.learn(&reads, &errors))?;
+        let pieces = chunk.blocks.iter().map(Taken::piece);
+        let (mut reads, errors) = gather(pool, pieces, group)?;
+        pool.install(|| {
+            encoder.find_tails(&mut reads);
+            encoder.learn(&reads, &errors)
+        })?;
         drop(reads);
         naming = chunk.naming.clone();
         if hold(chunk) {

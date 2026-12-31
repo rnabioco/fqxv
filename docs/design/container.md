@@ -18,7 +18,7 @@ seek to any of them without scanning the file.
                                  bit4 QUALITY_CTXMIX, bit5 STATIC_QUALITY,
                                  bit6 COMPACT_NAMES, bit7 UNORDERED,
                                  bit8 NAME_UNITS, bit9 QUALITY_MATCH,
-                                 bit10 SEQUENCE_GRAPH)
+                                 bit10 SEQUENCE_GRAPH, bit11 READ_TAILS)
 [1]  sequence context order (k)
 [1]  quality binning tag        (0 lossless, 1 bin8, 2 bin4, 3 bin2,
                                  4 ont, 5 hifi)
@@ -175,8 +175,9 @@ The choice depends on the reads. On the first 30,000 reads or fewer of 87 short-
 to the SRA, fqxv 0.8.1 refused 62 of the `--fast` archives and read 25; two of those 25 were
 refused once more of their reads were included. To write archives for older readers from the
 library, set `Params::compact_names = Some(false)` (0.8), `Params::name_units = Some(false)`
-(0.9), and `SharedReference::quality_matches = false` (0.9, binned short reads in the
-default mode).
+(0.9), `SharedReference::quality_matches = false` (0.9, binned short reads in the
+default mode), and `SharedReference::read_tails = false` (0.10, short reads that run into
+an adapter in the default mode).
 
 ### UUIDs and number lists in names
 
@@ -586,7 +587,9 @@ With `Params::shared_reference`, which the CLI sets by default, short-read seque
 coded as positions on a reference that is assembled from the reads and stored between the blocks
 (`SHARED_REFERENCE` feature bit, sequence method 6). Reads keep their file order, unless
 the `UNORDERED` bit is set as well: then the spots of each chunk are sorted by position
-and named anew, as `--order shuffle` has it.
+and named anew, as `--order shuffle` has it. With the `READ_TAILS` bit, the adapter and what else
+follows the insert of a read is coded by a template from the chunk's extend frame
+([how](shared-reference.md#reads-that-run-past-their-insert)).
 [The design](shared-reference.md) has the algorithm and the reasons; this is the layout.
 
 **Frames.** The writer works in chunks of several blocks. A chunk is written as an
@@ -680,7 +683,7 @@ frame once.
 and parity are over the sealed bytes. See [encryption.md](encryption.md).
 
 **What does not combine.** The bit is refused together with any other feature bit but
-`ENCRYPTED`, `STATIC_QUALITY`, `QUALITY_MATCH`, `UNORDERED` and those of names, with the clustered layout, and with more than four reads per spot.
+`ENCRYPTED`, `STATIC_QUALITY`, `QUALITY_MATCH`, `UNORDERED`, `READ_TAILS` and those of names, with the clustered layout, and with more than four reads per spot.
 `DecodeOptions::max_reference` limits the memory a reader will spend on the reference.
 
 ## Grouping (paired-end and single-cell)
@@ -916,6 +919,7 @@ one question: *what must an old reader do when it meets this?*
   for the same reason as `QUALITY_CTXMIX`, and `NAME_UNITS` another. `UNORDERED` gates another coding of positions,
   and tells a reader that order and names are not the original ones. `QUALITY_MATCH` gates another
   way of coding quality from the table, and is refused without the two bits it builds on.
+  `READ_TAILS` gates another form of the shared reference's slices, and is refused without that bit.
   `SEQUENCE_GRAPH` gates [sequence method](#sequence-method-bytes) `7`, so that a release without it
   refuses at the header and not at the first such block. (An unknown *flags* bit
   is refused the same way, as `UnsupportedFlags` — every flag changes how the

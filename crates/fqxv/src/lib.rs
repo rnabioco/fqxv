@@ -167,6 +167,12 @@ pub mod feature {
     /// reads. The stream says so itself; the bit is there so that releases without it
     /// refuse the archive at the header, not at the first such block.
     pub const SEQUENCE_GRAPH: u64 = 1 << 10;
+    /// Together with [`SHARED_REFERENCE`]: the reads of a chunk may be coded in parts, of
+    /// which only the insert is placed on the reference. What follows it, such as an
+    /// adapter, is coded by a template stored with the chunk, and mates are coded beside
+    /// each other where they overlap. A reader without this would refuse such a chunk as
+    /// damaged; the bit has it ask for an upgrade.
+    pub const READ_TAILS: u64 = 1 << 11;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
@@ -182,7 +188,8 @@ pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE
     | feature::UNORDERED
     | feature::NAME_UNITS
     | feature::QUALITY_MATCH
-    | feature::SEQUENCE_GRAPH;
+    | feature::SEQUENCE_GRAPH
+    | feature::READ_TAILS;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]

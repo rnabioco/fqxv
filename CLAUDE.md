@@ -143,7 +143,9 @@ ones. Build understanding bottom-up:
   `Params::shared_reference` is set, which the CLI does by default; the design is
   `docs/design/shared-reference.md` (#342). With
   `--order shuffle` spots are sorted by position and renamed
-  (`container/shared_unordered.rs`, `feature::UNORDERED`). Its decoders use no floating point,
+  (`container/shared_unordered.rs`, `feature::UNORDERED`). `tail.rs` finds where inserts end
+  and learns the template of what follows (adapter, index, dark cycles); only inserts are
+  placed on the reference (`feature::READ_TAILS`). Its decoders use no floating point,
   which the crate enforces with a clippy lint.
 - **`fqxv-qtable`** (→ rayon only) — static-table coding of qualities with at most four
   values: the table fit (integer Newton steps), the table's byte form, and the coder

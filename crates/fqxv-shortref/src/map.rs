@@ -6,7 +6,7 @@
 use fqxv_dna::code_strict;
 use rayon::prelude::*;
 
-use crate::align::{Alignment, MAX_PLACED, MAX_TEMPLATE, Placement, mates, template_length};
+use crate::align::{Alignment, MAX_PLACED, MAX_TEMPLATE, Placement, predict, template_length};
 use crate::assemble::complement_any;
 use crate::index::Index;
 use crate::kmer::{K, sampled_kmers};
@@ -171,6 +171,8 @@ struct Mapper {
     cands: [Vec<Candidate>; MAX_GROUP],
     /// Mismatches before each base, for one split candidate after another.
     before: Vec<i16>,
+    /// What the reference has where a read is.
+    expected: Vec<u8>,
 }
 
 impl Mapper {
@@ -382,13 +384,14 @@ impl Mapper {
         best
     }
 
-    /// Map one spot.
+    /// Map one spot, in which the reads `pair` are mates.
     /// Reads whose bit is set in `tags` are not looked for, and are no one's mate.
     fn spot(
         &mut self,
         rf: &Reference,
         ix: &Index,
         reads: &[&[u8]],
+        pair: Option<(usize, usize)>,
         tags: u8,
         out: &mut [Alignment],
     ) {
@@ -408,7 +411,7 @@ impl Mapper {
                 self.packed[j].set(r);
             }
         }
-        let pair = mates(&lens[..reads.len()]).filter(|&(a, b)| !is_tag(a) && !is_tag(b));
+        let pair = pair.filter(|&(a, b)| !is_tag(a) && !is_tag(b));
         for j in 0..reads.len() {
             self.find(rf, ix, j, QUICK_SEEDS);
         }
@@ -484,6 +487,40 @@ impl Mapper {
             }
         }
     }
+
+    /// Place the mates `x` and `y`, whose insert is the same, alike, if that does not cost
+    /// much more than where they are now. The second is then where the first says.
+    fn mirror(&mut self, rf: &Reference, [x, y]: [&[u8]; 2], [a, b]: [&mut Alignment; 2]) {
+        let len = x.len();
+        let mut mismatches = |at: Alignment, s: &[u8]| {
+            self.expected.clear();
+            for (from, to, p) in at.parts(len) {
+                predict(rf, p, len, (from, to), &mut self.expected);
+            }
+            let pairs = s.iter().zip(&self.expected);
+            pairs.filter(|(a, b)| a != b && **a != b'N').count() as u32
+        };
+        let places = |at: &Alignment| match at.placements() {
+            2 => 2 * FREE + SPLIT,
+            _ => FREE,
+        };
+        // Where the first may be: at its own place, or that of the second.
+        let ways = [*a, b.mirrored(len)];
+        let ways = ways.iter().filter(|at| at.placements() > 0).map(|&at| {
+            let (m, n) = (mismatches(at, x), mismatches(at.mirrored(len), y));
+            (places(&at) + (m + n) * MISMATCH, at, m, n)
+        });
+        let Some((cost, at, m, n)) = ways.min_by_key(|w| w.0) else {
+            return;
+        };
+        // A mate too poor for this is better off on its own.
+        let literal = 2 * len as u32;
+        let now = u32::from(a.cost).min(literal) + u32::from(b.cost).min(literal);
+        if cost <= now + 2 * MISMATCH {
+            *a = at.costing(places(&at) + m * MISMATCH);
+            *b = at.mirrored(len).costing(NEAR + n * MISMATCH);
+        }
+    }
 }
 
 /// How each read of a batch is best described against `rf`. `ix` must index `rf`.
@@ -521,7 +558,11 @@ pub(crate) fn remap(
                 for (j, r) in spot[..g].iter_mut().enumerate() {
                     *r = reads.read(i * g + j);
                 }
-                m.spot(rf, ix, &spot[..g], reads.tags(), out);
+                m.spot(rf, ix, &spot[..g], reads.pair(i), reads.tags(), out);
+                if let Some((a, b, _)) = reads.mirrored(i) {
+                    let [to_a, to_b] = out.get_disjoint_mut([a, b]).expect("two reads");
+                    m.mirror(rf, [spot[a], spot[b]], [to_a, to_b]);
+                }
             }
         });
 }

@@ -545,6 +545,57 @@ fn shared_static(
     (out, interleave(&r1, &r2))
 }
 
+/// Reads that run past their insert, into an adapter: pairs, or the first mates alone.
+fn shared_tails(paired: bool) -> (Vec<u8>, Vec<u8>) {
+    const AFTER: [&[u8]; 2] = [
+        b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCACTTAGGCATCTCGTATGCCG",
+        b"AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGTAGATCTCGGTGGTCGCCG",
+    ];
+    let mut r = rng(35);
+    let reference = genome(&mut r, 30_000);
+    let mut files = [Vec::new(), Vec::new()];
+    for i in 0..6_000 {
+        // Some spots have no insert at all.
+        let n = r.below(240).saturating_sub(10);
+        let at = r.below(reference.len() - n);
+        let insert = &reference[at..at + n];
+        for (m, f) in files.iter_mut().enumerate() {
+            let insert = if m == 0 {
+                insert.to_vec()
+            } else {
+                revcomp(insert)
+            };
+            let mut s = [&insert, AFTER[m]].concat();
+            s.resize(if i % 7 == 0 { 60 + r.below(40) } else { 100 }, b'G');
+            let mut q = vec![b'I'; s.len()];
+            if i % 4 == 0 {
+                let at = r.below(s.len());
+                (s[at], q[at]) = (b"ACGTNa"[r.below(6)], b'5');
+            }
+            let name = format!("{} {}:N:0:ATCACG", illumina_name(i), m + 1);
+            record(f, &name, &s, &q);
+        }
+    }
+    let params = Params {
+        block_reads: if paired { 2_000 } else { 1_000 },
+        shared_reference: Some(SharedReference {
+            first_chunk_spots: 3_000,
+            chunk_spots: 1_000,
+            build_first_spots: 0,
+            ..SharedReference::default()
+        }),
+        ..Params::default()
+    };
+    let [r1, r2] = files;
+    if !paired {
+        return run(r1, params);
+    }
+    let mut out = Vec::new();
+    let readers: Vec<Box<dyn std::io::Read + Send>> = vec![Box::new(&r1[..]), Box::new(&r2[..])];
+    compress_multi(readers, &mut out, params).expect("shared_tails");
+    (out, interleave(&r1, &r2))
+}
+
 fn new_fixtures(f: &mut Fixtures<'_>) {
     let encrypt = || {
         Some(EncryptSpec {
@@ -1114,6 +1165,18 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
         Expect::Exact,
         "G=2 short reads with errors, qualities coded beside where the reads match the reference",
         || shared_static(None, false, true),
+    );
+    f.emit(
+        "shared_tails_paired",
+        Expect::Exact,
+        "G=2 short reads that run into adapters, coded by templates beside a shared reference",
+        || shared_tails(true),
+    );
+    f.emit(
+        "shared_tails_single",
+        Expect::Exact,
+        "the first mates of the same reads alone",
+        || shared_tails(false),
     );
     f.emit(
         "encrypted_shared_static",
