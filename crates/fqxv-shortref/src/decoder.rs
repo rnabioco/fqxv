@@ -166,7 +166,8 @@ impl ReferenceDecoder {
         )?;
         new.close();
         if !r.rest().is_empty() {
-            return Err(Error::Malformed("bytes after a reference rewrite"));
+            let sites = patch::decode_list(r.rest(), new.end())?;
+            new.marks = Some(crate::reference::Marks::new(sites, new.len()).into());
         }
         self.rf = new;
         self.broken = false;

@@ -564,6 +564,12 @@ fn write_chunks<'a, W: Write>(
                 next = chunks.next();
             }
         }
+        if pool.install(|| encoder.begin_weighing()) {
+            for chunk in &held {
+                let (reads, _) = gather(pool, chunk.iter().map(Part::piece), group)?;
+                pool.install(|| encoder.weigh(&reads))?;
+            }
+        }
         pool.install(|| encoder.end_learning());
         let bases = encoder.reference().len();
         info!(spots, size, bases, "built the reference");

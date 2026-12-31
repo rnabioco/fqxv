@@ -20,7 +20,7 @@ use crate::map::{FREE, LITERAL, MISMATCH, map_reads, remap};
 use crate::patch::{self, Patch};
 use crate::quality::ERROR_UNIT;
 use crate::reads::Reads;
-use crate::reference::{MAX_REFERENCE, PAD, Reference};
+use crate::reference::{MAX_REFERENCE, Marks, PAD, Reference};
 use crate::slice::{Matches, SLICE_SPOTS, encode_slice_matched, literal_bases, sort_position};
 use crate::{Error, MAX_GROUP, Result};
 
@@ -295,6 +295,11 @@ struct Outside {
     votes: Vec<u64>,
     /// Learned reads over the middle of each stretch.
     depth: Vec<AtomicU16>,
+    /// Sites with two bases, and the one that is not in the reference.
+    mixed: Vec<Patch>,
+    /// The reference without what was added, its index, and for each added contig the bits
+    /// it saves, while that is found out.
+    weighed: Option<(Reference, Index, Vec<f64>)>,
     /// The frame that opens the archive.
     frame: Option<Vec<u8>>,
 }
@@ -352,15 +357,17 @@ impl Encoder {
             end: if ext.mode == Mode::Source {
                 PAD
             } else {
-                ext.rf.end()
+                ext.seed().end()
             },
             votes: Vec::new(),
             depth: Vec::new(),
+            mixed: Vec::new(),
+            weighed: None,
             frame: None,
         });
         let seeded = outside.as_ref().filter(|o| o.ext.mode != Mode::Source);
         if let Some(o) = seeded {
-            let rf = o.ext.rf.clone();
+            let rf = o.ext.seed().clone();
             let index = Index::build(&rf, params.index_sample_bits);
             let mut depth = Vec::new();
             depth.resize_with((rf.len() >> DEPTH_SHIFT) + 1, || AtomicU16::new(0));
@@ -596,6 +603,7 @@ impl Encoder {
         }
         votes.par_sort_unstable();
         let (mut changed, mut mixed) = (0u64, 0u64);
+        let least = external::number("FQXV_EXT_HET", 3).max(2) as u32;
         for at in votes.chunk_by(|a, b| a >> 2 == b >> 2) {
             let p = (at[0] >> 2) as usize;
             let now = self.rf.seq.code(p);
@@ -613,8 +621,9 @@ impl Encoder {
             if m >= agree + 2 {
                 self.rf.seq.set_code(p, best);
                 changed += 1;
-            } else if m >= 3 && m * 5 >= depth {
+            } else if m >= least && m * 5 >= depth {
                 mixed += 1;
+                o.mixed.push((p as u32, best));
             }
         }
         eprintln!("EXT votes={} changed={changed} mixed_sites={mixed}", votes.len());
@@ -642,6 +651,18 @@ impl Encoder {
         for &(a, e) in &kept {
             new.seq.extend_from(&self.rf.seq, a, e - a);
         }
+        let mut pieces = kept.iter();
+        let (mut piece, mut start) = (pieces.next(), PAD);
+        for (p, _) in &mut o.mixed {
+            while let Some(&(a, e)) = piece {
+                if (*p as usize) < e {
+                    *p = (*p as usize - a + start) as u32;
+                    break;
+                }
+                start += e - a;
+                piece = pieces.next();
+            }
+        }
         let end = new.seq.len();
         let (from, to) = (o.end, self.rf.end());
         new.seq.extend_from(&self.rf.seq, from, to - from);
@@ -655,6 +676,119 @@ impl Encoder {
         self.rf = new;
         self.index = Index::new(self.params.index_sample_bits);
         self.index = Index::build(&self.rf, self.params.index_sample_bits);
+    }
+
+    /// PROTOTYPE: start finding out which added contigs are worth keeping. Every learned
+    /// read has to be given to [`weigh`](Encoder::weigh) then. Returns whether to.
+    pub fn begin_weighing(&mut self) -> bool {
+        let Some(o) = self.outside.as_ref().filter(|o| o.ext.mode != Mode::Source) else {
+            return false;
+        };
+        if external::number("FQXV_EXT_PRUNE", 0) == 0 {
+            return false;
+        }
+        let mut bare = self.rf.clone();
+        bare.seq.truncate(o.end);
+        bare.close();
+        self.rewrite_due();
+        self.merge();
+        let index = Index::build(&bare, self.params.index_sample_bits);
+        let n = self.starts.len();
+        if let Some(o) = &mut self.outside {
+            o.weighed = Some((bare, index, vec![0.0; n]));
+        }
+        true
+    }
+
+    /// PROTOTYPE: note what the added contigs save these reads.
+    ///
+    /// # Errors
+    /// If there are too many reads.
+    #[allow(clippy::float_arithmetic)]
+    pub fn weigh(&mut self, reads: &Reads) -> Result<()> {
+        let Some((bare, index, mut saved)) =
+            self.outside.as_mut().and_then(|o| o.weighed.take())
+        else {
+            return Ok(());
+        };
+        let with = map_reads(&self.rf, &self.index, reads)?;
+        let without = map_reads(&bare, &index, reads)?;
+        let g = reads.group();
+        // Mismatches in a row cost about half of what the mapper takes them for, and no
+        // read costs more than its bases.
+        let bits = |a: &Alignment, len: usize| {
+            let c = f64::from(a.cost);
+            let c = if c > 67.0 { 67.0 + (c - 67.0) * 0.5 } else { c };
+            c.min(2.0 * len as f64)
+        };
+        let gains: Vec<(u32, f64)> = (0..reads.spots())
+            .into_par_iter()
+            .with_min_len(4096)
+            .flat_map_iter(|i| {
+                let mut on = Vec::new();
+                let mut gain = 0.0;
+                for j in i * g..(i + 1) * g {
+                    let len = reads.read(j).len();
+                    gain += bits(&without[j], len) - bits(&with[j], len);
+                    let places = [with[j].main(), with[j].first().map(|f| f.1)];
+                    for p in places.into_iter().flatten() {
+                        on.extend(self.contig_at(p.pos as usize + len / 2));
+                    }
+                }
+                on.sort_unstable();
+                on.dedup();
+                let share = gain / on.len().max(1) as f64;
+                on.into_iter().map(move |c| (c, share))
+            })
+            .collect();
+        for (c, gain) in gains {
+            saved[c as usize] += gain;
+        }
+        if let Some(o) = &mut self.outside {
+            o.weighed = Some((bare, index, saved));
+        }
+        Ok(())
+    }
+
+    /// Drop the added contigs that save less than they cost.
+    #[allow(clippy::float_arithmetic)]
+    fn drop_light(&mut self) {
+        let Some((_, _, saved)) = self.outside.as_mut().and_then(|o| o.weighed.take()) else {
+            return;
+        };
+        let Some(ext) = self.outside.as_ref().map(|o| o.ext) else {
+            return;
+        };
+        let index = Index::build(&ext.rf, self.params.index_sample_bits);
+        let end = self.rf.end();
+        let kept: Vec<Option<Vec<u8>>> = (0..self.starts.len())
+            .into_par_iter()
+            .map(|i| {
+                let a = self.starts[i] as usize;
+                let b = self.starts.get(i + 1).map_or(end, |&b| b as usize);
+                let cost = copies::bits(&self.rf.seq, (a, b), Source::Other(&ext.rf), &index);
+                (saved[i] > cost as f64).then(|| {
+                    let mut v = Vec::new();
+                    self.rf.seq.unpack_into(a, b - a, &mut v);
+                    v
+                })
+            })
+            .collect();
+        let n = kept.len();
+        let kept: Vec<Vec<u8>> = kept.into_iter().flatten().collect();
+        let ext_end = self.outside.as_ref().map_or(PAD, |o| o.end);
+        eprintln!(
+            "EXT weighed contigs={n} bases={} kept={} bases={}",
+            end - ext_end,
+            kept.len(),
+            kept.iter().map(Vec::len).sum::<usize>()
+        );
+        self.rf.seq.truncate(ext_end);
+        self.rf.close();
+        self.starts.clear();
+        push_contigs(&mut self.rf, &mut self.starts, &kept, usize::MAX);
+        self.index = Index::build(&self.rf, self.params.index_sample_bits);
+        self.rewritten_len = self.rf.len();
     }
 
     /// Settle the reference and code it as copies of the external one.
@@ -678,6 +812,15 @@ impl Encoder {
         let new = (PAD, self.rf.end());
         copies::encode(&self.rf.seq, new, Source::Other(&ext.rf), &index, &mut out)
             .expect("prototype");
+        let mixed = self.outside.as_mut().map(|o| std::mem::take(&mut o.mixed));
+        if let Some(mixed) = mixed.filter(|m| !m.is_empty())
+            && external::number("FQXV_EXT_HET", 0) > 0
+        {
+            let list = patch::encode(&mixed);
+            eprintln!("EXT site_list={} sites={}", list.len(), mixed.len());
+            out.extend_from_slice(&list);
+            self.rf.marks = Some(Marks::new(mixed, self.rf.len()).into());
+        }
         self.unstored = self.rf.end();
         eprintln!(
             "EXT reference_bases={} contigs={} frame={}",
@@ -694,9 +837,13 @@ impl Encoder {
     pub fn end_learning(&mut self) {
         self.learning |= self.outside.is_some();
         if self.learning {
-            // This is the rewrite, if one is due.
-            self.rewrite_due();
-            self.merge();
+            if self.outside.as_ref().is_some_and(|o| o.weighed.is_some()) {
+                self.drop_light();
+            } else {
+                // This is the rewrite, if one is due.
+                self.rewrite_due();
+                self.merge();
+            }
             self.learning = false;
             self.known_spots = self.spots;
             self.unstored = PAD;
@@ -710,7 +857,17 @@ impl Encoder {
         let error = |i: usize| errors.get(i).copied().unwrap_or(0);
         let part = (self.params.assembly_memory / BYTES_PER_NOVEL_BASE).max(1);
         let splits = external::number("FQXV_EXT_SPLIT", 0) != 0;
-        for kind in [SHARED, SINGLE] {
+        let (mut shared, single) = (SHARED, SINGLE);
+        if self.outside.is_some() {
+            shared.min_reads = external::number("FQXV_EXT_MINREADS", 2) as u32;
+        }
+        for kind in [shared, single] {
+            if self.outside.is_some()
+                && kind.min_reads == 1
+                && external::number("FQXV_EXT_SINGLE", 1) == 0
+            {
+                break;
+            }
             if kind.min_reads == 1 && self.spots >= self.params.single_read_spots {
                 break;
             }

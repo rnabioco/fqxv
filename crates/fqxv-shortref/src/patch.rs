@@ -92,6 +92,20 @@ pub(crate) fn find(rf: &Reference, reads: &Reads, alignments: &[Alignment]) -> V
         .collect()
 }
 
+/// PROTOTYPE: read back a list of sites, for a reference of `end` bases.
+pub(crate) fn decode_list(src: &[u8], end: usize) -> Result<Vec<Patch>> {
+    let mut d = Decoder::new(src);
+    let mut out = Vec::new();
+    code(&mut d, 0, |_| (0, 0), |d, p, b| {
+        if d.overrun() || p < PAD as u64 || p >= end as u64 {
+            return Err(Error::Malformed("bad site list"));
+        }
+        out.push((p as u32, b));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 /// Every disagreement at a position that is `inside`, as position and base.
 pub(crate) fn differences(
     rf: &Reference,

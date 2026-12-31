@@ -3,6 +3,9 @@
 //! Environment variables steer it, so that no interface has to be settled:
 //!
 //! - `FQXV_EXT`: plain FASTA files, joined by `:`. Encoder and decoder need the same.
+//! - `FQXV_EXT_HINT`: more FASTA files, for the encoder only. The reference starts from them
+//!   too, but what it keeps of them is stored as copies of `FQXV_EXT`, so that a decoder
+//!   does not need them.
 //! - `FQXV_EXT_MODE`: `source` builds the reference from the reads as always and only
 //!   stores it as copies of the external one. `seed` starts from the external reference
 //!   and adds what the reads have besides. `used` (the default) is `seed`, then drops
@@ -10,6 +13,11 @@
 //! - `FQXV_EXT_GAP`: in `used`, unread stretches up to this long are kept.
 //! - `FQXV_EXT_VOTE=0`: do not correct the reference by the learned reads.
 //! - `FQXV_EXT_SPLIT=1`: split reads may be assembled into contigs of their own.
+//! - `FQXV_EXT_MINREADS`: fewest reads in an added contig. `FQXV_EXT_SINGLE=0`: never add
+//!   a read on its own.
+//! - `FQXV_EXT_HET=n`: list the sites where at least `n` learned reads, and a fifth, have
+//!   one other base, and code which of the two each read has.
+//! - `FQXV_EXT_PRUNE=1`: drop added contigs that save the learned reads less than they cost.
 //! - `FQXV_METER=1`: account for the bytes of every field.
 //!
 //! In every mode the archive opens with a rewrite frame whose copies come from the
@@ -32,8 +40,17 @@ pub(crate) enum Mode {
 #[derive(Debug)]
 pub(crate) struct External {
     pub(crate) rf: Reference,
+    /// With the hints.
+    hinted: Option<Reference>,
     pub(crate) digest: u64,
     pub(crate) mode: Mode,
+}
+
+impl External {
+    /// What the encoder starts from.
+    pub(crate) fn seed(&self) -> &Reference {
+        self.hinted.as_ref().unwrap_or(&self.rf)
+    }
 }
 
 pub(crate) fn number(name: &str, default: usize) -> usize {
@@ -61,13 +78,34 @@ pub(crate) fn get() -> Option<&'static External> {
             load(path, &mut rf.seq);
         }
         rf.close();
+        assert!(
+            rf.len() < crate::MAX_REFERENCE,
+            "the external reference is over 2^32 bases"
+        );
         let digest = digest(&rf.seq);
         eprintln!(
             "EXT bases={} digest={digest:016x} mode={mode:?} load_s={:.1}",
             rf.end() - crate::PAD,
             start.elapsed().as_secs_f64()
         );
-        Some(External { rf, digest, mode })
+        let hints = std::env::var("FQXV_EXT_HINT").ok().filter(|p| !p.is_empty());
+        let hinted = hints.map(|paths| {
+            let mut all = rf.clone();
+            all.open();
+            for path in paths.split(':') {
+                load(path, &mut all.seq);
+            }
+            all.close();
+            assert!(all.len() < crate::MAX_REFERENCE, "over 2^32 bases");
+            eprintln!("EXT hint_bases={}", all.len() - rf.len());
+            all
+        });
+        Some(External {
+            rf,
+            hinted,
+            digest,
+            mode,
+        })
     })
     .as_ref()
 }
@@ -124,7 +162,7 @@ pub(crate) fn metering() -> bool {
     *ON.get_or_init(|| std::env::var_os("FQXV_METER").is_some())
 }
 
-pub(crate) const FIELDS: [&str; 13] = [
+pub(crate) const FIELDS: [&str; 14] = [
     "len_repeat_n",
     "placements",
     "class",
@@ -138,6 +176,7 @@ pub(crate) const FIELDS: [&str; 13] = [
     "imperfect",
     "mm_flag",
     "mm_base",
+    "site_base",
 ];
 pub(crate) const PATHS: [&str; 4] = ["external", "both", "novel", "literal"];
 

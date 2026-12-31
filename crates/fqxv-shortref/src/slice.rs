@@ -198,6 +198,9 @@ struct Models {
     mismatch: Vec<Flag>,
     /// By the reference base and the one before it.
     substitute: [[Flag; 2]; 20],
+    /// Whether a read has the other base at a site with two: by what it, or its mate, had
+    /// at the last one.
+    other: [Flag; 3],
 }
 
 /// Contexts of the mismatch flag: mismatches so far, mismatches among the last 20
@@ -229,6 +232,7 @@ impl Models {
             imperfect: [Flag::EVEN; 6],
             mismatch: vec![Flag::at(1500); MISMATCH_CONTEXTS],
             substitute: [[Flag::EVEN; 2]; 20],
+            other: [Flag::EVEN; 3],
         }
     }
 }
@@ -446,6 +450,28 @@ impl<C: Coder> Slice<'_, C> {
         }
         for (from, to, p) in at.parts(len) {
             predict(self.rf, p, len, (from, to), &mut self.expected);
+        }
+        if let Some(marks) = &self.rf.marks {
+            let mut last = 0;
+            for (from, to, p) in at.parts(len) {
+                let (lo, hi) = if p.rc { (len - to, len - from) } else { (from, to) };
+                let base = p.pos as usize;
+                for &(q, alt) in marks.within(base + lo, base + hi) {
+                    let i = q as usize - base;
+                    let (i, alt) = if p.rc { (len - 1 - i, 3 - alt) } else { (i, alt) };
+                    let alt = SYM2BASE[usize::from(alt)];
+                    // The reference may have been corrected to it since.
+                    if s[i] == b'N' || self.expected[i] == alt {
+                        continue;
+                    }
+                    self.coder.field(13);
+                    let has = self.m.other[last].code_steady(&mut self.coder, s[i] == alt);
+                    last = 1 + usize::from(has);
+                    if has {
+                        self.expected[i] = alt;
+                    }
+                }
+            }
         }
         let expected = &self.expected[..];
         let known = match mate {

@@ -184,6 +184,21 @@ fn parse(new: &PackedSeq, a: usize, b: usize, source: Source<'_>, ix: &Index) ->
     out
 }
 
+/// PROTOTYPE: about how many bits a stretch of new sequence takes.
+pub(crate) fn bits(
+    new: &PackedSeq,
+    (a, b): (usize, usize),
+    source: Source<'_>,
+    ix: &Index,
+) -> usize {
+    let s = parse(new, a, b, source, ix);
+    let token = |t: &Token| match t {
+        Token::Resume(_) => 12,
+        Token::Fresh(..) => 52,
+    };
+    s.tokens.iter().map(token).sum::<usize>() + 2 * s.uncopied.len()
+}
+
 struct Models {
     resume: Flag,
     rc: Flag,

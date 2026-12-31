@@ -16,6 +16,45 @@ pub const MAX_REFERENCE: usize = u32::MAX as usize;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reference {
     pub(crate) seq: PackedSeq,
+    /// PROTOTYPE: sites where the sample has two bases.
+    pub(crate) marks: Option<std::sync::Arc<Marks>>,
+}
+
+/// Sites in order of position, and the base besides the reference's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Marks {
+    pub(crate) sites: Vec<(u32, u8)>,
+    /// The first site at or past each multiple of 256.
+    first: Vec<u32>,
+}
+
+impl Marks {
+    pub(crate) fn new(sites: Vec<(u32, u8)>, len: usize) -> Self {
+        let mut k = 0;
+        let first = (0..(len >> 8) + 2)
+            .map(|b| {
+                while k < sites.len() && (sites[k].0 >> 8) < b as u32 {
+                    k += 1;
+                }
+                k as u32
+            })
+            .collect();
+        Marks { sites, first }
+    }
+
+    /// The sites in `lo..hi`.
+    #[inline]
+    pub(crate) fn within(&self, lo: usize, hi: usize) -> &[(u32, u8)] {
+        let mut a = self.first.get(lo >> 8).map_or(self.sites.len(), |&k| k as usize);
+        while a < self.sites.len() && (self.sites[a].0 as usize) < lo {
+            a += 1;
+        }
+        let mut b = a;
+        while b < self.sites.len() && (self.sites[b].0 as usize) < hi {
+            b += 1;
+        }
+        &self.sites[a..b]
+    }
 }
 
 impl Default for Reference {
@@ -30,7 +69,7 @@ impl Reference {
     pub fn new() -> Self {
         let mut seq = PackedSeq::new();
         seq.extend_bases(&[b'A'; 2 * PAD]);
-        Reference { seq }
+        Reference { seq, marks: None }
     }
 
     /// A reference holding `bases`. Anything but uppercase A/C/G/T becomes `A`.
