@@ -37,6 +37,27 @@ pub(crate) fn set_quiet(on: bool) {
     QUIET.store(on, Ordering::Relaxed);
 }
 
+/// Whether stdout was redirected to a regular file.
+///
+/// Where decoded reads go to stdout and it is anything else, they may reach the
+/// terminal that progress is drawn on, directly or through a pipe (`| head`,
+/// `| less`), so the caller should draw none.
+pub(crate) fn stdout_is_file() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        std::io::stdout()
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|fd| std::fs::File::from(fd).metadata())
+            .is_ok_and(|m| m.is_file())
+    }
+    #[cfg(not(unix))]
+    {
+        !std::io::stdout().is_terminal()
+    }
+}
+
 /// A single-line indeterminate status indicator (TTY-animated, non-TTY plain,
 /// quiet-inert).
 #[derive(Debug)]

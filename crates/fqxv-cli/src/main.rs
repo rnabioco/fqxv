@@ -1382,12 +1382,18 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             } else {
                 "stdout".to_string()
             };
+            let to_stdout = split.is_none()
+                && match output.as_deref() {
+                    Some(path) => path.as_os_str() == "-",
+                    None => stdout,
+                };
+            let no_progress = cli.quiet || (to_stdout && !progress::stdout_is_file());
             let t0 = Instant::now();
             if recover {
                 // Recovery deliberately tolerates missing/corrupt blocks, so the
                 // completeness check below does not apply here.
                 let (pending, mut sink) = open_sink(output.as_deref(), stdout, force)?;
-                let sp = progress::Spinner::start("recovering…", cli.quiet);
+                let sp = progress::Spinner::start("recovering…", no_progress);
                 let archive = File::open(&input)
                     .with_context(|| format!("opening input {}", input.display()))?;
                 let rec = fqxv::decompress_recover(archive, &mut sink, opts)?;
@@ -1508,7 +1514,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 let lines = Arc::new(AtomicU64::new(0));
                 let bar = progress::Bar::start_with_unit(
                     "decompressing…",
-                    cli.quiet,
+                    no_progress,
                     Arc::clone(&done),
                     expected,
                     progress::Unit::Reads,
