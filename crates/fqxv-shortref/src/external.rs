@@ -88,7 +88,9 @@ pub(crate) fn get() -> Option<&'static External> {
             rf.end() - crate::PAD,
             start.elapsed().as_secs_f64()
         );
-        let hints = std::env::var("FQXV_EXT_HINT").ok().filter(|p| !p.is_empty());
+        let hints = std::env::var("FQXV_EXT_HINT")
+            .ok()
+            .filter(|p| !p.is_empty());
         let hinted = hints.map(|paths| {
             let mut all = rf.clone();
             all.open();

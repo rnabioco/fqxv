@@ -454,11 +454,19 @@ impl<C: Coder> Slice<'_, C> {
         if let Some(marks) = &self.rf.marks {
             let mut last = 0;
             for (from, to, p) in at.parts(len) {
-                let (lo, hi) = if p.rc { (len - to, len - from) } else { (from, to) };
+                let (lo, hi) = if p.rc {
+                    (len - to, len - from)
+                } else {
+                    (from, to)
+                };
                 let base = p.pos as usize;
                 for &(q, alt) in marks.within(base + lo, base + hi) {
                     let i = q as usize - base;
-                    let (i, alt) = if p.rc { (len - 1 - i, 3 - alt) } else { (i, alt) };
+                    let (i, alt) = if p.rc {
+                        (len - 1 - i, 3 - alt)
+                    } else {
+                        (i, alt)
+                    };
                     let alt = SYM2BASE[usize::from(alt)];
                     // The reference may have been corrected to it since.
                     if s[i] == b'N' || self.expected[i] == alt {
@@ -593,8 +601,7 @@ impl<C: Coder> Slice<'_, C> {
                         - usize::from(inside(done.at.first().map(|f| f.1)))
                 }
             };
-            self.coder
-                .read_done(path, widths[j], n == 2, self.so_far);
+            self.coder.read_done(path, widths[j], n == 2, self.so_far);
         }
         self.coder.field(0);
         Ok(())

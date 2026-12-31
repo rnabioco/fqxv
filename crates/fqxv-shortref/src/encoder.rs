@@ -12,8 +12,8 @@ use crate::align::{Alignment, MAX_PLACED, Placement, mates, template_length};
 use crate::assemble::{Member, assemble, assemble_owned, scaffold};
 use crate::bases;
 use crate::copies::{self, Source};
-use crate::histogram::Histogram;
 use crate::external::{self, External, Mode};
+use crate::histogram::Histogram;
 use crate::index::Index;
 use crate::kmer::K;
 use crate::map::{FREE, LITERAL, MISMATCH, map_reads, remap};
@@ -574,24 +574,32 @@ impl Encoder {
             return;
         };
         let (end, depth) = (o.end, &o.depth);
-        let mut votes = patch::differences(&self.rf, reads, alignments, |p| (PAD..end).contains(&p));
+        let mut votes =
+            patch::differences(&self.rf, reads, alignments, |p| (PAD..end).contains(&p));
         o.votes.append(&mut votes);
         let half = 1 << (DEPTH_SHIFT - 1);
-        (0..reads.len()).into_par_iter().with_min_len(4096).for_each(|i| {
-            let len = reads.read(i).len();
-            for (from, to, at) in alignments[i].parts(len) {
-                let (lo, hi) = if at.rc { (len - to, len - from) } else { (from, to) };
-                let (lo, hi) = (at.pos as usize + lo, at.pos as usize + hi);
-                // Whatever is touched counts as used, by the lowest bit's worth at least.
-                for b in lo >> DEPTH_SHIFT..=(hi.max(lo + 1) - 1) >> DEPTH_SHIFT {
-                    let mid = (b << DEPTH_SHIFT) + half;
-                    let n = if (lo..hi).contains(&mid) { 2 } else { 1 };
-                    // Sequence past the external reference is not counted.
-                    let Some(d) = depth.get(b) else { break };
-                    d.update(Relaxed, Relaxed, |x| x.saturating_add(n));
+        (0..reads.len())
+            .into_par_iter()
+            .with_min_len(4096)
+            .for_each(|i| {
+                let len = reads.read(i).len();
+                for (from, to, at) in alignments[i].parts(len) {
+                    let (lo, hi) = if at.rc {
+                        (len - to, len - from)
+                    } else {
+                        (from, to)
+                    };
+                    let (lo, hi) = (at.pos as usize + lo, at.pos as usize + hi);
+                    // Whatever is touched counts as used, by the lowest bit's worth at least.
+                    for b in lo >> DEPTH_SHIFT..=(hi.max(lo + 1) - 1) >> DEPTH_SHIFT {
+                        let mid = (b << DEPTH_SHIFT) + half;
+                        let n = if (lo..hi).contains(&mid) { 2 } else { 1 };
+                        // Sequence past the external reference is not counted.
+                        let Some(d) = depth.get(b) else { break };
+                        d.update(Relaxed, Relaxed, |x| x.saturating_add(n));
+                    }
                 }
-            }
-        });
+            });
     }
 
     /// Correct the external sequence where the learned reads outvote it.
@@ -611,11 +619,16 @@ impl Encoder {
             for v in at {
                 n[(v & 3) as usize] += 1;
             }
-            let others: u32 = (0..4).filter(|&b| b != now).map(|b| n[usize::from(b)]).sum();
+            let others: u32 = (0..4)
+                .filter(|&b| b != now)
+                .map(|b| n[usize::from(b)])
+                .sum();
             // Edges add at most one to twice the depth.
             let depth = u32::from(o.depth[p >> DEPTH_SHIFT].load(Relaxed)) / 2;
             let agree = depth.saturating_sub(others);
-            let best = (0..4).filter(|&b| b != now).max_by_key(|&b| n[usize::from(b)]);
+            let best = (0..4)
+                .filter(|&b| b != now)
+                .max_by_key(|&b| n[usize::from(b)]);
             let Some(best) = best else { continue };
             let m = n[usize::from(best)];
             if m >= agree + 2 {
@@ -626,7 +639,10 @@ impl Encoder {
                 o.mixed.push((p as u32, best));
             }
         }
-        eprintln!("EXT votes={} changed={changed} mixed_sites={mixed}", votes.len());
+        eprintln!(
+            "EXT votes={} changed={changed} mixed_sites={mixed}",
+            votes.len()
+        );
     }
 
     /// Drop the external sequence no learned read lies on.
@@ -670,7 +686,12 @@ impl Encoder {
         for s in &mut self.starts {
             *s = (*s as usize - from + end) as u32;
         }
-        eprintln!("EXT kept_pieces={} kept_bases={} novel_bases={}", kept.len(), end - PAD, to - from);
+        eprintln!(
+            "EXT kept_pieces={} kept_bases={} novel_bases={}",
+            kept.len(),
+            end - PAD,
+            to - from
+        );
         o.end = end;
         EXT_END.store(end, Relaxed);
         self.rf = new;
@@ -706,8 +727,7 @@ impl Encoder {
     /// If there are too many reads.
     #[allow(clippy::float_arithmetic)]
     pub fn weigh(&mut self, reads: &Reads) -> Result<()> {
-        let Some((bare, index, mut saved)) =
-            self.outside.as_mut().and_then(|o| o.weighed.take())
+        let Some((bare, index, mut saved)) = self.outside.as_mut().and_then(|o| o.weighed.take())
         else {
             return Ok(());
         };

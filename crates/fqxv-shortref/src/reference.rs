@@ -45,7 +45,10 @@ impl Marks {
     /// The sites in `lo..hi`.
     #[inline]
     pub(crate) fn within(&self, lo: usize, hi: usize) -> &[(u32, u8)] {
-        let mut a = self.first.get(lo >> 8).map_or(self.sites.len(), |&k| k as usize);
+        let mut a = self
+            .first
+            .get(lo >> 8)
+            .map_or(self.sites.len(), |&k| k as usize);
         while a < self.sites.len() && (self.sites[a].0 as usize) < lo {
             a += 1;
         }
