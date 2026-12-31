@@ -17,30 +17,30 @@ are checksummed, and the same input gives the same bytes on any number of thread
 
 ## Results
 
-Compression ratio on whole files with v0.10.0, against the strongest other tool for that
+Compression ratio on whole files with v0.12.0, against the strongest other tool for that
 data ([full benchmarks](docs/benchmarks.md),
 [all datasets](bench/RESULTS.md)):
 
 | Platform | fqxv | best alternative | gzip |
 | --- | ---: | ---: | ---: |
-| Illumina NovaSeq (binned quality) | **34.5×** | SPRING 25.3× | 5.0× |
-| Illumina GAIIx (full-range quality) | **12.7×** | SPRING 10.0× | 3.7× |
+| Illumina NovaSeq 6000 (binned quality) | **35.0×** | SPRING 25.3× | 5.0× |
+| Illumina NovaSeq X (*Arabidopsis* WGS, binned quality) | **28.0×** | SPRING 16.1× | 6.2× |
+| Illumina GAIIx (full-range quality) | **12.8×** | SPRING 10.0× | 3.7× |
 | Illumina MiSeq (*E. coli* WGS) | **7.9×** | SPRING 7.3× | 2.9× |
 | PacBio HiFi (*E. coli*, Sequel II, ~300×) | **5.1×** | CoLoRd 4.7× | 2.3× |
 | PacBio HiFi (Revio WGS) | **38.5×** | CoLoRd 31.7× | 9.3× |
-| Oxford Nanopore (MinION)[^ont] | **3.19×** | CoLoRd 3.15× | 1.9× |
-
-[^ont]: With `--level 9`. The default gives 3.14×, just behind CoLoRd, in exchange for
-    decompressing on many threads.
+| Oxford Nanopore (MinION) | **3.4×** | CoLoRd 3.2× | 1.9× |
+| Oxford Nanopore (PromethION) | **6.6×** | CoLoRd 6.0× | 2.6× |
 
 The Illumina rows use `--order shuffle`, which discards read order and replaces names with
 numbers (mates stay together). SPRING also reorders, but keeps names. The default, which keeps
-order and names, is still ahead of SPRING on NovaSeq (27.8×), GAIIx (10.5×) and MiSeq (7.6×).
-The long-read rows keep both, and compare with CoLoRd at its best-ratio preset
-(`-p ratio -q org`). On MGI/BGISEQ data SPRING is still smaller.
+order and names, is still ahead of SPRING on NovaSeq 6000 (28.2×), NovaSeq X (21.7×), GAIIx
+(10.7×) and MiSeq (7.6×). The long-read rows use the default, which keeps both, and compare
+with CoLoRd at its best-ratio preset (`-p ratio -q org`). On MGI/BGISEQ data SPRING is still
+smaller.
 
 **The default needs memory and time.** On a 30x human genome with 32 threads it made a
-10.0 GB archive with a peak of 35 GB of memory in about 15 minutes. `--fast` made a 31.6 GB
+10.0 GB archive with a peak of 38 GB of memory in about 18 minutes. `--fast` made a 31.6 GB
 one with 10 GB in about 5. Use `--fast` on smaller machines.
 
 `fqxv` can also decompress from a pipe (`… | fqxv decompress -`) and fetch only the read names
@@ -65,7 +65,7 @@ Or download a prebuilt binary. Every release has a `fqxv`
 [GitHub Release](https://github.com/rnabioco/fqxv/releases):
 
 ```bash
-VER=v0.10.0  # the latest release tag
+VER=v0.12.0  # the latest release tag
 curl -LO https://github.com/rnabioco/fqxv/releases/download/$VER/fqxv-$VER-x86_64-unknown-linux-musl.tar.gz
 tar xzf fqxv-$VER-x86_64-unknown-linux-musl.tar.gz && mv fqxv ~/.local/bin/
 ```

@@ -91,8 +91,8 @@ Lossy quality (`--quality-bin`, or `--max-lossy`) can be added to any of these.
   mode, which keeps order. `SPRING` wins on an MGI/BGISEQ set.
 - **Long reads:** on PacBio HiFi `fqxv` was the smallest on every set, by 17% on an
   ordinary-coverage Revio WGS run, 7% on a ~300× Sequel II set and 10% on a Revio amplicon
-  set. On Nanopore `fqxv` and `CoLoRd` were within about 1%. `CoLoRd` needs less memory, and
-  at its best ratio compresses faster than the `fqxv` default on two of four sets and slower
-  than `--fast` on all four.
+  set. On Nanopore `fqxv` was 8% smaller on a MinION run and 9% on a PromethION run, and
+  decompressed more slowly. `CoLoRd` needs less memory, and at its best ratio compresses
+  faster than the `fqxv` default on two of five sets and slower than `--fast` on all five.
 - **Aligned reads with a reference genome:** `CRAM` is made for that.
 - **Readable by anything:** `.fastq.gz`, which is the largest.

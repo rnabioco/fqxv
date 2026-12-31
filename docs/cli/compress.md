@@ -72,8 +72,8 @@ the same labels.
 **The default** writes the smallest lossless archive. For short reads it builds a reference
 from the reads themselves, and for long reads it [stores overlapping reads
 together](#grouping-long-reads). A 30x human genome comes to 10.0 GB against 31.6 GB with
-`--fast`, but takes 35.2 GB of memory and about 15 minutes on 32 threads, where `--fast`
-takes 10.1 GB and under 5 minutes ([Benchmarks](../benchmarks.md#what-the-default-costs)).
+`--fast`, but takes 37.9 GB of memory and about 18 minutes on 32 threads, where `--fast`
+takes 10.2 GB and under 5 minutes ([Benchmarks](../benchmarks.md#what-the-default-costs)).
 Reads with more than four reads per spot are compressed by reordering them, which holds the
 whole input in memory. Their order is restored.
 
@@ -87,11 +87,11 @@ fewer blocks at once if the machine or the Slurm job has less than that free. Th
 and gives the same archive. Lower `--threads` to use less memory.
 
 **Nanopore.** `--level 9` gives an archive 0.5 to 0.8% smaller than the default, and
-decompresses its qualities on one thread per block: three to five times as long on 16
+decompresses its qualities on one thread per block: three to four times as long on 16
 threads. Both code the sequence with a method that is [slow to
 decompress](../design/longread.md#the-k-mer-graph-coder). On three *E. coli* runs it made the
-default archive 5 to 8% smaller, and decompression took 2.2 to 2.9 times as long (49 s
-against 17 s for a 0.6 GB run on 16 threads). `--fast` does not use it. Where that method
+default archive 5 to 8% smaller. A 0.6 GB run takes 55 s to decompress on 16 threads, against
+19 s with `--fast`, which does not use it. Where that method
 is used alone, a block of 1.35 Gbase takes 12 GB to compress and 7 GB to decompress,
 whatever the number of threads.
 
@@ -379,7 +379,7 @@ format](../design/container.md#row-group-sizing-short-and-long-reads).
 ## Discarding order and names
 
 `--order shuffle` makes short-read archives smaller than the default: by up to 40% for
-single-end reads (2 to 32% on the five [benchmark sets](../benchmarks.md)) and 10 to 25% for
+single-end reads (2 to 32% on the six short-read [benchmark sets](../benchmarks.md)) and 10 to 25% for
 pairs, on inputs of up to 22 million spots. It warns about what it gives up:
 
 | | with `--order shuffle` |
@@ -396,9 +396,9 @@ Neither order nor names can be recovered. Both are kept, however,
 - for long reads, and for spots of several reads that overlap very little. The warning
   appears all the same; `fqxv info` on the archive says whether order was kept.
 
-Compression took 1.0 to 1.3 times as long as the default on four of those sets, and 2.3
-times on 22-base miRNA. A 30x human genome came to 8.82 GB against 10.02 GB, in 21 min 57 s
-and 36.2 GB of memory on 32 threads.
+Compression took 1.0 to 1.3 times as long as the default on five of those sets, and 2.8
+times on 22-base miRNA. A 30x human genome came to 8.77 GB against 9.97 GB, in 23 min 2 s
+and 39.3 GB of memory on 32 threads.
 
 ## Grouping long reads
 
@@ -438,8 +438,8 @@ changed 99.4% of bases by a mean of 42.84 Phred when measured. `compress` warns 
 other than `hifi` is used on input that holds Q93 (`~`). On Nanopore data, which does not
 reach Q93, `ont` and `hifi` give the same result.
 
-On the `ecoli_ont` benchmark, `--quality-bin ont` took the default archive from 3.14× to
-7.72× (and `--fast` from 3.08× to 7.33×), at a mean error of 3.35 Phred. See
+On the `ecoli_ont` benchmark, `--quality-bin ont` took the default archive from 3.41× to
+9.45× (and `--fast` from 3.08× to 7.33×), at a mean error of 3.35 Phred. See
 [Benchmarks](../benchmarks.md#lossy-quality) for other data. Whether rounded qualities are
 good enough depends on your analysis.
 
