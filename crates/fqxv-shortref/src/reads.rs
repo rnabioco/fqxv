@@ -5,6 +5,7 @@ use std::ops::Range;
 use fqxv_bytes::{read_varint, write_varint};
 use rayon::prelude::*;
 
+use crate::tail::{Tails, WHOLE};
 use crate::{Error, MAX_GROUP, Result};
 
 /// Bases normalized per task.
@@ -34,6 +35,10 @@ pub struct Reads {
     /// Which members of a spot are tags, as a bit each. See [`tags_of`].
     tags: u8,
     odd: Odd,
+    /// Where inserts end, if some reads run past theirs.
+    pub(crate) tails: Option<Tails>,
+    /// The same, for diagnostics only: nothing is coded by it.
+    pub(crate) marks: Vec<u16>,
 }
 
 /// The bytes of a read set that are not uppercase A/C/G/T/N.
@@ -83,6 +88,8 @@ impl Reads {
             group,
             tags,
             odd,
+            tails: None,
+            marks: Vec::new(),
         })
     }
 
@@ -153,7 +160,7 @@ impl Reads {
         let g = self.group;
         let lens = spots.iter().flat_map(|&i| {
             let first = i as usize * g;
-            (first..first + g).map(|r| self.read(r).len() as u32)
+            (first..first + g).map(|r| self.whole(r).len() as u32)
         });
         lens.collect()
     }
@@ -163,8 +170,25 @@ impl Reads {
     /// # Panics
     /// If `i` is out of range.
     #[inline]
-    pub(crate) fn read(&self, i: usize) -> &[u8] {
+    pub(crate) fn whole(&self, i: usize) -> &[u8] {
         &self.seq[self.span(i..i + 1)]
+    }
+
+    /// Read `i` up to the end of its insert.
+    #[inline]
+    pub(crate) fn read(&self, i: usize) -> &[u8] {
+        let s = self.whole(i);
+        match &self.tails {
+            Some(t) if t.cuts[i] != WHOLE => &s[..usize::from(t.cuts[i])],
+            _ => s,
+        }
+    }
+
+    /// The insert length that both mates of a spot run past, given their reads.
+    #[inline]
+    pub(crate) fn same_cut(&self, a: usize, b: usize) -> Option<usize> {
+        let t = self.tails.as_ref()?;
+        (t.cuts[a] != WHOLE && t.cuts[a] == t.cuts[b]).then_some(usize::from(t.cuts[a]))
     }
 
     /// The bases of the given spots as they were passed in.

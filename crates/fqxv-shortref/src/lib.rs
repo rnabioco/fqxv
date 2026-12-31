@@ -66,6 +66,7 @@ mod histogram;
 mod index;
 mod kmer;
 mod map;
+mod meter;
 mod model;
 mod packed;
 mod patch;
@@ -73,6 +74,7 @@ mod quality;
 mod reads;
 mod reference;
 mod slice;
+mod tail;
 #[cfg(test)]
 mod testutil;
 

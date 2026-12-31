@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::Arc;
 
 use fqxv_bytes::write_varint;
 use rayon::prelude::*;
@@ -18,6 +19,8 @@ use crate::patch::{self, Patch};
 use crate::quality::ERROR_UNIT;
 use crate::reads::Reads;
 use crate::reference::{MAX_REFERENCE, PAD, Reference};
+use crate::meter;
+use crate::tail::{self, Tails, Templates};
 use crate::slice::{Matches, SLICE_SPOTS, encode_slice_matched, literal_bases, sort_position};
 use crate::{Error, MAX_GROUP, Result};
 
@@ -310,6 +313,8 @@ pub struct Encoder {
     learning: bool,
     /// Spots the reference was built from that are still to be coded.
     known_spots: u64,
+    /// What follows inserts. `None` inside if nothing does, or nobody asks.
+    templates: Option<Option<Arc<Templates>>>,
 }
 
 impl Encoder {
@@ -334,8 +339,40 @@ impl Encoder {
             unstored: PAD,
             learning: false,
             known_spots: 0,
+            templates: None,
             params,
         })
+    }
+
+    /// Find where the inserts of a batch end. Research prototype: `FQXV_TAILS=1` codes by
+    /// it, `FQXV_OVERLAP=1` codes mates beside each other where they overlap, and
+    /// `FQXV_MARK=1` only takes note for the meter.
+    pub fn find_tails(&mut self, reads: &mut Reads) {
+        let on = |k: &str| std::env::var_os(k).is_some();
+        let (tails, overlap, mark) = (on("FQXV_TAILS"), on("FQXV_OVERLAP"), on("FQXV_MARK"));
+        if !(tails || overlap || mark) {
+            return;
+        }
+        let templates = self.templates.get_or_insert_with(|| {
+            let found = if tails || mark { tail::learn(reads) } else { None };
+            let t = found.or(overlap.then(Templates::default))?;
+            Some(Arc::new(Templates { overlap, ..t }))
+        });
+        let Some(t) = templates else { return };
+        let start = std::time::Instant::now();
+        let cuts = tail::find(reads, t);
+        if meter::on() {
+            tail::report(reads, &cuts, start.elapsed());
+        }
+        tail::dump(&cuts);
+        if mark && !tails {
+            reads.marks = cuts;
+        } else {
+            reads.tails = Some(Tails {
+                templates: Arc::clone(t),
+                cuts,
+            });
+        }
     }
 
     /// The reference as it stands.
@@ -391,6 +428,9 @@ impl Encoder {
         } else {
             self.take_in(reads, errors)?
         };
+        if meter::on() {
+            tail::beside_placement(reads, &alignments);
+        }
         self.unstored = self.rf.end();
         // Patches to sequence this chunk stores are in it already.
         patches.retain(|p| (p.0 as usize) < old_end);
@@ -442,6 +482,22 @@ impl Encoder {
             }
             blocks.push(own);
             matches.push(whole);
+        }
+        if meter::on() {
+            let mut lens: Vec<usize> = self.starts.windows(2).map(|w| (w[1] - w[0]) as usize).collect();
+            lens.sort_unstable_by(|a, b| b.cmp(a));
+            let (total, mut sum) = (lens.iter().sum::<usize>(), 0);
+            let n50 = lens.iter().find(|&&l| {
+                sum += l;
+                sum * 2 >= total
+            });
+            let free = alignments.iter().filter(|a| a.placements() == 0).count();
+            #[allow(clippy::print_stderr)]
+            {
+                eprintln!("METER chunk spots={} ref={} contigs={} n50={n50:?} literal_reads={free} literal_bases={} head={}",
+                    reads.spots(), self.rf.len(), self.starts.len(), literals.seq.len(), extend.len());
+            }
+            meter::report(&format!("known={}", self.known_spots));
         }
         Ok(PendingChunk {
             extend,
@@ -527,6 +583,7 @@ impl Encoder {
                     .into_par_iter()
                     .filter(|&i| {
                         !reads.is_tag(i)
+                            && !mate_enters(reads, errors, i)
                             && kind.applies(&alignments[i], reads.read(i).len())
                             && error(i) < kind.max_errors
                     })
@@ -806,6 +863,17 @@ fn contigs_of(reads: &Reads, novel: &[usize], min_reads: u32, sample_bits: u32) 
     scaffold(layout.contigs, &links)
 }
 
+/// Whether read `i` is left out of the reference because its mate, of the same short
+/// insert, is as good or better.
+fn mate_enters(reads: &Reads, errors: &[u32], i: usize) -> bool {
+    let g = reads.group();
+    if g != 2 || reads.same_cut(i - i % 2, i - i % 2 + 1).is_none() {
+        return false;
+    }
+    let error = |i: usize| errors.get(i).copied().unwrap_or(0);
+    (error(i ^ 1), i ^ 1) < (error(i), i)
+}
+
 /// The spots of every slice of every block.
 fn slices_of(blocks: &[usize]) -> Vec<Vec<Range<usize>>> {
     let mut start = 0;
@@ -853,7 +921,15 @@ fn gather(
         al.extend_from_slice(&alignments[i as usize * g..(i as usize + 1) * g]);
     }
     let (seq, lens) = reads.gather(spots);
-    Ok((Reads::new(seq, &lens, g)?, al))
+    let mut out = Reads::new(seq, &lens, g)?;
+    if let Some(t) = &reads.tails {
+        let cuts = spots.iter().flat_map(|&i| &t.cuts[i as usize * g..(i as usize + 1) * g]);
+        out.tails = Some(Tails {
+            templates: Arc::clone(&t.templates),
+            cuts: cuts.copied().collect(),
+        });
+    }
+    Ok((out, al))
 }
 
 /// The bases of the literal reads, and how many each slice has. The slices hold the

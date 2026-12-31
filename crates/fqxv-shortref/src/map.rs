@@ -6,7 +6,9 @@
 use fqxv_dna::code_strict;
 use rayon::prelude::*;
 
-use crate::align::{Alignment, MAX_PLACED, MAX_TEMPLATE, Placement, mates, template_length};
+use crate::align::{
+    Alignment, MAX_PLACED, MAX_TEMPLATE, Placement, mates, predict, template_length,
+};
 use crate::assemble::complement_any;
 use crate::index::Index;
 use crate::kmer::{K, sampled_kmers};
@@ -502,6 +504,65 @@ pub fn map_reads(rf: &Reference, ix: &Index, reads: &Reads) -> Result<Vec<Alignm
     Ok(out)
 }
 
+/// Place two reads of one short insert alike.
+fn mirror(rf: &Reference, reads: &Reads, spot: usize, out: &mut [Alignment]) {
+    if reads.tails.is_none() {
+        return;
+    }
+    let g = reads.group();
+    let mut lens = [0; MAX_GROUP];
+    for (j, l) in lens[..g].iter_mut().enumerate() {
+        *l = reads.whole(spot * g + j).len();
+    }
+    let Some((a, b)) = mates(&lens[..g]) else {
+        return;
+    };
+    let Some(len) = reads.same_cut(spot * g + a, spot * g + b) else {
+        return;
+    };
+    if out[a].placements() + out[b].placements() == 0 {
+        return;
+    }
+    let (x, y) = (reads.read(spot * g + a), reads.read(spot * g + b));
+    let mut expected = Vec::new();
+    let mut misses = |at: Alignment, s: &[u8]| {
+        expected.clear();
+        for (from, to, p) in at.parts(len) {
+            predict(rf, p, len, (from, to), &mut expected);
+        }
+        s.iter().zip(&expected).filter(|(a, b)| a != b && **a != b'N').count() as u32
+    };
+    // Of the ways to place both, the cheapest: each one's own, or both by either.
+    let mut best: Option<(u32, Alignment, u32, u32)> = None;
+    for (at, own) in [(out[a], true), (out[b], false)] {
+        if at.placements() == 0 {
+            continue;
+        }
+        let at = if own { at } else { at.mirrored(len) };
+        let (m, n) = (misses(at, x), misses(at.mirrored(len), y));
+        let places = if at.placements() == 2 { 2 * FREE + SPLIT } else { FREE };
+        let cost = places + (m + n) * MISMATCH;
+        if best.is_none_or(|b| cost < b.0) {
+            best = Some((cost, at, m, n));
+        }
+    }
+    let Some((cost, at, m, n)) = best else {
+        return;
+    };
+    // A mate that is too poor for this is better off on its own.
+    let now = u32::from(out[a].cost).min(2 * len as u32) + u32::from(out[b].cost).min(2 * len as u32);
+    if cost > now + 2 * MISMATCH {
+        return;
+    }
+    let first = if at.placements() == 2 { 2 * FREE + SPLIT } else { FREE };
+    let set = |at: Alignment, cost: u32| match at.first() {
+        Some((k, f)) => Alignment::split(f, k, at.main().unwrap_or_default(), cost),
+        None => Alignment::whole(at.main().unwrap_or_default(), cost),
+    };
+    out[a] = set(at, first + m * MISMATCH);
+    out[b] = set(at.mirrored(len), NEAR + n * MISMATCH);
+}
+
 /// Map again the spots for which `redo(spot, alignments)` holds.
 pub(crate) fn remap(
     rf: &Reference,
@@ -522,6 +583,7 @@ pub(crate) fn remap(
                     *r = reads.read(i * g + j);
                 }
                 m.spot(rf, ix, &spot[..g], reads.tags(), out);
+                mirror(rf, reads, i, out);
             }
         });
 }

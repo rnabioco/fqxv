@@ -20,6 +20,9 @@ pub(crate) trait Coder {
     ) -> (u32, u32);
     /// Code the low `bits` bits of `v`, unmodelled.
     fn raw(&mut self, v: u64, bits: u32) -> u64;
+    /// Name what is coded next, for diagnostics.
+    #[inline]
+    fn tag(&mut self, _t: usize) {}
 }
 
 impl Coder for Encoder {

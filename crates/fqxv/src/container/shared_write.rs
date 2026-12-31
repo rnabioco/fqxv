@@ -555,7 +555,8 @@ fn write_chunks<'a, W: Write>(
             hold(small);
         }
         while let Some(mut chunk) = next.take() {
-            let (reads, errors) = gather(pool, chunk.iter().map(Part::piece), group)?;
+            let (mut reads, errors) = gather(pool, chunk.iter().map(Part::piece), group)?;
+            pool.install(|| encoder.find_tails(&mut reads));
             pool.install(|| encoder.learn(&reads, &errors))?;
             drop(reads);
             // Whether to go on depends on how much the chunk takes, all of it.
@@ -730,7 +731,8 @@ impl Pending {
         spots: Vec<usize>,
         group: usize,
     ) -> Result<Self> {
-        let (reads, errors) = gather(pool, pieces, group)?;
+        let (mut reads, errors) = gather(pool, pieces, group)?;
+        pool.install(|| encoder.find_tails(&mut reads));
         let coded = pool.install(|| encoder.begin_chunk(&reads, &errors, &spots))?;
         Ok(Pending {
             reads: Arc::new(reads),

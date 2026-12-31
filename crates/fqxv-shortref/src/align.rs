@@ -104,6 +104,18 @@ impl Alignment {
         ))
     }
 
+    /// Where the reverse complement of a read of `len` bases is that is placed so.
+    pub(crate) fn mirrored(&self, len: usize) -> Self {
+        let flip = |p: Placement| Placement { rc: !p.rc, ..p };
+        match (self.first(), self.main()) {
+            (_, None) => *self,
+            (None, Some(m)) => Alignment::whole(flip(m), u32::from(self.cost)),
+            (Some((at, f)), Some(m)) => {
+                Alignment::split(flip(m), len.saturating_sub(at), flip(f), u32::from(self.cost))
+            }
+        }
+    }
+
     /// The parts of a read of `len` bases, as `(start, end, placement)` in read
     /// order. An unsplit read gives an empty first part.
     #[inline]
