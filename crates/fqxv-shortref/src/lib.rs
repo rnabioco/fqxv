@@ -73,6 +73,7 @@ mod quality;
 mod reads;
 mod reference;
 mod slice;
+mod tail;
 #[cfg(test)]
 mod testutil;
 

@@ -75,6 +75,10 @@ pub struct SharedReference {
     /// ([`crate::feature::QUALITY_MATCH`]), where there is a table and that makes the first
     /// chunk smaller. Not for spots that are to be sorted ([`Params::reorder`]).
     pub quality_matches: bool,
+    /// Look for reads that run past their insert, and code the adapter and what else
+    /// follows by a template ([`crate::feature::READ_TAILS`]), where that makes the first
+    /// chunk smaller. `false` is for readers that do not know of it.
+    pub read_tails: bool,
 }
 
 impl Default for SharedReference {
@@ -93,6 +97,7 @@ impl Default for SharedReference {
             max_waiting: None,
             trial_limit: 60,
             quality_matches: true,
+            read_tails: true,
         }
     }
 }
@@ -106,6 +111,7 @@ impl SharedReference {
             assembly_sample_bits: bits,
             max_reference: self.max_reference,
             rewrite_after: self.rewrite_after.clone(),
+            find_tails: self.read_tails,
             ..fqxv_shortref::Params::default()
         }
     }
@@ -125,6 +131,16 @@ pub(crate) fn shared_wanted(params: &Params, group: usize) -> bool {
     params.shared_reference.is_some()
         && (!params.reorder || params.rescue)
         && group <= fqxv_shortref::MAX_GROUP
+}
+
+/// The feature bit that an archive needs if `encoder`, which has seen the first chunk,
+/// codes tails.
+pub(super) fn tails_feature(encoder: &Encoder) -> u64 {
+    if encoder.has_tails() {
+        crate::feature::READ_TAILS
+    } else {
+        0
+    }
 }
 
 /// Whether to take the clustered layout, or at least try it.
@@ -487,9 +503,14 @@ fn write_chunks<'a, W: Write>(
     // The header has the quality table, which is chosen on the qualities of this chunk.
     parts.iter_mut().try_for_each(Part::wait)?;
     let table = setup.table.get().and_then(Option::as_ref);
+    let tails = tails_feature(&encoder);
+    info!(
+        tails = encoder.has_tails(),
+        "looked for what follows inserts"
+    );
     let open = |shared: bool, table: Option<&QualityTable>| {
         let features = if shared {
-            crate::feature::SHARED_REFERENCE
+            crate::feature::SHARED_REFERENCE | tails
         } else {
             0
         };
@@ -555,8 +576,11 @@ fn write_chunks<'a, W: Write>(
             hold(small);
         }
         while let Some(mut chunk) = next.take() {
-            let (reads, errors) = gather(pool, chunk.iter().map(Part::piece), group)?;
-            pool.install(|| encoder.learn(&reads, &errors))?;
+            let (mut reads, errors) = gather(pool, chunk.iter().map(Part::piece), group)?;
+            pool.install(|| {
+                encoder.find_tails(&mut reads);
+                encoder.learn(&reads, &errors)
+            })?;
             drop(reads);
             // Whether to go on depends on how much the chunk takes, all of it.
             chunk.iter_mut().try_for_each(Part::wait)?;
@@ -730,8 +754,8 @@ impl Pending {
         spots: Vec<usize>,
         group: usize,
     ) -> Result<Self> {
-        let (reads, errors) = gather(pool, pieces, group)?;
-        let coded = pool.install(|| encoder.begin_chunk(&reads, &errors, &spots))?;
+        let (mut reads, errors) = gather(pool, pieces, group)?;
+        let coded = pool.install(|| encoder.begin_chunk_by_tails(&mut reads, &errors, &spots))?;
         Ok(Pending {
             reads: Arc::new(reads),
             coded,

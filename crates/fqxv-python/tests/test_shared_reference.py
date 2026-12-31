@@ -13,10 +13,11 @@ import fqxv.remote as remote
 from test_remote import _RangeHandler
 
 FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "fqxv/tests/fixtures"
-# The first was written before frames had parity. The last two have a quality table, which
-# one of their blocks does without, and which in the last goes by matches to the reference.
+# The first was written before frames had parity. `static` and `matched` have a quality table, which
+# one of their blocks does without, and which in the second goes by matches to the reference.
+# Those named for tails have reads that run into an adapter.
 ARCHIVES = [
-    FIXTURES / f"shared_{name}.fqxv" for name in ("paired", "parity", "static", "matched")
+    FIXTURES / f"shared_{name}.fqxv" for name in ("paired", "parity", "static", "matched", "tails_paired", "tails_single")
 ]
 
 

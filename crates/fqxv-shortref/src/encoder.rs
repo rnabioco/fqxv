@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::Arc;
 
 use fqxv_bytes::write_varint;
 use rayon::prelude::*;
 
-use crate::align::{Alignment, MAX_PLACED, Placement, mates, template_length};
+use crate::align::{Alignment, MAX_PLACED, Placement, template_length};
 use crate::assemble::{Member, assemble, assemble_owned, scaffold};
 use crate::bases;
 use crate::copies::{self, Source};
@@ -19,7 +20,8 @@ use crate::quality::ERROR_UNIT;
 use crate::reads::Reads;
 use crate::reference::{MAX_REFERENCE, PAD, Reference};
 use crate::slice::{Matches, SLICE_SPOTS, encode_slice_matched, literal_bases, sort_position};
-use crate::{Error, MAX_GROUP, Result};
+use crate::tail::{self, Tails, Templates};
+use crate::{Error, Result};
 
 /// Spots the first chunk should hold. It is large because small chunks assemble a
 /// large genome into many short pieces.
@@ -68,6 +70,10 @@ pub struct Params {
     /// Keep note of where the reads match the reference, for [`PendingChunk::matches`].
     /// Unlike the rest this changes nothing that is stored.
     pub note_matches: bool,
+    /// Let [`Encoder::begin_chunk_by_tails`] look for reads that run past their insert, and
+    /// code what follows it by a template. A decoder has to know of that
+    /// ([`Encoder::has_tails`]).
+    pub find_tails: bool,
 }
 
 impl Default for Params {
@@ -81,6 +87,7 @@ impl Default for Params {
             assembly_memory: 24 << 30,
             sort_spots: false,
             note_matches: false,
+            find_tails: true,
         }
     }
 }
@@ -156,6 +163,12 @@ impl PendingChunk {
         slices + self.copies.size_hint() + self.histogram.len() + self.literals.seq.len() / 4
     }
 
+    /// How many bytes the chunk takes with all of its literals.
+    fn size(&self) -> Result<usize> {
+        let slices: usize = self.blocks.iter().flatten().map(Vec::len).sum();
+        Ok(slices + self.histogram.len() + self.literals.size()? + self.copies.size()?)
+    }
+
     /// Take out the literal bases, which need nothing else to be coded, and the
     /// [order](Self::order). What [`PendingChunk::finish`] gives is without them then,
     /// and can be made at the same time.
@@ -197,6 +210,13 @@ impl ChunkBases {
     #[must_use]
     pub fn of_block(&self, i: usize) -> usize {
         self.counts[i].iter().sum()
+    }
+
+    /// How many bytes they take, but for the counts.
+    fn size(&self) -> Result<usize> {
+        let mut coded = Vec::new();
+        bases::encode_parts(&self.seq, self.seq.len(), &mut coded)?;
+        Ok(coded.len())
     }
 
     /// Code them, for [`ChunkLiterals::decode`](crate::ChunkLiterals::decode).
@@ -310,6 +330,8 @@ pub struct Encoder {
     learning: bool,
     /// Spots the reference was built from that are still to be coded.
     known_spots: u64,
+    /// What is around inserts, if reads are coded by that.
+    templates: Option<Arc<Templates>>,
 }
 
 impl Encoder {
@@ -334,6 +356,7 @@ impl Encoder {
             unstored: PAD,
             learning: false,
             known_spots: 0,
+            templates: None,
             params,
         })
     }
@@ -342,6 +365,59 @@ impl Encoder {
     #[must_use]
     pub fn reference(&self) -> &Reference {
         &self.rf
+    }
+
+    /// Whether chunks may be coded by what follows the inserts of reads. That is settled by
+    /// the first chunk.
+    #[must_use]
+    pub fn has_tails(&self) -> bool {
+        self.templates.is_some()
+    }
+
+    /// Find where the inserts of `reads` end, if chunks are coded by that. To be called for
+    /// reads that go to [`learn`](Encoder::learn). Without it they are taken as they are,
+    /// adapters and all.
+    pub fn find_tails(&self, reads: &mut Reads) {
+        reads.tails = self.templates.as_ref().map(|t| {
+            reads.heads = t.heads;
+            Tails {
+                templates: Arc::clone(t),
+                cuts: tail::find(reads, t),
+            }
+        });
+    }
+
+    /// [`Encoder::begin_chunk`] with regard to where the inserts of reads end. If the reads
+    /// are the first of all, and enough of them run past their insert, into an adapter say,
+    /// this codes the chunk both ways and settles for the smaller.
+    ///
+    /// # Errors
+    /// As [`Encoder::encode_chunk`].
+    pub fn begin_chunk_by_tails(
+        &mut self,
+        reads: &mut Reads,
+        errors: &[u32],
+        blocks: &[usize],
+    ) -> Result<PendingChunk> {
+        let first = self.spots == 0 && self.params.find_tails;
+        if first {
+            self.templates = tail::learn(reads).map(Arc::new);
+        }
+        self.find_tails(reads);
+        let with = self.begin_chunk(reads, errors, blocks)?;
+        if !first || self.templates.is_none() {
+            return Ok(with);
+        }
+        let with_size = with.size()?;
+        let tails = reads.tails.take();
+        let mut plain = Encoder::new(self.params.clone())?;
+        let without = plain.begin_chunk(reads, errors, blocks)?;
+        if with_size < without.size()? {
+            reads.tails = tails;
+            return Ok(with);
+        }
+        *self = plain;
+        Ok(without)
     }
 
     /// Code a chunk of reads. `errors` is [`expected_errors`](crate::expected_errors)
@@ -527,6 +603,7 @@ impl Encoder {
                     .into_par_iter()
                     .filter(|&i| {
                         !reads.is_tag(i)
+                            && !better_mate(reads, errors, i)
                             && kind.applies(&alignments[i], reads.read(i).len())
                             && error(i) < kind.max_errors
                     })
@@ -583,7 +660,7 @@ impl Encoder {
             .into_par_iter()
             .with_min_len(4096)
             .filter_map(|i| {
-                let (a, b) = pair_of(reads, i)?;
+                let (a, b) = reads.pair(i)?;
                 let (x, y) = (alignments[i * g + a], alignments[i * g + b]);
                 if x.placements() != 1 || y.placements() != 1 {
                     return None;
@@ -765,14 +842,16 @@ fn push_contigs(rf: &mut Reference, starts: &mut Vec<u32>, contigs: &[Vec<u8>], 
     rf.close();
 }
 
-/// The two mates of spot `i`, as positions within it.
-fn pair_of(reads: &Reads, i: usize) -> Option<(usize, usize)> {
-    let g = reads.group();
-    let mut lens = [0; MAX_GROUP];
-    for (j, l) in lens[..g].iter_mut().enumerate() {
-        *l = reads.read(i * g + j).len();
-    }
-    mates(&lens[..g])
+/// Whether read `i` has the same insert as its mate, which is as good or better: one of
+/// them is enough for the reference.
+fn better_mate(reads: &Reads, errors: &[u32], i: usize) -> bool {
+    let first = i - i % reads.group();
+    let Some((a, b, _)) = reads.mirrored(i / reads.group()) else {
+        return false;
+    };
+    let (a, b) = (first + a, first + b);
+    let error = |i: usize| errors.get(i).copied().unwrap_or(0);
+    i == if error(b) < error(a) { a } else { b }
 }
 
 /// Assemble the reads numbered `novel`, which is in order, into contigs of at least
@@ -792,7 +871,7 @@ fn contigs_of(reads: &Reads, novel: &[usize], min_reads: u32, sample_bits: u32) 
         .par_iter()
         .enumerate()
         .filter_map(|(k, &i)| {
-            let (a, b) = pair_of(reads, i / g)?;
+            let (a, b) = reads.pair(i / g)?;
             if i % g != a {
                 return None;
             }
@@ -853,7 +932,16 @@ fn gather(
         al.extend_from_slice(&alignments[i as usize * g..(i as usize + 1) * g]);
     }
     let (seq, lens) = reads.gather(spots);
-    Ok((Reads::new(seq, &lens, g)?, al))
+    let mut own = Reads::new(seq, &lens, g)?;
+    if let Some(t) = &reads.tails {
+        let cuts = |&i: &u32| &t.cuts[i as usize * g..(i as usize + 1) * g];
+        own.heads = reads.heads;
+        own.tails = Some(Tails {
+            templates: Arc::clone(&t.templates),
+            cuts: spots.iter().flat_map(cuts).copied().collect(),
+        });
+    }
+    Ok((own, al))
 }
 
 /// The bases of the literal reads, and how many each slice has. The slices hold the

@@ -20,7 +20,8 @@
 //!     of each chunk are sorted by position, and their names are not the original ones.
 //!     Bit9 (QUALITY_MATCH) comes only with bits 3 and 5: the table is for quality streams
 //!     that go by where the reads match the reference. Bit10 (SEQUENCE_GRAPH) covers
-//!     sequence method byte 7.
+//!     sequence method byte 7. Bit11 (READ_TAILS) comes only with bit3: the reads of a
+//!     chunk may be coded in parts, by templates stored with it.
 //! [1] sequence context order (k)
 //! [1] quality binning tag
 //! [1] flags (bit0: '+' normalized; bit1: reordered; bit2: order preserved;
@@ -85,7 +86,7 @@
 //!       reads keep their file order within a block.
 //! reference frames (between the blocks, present iff the SHARED_REFERENCE feature bit
 //!   is set, never together with any other feature bit but ENCRYPTED, STATIC_QUALITY,
-//!   QUALITY_MATCH, those of names and UNORDERED (which says the blocks do not have the spots in their original order),
+//!   QUALITY_MATCH, READ_TAILS, those of names and UNORDERED (which says the blocks do not have the spots in their original order),
 //!   reordering or G > 4):
 //!   [4] "FQXR"  [8] payload length (LE)  [4] CRC-32C of the payload (LE)
 //!   [4] parity length (LE)  [ ] payload, sealed if ENCRYPTED  [ ] parity
@@ -313,6 +314,8 @@ mod shared_damage_tests;
 mod shared_match_tests;
 #[cfg(test)]
 mod shared_static_tests;
+#[cfg(test)]
+mod shared_tails_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]

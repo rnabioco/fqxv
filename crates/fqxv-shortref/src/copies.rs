@@ -14,6 +14,8 @@
 //! last one stopped, as across a substitution. Uncopied bases left over end the
 //! segment.
 
+use std::borrow::Borrow;
+
 use fqxv_bytes::write_varint;
 use fqxv_dna::SYM2BASE;
 use fqxv_range::wide::{Decoder, Encoder};
@@ -264,6 +266,13 @@ impl Parsed {
         self.segments.iter().map(bytes).sum()
     }
 
+    /// How many bytes [`Parsed::encode`] makes of this.
+    pub(crate) fn size(&self) -> Result<usize> {
+        let mut out = Vec::new();
+        encode_segments(self.limit, std::iter::once(&self.segments), &mut out)?;
+        Ok(out.len())
+    }
+
     /// Code them: the bytes [`encode`] would have written.
     pub(crate) fn encode(self, out: &mut Vec<u8>) -> Result<()> {
         encode_segments(self.limit, std::iter::once(self.segments), out)
@@ -283,15 +292,15 @@ pub(crate) fn encode(
         group
             .par_iter()
             .map(|&a| parse(new, a, (a + SEGMENT).min(to), source, ix))
-            .collect()
+            .collect::<Vec<_>>()
     });
     encode_segments(source.reference().len(), groups, out)
 }
 
 /// Code parsed segments, in order, whatever groups they come in.
-fn encode_segments(
+fn encode_segments<S: Borrow<Segment>>(
     limit: usize,
-    groups: impl Iterator<Item = Vec<Segment>>,
+    groups: impl Iterator<Item = impl IntoIterator<Item = S>>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let mut e = Encoder::new();
@@ -301,6 +310,7 @@ fn encode_segments(
     let mut total = 0u64;
     for segments in groups {
         for s in segments {
+            let s = s.borrow();
             e.raw(s.tokens.len() as u64, 32);
             e.raw(s.uncopied.len() as u64, 32);
             for t in &s.tokens {

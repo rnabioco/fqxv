@@ -920,7 +920,8 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         | crate::feature::STATIC_QUALITY
         | any_names
         | crate::feature::UNORDERED
-        | crate::feature::QUALITY_MATCH;
+        | crate::feature::QUALITY_MATCH
+        | crate::feature::READ_TAILS;
     if required_features & crate::feature::SHARED_REFERENCE != 0
         && (required_features & !beside_shared != crate::feature::SHARED_REFERENCE
             || prefix[16] != FLAG_PLUS_NORMALIZED
@@ -929,7 +930,8 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         return Err(Error::UnsupportedFeature(required_features));
     }
 
-    if required_features & crate::feature::UNORDERED != 0
+    let within_shared = crate::feature::UNORDERED | crate::feature::READ_TAILS;
+    if required_features & within_shared != 0
         && required_features & crate::feature::SHARED_REFERENCE == 0
     {
         return Err(Error::UnsupportedFeature(required_features));
@@ -966,7 +968,8 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
                 | crate::feature::ENCRYPTED
                 | crate::feature::SHARED_REFERENCE
                 | crate::feature::UNORDERED
-                | crate::feature::QUALITY_MATCH;
+                | crate::feature::QUALITY_MATCH
+                | crate::feature::READ_TAILS;
             others & !beside_table == 0 && prefix[16] == FLAG_PLUS_NORMALIZED
         };
         if !layout_ok || usize::from(group_size) > MAX_STATIC_GROUP {

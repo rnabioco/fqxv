@@ -104,6 +104,27 @@ impl Alignment {
         ))
     }
 
+    /// Where the reverse complement of a read of `len` bases is, if the read is here.
+    pub(crate) fn mirrored(&self, len: usize) -> Self {
+        let flip = |p: Placement| Placement { rc: !p.rc, ..p };
+        let cost = u32::from(self.cost);
+        match (self.first(), self.main()) {
+            (_, None) => *self,
+            (None, Some(m)) => Alignment::whole(flip(m), cost),
+            (Some((at, f)), Some(m)) => {
+                Alignment::split(flip(m), len.saturating_sub(at), flip(f), cost)
+            }
+        }
+    }
+
+    /// The same placements at another cost.
+    pub(crate) fn costing(self, cost: u32) -> Self {
+        Alignment {
+            cost: cost.min(u32::from(u16::MAX)) as u16,
+            ..self
+        }
+    }
+
     /// The parts of a read of `len` bases, as `(start, end, placement)` in read
     /// order. An unsplit read gives an empty first part.
     #[inline]
@@ -228,6 +249,27 @@ mod tests {
         assert_eq!(Alignment::whole(a, 0).first(), None);
         assert_eq!(Alignment::LITERAL.main(), None);
         assert_eq!(size_of::<Alignment>(), 12);
+    }
+
+    #[test]
+    fn mirrors_placements() {
+        let (a, b) = (
+            Placement { pos: 70, rc: true },
+            Placement {
+                pos: 900,
+                rc: false,
+            },
+        );
+        for x in [
+            Alignment::LITERAL,
+            Alignment::whole(a, 4),
+            Alignment::split(a, 30, b, 5),
+        ] {
+            assert_eq!(x.mirrored(100).mirrored(100), x);
+        }
+        let m = Alignment::split(a, 30, b, 5).mirrored(100);
+        let part = |p: Placement| Placement { rc: !p.rc, ..p };
+        assert_eq!((m.first(), m.main()), (Some((70, part(b))), Some(part(a))));
     }
 
     #[test]

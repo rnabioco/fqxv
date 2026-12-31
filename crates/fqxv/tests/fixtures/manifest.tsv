@@ -37,6 +37,8 @@ metadata	50000	2528133997	G=2 plain layout with a record of its source files and
 static_paired	4512666	1989706740	G=2 qualities coded from a quality table; the middle block has a fifth value
 shared_static	4512666	3458240590	G=2 short reads against a shared reference, qualities coded from a quality table
 shared_matched	4512666	2841162316	G=2 short reads with errors, qualities coded beside where the reads match the reference
+shared_tails_paired	2936016	186161506	G=2 short reads that run into adapters, coded by templates beside a shared reference
+shared_tails_single	1468857	348896407	the first mates of the same reads alone
 encrypted_shared_static	4512666	3458240590	the same reads encrypted: sealed reference frames and quality table
 shared_unordered	3777786	2660431452	the same reads with their spots sorted by position and numbered
 static_reorder	3006666	227576823	G=2 reorder layout with qualities coded from a quality table

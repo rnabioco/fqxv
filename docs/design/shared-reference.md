@@ -281,6 +281,66 @@ One cost is latency: nothing is written until the held part is in, instead of th
 chunk. Another is access: a reader that wants a block near the start now decodes the
 whole reference first, though one that wants the last block decodes less than before.
 
+### Reads that run past their insert
+
+A read longer than its insert runs into the adapter, then the index, the flowcell primer,
+and dark cycles, which are called G. Taken as it is, such a read is a poor match to the
+reference and often enters it, adapter and all. So the **insert** is coded apart from its
+**tail**. Only the insert is assembled, mapped and patched with, and the tail is coded
+against a **template**, which is stored in the archive. Nothing is trimmed: a tail is
+stored with all its differences. No option or hint is needed, and the reader needs no list
+of adapters.
+
+**Finding the templates.** From up to 524,288 spots of the first chunk:
+
+- *Pairs* need no known adapter. Both mates of a short insert are each other's reverse
+  complement up to its end, and what follows is the tail. An insert of at least 25 bases
+  with at most 10% mismatches counts. The most common base in each column after it makes
+  the template of that mate. This is done again with the inserts that these templates find, which
+  adds the shortest and so the far end of the template.
+- *Reads without a mate* are searched for the start of a known adapter, and the template is what
+  follows it. The list has TruSeq, Nextera and TruSeq Small RNA ([Illumina Knowledge article
+  1314](https://knowledge.illumina.com/library-preparation/general/library-preparation-general-reference_material-list/000001314)),
+  and Element (Library Sequences Technical Note, LT-00014 rev. C). MGI adapters are not in
+  it, as no vendor document with their sequences could be read. Pairs from MGI do not need it.
+
+There are no templates, and the archive is as before, unless at least 0.1% of the
+sampled reads and 200 of them have a tail, and at least 60% of these agree on each of
+its first 12 bases. A template is at most 255 bases and ends where fewer than 50 reads reach.
+
+**Finding the insert.** For pairs, the place is chosen where the mates' inserts mirror each
+other and what follows fits the templates, with the fewest mismatches. That can be the
+very first base (an adapter dimer), or within 12 bases of the end, where the tail alone
+would show nothing. Otherwise a read must have 12 bases of tail that fit. A
+read over 1,023 bases is taken whole.
+
+**The reference.** Two mates of one short insert hold the same bases, so only the better one can
+enter the reference. They have one placement: the second is mapped where the first is.
+
+**Coding.** In a chunk with templates, each read codes:
+
+| field | coding |
+| --- | --- |
+| where the insert ends | for a second mate, whether it ends where the first one's does; else whether there is a tail, and a number |
+| the insert | as in step 8, or nothing if it is empty |
+| same insert as the mate | flag; then the insert has the mate's placement, or, if that is a literal, is coded as its reverse complement with mismatches |
+| tail | whether it is all as expected, else a flag per base, given the place, recent mismatches and whether cycles are dark; and the substituted base |
+
+After four G in a row where the template has something else, the rest is expected to be
+G. That is also what follows a template's end.
+
+**Mates that overlap** share sequence even where neither has a tail. The mismatch flags of a second
+mate go by what the first one has at the same place of the reference. Where the first one
+differs from the reference, a flag says whether the second one has the same base.
+This too is only in chunks with templates, so that an archive without them is
+the same as before.
+
+**Room for tags.** The format can set aside up to 64 bases at the start of each read, such as a UMI, as a
+**head**: the stored templates have a length for each member, and the bases are coded with
+a model of their own, or against the end of the mate's tail, which has them reversed.
+Decoders read this now. The encoder does not look for any yet, so when it does, no other
+feature bit is needed.
+
 ### Sampling for short reads
 
 Sequence stream of public runs at different sampling rates, and today's `fqxv` on the
@@ -325,7 +385,7 @@ payload:
   [1] options    bit0: standalone, needs no earlier frame
   [4] frame ordinal
   [8] state digest after this frame (kinds 1, 2)
-  [ ] kind 1: patches, new reference bases, coverage histogram
+  [ ] kind 1: patches, new reference bases, coverage histogram (with templates)
       kind 2: the new reference, as copies of the old one
       kind 3: literal bases, and where each slice's begin
 ```
@@ -336,6 +396,14 @@ parity, so adding it took no other feature bit.
 The state digest is a hash of the previous digest and this frame's payload, so it
 identifies the whole chain. The histogram describes one chunk but sits in the
 extend frame because every block in the chunk needs it.
+
+**Templates.** The first byte of the histogram is its bin width as a power of two, 9 to
+24. Bit `0x80` marks a [sorted chunk](#effects-on-the-rest-of-fqxv), and bit `0x40` a chunk
+whose reads are coded [in parts](#reads-that-run-past-their-insert). In that case the
+templates come next, in the same range coder at fixed probabilities, for each of four
+members: a head's length in 8 bits (at most 64), the template's length in 8 bits, and its bases in 2 bits
+each. An archive with such a chunk has feature bit 11 (`0x800`, `READ_TAILS`), which is only valid
+with bit 3. Releases without it ask for an upgrade.
 
 **Blocks** keep their layout. A method 6 sequence stream starts:
 
@@ -375,6 +443,10 @@ model. If the shared reference is not smaller, it writes a plain archive without
 the bit. After that, a block that codes above 1.7 bits a base is also tried with
 order-k, and the smaller is kept. This bounds the loss but, unlike today's gates,
 does not strictly rule it out: later reference frames may not pay for themselves.
+
+Templates are checked the same way. If the first chunk's reads have tails, the chunk is coded
+with and without them, each with a reference of its own, and the rest of the file goes
+the smaller way. The sizes compared are those of all sequence frames and slices.
 
 ## Damage and recovery
 

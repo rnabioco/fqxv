@@ -1,10 +1,13 @@
 //! A batch of reads in file order, normalized for mapping.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use fqxv_bytes::{read_varint, write_varint};
 use rayon::prelude::*;
 
+use crate::align::mates;
+use crate::tail::{Tails, Templates};
 use crate::{Error, MAX_GROUP, Result};
 
 /// Bases normalized per task.
@@ -34,6 +37,10 @@ pub struct Reads {
     /// Which members of a spot are tags, as a bit each. See [`tags_of`].
     tags: u8,
     odd: Odd,
+    /// Where inserts end, if some reads run past theirs.
+    pub(crate) tails: Option<Tails>,
+    /// Bases before the insert in each member's reads. See [`Templates::heads`].
+    pub(crate) heads: [u8; MAX_GROUP],
 }
 
 /// The bytes of a read set that are not uppercase A/C/G/T/N.
@@ -83,6 +90,8 @@ impl Reads {
             group,
             tags,
             odd,
+            tails: None,
+            heads: [0; MAX_GROUP],
         })
     }
 
@@ -153,18 +162,61 @@ impl Reads {
         let g = self.group;
         let lens = spots.iter().flat_map(|&i| {
             let first = i as usize * g;
-            (first..first + g).map(|r| self.read(r).len() as u32)
+            (first..first + g).map(|r| self.raw(r).len() as u32)
         });
         lens.collect()
     }
 
-    /// Normalized bases of read `i`.
+    /// Normalized bases of read `i`, all of them.
     ///
     /// # Panics
     /// If `i` is out of range.
     #[inline]
-    pub(crate) fn read(&self, i: usize) -> &[u8] {
+    pub(crate) fn raw(&self, i: usize) -> &[u8] {
         &self.seq[self.span(i..i + 1)]
+    }
+
+    /// Read `i` from the start of its insert, with any tail.
+    #[inline]
+    pub(crate) fn whole(&self, i: usize) -> &[u8] {
+        let s = self.raw(i);
+        &s[usize::from(self.heads[i % self.group]).min(s.len())..]
+    }
+
+    /// The insert of read `i`: what is placed on the reference, and all of the read unless
+    /// something was found around it.
+    #[inline]
+    pub(crate) fn read(&self, i: usize) -> &[u8] {
+        let s = self.whole(i);
+        match &self.tails {
+            Some(t) if t.cuts[i] != Tails::NONE => &s[..usize::from(t.cuts[i])],
+            _ => s,
+        }
+    }
+
+    /// Which reads of a spot are mates.
+    #[inline]
+    pub(crate) fn pair(&self, spot: usize) -> Option<(usize, usize)> {
+        let mut lens = [0; MAX_GROUP];
+        for (j, l) in lens[..self.group].iter_mut().enumerate() {
+            *l = self.raw(spot * self.group + j).len();
+        }
+        mates(&lens[..self.group])
+    }
+
+    /// If both mates of a spot run past an insert of one length, their places in the spot
+    /// and that length.
+    #[inline]
+    pub(crate) fn mirrored(&self, spot: usize) -> Option<(usize, usize, usize)> {
+        let t = self.tails.as_ref()?;
+        let (a, b) = self.pair(spot)?;
+        let cut = |j: usize| t.cuts[spot * self.group + j];
+        (cut(a) != Tails::NONE && cut(a) == cut(b)).then(|| (a, b, usize::from(cut(a))))
+    }
+
+    /// What the reads are coded by besides the reference.
+    pub(crate) fn templates(&self) -> Option<Arc<Templates>> {
+        self.tails.as_ref().map(|t| Arc::clone(&t.templates))
     }
 
     /// The bases of the given spots as they were passed in.
