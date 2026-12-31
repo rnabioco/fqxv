@@ -46,7 +46,7 @@ Examples:
   fqxv compress reads.fastq.gz
 
   # Paired-end: mates are interleaved per spot into one archive
-  fqxv compress sample_R1.fastq.gz sample_R2.fastq.gz -o sample.fqxv
+  fqxv compress sample_R1.fastq.gz sample_R2.fastq.gz
 
   # Compress quickly and in less memory, for a larger archive
   fqxv compress reads.fastq.gz --fast
@@ -473,11 +473,12 @@ enum Command {
         /// directory, named for the archive.
         #[arg(short = 'Z', long, conflicts_with_all = ["output", "split"])]
         stdout: bool,
-        /// Restore separate per-spot mate files under `<prefix>`.
+        /// Restore separate per-spot mate files under `<prefix>`, or into it if it
+        /// is a directory.
         ///
         /// Writes `<prefix>_R1.fastq.gz … _R<G>.fastq.gz` (block-gzip by default;
         /// see `--mate-style`/`--no-gzip`).
-        #[arg(long, conflicts_with = "output")]
+        #[arg(long, conflicts_with = "output", value_name = "PREFIX")]
         split: Option<PathBuf>,
         /// Overwrite output FASTQ file(s) if they already exist.
         ///
@@ -792,7 +793,12 @@ fn main() -> anyhow::Result<()> {
         // The reader has what it wanted. Not 0, since not all was written.
         std::process::exit(EXIT_BROKEN_PIPE);
     }
-    done
+    // On one line, causes and all: returning the error would list them under it.
+    if let Err(e) = done {
+        eprintln!("Error: {e:#}");
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn run() -> anyhow::Result<()> {
@@ -892,7 +898,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             }
             // Before the output is named, or an archive caught by a glob such as
             // `sample_*` is reported as a clash with the output name instead.
-            refuse_archive_inputs(&inputs)?;
+            refuse_unfit_inputs(&inputs)?;
             let output = match output {
                 Some(dir) if dir.is_dir() => Some(dir.join(default_archive_name(&inputs)?)),
                 Some(p) => Some(p),
@@ -1314,6 +1320,15 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                     output = Some(default_fastq_name(&stem, fasta, !no_gzip));
                 }
             }
+            // A directory stands for the default name in it.
+            if !stdin_input {
+                let stem = archive_stem(&input);
+                output = output.map(|p| match p.is_dir() {
+                    true => p.join(default_fastq_name(&stem, fasta, true)),
+                    false => p,
+                });
+                split = split.map(|p| if p.is_dir() { p.join(&stem) } else { p });
+            }
             let note = report::departure_note(&header, !fasta, any_order).filter(|_| !cli.quiet);
             let mut open_in = || -> anyhow::Result<Box<dyn Read + Send>> {
                 if stdin_input {
@@ -1353,8 +1368,8 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             if recover {
                 // Recovery deliberately tolerates missing/corrupt blocks, so the
                 // completeness check below does not apply here.
-                let sp = progress::Spinner::start("recovering…", cli.quiet);
                 let (pending, mut sink) = open_sink(output.as_deref(), stdout, force)?;
+                let sp = progress::Spinner::start("recovering…", cli.quiet);
                 let archive = File::open(&input)
                     .with_context(|| format!("opening input {}", input.display()))?;
                 let rec = fqxv::decompress_recover(archive, &mut sink, opts)?;
@@ -1449,18 +1464,10 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 // the last batch is still decoding. Output records track what is
                 // actually finished. A global-reorder archive has no footer count,
                 // and degrades to a reads-so-far readout.
-                let done = Arc::new(AtomicU64::new(0));
-                let lines = Arc::new(AtomicU64::new(0));
-                let bar = progress::Bar::start_with_unit(
-                    "decompressing…",
-                    cli.quiet,
-                    Arc::clone(&done),
-                    expected,
-                    progress::Unit::Reads,
-                );
-                // Commits are deferred until after the completeness check below, so
-                // a truncated archive leaves nothing at the destination names.
-                let (stats, pending) = if let Some(prefix) = split {
+                // Before the progress bar, so that a destination that cannot be
+                // written is reported without a decompression seeming to start.
+                let split_mates = split.is_some();
+                let (pending, mut sinks): (Vec<_>, Vec<FastqSink>) = if let Some(prefix) = split {
                     let g = header.group_size as usize;
                     let labels = &header.member_labels;
                     let (pending, sinks): (Vec<_>, Vec<FastqSink>) = (1..=g)
@@ -1474,6 +1481,23 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                         .collect::<anyhow::Result<Vec<_>>>()?
                         .into_iter()
                         .unzip();
+                    (pending, sinks)
+                } else {
+                    let (pending, sink) = open_sink(output.as_deref(), stdout, force)?;
+                    (pending.into_iter().collect(), vec![sink])
+                };
+                let done = Arc::new(AtomicU64::new(0));
+                let lines = Arc::new(AtomicU64::new(0));
+                let bar = progress::Bar::start_with_unit(
+                    "decompressing…",
+                    cli.quiet,
+                    Arc::clone(&done),
+                    expected,
+                    progress::Unit::Reads,
+                );
+                // Commits are deferred until after the completeness check below, so
+                // a truncated archive leaves nothing at the destination names.
+                let stats = if split_mates {
                     let mut sinks: Vec<CountingSink> = sinks
                         .into_iter()
                         .map(|s| CountingSink::new(s, Arc::clone(&lines), Arc::clone(&done), 4))
@@ -1482,9 +1506,9 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                     for sink in sinks {
                         sink.into_inner().finish()?;
                     }
-                    (stats, pending)
+                    stats
                 } else {
-                    let (pending, sink) = open_sink(output.as_deref(), stdout, force)?;
+                    let sink = sinks.pop().context("no output was opened")?;
                     // FASTA records are two lines, FASTQ four — the counting
                     // sink needs the right divisor for the progress readout.
                     let lines_per_record = if fasta { 2 } else { 4 };
@@ -1500,7 +1524,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                         fqxv::decompress(open_in()?, &mut sink, opts)?
                     };
                     sink.into_inner().finish()?;
-                    (stats, pending.into_iter().collect())
+                    stats
                 };
                 if let Some(expected) = expected
                     && stats.reads != expected
@@ -2892,12 +2916,21 @@ fn warn_held_in_memory(inputs: &[PathBuf]) {
     warn!("reordering reads holds the whole input in memory: {least}, and often much more");
 }
 
-/// Refuse an fqxv archive among the inputs of `compress`. Only regular files are
-/// looked at, since a pipe can be read once; what cannot be read is left for the
-/// compression itself to report.
-fn refuse_archive_inputs(inputs: &[PathBuf]) -> anyhow::Result<()> {
+/// Refuse a directory or an fqxv archive among the inputs of `compress`. Only
+/// regular files are read, since a pipe can be read once; what cannot be read is
+/// left for the compression itself to report.
+fn refuse_unfit_inputs(inputs: &[PathBuf]) -> anyhow::Result<()> {
     for path in inputs {
-        if is_stdin(path) || !path.metadata().is_ok_and(|m| m.is_file()) {
+        if is_stdin(path) {
+            continue;
+        }
+        if path.is_dir() {
+            anyhow::bail!(
+                "{} is a directory, not a regular file; name the FASTQ files in it to compress",
+                path.display()
+            );
+        }
+        if !path.metadata().is_ok_and(|m| m.is_file()) {
             continue;
         }
         let mut start = [0u8; 4];
@@ -3426,21 +3459,21 @@ fn run_estimate(
         if inputs.len() == 1 {
             let _ = writeln!(
                 out,
-                "{} ({})  \u{2192}  estimated fqxv ~{}  ({:.0}% smaller, ~{:.2}x)",
+                "{} ({})  \u{2192}  estimated fqxv ~{}  ({}, ~{:.2}x)",
                 name_of(&inputs[0]),
                 format_size(disk_in),
                 archive,
-                pct,
+                size_change(pct),
                 ratio_disk,
             );
         } else {
             let _ = writeln!(
                 out,
-                "{} FASTQ files ({} total)  \u{2192}  estimated fqxv ~{}  ({:.0}% smaller, ~{:.2}x)",
+                "{} FASTQ files ({} total)  \u{2192}  estimated fqxv ~{}  ({}, ~{:.2}x)",
                 inputs.len(),
                 format_size(disk_in),
                 archive,
-                pct,
+                size_change(pct),
                 ratio_disk,
             );
             for (path, part) in inputs.iter().zip(&parts) {
@@ -3463,10 +3496,10 @@ fn run_estimate(
         };
         let _ = writeln!(
             out,
-            "sample: {} uncompressed FASTQ  \u{2192}  ~{} fqxv  ({:.0}% smaller, ~{:.2}x)",
+            "sample: {} uncompressed FASTQ  \u{2192}  ~{} fqxv  ({}, ~{:.2}x)",
             format_size(sample_raw),
             format_size(sample_archive),
-            pct,
+            size_change(pct),
             sample_ratio,
         );
         let _ = writeln!(
@@ -3746,6 +3779,12 @@ fn default_fastq_name(stem: &str, fasta: bool, gzip: bool) -> PathBuf {
     let kind = if fasta { "fasta" } else { "fastq" };
     let gz = if gzip { ".gz" } else { "" };
     PathBuf::from(format!("{stem}.{kind}{gz}"))
+}
+
+/// How an estimate compares with the input, in words.
+fn size_change(saved_pct: f64) -> String {
+    let word = if saved_pct < 0.0 { "larger" } else { "smaller" };
+    format!("{:.0}% {word}", saved_pct.abs())
 }
 
 fn default_archive_name(inputs: &[PathBuf]) -> anyhow::Result<PathBuf> {
