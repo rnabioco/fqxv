@@ -64,9 +64,9 @@ Use `--fast` on smaller machines. See [Choosing a mode](cli/compress.md#choosing
 ## Install
 
 ```bash
-pixi add bioconda::fqxv                          # Bioconda
-conda install -c conda-forge -c bioconda fqxv    # or conda / mamba
-uv pip install fqxv                              # read-only Python package
+pixi global install -c conda-forge -c bioconda fqxv   # Bioconda
+conda install -c conda-forge -c bioconda fqxv         # or conda / mamba
+uv pip install fqxv                                   # read-only Python package
 ```
 
 [Installation](getting-started/installation.md) also covers containers, Nextflow, prebuilt

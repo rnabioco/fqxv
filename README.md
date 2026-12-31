@@ -52,9 +52,12 @@ comparison](docs/format-comparison.md) with gzip, zstd, SPRING, CoLoRd, CRAM and
 Install via [Bioconda](https://bioconda.github.io/):
 
 ```bash
-pixi add bioconda::fqxv
+pixi global install -c conda-forge -c bioconda fqxv
 # or: conda install -c conda-forge -c bioconda fqxv
 ```
+
+To add it to a pixi project, add the channel first: `pixi workspace channel add bioconda`,
+then `pixi add bioconda::fqxv`.
 
 Or download a prebuilt binary. Every release has a `fqxv`
 (Linux x86-64/arm64, macOS Intel/Apple silicon, Windows x86-64) plus a
