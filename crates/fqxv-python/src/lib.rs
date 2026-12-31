@@ -1375,8 +1375,7 @@ impl PyEstimate {
 }
 
 /// Estimate the archive size and ratio for a FASTQ `source` (path or `bytes`,
-/// gzip/BGZF transparently decoded) without writing anything — the library behind
-/// `fqxv compress --estimate`. Samples the leading `sample_reads` records (at most
+/// gzip/BGZF transparently decoded) without writing anything. Samples the leading `sample_reads` records (at most
 /// 300,000 reads or 256 MiB of sequence), codes the names, and predicts sequence and
 /// quality from their entropy at the given effort `level` and `quality_binning`.
 /// Redundancy across reads is not modelled, so an archive written by the CLI's default

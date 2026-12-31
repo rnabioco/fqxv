@@ -302,24 +302,26 @@ inputs.
 
 ## Estimating compression
 
-`--estimate` predicts the archive size from a sample of up to 300,000 reads at the start of
-the input (fewer for long reads). Nothing is written:
+`--estimate` predicts the size of the archive that the same command would write, without
+writing one. It works with the default mode and with `--fast`, `--level`, `--max-lossy` and
+`--quality-bin`:
 
 ```text
-reads.fastq.gz (62.90 MB)  →  estimated fqxv ~39.41 MB  (37% smaller, ~1.60x)
+2 FASTQ files (422.41 MB total)  →  estimated fqxv ~141.03 MB  (67% smaller, ~3.00x)
+    SRR2584863_1.fastq.gz          208.06 MB
+    SRR2584863_2.fastq.gz          214.35 MB
 
-Estimated from a 300,000-read sample (107.23 MB uncompressed FASTQ):
+Estimated from the first 1,118,482 reads:
   stream      compressed     share   rate
-  names        11.54 KB     0.0%   0.31 bits/read
-  sequence      9.35 MB    31.6%   1.663 bits/base
-  quality      20.20 MB    68.3%   3.590 bits/base
-  vs uncompressed FASTQ (~142.94 MB):  ~3.63x
+  names         4.26 MB     3.0%   10.98 bits/read
+  sequence     14.77 MB    10.5%   0.254 bits/base
+  quality     121.94 MB    86.5%   2.094 bits/base
+  vs uncompressed FASTQ (~1.17 GB):  ~8.30x
 ```
 
-The first line compares the estimate with the input as it is on disk. The table shows how
-the names, sequence and quality of the sample divide, and the last line compares with the
-uncompressed FASTQ. Standard input has no size on disk, so its report covers only the
-sample.
+The first line compares the estimate with the input as it is on disk. The table shows the
+names, sequence and quality of the whole archive, and the last line compares it with the
+uncompressed FASTQ.
 
 For scripts, `--estimate tsv` prints a header line and one row:
 
@@ -328,12 +330,31 @@ file	input_bytes	est_fqxv_bytes	ratio
 reads.fastq.gz	62898962	39405273	1.5962
 ```
 
-The estimate is for `--fast` (or your `--level` and `--quality-bin`), and is usually within
-1 to 2% of a real run.
+It compresses the first reads of the input, about a million short reads or 96 million bases
+of long ones, with your options. It then reads further, without compressing, to work out
+how much the reads of the whole file repeat each other, which decides how small the
+sequence gets. That takes seconds to a minute and up to about 8 GB of memory, against
+minutes or hours for a large file. An input small enough to be compressed whole gets its
+exact size, but for a few hundred bytes about the source files.
 
-**For the default mode the estimate is an upper limit.** A sample cannot show the redundancy
-across reads that the default finds. The archive comes out that size or smaller, often by
-half or more on deeply sequenced short reads.
+Measured against the archive written, for short reads from *E. coli*, yeast, Arabidopsis
+and human, and for Nanopore and HiFi runs:
+
+| Input | Default mode | `--fast` |
+| --- | --- | --- |
+| Short reads | within 9% (12% with `--max-lossy`), except as below | within 4% |
+| Long reads | within 12% | within 12% |
+
+Where it is off:
+
+- A deep file of which much is not found on the reference, as with a 14x Arabidopsis
+  NovaSeq X run, comes out larger than estimated: by 28% there.
+- The reads estimated from are the first in the file. If they are better or worse than the
+  rest, so is the estimate.
+- Where all reads are reordered together (`--order any` or `shuffle` with `--no-rescue`,
+  or spots of more than four reads), the archive may be smaller, and the report says so.
+- Standard input that is too long to be read through has no known length, so the figures
+  are those of the reads compressed.
 
 ## Row-group sizing
 

@@ -241,9 +241,13 @@ original order, `None` for every other archive.
 ## Estimating a compression ratio
 
 `fqxv.estimate()` projects the size of an archive from a **FASTQ** input (not an
-archive) from a sample at its start, like `fqxv compress --estimate`. It is usually within 1
-to 2% of a real `--fast` run. gzip/BGZF input is decoded transparently, and
-nothing is written.
+archive) from a sample at its start. It predicts what `--fast` or `--level` would write,
+usually to within about 10%; short reads of 22 bases and some long-read runs are further
+off, by up to 20%. gzip/BGZF input is decoded transparently, and nothing is written.
+
+It does not code the sample, so it is quicker and rougher than
+[`fqxv compress --estimate`](../cli/compress.md#estimating-compression), which also
+predicts the default mode of the command.
 
 ```python
 est = fqxv.estimate("reads.fastq.gz")  # level=5 by default

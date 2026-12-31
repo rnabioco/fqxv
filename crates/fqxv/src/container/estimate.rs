@@ -1,4 +1,7 @@
-//! Compression-ratio estimation from a bounded input sample (`--estimate`).
+//! Quick estimate of the size of a `--level` archive from a bounded input sample:
+//! [`estimate`], which the Python bindings use. `fqxv compress --estimate` codes part
+//! of the input instead ([`super::estimate_compressed`]), which is slower and models
+//! the settings given.
 //!
 //! Predicts the archive size *without coding it*. The real codecs are entropy
 //! coders, so they asymptotically reach the data's entropy — which a histogram pass

@@ -275,14 +275,16 @@ enum Command {
         rm_source: bool,
         /// Estimate the ratio and archive size from a sample, then exit.
         ///
-        /// Writes nothing, and does not code the data: it measures the empirical
-        /// entropy of a bounded leading sample (names are the exception — those
-        /// are coded with the real tokenizer) and projects the whole-file archive
-        /// from it, at a fraction of a real run's cost. Redundancy across reads is
-        /// not modeled, so the estimate is close with `--fast` or `--level`, and an
-        /// upper limit otherwise: the real archive comes out this size or smaller,
-        /// often much smaller. Pass `tsv` for a two-line machine-readable table (`file`,
-        /// `input_bytes`, `est_fqxv_bytes`, `ratio`) instead of the human report.
+        /// Writes nothing. Compresses the first reads (up to about a million) with the
+        /// options given, and projects the size of the whole archive from them, looking
+        /// further to tell how much more the reads of the whole file repeat each other.
+        /// It takes seconds to a minute, and a few GB of memory, and is usually within
+        /// 10% of the archive. An input that fits in the sample is coded whole, and its
+        /// size is exact. Where all reads are reordered together (`--order any` or
+        /// `shuffle` with `--no-rescue`, or spots of more than four reads), the archive may
+        /// be smaller.
+        /// Pass `tsv` for a two-line machine-readable table (`file`, `input_bytes`,
+        /// `est_fqxv_bytes`, `ratio`) instead of the human report.
         #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "human", value_name = "FORMAT")]
         estimate: Option<EstimateFormat>,
         /// Effort for `--fast` compression (1-9); implies `--fast`.
@@ -1074,7 +1076,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             // without writing an archive, so it short-circuits the whole compress
             // path (no output file is resolved or created).
             if let Some(fmt) = estimate {
-                return run_estimate(&inputs, params, best || reorders || shared_reference, fmt);
+                return run_estimate(&inputs, params, interleaved, clusters, fmt);
             }
             if asked == ReadOrder::Shuffle && !keep_order {
                 // Clustering spots of several reads keeps their order.
@@ -3044,7 +3046,7 @@ fn refuse_unrelated_inputs(inputs: &[PathBuf]) -> anyhow::Result<()> {
 }
 
 fn open_input(path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
-    decode_input(raw_input(path)?, path, None)
+    decode_input(raw_input(path)?, path, None, true)
 }
 
 /// Whether the decompress input is stdin (`-`). A stream can only be read once and
@@ -3144,6 +3146,7 @@ fn decode_input(
     mut src: Box<dyn Read + Send>,
     path: &Path,
     recorder: Option<&origin::Recorder>,
+    ahead: bool,
 ) -> anyhow::Result<Box<dyn Read + Send>> {
     // Peek enough to classify: 2 bytes for gzip magic, 18 for a full BGZF header.
     let mut magic = [0u8; 18];
@@ -3156,7 +3159,9 @@ fn decode_input(
     if let Some(recorder) = recorder {
         chained = recorder.file(path, chained, gzipped)?;
     }
-    let text: Box<dyn Read + Send> = if is_bgzf(&magic[..n]) {
+    let text: Box<dyn Read + Send> = if gzipped && !ahead {
+        Box::new(MultiGzDecoder::new(chained))
+    } else if is_bgzf(&magic[..n]) {
         // A few workers keep ahead of the one thread that parses.
         let workers = rayon::current_num_threads().clamp(1, BGZF_WORKERS);
         let workers = NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN);
@@ -3179,21 +3184,13 @@ fn decode_input(
     }
 }
 
-/// Like [`open_input`], but tallies bytes pulled from the *raw* (pre-decode)
-/// source into `count`. The compress progress bar drives a live readout from
-/// this counter; passing the counter in (rather than getting it back) lets the
-/// caller start the indicator *before* the reader's gzip-sniffing first read,
-/// which blocks on a not-yet-ready stdin. For a gzip input the count is on-disk
-/// (compressed) bytes, matching the file length the bar measures against.
-fn open_input_with_counter(
-    path: &Path,
-    count: Arc<AtomicU64>,
-) -> anyhow::Result<Box<dyn Read + Send>> {
-    open_input_recorded(path, count, None)
-}
-
-/// [`open_input_with_counter`] for an input to be archived, which `recorder` takes note
-/// of.
+/// [`open_input`] for an input to be archived: `recorder` takes note of it, and the
+/// bytes pulled from the *raw* (pre-decode) source are tallied into `count`. The
+/// compress progress bar drives a live readout from this counter; passing the counter
+/// in (rather than getting it back) lets the caller start the indicator *before* the
+/// reader's gzip-sniffing first read, which blocks on a not-yet-ready stdin. For a gzip
+/// input the count is on-disk (compressed) bytes, matching the file length the bar
+/// measures against.
 fn open_input_recorded(
     path: &Path,
     count: Arc<AtomicU64>,
@@ -3203,15 +3200,20 @@ fn open_input_recorded(
         inner: raw_input(path)?,
         count,
     });
-    decode_input(counted, path, recorder)
+    decode_input(counted, path, recorder, true)
 }
 
-/// [`open_input_with_counter`] with a fresh counter returned alongside. `--estimate`
-/// uses this to learn how much on-disk input a sample consumed, so it can project
-/// the whole-file archive size.
+/// Open an input for `--estimate`, with a count of the bytes taken from it, from which
+/// the size of the whole archive is projected.
 fn open_input_counted(path: &Path) -> anyhow::Result<(Box<dyn Read + Send>, Arc<AtomicU64>)> {
     let count = Arc::new(AtomicU64::new(0));
-    let reader = open_input_with_counter(path, Arc::clone(&count))?;
+    let counted = Box::new(CountingReader {
+        inner: raw_input(path)?,
+        count: Arc::clone(&count),
+    });
+    // Nothing is read ahead of the parser, so that how much was taken for a sample, and
+    // so the estimate, is the same on every run.
+    let reader = decode_input(counted, path, None, false)?;
     Ok((reader, count))
 }
 
@@ -3330,117 +3332,52 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
-/// Requested read cap for `--estimate`, split across grouped inputs. `fqxv::estimate`
-/// further caps the sample (by count for short reads, by one block of bases for long
-/// reads), so this is an upper bound; a whole default-level block is `1 << 20` reads.
-const ESTIMATE_SAMPLE_READS: usize = 1 << 20;
-
-/// One input's estimate: the coded sample sizes, the on-disk bytes the sample
-/// consumed (compressed, for a gzip input), and the input's total on-disk size
-/// (`None` for stdin, which has no length).
-struct InputEstimate {
-    est: fqxv::Estimate,
-    consumed: u64,
-    disk: Option<u64>,
-}
-
-/// Run `--estimate`: sample each input, code it with the real codecs, and print a
-/// projected ratio and archive size without writing an archive. `crosses` says
-/// that the archive would use redundancy across reads. That is not modeled, so the report
-/// notes that the archive may come out smaller.
+/// Run `--estimate`: code the start of the input with the settings given, and print the
+/// size of the archive that they would write, without writing one. `clusters` says that
+/// all reads would be reordered together, which a part of the input shows little of, so
+/// the archive may come out smaller.
 fn run_estimate(
     inputs: &[PathBuf],
     params: fqxv::Params,
-    crosses: bool,
+    interleaved: Option<u8>,
+    clusters: bool,
     fmt: EstimateFormat,
 ) -> anyhow::Result<()> {
     let mut stdout = io::stdout();
-    let g = inputs.len().max(1);
-    // Keep the aggregate sample ~one block: split the cap across grouped inputs.
-    let per_input = (ESTIMATE_SAMPLE_READS / g).max(1);
-
-    // Sample every input, tracking whether a whole-file size projection is
-    // possible (it is unless a non-exhausted stdin stream hides the total).
-    let mut parts = Vec::with_capacity(inputs.len());
+    let mut sources = Vec::with_capacity(inputs.len());
+    let mut disk = Vec::with_capacity(inputs.len());
     for path in inputs {
-        let (reader, counter) = open_input_counted(path)?;
-        let est = fqxv::estimate(reader, params.clone(), per_input)
-            .map_err(|e| errors::Subject::Fastq(vec![path.clone()]).explain(e.into()))?;
-        let consumed = counter.load(Ordering::Relaxed);
-        let disk = if path.as_os_str() == "-" {
+        let (reader, consumed) = open_input_counted(path)?;
+        let bytes = if is_stdin(path) {
             None
         } else {
-            std::fs::metadata(path).ok().map(|m| m.len())
+            std::fs::metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
         };
-        parts.push(InputEstimate {
-            est,
+        disk.push((bytes, Arc::clone(&consumed)));
+        sources.push(fqxv::EstimateSource {
+            reader,
+            bytes,
             consumed,
-            disk,
         });
     }
-
-    // Grouped inputs interleave into one archive, so they must be the same platform
-    // (a real `compress` detects one platform for the whole archive). Reject an
-    // accidental cross-platform mix — e.g. an Illumina file paired with a Nanopore
-    // one — rather than summing two differently-calibrated estimates. An input whose
-    // platform is Unknown (SRA-renamed, no content signal) is compatible with any.
-    if inputs.len() > 1 {
-        let mut known = parts
-            .iter()
-            .map(|p| p.est.platform)
-            .filter(|&pf| pf != fqxv::Platform::Unknown);
-        if let Some(first) = known.next()
-            && let Some(other) = known.find(|&pf| pf != first)
-        {
-            anyhow::bail!(
-                "grouped inputs span multiple platforms ({} and {}); \
-                 estimate a single archive's mates together, not different datasets",
-                first.label(),
-                other.label(),
-            );
-        }
-    }
-
-    // Aggregate the sample, and project each input's whole-file contribution by
-    // the fraction of its bytes the sample consumed (an exhausted input needs no
-    // projection — its sample *is* the whole file).
-    let mut reads = 0u64;
-    let mut bases = 0u64;
-    let (mut names, mut seq, mut qual) = (0u64, 0u64, 0u64);
-    let mut sample_raw = 0u64;
-    let mut sample_archive = 0u64;
-    let (mut proj_raw, mut proj_archive, mut disk_in) = (0f64, 0f64, 0u64);
-    let mut projectable = true;
-    for p in &parts {
-        let e = &p.est;
-        reads += e.sample_reads;
-        bases += e.sample_bases;
-        names += e.names_bytes;
-        seq += e.seq_bytes;
-        qual += e.qual_bytes;
-        sample_raw += e.raw_bytes;
-        sample_archive += e.archive_bytes;
-        if e.exhausted {
-            // Whole input coded: exact, and its on-disk size is what we consumed.
-            proj_raw += e.raw_bytes as f64;
-            proj_archive += e.archive_bytes as f64;
-            disk_in += p.disk.unwrap_or(p.consumed);
-        } else if let Some(d) = p.disk.filter(|&d| d > 0 && p.consumed > 0) {
-            let frac = (p.consumed as f64 / d as f64).min(1.0);
-            proj_raw += e.raw_bytes as f64 / frac;
-            proj_archive += e.archive_bytes as f64 / frac;
-            disk_in += d;
-        } else {
-            // A non-exhausted stream with no known length: report the sample only.
-            projectable = false;
-        }
-    }
+    let est = fqxv::estimate_compressed(sources, interleaved, params)
+        .map_err(|e| errors::Subject::Fastq(inputs.to_vec()).explain(e.into()))?;
+    // An input whose size is not known has been read to its end if the figures are of
+    // the whole, and then what was taken from it is its size.
+    let disk: Vec<u64> = disk
+        .iter()
+        .map(|(bytes, taken)| bytes.unwrap_or_else(|| taken.load(Ordering::Relaxed)))
+        .collect();
+    let disk_in: u64 = disk.iter().sum();
 
     // Empty input: no reads to sample. Report it cleanly (0 reads / 0 bytes)
     // rather than projecting a "0x" ratio or mislabeling a file as a streaming
     // input. Mirrors `compress`, which accepts empty input and writes an empty
     // archive.
-    if reads == 0 {
+    if est.reads == 0 {
         let file = inputs
             .iter()
             .map(|p| {
@@ -3464,45 +3401,36 @@ fn run_estimate(
         return Ok(());
     }
 
-    // Machine-readable table: the input file(s), current on-disk size, projected
-    // archive size, and their ratio — a header line then one data row (a compress
-    // estimate is one archive, even when several inputs interleave into it). When
-    // the whole-file total is known (files, or a fully-consumed stream) it reports
-    // the projection; a streaming input of unknown length falls back to the
-    // sample's own figures.
-    if fmt == EstimateFormat::Tsv {
-        let (cur, est, ratio) = if projectable && proj_archive > 0.0 && disk_in > 0 {
-            (disk_in, proj_archive as u64, disk_in as f64 / proj_archive)
-        } else if sample_archive > 0 {
-            (
-                sample_raw,
-                sample_archive,
-                sample_raw as f64 / sample_archive as f64,
-            )
-        } else {
-            (sample_raw, sample_archive, 0.0)
-        };
-        // Interleaved inputs all feed one archive, so join their names into the
-        // single `file` field (`stdin` for a `-` stream).
-        let file = inputs
+    let file = || {
+        inputs
             .iter()
             .map(|p| {
-                if p.as_os_str() == "-" {
+                if is_stdin(p) {
                     "stdin".to_string()
                 } else {
                     p.display().to_string()
                 }
             })
             .collect::<Vec<_>>()
-            .join(",");
+            .join(",")
+    };
+    // The whole input where its size is known, and the sample where it is not.
+    let whole = est.whole && disk_in > 0;
+    if fmt == EstimateFormat::Tsv {
+        let cur = if whole { disk_in } else { est.raw_bytes };
+        let ratio = cur as f64 / est.archive_bytes.max(1) as f64;
         writeln!(stdout, "file\tinput_bytes\test_fqxv_bytes\tratio")?;
-        writeln!(stdout, "{file}\t{cur}\t{est}\t{ratio:.4}")?;
+        writeln!(
+            stdout,
+            "{}\t{cur}\t{}\t{ratio:.4}",
+            file(),
+            est.archive_bytes
+        )?;
         return Ok(());
     }
-
-    let streams = names + seq + qual;
+    let streams = est.names_bytes + est.seq_bytes + est.qual_bytes;
     let name_of = |p: &Path| {
-        if p.as_os_str() == "-" {
+        if is_stdin(p) {
             "stdin".to_string()
         } else {
             p.file_name()
@@ -3515,55 +3443,38 @@ fn run_estimate(
     use std::fmt::Write as _;
 
     // Lead with the punchline: input size(s) -> estimated fqxv size, % smaller.
-    if projectable && proj_archive > 0.0 && disk_in > 0 {
-        let ratio_disk = disk_in as f64 / proj_archive;
-        let pct = (1.0 - proj_archive / disk_in as f64) * 100.0;
-        let archive = format_size(proj_archive as u64);
-        if inputs.len() == 1 {
-            let _ = writeln!(
-                out,
-                "{} ({})  \u{2192}  estimated fqxv ~{}  ({}, ~{:.2}x)",
-                name_of(&inputs[0]),
-                format_size(disk_in),
-                archive,
-                size_change(pct),
-                ratio_disk,
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "{} FASTQ files ({} total)  \u{2192}  estimated fqxv ~{}  ({}, ~{:.2}x)",
+    let archive = format_size(est.archive_bytes);
+    if whole {
+        let ratio = disk_in as f64 / est.archive_bytes.max(1) as f64;
+        let pct = (1.0 - est.archive_bytes as f64 / disk_in as f64) * 100.0;
+        let what = match inputs {
+            [one] => format!("{} ({})", name_of(one), format_size(disk_in)),
+            _ => format!(
+                "{} FASTQ files ({} total)",
                 inputs.len(),
-                format_size(disk_in),
-                archive,
-                size_change(pct),
-                ratio_disk,
-            );
-            for (path, part) in inputs.iter().zip(&parts) {
-                let d = part.disk.unwrap_or(part.consumed);
+                format_size(disk_in)
+            ),
+        };
+        let _ = writeln!(
+            out,
+            "{what}  \u{2192}  estimated fqxv ~{archive}  ({}, ~{ratio:.2}x)",
+            size_change(pct),
+        );
+        if inputs.len() > 1 {
+            for (path, &d) in inputs.iter().zip(&disk) {
                 let _ = writeln!(out, "    {:<28} {:>11}", name_of(path), format_size(d));
             }
         }
     } else {
         // Streaming input of unknown length: no on-disk total to reduce against,
         // so lead with the sample's own reduction (vs uncompressed FASTQ).
-        let sample_ratio = if sample_archive == 0 {
-            0.0
-        } else {
-            sample_raw as f64 / sample_archive as f64
-        };
-        let pct = if sample_raw > 0 {
-            (1.0 - sample_archive as f64 / sample_raw as f64) * 100.0
-        } else {
-            0.0
-        };
+        let ratio = est.raw_bytes as f64 / est.archive_bytes.max(1) as f64;
+        let pct = (1.0 - est.archive_bytes as f64 / est.raw_bytes.max(1) as f64) * 100.0;
         let _ = writeln!(
             out,
-            "sample: {} uncompressed FASTQ  \u{2192}  ~{} fqxv  ({}, ~{:.2}x)",
-            format_size(sample_raw),
-            format_size(sample_archive),
+            "sample: {} uncompressed FASTQ  \u{2192}  ~{archive} fqxv  ({}, ~{ratio:.2}x)",
+            format_size(est.raw_bytes),
             size_change(pct),
-            sample_ratio,
         );
         let _ = writeln!(
             out,
@@ -3571,75 +3482,68 @@ fn run_estimate(
         );
     }
 
-    // Per-stream breakdown from the sample: compressed size, share of the coded
-    // streams, and the natural rate for each (names amortize over reads; seq/qual
-    // over bases).
-    let share = |b: u64| {
-        if streams == 0 {
-            0.0
-        } else {
-            b as f64 / streams as f64 * 100.0
-        }
+    // Per-stream breakdown: size, share of the coded streams, and the natural rate
+    // for each (names amortize over reads; seq/qual over bases). The rates are of
+    // the reads the sizes are of.
+    let (reads, bases) = if est.whole {
+        (est.reads, est.bases)
+    } else {
+        (est.sample_reads, est.sample_bases)
     };
-    let per_read = |b: u64| {
-        if reads == 0 {
-            0.0
-        } else {
-            b as f64 * 8.0 / reads as f64
-        }
-    };
-    let per_base = |b: u64| {
-        if bases == 0 {
-            0.0
-        } else {
-            b as f64 * 8.0 / bases as f64
-        }
-    };
-    let _ = writeln!(
-        out,
-        "\nEstimated from a {}-read sample ({} uncompressed FASTQ):",
-        group_digits(reads),
-        format_size(sample_raw),
-    );
+    let share = |b: u64| b as f64 / streams.max(1) as f64 * 100.0;
+    let per = |b: u64, n: u64| b as f64 * 8.0 / n.max(1) as f64;
+    if est.exact {
+        let _ = writeln!(
+            out,
+            "\nThe whole input was coded ({} reads):",
+            group_digits(reads)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\nEstimated from the first {} reads:",
+            group_digits(est.sample_reads),
+        );
+    }
     let _ = writeln!(out, "  stream      compressed     share   rate");
     let _ = writeln!(
         out,
         "  names     {:>11}   {:>5.1}%   {:.2} bits/read",
-        format_size(names),
-        share(names),
-        per_read(names),
+        format_size(est.names_bytes),
+        share(est.names_bytes),
+        per(est.names_bytes, reads),
     );
     let _ = writeln!(
         out,
         "  sequence  {:>11}   {:>5.1}%   {:.3} bits/base",
-        format_size(seq),
-        share(seq),
-        per_base(seq),
+        format_size(est.seq_bytes),
+        share(est.seq_bytes),
+        per(est.seq_bytes, bases),
     );
     let _ = writeln!(
         out,
         "  quality   {:>11}   {:>5.1}%   {:.3} bits/base",
-        format_size(qual),
-        share(qual),
-        per_base(qual),
+        format_size(est.qual_bytes),
+        share(est.qual_bytes),
+        per(est.qual_bytes, bases),
     );
 
     // Secondary figure: the vs-uncompressed-FASTQ ratio — the data-level
     // compression, distinct from the vs-on-disk reduction in the headline.
-    if projectable && proj_archive > 0.0 {
+    if whole {
         let _ = writeln!(
             out,
             "  vs uncompressed FASTQ (~{}):  ~{:.2}x",
-            format_size(proj_raw as u64),
-            proj_raw / proj_archive,
+            format_size(est.raw_bytes),
+            est.raw_bytes as f64 / est.archive_bytes.max(1) as f64,
         );
     }
 
-    if crosses {
+    if clusters {
         let _ = writeln!(
             out,
-            "\nnote: this is what --fast would write. Redundancy across reads is\n\
-             not modeled, so the real archive will be this size or smaller."
+            "\nnote: what reordering all reads together saves grows with their number,\n\
+             which a sample shows little of: the archive may well be smaller."
         );
     }
 

@@ -211,6 +211,7 @@ mod block;
 mod cluster;
 mod compress;
 mod decompress;
+mod depth;
 mod estimate;
 mod format;
 mod grouped;
@@ -222,6 +223,7 @@ mod packed_bases;
 mod packed_quality;
 mod parity;
 mod parse;
+mod project;
 mod random_access;
 mod records;
 mod records_par;
@@ -290,6 +292,7 @@ pub use estimate::{Estimate, estimate};
 pub use grouped::decode_read_order;
 pub use inspect::{ContentStats, Info, Platform, QUAL_MAX, inspect, peek};
 pub use metadata::{Checksum, Metadata, MetadataSource, SourceFile, read_metadata};
+pub use project::{EstimateSource, Projection, estimate_compressed};
 pub use random_access::{
     BlockContents, GroupLoc, Index, Stream, SuffixParse, decode_block_contents,
     decode_block_contents_with_table, decode_names, decode_quality, decode_quality_with_seq,
