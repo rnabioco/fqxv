@@ -25,7 +25,7 @@ n = sum(1 for _ in fqxv.open(data))
 # streams are skipped, never entropy-decoded (sequence-only measured ~12x faster
 # on ONT long-read archives, ~1.3-1.6x single-threaded on short-read Illumina)
 for rec in fqxv.open("reads.fqxv", streams=("seq",)):
-    ...                                         # rec.name == rec.quality == b""
+    ...  # rec.name == rec.quality == b""
 
 # FASTA out, quality skipped entirely — the CLI's `decompress --fasta` as an API
 fqxv.decompress_to_path("reads.fqxv", "reads.fasta", fasta=True)
@@ -38,23 +38,25 @@ print(info.reads, info.format_version, info.platform)
 
 # Column projection / random access (plain layout only)
 idx = fqxv.open_index("reads.fqxv")
-seqs = fqxv.read_sequences("reads.fqxv")        # list[bytes], skips quality
-ids = fqxv.read_names("reads.fqxv", groups=[0]) # just the first row group
-block0 = fqxv.read_block("reads.fqxv", 0)       # list[Record]
+seqs = fqxv.read_sequences("reads.fqxv")  # list[bytes], skips quality
+ids = fqxv.read_names("reads.fqxv", groups=[0])  # just the first row group
+block0 = fqxv.read_block("reads.fqxv", 0)  # list[Record]
 
 # Read over the network (fqxv.remote, standard-library HTTP). Streaming decodes the
 # whole archive on the fly; projection fetches only the column you ask for via HTTP
 # byte-range requests.
 import fqxv.remote as remote
-for rec in remote.stream("https://host/reads.fqxv"):   # or a presigned S3 URL
-    ...                                                # streams; no full download
-arc = remote.open_index("https://host/reads.fqxv")     # 1 tail GET → footer index
-names = arc.names()                                    # ~1% of the file, CRC-checked
+
+for rec in remote.stream("https://host/reads.fqxv"):  # or a presigned S3 URL
+    ...  # streams; no full download
+arc = remote.open_index("https://host/reads.fqxv")  # 1 tail GET → footer index
+names = arc.names()  # ~1% of the file, CRC-checked
 print(arc.bytes_fetched, "of", arc.size)
 n = remote.download("https://host/reads.fqxv", "reads.fastq")  # → FASTQ on disk
 
 # Any file-like works, so an AWS SDK response streams straight in — no fqxv HTTP:
 import boto3
+
 body = boto3.client("s3").get_object(Bucket=b, Key=k)["Body"]
 for rec in fqxv.open(body):
     ...

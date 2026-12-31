@@ -6,7 +6,19 @@ here, so this is what a type checker sees for ``import fqxv``.
 """
 
 import os
-from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple, Union, final
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    Union,
+    final,
+)
 
 # A path or in-memory archive: what the seekable entry points (inspect, open_index,
 # read_*, verify) accept.
@@ -153,8 +165,12 @@ class SequenceReader:
     def __new__(
         cls, index: Index, header: bytes, *, max_reference: Optional[int] = ...
     ) -> "SequenceReader": ...
-    def sequences(self, group: int, fetch: Callable[[int, int], bytes]) -> List[bytes]: ...
-    def qualities(self, group: int, fetch: Callable[[int, int], bytes]) -> List[bytes]: ...
+    def sequences(
+        self, group: int, fetch: Callable[[int, int], bytes]
+    ) -> List[bytes]: ...
+    def qualities(
+        self, group: int, fetch: Callable[[int, int], bytes]
+    ) -> List[bytes]: ...
     def sequences_and_qualities(
         self, group: int, fetch: Callable[[int, int], bytes]
     ) -> Tuple[List[bytes], List[bytes]]: ...
@@ -188,8 +204,12 @@ class Estimate:
 
 # --- Whole-archive / streaming / projection ---------------------------------- #
 def open(
-    source: ReadSource, *, threads: int = ..., streams: Streams = ..., password: Password = ...,
-    any_order: bool = ...
+    source: ReadSource,
+    *,
+    threads: int = ...,
+    streams: Streams = ...,
+    password: Password = ...,
+    any_order: bool = ...,
 ) -> Reader: ...
 def decompress_to_path(
     source: ReadSource,
@@ -201,8 +221,12 @@ def decompress_to_path(
     any_order: bool = ...,
 ) -> int: ...
 def decompress_to_bytes(
-    source: ReadSource, *, threads: int = ..., fasta: bool = ..., password: Password = ...,
-    any_order: bool = ...
+    source: ReadSource,
+    *,
+    threads: int = ...,
+    fasta: bool = ...,
+    password: Password = ...,
+    any_order: bool = ...,
 ) -> bytes: ...
 def inspect(source: StrOrBytesPath) -> Info: ...
 def read_metadata(
@@ -227,7 +251,9 @@ def estimate(
     sample_reads: int = ...,
     threads: int = ...,
 ) -> Estimate: ...
-def verify(source: StrOrBytesPath, *, threads: int = ..., password: Password = ...) -> None: ...
+def verify(
+    source: StrOrBytesPath, *, threads: int = ..., password: Password = ...
+) -> None: ...
 
 # --- Random-access primitives for the remote (HTTP Range) reader ------------- #
 def parse_index_suffix(

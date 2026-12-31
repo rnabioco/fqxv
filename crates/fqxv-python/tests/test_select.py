@@ -9,6 +9,7 @@ reordered archive exercises the whole-file layout's selection paths.
 
 Run after ``maturin develop``:  pytest crates/fqxv-python/tests/test_select.py
 """
+
 import itertools
 import pathlib
 import random

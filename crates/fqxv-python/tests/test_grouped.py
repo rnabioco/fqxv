@@ -2,6 +2,7 @@
 
 Uses the golden fixture of the Rust crate, whose reads are numbered in file order.
 """
+
 import pathlib
 import threading
 from http.server import ThreadingHTTPServer
@@ -12,7 +13,9 @@ import fqxv
 import fqxv.remote as remote
 from test_remote import _RangeHandler
 
-ARCHIVE = pathlib.Path(__file__).resolve().parents[2] / "fqxv/tests/fixtures/grouped.fqxv"
+ARCHIVE = (
+    pathlib.Path(__file__).resolve().parents[2] / "fqxv/tests/fixtures/grouped.fqxv"
+)
 NAMES = [f"read_{i:05} runid=fixture".encode() for i in range(160)]
 
 

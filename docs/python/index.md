@@ -34,8 +34,8 @@ file under `$TMPDIR`. Pass `any_order=True` to `open()`, `decompress_to_path()` 
 import fqxv
 
 for rec in fqxv.open("reads.fqxv"):
-    print(rec.name, rec.sequence, rec.quality)   # all bytes
-    print(len(rec))                              # sequence length
+    print(rec.name, rec.sequence, rec.quality)  # all bytes
+    print(len(rec))  # sequence length
 ```
 
 Each `Record` exposes `name` (the header with the leading `@` stripped),
@@ -52,6 +52,7 @@ So does any file-like object with `.read()`, such as an HTTP response or an AWS 
 
 ```python
 import boto3
+
 body = boto3.client("s3").get_object(Bucket=bucket, Key=key)["Body"]
 for rec in fqxv.open(body):
     ...
@@ -95,7 +96,7 @@ come back as empty `bytes` and are not decoded, which saves time.
 ```python
 # Sequences only, for k-mer counting or classification.
 for rec in fqxv.open("reads.fqxv", streams=("seq",)):
-    count(rec.sequence)            # rec.name == rec.quality == b""
+    count(rec.sequence)  # rec.name == rec.quality == b""
 
 ids = [r.name for r in fqxv.open("reads.fqxv", streams="names")]
 
@@ -181,7 +182,7 @@ about 100× less.
 ids = fqxv.read_names("reads.fqxv")
 
 # Just the sequences, skipping quality entirely.
-seqs = fqxv.read_sequences("reads.fqxv")     # list[bytes], one per read
+seqs = fqxv.read_sequences("reads.fqxv")  # list[bytes], one per read
 
 # Restrict to specific row groups.
 first_group = fqxv.read_sequences("reads.fqxv", groups=[0])
@@ -200,7 +201,7 @@ print(idx.total_reads, idx.num_groups)
 for g in idx.groups():
     print(g.block_offset, g.read_count)
 
-block0 = fqxv.read_block("reads.fqxv", 0)     # list[Record]
+block0 = fqxv.read_block("reads.fqxv", 0)  # list[Record]
 ```
 
 `groups()` returns `GroupLoc` objects with `block_offset` and `read_count`.
@@ -245,7 +246,7 @@ to 2% of a real `--fast` run. gzip/BGZF input is decoded transparently, and
 nothing is written.
 
 ```python
-est = fqxv.estimate("reads.fastq.gz")            # level=5 by default
+est = fqxv.estimate("reads.fastq.gz")  # level=5 by default
 print(est.ratio, est.archive_bytes, est.exhausted)
 
 # Mates that would compress into one archive: pass a list (or tuple).
@@ -272,7 +273,7 @@ smaller.
 ## Verifying an archive
 
 ```python
-fqxv.verify("reads.fqxv")     # returns None; raises if the archive is bad
+fqxv.verify("reads.fqxv")  # returns None; raises if the archive is bad
 ```
 
 Checks the whole file against its checksums. Archives without an index are checked by
@@ -287,10 +288,10 @@ of the archive, which the checksums alone cannot.
 
 ```python
 info = fqxv.inspect("reads.fqxv")
-print(info.encrypted, info.encrypted_bytes)   # readable without a password
+print(info.encrypted, info.encrypted_bytes)  # readable without a password
 
 raw = fqxv.decompress_to_bytes("reads.fqxv", password="hunter2")
-for rec in fqxv.open("reads.fqxv", password=b"hunter2"):   # bytes or str
+for rec in fqxv.open("reads.fqxv", password=b"hunter2"):  # bytes or str
     ...
 ```
 
@@ -311,14 +312,14 @@ stream the whole archive, or fetch the index and then only the columns you ask f
 ```python
 import fqxv.remote as remote
 
-for rec in remote.stream("https://host/reads.fqxv"):   # or a presigned S3 URL
-    ...                                                # streams; no full download
+for rec in remote.stream("https://host/reads.fqxv"):  # or a presigned S3 URL
+    ...  # streams; no full download
 
-arc = remote.open_index("https://host/reads.fqxv")     # one tail GET
-names = arc.names()                                    # ~1% of the file, CRC-checked
+arc = remote.open_index("https://host/reads.fqxv")  # one tail GET
+names = arc.names()  # ~1% of the file, CRC-checked
 print(arc.bytes_fetched, "of", arc.size)
 
-n = remote.download("https://host/reads.fqxv", "reads.fastq")   # read count
+n = remote.download("https://host/reads.fqxv", "reads.fastq")  # read count
 ```
 
 `RemoteArchive` exposes `.names()`, `.sequences()`, `.qualities()`, and
@@ -337,8 +338,8 @@ To use your own HTTP client, for instance an async `httpx` or `aiohttp` session,
 functions that do no I/O:
 
 ```python
-index, need = fqxv.parse_index_suffix(tail, file_size)   # tail = bytes=-65536 body
-start, end = index.stream_range(0, "names")              # then GET bytes=start-(end-1)
+index, need = fqxv.parse_index_suffix(tail, file_size)  # tail = bytes=-65536 body
+start, end = index.stream_range(0, "names")  # then GET bytes=start-(end-1)
 index.verify_stream(0, "names", coded)
 names = fqxv.decode_names_bytes(coded)
 ```
@@ -358,7 +359,7 @@ next:
 ```python
 header = get(0, min(file_size, fqxv.SequenceReader.MAX_HEADER))
 reader = fqxv.SequenceReader(index, header)
-seqs = reader.sequences(0, get)      # get(start, end) -> bytes
+seqs = reader.sequences(0, get)  # get(start, end) -> bytes
 ```
 
 `reader.qualities(0, get)` decodes a quality column however it is coded. One for which

@@ -93,14 +93,18 @@ def _total_size(content_range: Optional[str], body_len: int) -> int:
     return body_len
 
 
-def _decode_column(stream_name: str, coded: bytes, seq: Optional[bytes] = None) -> List[bytes]:
+def _decode_column(
+    stream_name: str, coded: bytes, seq: Optional[bytes] = None
+) -> List[bytes]:
     if stream_name == "names":
         return _fqxv.decode_names_bytes(coded)
     if stream_name == "sequence":
         return _fqxv.decode_sequences_bytes(coded)
     if stream_name == "quality":
         return _fqxv.decode_qualities_bytes(coded, seq)
-    raise ValueError(f"unknown stream {stream_name!r}; expected names, sequence, or quality")
+    raise ValueError(
+        f"unknown stream {stream_name!r}; expected names, sequence, or quality"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -112,7 +116,9 @@ class RemoteArchive:
     tracks the total transferred, which stays a small fraction of ``size`` for a
     projection."""
 
-    def __init__(self, url: str, index, size: int, *, headers=None, bytes_fetched: int = 0):
+    def __init__(
+        self, url: str, index, size: int, *, headers=None, bytes_fetched: int = 0
+    ):
         self.url = url
         self.index = index
         self.size = size
@@ -135,7 +141,9 @@ class RemoteArchive:
         return body
 
     @classmethod
-    def open(cls, url: str, *, tail: int = DEFAULT_TAIL, headers=None) -> "RemoteArchive":
+    def open(
+        cls, url: str, *, tail: int = DEFAULT_TAIL, headers=None
+    ) -> "RemoteArchive":
         """Open ``url``, fetching only the archive tail to parse the footer index."""
         arc = cls(url, index=None, size=0, headers=headers)
         body, content_range = arc._get(f"bytes=-{tail}")
@@ -169,7 +177,9 @@ class RemoteArchive:
             self._reader = _fqxv.SequenceReader(self.index, header)
         return self._reader
 
-    def _beside_matches(self, group: int, qcoded: bytes) -> Tuple[List[bytes], List[bytes]]:
+    def _beside_matches(
+        self, group: int, qcoded: bytes
+    ) -> Tuple[List[bytes], List[bytes]]:
         """The sequences and qualities of a row group whose quality column ``qcoded`` is
         coded beside where the reads match the shared reference."""
         quality = tuple(self.index.stream_range(group, "quality"))
@@ -190,7 +200,9 @@ class RemoteArchive:
             return column
         coded = self._get_range(*order)
         self.index.verify_read_order(coded)
-        starts = list(accumulate((g.read_count for g in self.index.groups()), initial=0))
+        starts = list(
+            accumulate((g.read_count for g in self.index.groups()), initial=0)
+        )
         rows = [iter(range(a, b)) for a, b in zip(starts, starts[1:])]
         return [column[next(rows[g])] for g in _fqxv.decode_read_order_bytes(coded)]
 
@@ -214,7 +226,9 @@ class RemoteArchive:
         if self._table is None:
             ranges = self.index.quality_table_ranges()
             if ranges is None:
-                raise _fqxv.FqxvError("quality coded from a table the archive does not have")
+                raise _fqxv.FqxvError(
+                    "quality coded from a table the archive does not have"
+                )
             for i, (start, end) in enumerate(ranges):
                 table = self._get_range(start, end)
                 try:
@@ -243,7 +257,9 @@ class RemoteArchive:
         if seqs is None:
             seqs = self._sequences(group)
         if _fqxv.quality_needs_table_bytes(qcoded):
-            return self.index.decode_qualities_with_table(qcoded, seqs, self._quality_table())
+            return self.index.decode_qualities_with_table(
+                qcoded, seqs, self._quality_table()
+            )
         return _decode_column("quality", qcoded, b"".join(seqs))
 
     def qualities(self, groups: Optional[Iterable[int]] = None) -> List[bytes]:
@@ -280,11 +296,15 @@ def read_names(url: str, groups: Optional[Iterable[int]] = None, **kw) -> List[b
     return RemoteArchive.open(url, **kw).names(groups)
 
 
-def read_sequences(url: str, groups: Optional[Iterable[int]] = None, **kw) -> List[bytes]:
+def read_sequences(
+    url: str, groups: Optional[Iterable[int]] = None, **kw
+) -> List[bytes]:
     return RemoteArchive.open(url, **kw).sequences(groups)
 
 
-def read_qualities(url: str, groups: Optional[Iterable[int]] = None, **kw) -> List[bytes]:
+def read_qualities(
+    url: str, groups: Optional[Iterable[int]] = None, **kw
+) -> List[bytes]:
     return RemoteArchive.open(url, **kw).qualities(groups)
 
 
@@ -292,7 +312,9 @@ def read_qualities(url: str, groups: Optional[Iterable[int]] = None, **kw) -> Li
 # Streaming whole-archive decode (mirrors `fqxv decompress -`)
 # --------------------------------------------------------------------------- #
 def _urlopen(url: str, headers=None):
-    return urllib.request.urlopen(urllib.request.Request(url, headers=dict(headers or {})))
+    return urllib.request.urlopen(
+        urllib.request.Request(url, headers=dict(headers or {}))
+    )
 
 
 def stream(

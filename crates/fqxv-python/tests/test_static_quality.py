@@ -4,6 +4,7 @@ must all read them, from either copy of the table.
 
 Run after ``maturin develop``:  pytest crates/fqxv-python/tests/test_static_quality.py
 """
+
 import os
 import random
 import subprocess
@@ -30,7 +31,10 @@ def _compress(cli, tmp_path_factory, name, fifth_value_from=None):
         rare = "I" if fifth_value_from is not None and i >= fifth_value_from else "#"
         for mate, fh in enumerate(handles):
             seq = "".join(rng.choices("ACGT", k=100))
-            qual = "".join(quality[b] if rng.random() > 0.05 else rng.choice("#" + rare) for b in seq)
+            qual = "".join(
+                quality[b] if rng.random() > 0.05 else rng.choice("#" + rare)
+                for b in seq
+            )
             fh.write(f"@spot{i}/{mate + 1}\n{seq}\n+\n{qual}\n")
     for fh in handles:
         fh.close()
@@ -69,12 +73,16 @@ def test_local_projection_matches_a_full_decode(archive):
     local = list(fqxv.open(archive))
     assert len(local) == 24_000
     assert fqxv.read_qualities(archive) == [r.quality for r in local]
-    assert fqxv.read_qualities(archive, groups=[1]) == [r.quality for r in local[8000:16000]]
+    assert fqxv.read_qualities(archive, groups=[1]) == [
+        r.quality for r in local[8000:16000]
+    ]
     block = fqxv.read_block(archive, 2)
     assert [(r.name, r.sequence, r.quality) for r in block] == [
         (r.name, r.sequence, r.quality) for r in local[16000:]
     ]
-    assert [r.quality for r in fqxv.open(archive, streams="quality")] == [r.quality for r in local]
+    assert [r.quality for r in fqxv.open(archive, streams="quality")] == [
+        r.quality for r in local
+    ]
 
 
 def test_remote_projection_fetches_the_table_once(server, archive):
@@ -137,10 +145,19 @@ def test_a_block_that_needs_no_table_is_read_without_it(mixed_archive, tmp_path)
             fqxv.read_qualities(path, groups=[group])
 
 
-def test_an_archive_without_a_table_has_none_to_verify(mixed_archive, tmp_path, fqxv_cli):
+def test_an_archive_without_a_table_has_none_to_verify(
+    mixed_archive, tmp_path, fqxv_cli
+):
     plain = str(tmp_path / "plain.fqxv")
     subprocess.run(
-        [fqxv_cli, "--quiet", "decompress", mixed_archive, "-o", str(tmp_path / "reads.fastq")],
+        [
+            fqxv_cli,
+            "--quiet",
+            "decompress",
+            mixed_archive,
+            "-o",
+            str(tmp_path / "reads.fastq"),
+        ],
         check=True,
         capture_output=True,
     )

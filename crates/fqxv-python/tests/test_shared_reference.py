@@ -2,6 +2,7 @@
 
 Uses the golden fixtures of the Rust crate.
 """
+
 import pathlib
 import threading
 from http.server import ThreadingHTTPServer
@@ -17,7 +18,15 @@ FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "fqxv/tests/fixtures"
 # one of their blocks does without, and which in the second goes by matches to the reference.
 # Those named for tails have reads that run into an adapter.
 ARCHIVES = [
-    FIXTURES / f"shared_{name}.fqxv" for name in ("paired", "parity", "static", "matched", "tails_paired", "tails_single")
+    FIXTURES / f"shared_{name}.fqxv"
+    for name in (
+        "paired",
+        "parity",
+        "static",
+        "matched",
+        "tails_paired",
+        "tails_single",
+    )
 ]
 
 
@@ -96,7 +105,9 @@ def test_quality_beside_matches():
     first = index.groups()[0].read_count
     start, end = index.stream_range(0, "quality")
     coded = data[start:end]
-    assert fqxv.quality_needs_matches_bytes(coded) and fqxv.quality_needs_table_bytes(coded)
+    assert fqxv.quality_needs_matches_bytes(coded) and fqxv.quality_needs_table_bytes(
+        coded
+    )
     other = slice(*index.stream_range(0, "names"))
     assert not fqxv.quality_needs_matches_bytes(data[other])
     reader = fqxv.SequenceReader(index, data[: fqxv.SequenceReader.MAX_HEADER])

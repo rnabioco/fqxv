@@ -57,7 +57,9 @@ GITHUB_RELEASE = "https://api.github.com/repos/rnabioco/fqxv/releases/latest"
 # replaced by the first successful run just like a stale real tag would.
 CONTAINER_TAG_RE = re.compile(r"(?<=/fqxv:)[^\s'\"`]+")
 # `conda 'bioconda::fqxv=0.7.0'` and `pixi add "bioconda::fqxv==0.7.0"`
-CONDA_PIN_RE = re.compile(r"(?<=bioconda::fqxv==)(\d[\d.]*)|(?<=bioconda::fqxv=)(\d[\d.]*)")
+CONDA_PIN_RE = re.compile(
+    r"(?<=bioconda::fqxv==)(\d[\d.]*)|(?<=bioconda::fqxv=)(\d[\d.]*)"
+)
 # `fqxv = { version = "==0.7.0", channel = "bioconda" }` and `- fqxv=0.7.0`
 TOML_PIN_RE = re.compile(r'(?<=fqxv = \{ version = "==)(\d[\d.]*)')
 YAML_PIN_RE = re.compile(r"(?<=^  - fqxv=)(\d[\d.]*)", re.MULTILINE)

@@ -1,4 +1,5 @@
 """Shared by the binding tests."""
+
 import os
 import pathlib
 import shutil

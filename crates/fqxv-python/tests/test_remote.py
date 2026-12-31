@@ -14,6 +14,7 @@ when neither httpx nor aiohttp is importable.
 
 Run after ``maturin develop``:  pytest crates/fqxv-python/tests/test_remote.py
 """
+
 import os
 import pathlib
 import subprocess
@@ -245,8 +246,16 @@ def longread_archive(tmp_path_factory, fqxv_cli):
     archive = d / "lr.fqxv"
     subprocess.run(
         [
-            fqxv_cli, "--quiet", "compress", "--platform", "nanopore",
-            "--block-reads", "100", str(fastq), "-o", str(archive),
+            fqxv_cli,
+            "--quiet",
+            "compress",
+            "--platform",
+            "nanopore",
+            "--block-reads",
+            "100",
+            str(fastq),
+            "-o",
+            str(archive),
         ],
         check=True,
         capture_output=True,
