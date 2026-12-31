@@ -543,10 +543,16 @@ fn prepare_reordered_clustered<'a>(
     // keep the permutation.
     let template = if params.regenerate_names && !(params.keep_order || g > 1) {
         let orig_names: Vec<&[u8]> = (0..n).map(|i| all.header(i)).collect();
-        Some(
-            fqxv_tokenizer::detect_template(&orig_names)
-                .unwrap_or_else(fqxv_tokenizer::NameTemplate::renumber),
-        )
+        let after = fqxv_tokenizer::NameTemplate::renumber_after;
+        Some(match &params.name_prefix {
+            Some(prefix) => after(prefix.as_bytes()),
+            None => fqxv_tokenizer::detect_template(&orig_names).unwrap_or_else(|| {
+                let first = orig_names.first().and_then(|h| accession_of(h));
+                let shared =
+                    first.filter(|&a| orig_names.iter().all(|h| accession_of(h) == Some(a)));
+                shared.map_or_else(fqxv_tokenizer::NameTemplate::renumber, after)
+            }),
+        })
     } else {
         None
     };

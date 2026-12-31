@@ -427,6 +427,15 @@ impl NameTemplate {
         }
     }
 
+    /// [`renumber`](Self::renumber) with `prefix` and a `.` before the counter.
+    #[must_use]
+    pub fn renumber_after(prefix: &[u8]) -> Self {
+        let mut template = Self::renumber();
+        let constant = [prefix, b"."].concat();
+        template.columns.insert(0, TemplateColumn::Const(constant));
+        template
+    }
+
     /// Regenerate the name at position `index` (counters evaluated at `index`).
     #[must_use]
     pub fn regenerate(&self, index: usize) -> Vec<u8> {

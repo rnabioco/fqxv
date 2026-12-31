@@ -48,22 +48,39 @@ pub(crate) fn drops_order(params: &Params) -> bool {
 /// How the spots of an archive are named.
 ///
 /// Names that only count keep their form, one template for each read of a spot. All
-/// others become the number of the spot, counted from 1.
+/// others become the number of the spot, counted from 1, with `/1`, `/2`, … where a
+/// spot has more than one read. The number follows the SRA run accession that every
+/// name starts with, if they share one. A prefix that was asked for
+/// ([`Params::name_prefix`]) takes the place of all of that but the numbers.
 #[derive(Clone, Default)]
-struct Naming(Option<Vec<NameTemplate>>);
+struct Naming {
+    templates: Option<Vec<NameTemplate>>,
+    origin: Option<Vec<u8>>,
+}
 
 impl Naming {
     /// What the names of a block, whole spots of `group` reads, look like.
-    fn of(b: &RawBlock, group: usize) -> Self {
+    fn of(b: &RawBlock, group: usize, prefix: Option<&str>) -> Self {
+        if let Some(prefix) = prefix {
+            return Naming {
+                templates: None,
+                origin: Some(prefix.as_bytes().to_vec()),
+            };
+        }
         let headers = b.header_refs();
         let of_member = |j: usize| {
             let own: Vec<&[u8]> = headers.iter().skip(j).step_by(group).copied().collect();
             detect_template(&own)
         };
-        Naming((0..group).map(of_member).collect())
+        let origin = headers.first().and_then(|h| accession_of(h));
+        let origin = origin.filter(|&o| headers.iter().all(|h| accession_of(h) == Some(o)));
+        Naming {
+            templates: (0..group).map(of_member).collect(),
+            origin: origin.map(<[u8]>::to_vec),
+        }
     }
 
-    /// Keep the form only if a block, `spots` spots from number `from` on, has it too.
+    /// Keep only what a block, `spots` spots from number `from` on, has too.
     fn meet(&mut self, block: &Naming, from: usize, spots: usize) {
         // Two templates that agree on the first and the last name agree on all.
         let agree = |a: &NameTemplate, b: &NameTemplate| {
@@ -71,20 +88,75 @@ impl Naming {
                 .iter()
                 .all(|&i| a.regenerate(from + i) == b.regenerate(i))
         };
-        let same = match (&self.0, &block.0) {
+        let same = match (&self.templates, &block.templates) {
             (Some(a), Some(b)) => a.iter().zip(b).all(|(a, b)| agree(a, b)),
             _ => false,
         };
         if !same {
-            self.0 = None;
+            self.templates = None;
+        }
+        if self.origin != block.origin {
+            self.origin = None;
         }
     }
 
-    /// The name of read `member` of a spot, given the spot's number from 0.
-    fn name(&self, spot: usize, member: usize) -> Vec<u8> {
-        match &self.0 {
-            Some(t) => t[member].regenerate(spot),
-            None => (spot + 1).to_string().into_bytes(),
+    /// The name of read `member` of a spot of `group` reads, given the spot's number
+    /// from 0.
+    fn name(&self, spot: usize, member: usize, group: usize) -> Vec<u8> {
+        if let Some(t) = &self.templates {
+            return t[member].regenerate(spot);
+        }
+        let mut name = Vec::new();
+        if let Some(origin) = &self.origin {
+            name.extend_from_slice(origin);
+            name.push(b'.');
+        }
+        name.extend_from_slice((spot + 1).to_string().as_bytes());
+        if group > 1 {
+            name.extend_from_slice(format!("/{}", member + 1).as_bytes());
+        }
+        name
+    }
+}
+
+#[cfg(test)]
+mod naming_tests {
+    use super::{Naming, accession_of, valid_name_prefix};
+
+    #[test]
+    fn the_accession_is_read_from_a_name() {
+        let cases: [(&str, Option<&str>); 6] = [
+            ("SRR2584863.1 HWI-ST957:244 length=150", Some("SRR2584863")),
+            ("ERR1.7/2", Some("ERR1")),
+            ("SRRX.1", None),
+            ("SRR12", None),
+            ("A00123:45:HXXXX:1:1101:2:3 1:N:0:ACGT", None),
+            ("read1", None),
+        ];
+        for (header, run) in cases {
+            let want = run.map(str::as_bytes);
+            assert_eq!(accession_of(header.as_bytes()), want, "{header}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_the_prefix_the_spot_and_the_read() {
+        let mut naming = Naming {
+            templates: None,
+            origin: Some(b"SRR1".to_vec()),
+        };
+        assert_eq!(naming.name(4, 1, 2), b"SRR1.5/2");
+        assert_eq!(naming.name(4, 0, 1), b"SRR1.5");
+        // Reads of two runs have no accession in common.
+        naming.meet(&Naming::default(), 0, 1);
+        assert_eq!(naming.name(4, 1, 2), b"5/2");
+    }
+
+    #[test]
+    fn a_prefix_is_one_word() {
+        assert!(valid_name_prefix("GSM123_rep-1:a"));
+        for bad in ["", "a b", "a\nb", &"x".repeat(129)] {
+            assert!(!valid_name_prefix(bad), "{bad:?}");
         }
     }
 }
@@ -529,7 +601,7 @@ impl Sorted {
             source.qual.extend_into(bases, &mut b.qual);
             for j in 0..g {
                 b.header_buf
-                    .extend_from_slice(&self.naming.name(self.from + place, j));
+                    .extend_from_slice(&self.naming.name(self.from + place, j, g));
                 b.header_ends.push(b.header_buf.len() as u32);
             }
         }
@@ -725,7 +797,7 @@ where
                         }
                     };
                     let (naming, (names, errors, qual)) = rayon::join(
-                        || Naming::of(&raw, group),
+                        || Naming::of(&raw, group, params.name_prefix.as_deref()),
                         || (names(), errors_of(&raw), HeldQuality::new(&raw.qual)),
                     );
                     Ok(Taken {
