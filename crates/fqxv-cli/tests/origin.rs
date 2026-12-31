@@ -328,6 +328,14 @@ fn decompress_writes_to_the_current_directory_unless_told_where() {
     let out = fqxv(&work, &["decompress", "../in/x.fqxv", "--no-gzip"]);
     assert!(!out.status.success());
 
+    fs::create_dir(work.join("out")).unwrap();
+    ok(
+        &work,
+        &["decompress", "../in/x.fqxv", "--split", "out", "--no-gzip"],
+    );
+    assert!(work.join("out/x_1.fastq").is_file());
+    ok(&work, &["decompress", "../in/one.fqxv", "-o", "out"]);
+    assert!(work.join("out/one.fastq.gz").is_file());
     ok(&work, &["decompress", "../in/one.fqxv"]);
     assert!(work.join("one.fastq.gz").is_file());
     ok(

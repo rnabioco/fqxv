@@ -80,7 +80,7 @@ fn bad_input_is_named() {
         ("tail.fq.gz", "tail.fq.gz: the gzip data"),
         ("good.fqxv", "good.fqxv is already an fqxv archive"),
         ("z.fq.zst", "z.fq.zst is compressed with zstd"),
-        (".", "reading ."),
+        (".", ". is a directory"),
     ] {
         let all = fails(&d, &format!("compress {args} -o out.fqxv"), 1);
         assert!(all.contains(said), "{args}: {all}");
@@ -160,7 +160,6 @@ fn bad_usage_is_refused() {
     assert!(fails(&d, "decompress -", 1).contains("no output specified"));
     let said = fails(&d, "compress in.fq -o none/b.fqxv", 1);
     assert!(said.contains("the folder none does not exist"), "{said}");
-    assert!(fails(&d, "decompress a.fqxv -f -o .", 1).contains("is a directory"));
     #[cfg(unix)]
     for args in ["compress in.fq", "decompress a.fqxv"] {
         let said = fails(&d, &format!("{args} -f -o /dev/null"), 1);

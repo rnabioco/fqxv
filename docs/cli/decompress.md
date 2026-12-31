@@ -24,9 +24,9 @@ fqxv decompress <INPUT> [-o <OUTPUT> | --split <PREFIX> | -Z]
 
 | Option | Description |
 | --- | --- |
-| `-o, --output <PATH>` | Interleaved FASTQ output file. A `.gz` extension writes block-gzip (BGZF); any other extension writes plain FASTQ. `-o -` streams to stdout. |
+| `-o, --output <PATH>` | Interleaved FASTQ output file, or a directory to write `<archive name>.fastq.gz` into. A `.gz` extension writes block-gzip (BGZF); any other extension writes plain FASTQ. `-o -` streams to stdout. |
 | `-Z, --stdout` | Stream interleaved, always-raw FASTQ to stdout (for piping into an aligner). Required to write to stdout. |
-| `--split <PREFIX>` | Restore separate per-spot files: `<PREFIX>_R1.fastq.gz … _R<G>.fastq.gz` (block-gzip by default), or the slot labels recorded in the archive. |
+| `--split <PREFIX>` | Restore separate per-spot files: `<PREFIX>_R1.fastq.gz … _R<G>.fastq.gz` (block-gzip by default), or the slot labels recorded in the archive. If `<PREFIX>` is a directory the files go into it, under the archive's name. |
 | `--mate-style <auto\|r\|num>` | `--split` labels: `auto` → the recorded slot labels, else `_R1`,`_R2`,… (default); `r` → always `_R1`,`_R2`,…; `num` → always `_1`,`_2`,…. |
 | `--no-gzip` | Write plain `.fastq` for `--split` and the default outputs instead of `.fastq.gz`. |
 | `--fasta` | Write FASTA instead of FASTQ. Quality scores are not decoded, which is much faster. For k-mer counters, classifiers and aligners that ignore base qualities. See [below](#sequence-only-decode-fasta). |
