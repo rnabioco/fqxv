@@ -239,6 +239,7 @@ def estimate(
     quality_binning: str = ...,
     sample_reads: int | None = ...,
     threads: int = ...,
+    progress: bool | None = ...,
 ) -> Estimate: ...
 def verify(
     source: StrOrBytesPath, *, threads: int = ..., password: Password = ...

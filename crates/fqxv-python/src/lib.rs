@@ -20,7 +20,9 @@ use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use flate2::read::MultiGzDecoder;
 use pyo3::create_exception;
@@ -1255,14 +1257,19 @@ fn read_block(py: Python<'_>, source: &Bound<'_, PyAny>, group: usize) -> PyResu
     Ok(recs.into_iter().map(|inner| PyRecord { inner }).collect())
 }
 
-/// Counts the bytes taken from a source, on the scale of its size.
+/// Counts the bytes taken from a source, on the scale of its size, and fails once
+/// `stop` is set, which ends the reading of an estimate that nobody waits for.
 struct Counted<R> {
     inner: R,
     count: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
 }
 
 impl<R: Read> Read for Counted<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("the estimate was stopped"));
+        }
         let n = self.inner.read(buf)?;
         self.count.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
@@ -1275,6 +1282,7 @@ impl<R: Read> Read for Counted<R> {
 /// that has one.
 fn open_fastq(
     obj: &Bound<'_, PyAny>,
+    stop: &Arc<AtomicBool>,
 ) -> PyResult<(fqxv_core::EstimateSource<'static>, Option<PathBuf>)> {
     let (raw, bytes, path): (Box<dyn Read + Send>, Option<u64>, Option<PathBuf>) =
         if let Ok(b) = obj.cast::<PyBytes>() {
@@ -1298,6 +1306,7 @@ fn open_fastq(
     let mut raw = Counted {
         inner: raw,
         count: Arc::clone(&consumed),
+        stop: Arc::clone(stop),
     };
     // Peek at the first bytes, then chain them back so nothing is consumed.
     let mut magic = [0u8; 18];
@@ -1324,6 +1333,91 @@ fn open_fastq(
         consumed,
     };
     Ok((source, path))
+}
+
+/// How often a running estimate is looked in on, for signals and the progress line.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Write `text` to `sys.stderr`, which is where a notebook looks too. A stream that
+/// cannot be written to is no reason to fail, but `KeyboardInterrupt` raised here is.
+fn show(py: Python<'_>, text: &str) -> PyResult<()> {
+    let written = py
+        .import("sys")
+        .and_then(|sys| sys.getattr("stderr"))
+        .and_then(|err| {
+            err.call_method1("write", (text,))?;
+            err.call_method0("flush")
+        });
+    match written {
+        Err(e) if !e.is_instance_of::<PyException>(py) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `sys.stderr` is a terminal.
+fn stderr_is_terminal(py: Python<'_>) -> bool {
+    py.import("sys")
+        .and_then(|sys| sys.getattr("stderr")?.call_method0("isatty")?.extract())
+        .unwrap_or(false)
+}
+
+/// Run `work` on a thread of its own, so that Ctrl-C is answered at once and elapsed
+/// time can be shown. An interrupted estimate is left to run out: `stop` ends its
+/// reading, but a sample that is being compressed is finished first.
+fn watch<T: Send + 'static>(
+    py: Python<'_>,
+    progress: bool,
+    stop: &AtomicBool,
+    work: impl FnOnce() -> fqxv_core::Result<T> + Send + 'static,
+) -> PyResult<T> {
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        // Nobody listens after an interrupt.
+        let _ = done.send(work());
+    });
+    let mut result = result;
+    let started = Instant::now();
+    let mut shown = None;
+    let outcome = loop {
+        if progress {
+            let seconds = started.elapsed().as_secs();
+            if shown != Some(seconds) {
+                shown = Some(seconds);
+                if let Err(e) = show(py, &format!("\restimating... {seconds} s")) {
+                    break Err(e);
+                }
+            }
+        }
+        let receiver = &mut result;
+        match py.detach(move || receiver.recv_timeout(POLL)) {
+            Ok(done) => break done.map_err(map_err),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                break Err(FqxvError::new_err("the estimate stopped unexpectedly"));
+            }
+        }
+        if let Err(e) = py.check_signals() {
+            break Err(e);
+        }
+    };
+    if outcome.is_err() {
+        stop.store(true, Ordering::Relaxed);
+    }
+    if shown.is_some() {
+        let ended = if outcome.is_ok() {
+            "done in"
+        } else {
+            "stopped after"
+        };
+        let seconds = started.elapsed().as_secs();
+        let line = format!("\restimating... {ended} {seconds} s\n");
+        // The estimate's own error matters more than one from the last line.
+        let written = show(py, &line);
+        if outcome.is_ok() {
+            written?;
+        }
+    }
+    outcome
 }
 
 /// Parse a `quality_binning` name onto a [`QualityBinning`]. Names match the
@@ -1430,8 +1524,11 @@ impl PyEstimate {
 ///
 /// `source` may also be a list/tuple of sources — paired mates (R1/R2), 10x
 /// R1/R2/I1/I2 — which compress into one archive.
+///
+/// A large input can take a minute. `progress` shows the time taken on `sys.stderr`;
+/// `None` does so where that is a terminal.
 #[pyfunction]
-#[pyo3(signature = (source, *, level = None, quality_binning = "lossless", sample_reads = None, threads = 0))]
+#[pyo3(signature = (source, *, level = None, quality_binning = "lossless", sample_reads = None, threads = 0, progress = None))]
 fn estimate(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
@@ -1439,7 +1536,9 @@ fn estimate(
     quality_binning: &str,
     sample_reads: Option<usize>,
     threads: usize,
+    progress: Option<bool>,
 ) -> PyResult<PyEstimate> {
+    let stop = Arc::new(AtomicBool::new(false));
     let binning = parse_binning(quality_binning)?;
 
     // A list/tuple is a group of inputs feeding one archive (paired mates, etc.);
@@ -1463,7 +1562,7 @@ fn estimate(
     if sources.len() > 1 {
         let mut group_platform: Option<Platform> = None;
         for src in &sources {
-            let reader = open_fastq(src)?.0.reader;
+            let reader = open_fastq(src, &stop)?.0.reader;
             let platform = py
                 .detach(|| fqxv_core::estimate(reader, Params::default(), 16))
                 .map_err(map_err)?
@@ -1487,7 +1586,7 @@ fn estimate(
 
     let (opened, paths): (Vec<_>, Vec<_>) = sources
         .iter()
-        .map(open_fastq)
+        .map(|src| open_fastq(src, &stop))
         .collect::<PyResult<Vec<_>>>()?
         .into_iter()
         .unzip();
@@ -1499,12 +1598,11 @@ fn estimate(
         ..Params::preset(level, opened.len())
     };
     let spots = sample_reads.map(|n| (n / opened.len()).max(1));
-    let est = py
-        .detach(|| match spots {
-            Some(n) => fqxv_core::estimate_compressed_sampled(opened, None, params, n),
-            None => fqxv_core::estimate_compressed(opened, None, params),
-        })
-        .map_err(map_err)?;
+    let progress = progress.unwrap_or_else(|| stderr_is_terminal(py));
+    let est = watch(py, progress, &stop, move || match spots {
+        Some(n) => fqxv_core::estimate_compressed_sampled(opened, None, params, n),
+        None => fqxv_core::estimate_compressed(opened, None, params),
+    })?;
     Ok(PyEstimate { inner: est })
 }
 

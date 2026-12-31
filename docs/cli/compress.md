@@ -330,7 +330,8 @@ file	input_bytes	est_fqxv_bytes	ratio
 reads.fastq.gz	62898962	39405273	1.5962
 ```
 
-It compresses the first reads of the input, about a million short reads or 96 million bases
+A spinner on stderr shows that it is working, where stderr is a terminal and without
+`--quiet`. It compresses the first reads of the input, about a million short reads or 96 million bases
 of long ones, with your options. It then reads further, without compressing, to work out
 how much the reads of the whole file repeat each other, which decides how small the
 sequence gets. That takes seconds to a minute and up to about 8 GB of memory, against

@@ -3328,6 +3328,9 @@ fn run_estimate(
     let mut stdout = io::stdout();
     let mut sources = Vec::with_capacity(inputs.len());
     let mut disk = Vec::with_capacity(inputs.len());
+    // It can take a minute and says nothing until the end. No bar: only the start of a
+    // large input is read, and the sample is coded after that.
+    let spinner = progress::Spinner::live("estimating…");
     for path in inputs {
         let (reader, consumed) = open_input_counted(path)?;
         let bytes = if is_stdin(path) {
@@ -3347,6 +3350,7 @@ fn run_estimate(
     }
     let est = fqxv::estimate_compressed(sources, interleaved, params)
         .map_err(|e| errors::Subject::Fastq(inputs.to_vec()).explain(e.into()))?;
+    spinner.abandon();
     // An input whose size is not known has been read to its end if the figures are of
     // the whole, and then what was taken from it is its size.
     let disk: Vec<u64> = disk

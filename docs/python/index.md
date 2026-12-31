@@ -270,6 +270,11 @@ with no `--level`; `5` is `--fast`), `quality_binning` (`"lossless"`, `"bin8"`, 
 a million reads, which is quicker and rougher), and `threads`. A list of sources is
 interleaved into one archive, and a cross-platform mix is rejected.
 
+`progress=True` shows the time taken on `sys.stderr` while it runs; the default, `None`,
+does so where that is a terminal. Ctrl-C raises `KeyboardInterrupt` at once. Threads of
+the interrupted estimate finish compressing the sample in the background, which can take
+some seconds more, unless the process exits first.
+
 ## Verifying an archive
 
 ```python
@@ -400,7 +405,7 @@ except OSError as e:
 | `read_sequences(source, groups=None)` | `list[bytes]` | Sequences for the groups (or all) |
 | `read_qualities(source, groups=None)` | `list[bytes]` | Qualities for the groups (or all) |
 | `read_block(source, group)` | `list[Record]` | Decode one whole row group |
-| `estimate(source, *, level=None, quality_binning="lossless", sample_reads=None, threads=0)` | `Estimate` | Projected size/ratio from a FASTQ; `source` may be a list of mates |
+| `estimate(source, *, level=None, quality_binning="lossless", sample_reads=None, threads=0, progress=None)` | `Estimate` | Projected size/ratio from a FASTQ; `source` may be a list of mates |
 | `verify(source, *, threads=0, password=None)` | `None` | Raises if the archive is damaged. With `password=`, also detects blocks removed from the end |
 
 `password` is `bytes` (used verbatim) or `str` (UTF-8-encoded); see

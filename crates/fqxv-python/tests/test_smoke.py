@@ -388,3 +388,24 @@ def test_estimate_of_a_pair_matches_cli(tmp_path, fqxv_cli, level):
     paths = [str(mate) for mate in mates]
     cli_bytes = _cli_estimate(fqxv_cli, level, paths)
     assert fqxv.estimate(paths, level=level).archive_bytes == cli_bytes
+
+
+def test_estimate_progress_goes_to_stderr_only_when_asked(fastq, capsys):
+    quiet = fqxv.estimate(fastq)
+    assert capsys.readouterr() == ("", "")
+    shown = fqxv.estimate(fastq, progress=True)
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.startswith("\restimating... ")
+    assert err.endswith(" s\n")
+    assert shown.archive_bytes == quiet.archive_bytes
+
+
+def test_estimate_progress_line_is_finished_on_error(tmp_path, capsys):
+    bad = tmp_path / "bad.fastq"
+    bad.write_text("not FASTQ\n")
+    with pytest.raises(fqxv.FqxvError):
+        fqxv.estimate(str(bad), progress=True)
+    err = capsys.readouterr().err
+    assert "stopped after" in err
+    assert err.endswith("\n")
