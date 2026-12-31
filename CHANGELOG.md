@@ -20,6 +20,57 @@ be announced as a breaking change; see the
 
 <!-- towncrier release notes start -->
 
+## [0.12.0] - 2026-12-31
+
+### Changed
+- **Mate files get one archive name** (#502). Without `-o`, the archive is named for what they share:
+  `s_1.fastq.gz s_2.fastq.gz` gives `s.fqxv`, not `s_1.fqxv`. Scripts that expect the
+  old name need updating or `-o`.
+
+  The default archive is now written to the current directory, not next to the input,
+  and `-o <directory>` writes it into that directory instead of refusing it as an
+  existing file.
+- **Files that are not mates are refused** (#504). `compress` now stops when the first reads of the
+  files given together have different names, as when one glob matches two samples.
+  `--allow-mismatched-names` compresses them anyway.
+
+  **`decompress` needs no destination** (#504). Without `-o`, `--split` or `-Z` it writes to the
+  current directory under the archive's name: `s.fqxv` gives `s_1.fastq.gz` and
+  `s_2.fastq.gz`, or `s.fastq.gz` for single-end reads.
+- **Renumbered names can say where they came from** (#508). With `--order shuffle`, `--name-prefix ID`
+  names the reads `ID.1`, `ID.2`, …; without it, an SRA accession that every name starts with
+  is used. The reads of a pair or spot are told apart with `/1`, `/2`. Only new archives are
+  affected.
+- **Progress bars look like `sracha`'s** (#510). A bar is labelled with the command and file, shows
+  the time elapsed and left, and adds the read rate while decompressing. Terminals narrower
+  than 136 columns get a compact line that does not wrap.
+- **`verify` says when it did not check something** (#511). A skipped check reads `skipped` in the table
+  and in `--tsv`, not `ok`, and `--json` marks it. A file that is not named `.fqxv` and is not an
+  archive, such as a FASTQ given by mistake, is `NOT CHECKED` rather than `CORRUPT`.
+- **`compress --estimate` predicts the archive that the same options would write** (#512).
+  It modelled only `--fast`, so for the default mode, far smaller, it said up to almost three
+  times too much. It now compresses the first reads with your options and projects the whole
+  archive from them, looking further into the input to tell how much more the reads of the
+  whole file repeat each other. It takes seconds to a minute and a few GB of memory rather
+  than about a second.
+
+  `fqxv.estimate()` in Python is now the same estimate. With no `level` it predicts the
+  command's default mode, where it used to mean `--fast` (`level=5`). Its byte counts are for
+  the whole input rather than the sample, mates are interleaved rather than summed, and
+  `sample_reads` defaults to `None`.
+
+  While it works, the command shows a spinner and `estimate()` the time taken
+  (`progress=`), on a terminal. Ctrl-C now interrupts `estimate()` in Python at once.
+
+### Fixed
+- **Smaller CLI annoyances** (#505). `decompress -o` and `--split` accept a directory. An
+  `--estimate` larger than its input says so instead of showing a negative saving. A
+  destination that cannot be written is reported before `decompressing…`. Errors are one
+  line, and a directory given to `compress` is named as one.
+- **Progress no longer runs into reads shown on the terminal** (#509). `decompress -Z` draws no
+  progress when its stdout is a pipe or a terminal, where `| head` or `| less` would share
+  the screen with it. The summary still prints, and `-Z > file` keeps the progress bar.
+
 ## [0.11.0] - 2026-12-31
 
 ### Added
