@@ -341,6 +341,15 @@ a model of their own, or against the end of the mate's tail, which has them reve
 Decoders read this now. The encoder does not look for any yet, so when it does, no other
 feature bit is needed.
 
+Default archives of pairs on 32 threads. Each run fits in one first chunk, so all of it was coded
+both ways, which is where the added time goes. All archives were decoded and compared with the input.
+
+| run | before | **with templates** | compress | peak memory |
+| --- | --- | --- | --- | --- |
+| NovaSeq X RNA-seq, short inserts | 806.5 MB | **661.6 MB** (-18.0%) | 201 to 263 s | 22.8 to 25.7 GB |
+| DRR174812, NovaSeq 6000 RNA-seq | 402.1 MB | **390.4 MB** (-2.9%) | 74 to 120 s | 13.7 to 13.6 GB |
+| ERR13510779, NovaSeq X *Arabidopsis* DNA | 550.5 MB | **519.5 MB** (-5.6%) | 116 to 178 s | 28.0 to 28.4 GB |
+
 ### Sampling for short reads
 
 Sequence stream of public runs at different sampling rates, and today's `fqxv` on the
