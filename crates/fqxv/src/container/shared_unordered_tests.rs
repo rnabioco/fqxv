@@ -287,9 +287,25 @@ fn spots_of_unlike_reads_stay_whole() {
     let archive = pack(&input, shuffled(shared::params()));
     assert!(is_shared(&archive) && !info(&archive).keep_order);
     assert!(spots(&unpack(&archive, 3), 4) == spots(&interleaved(&input), 4));
-    // The reads of a spot share its number.
+    // The reads of a spot share its number, and are told apart by their place in it.
     for (n, r) in records(&archive, 2).iter().enumerate() {
-        assert_eq!(r.name, (n / 4 + 1).to_string().as_bytes());
+        assert_eq!(r.name, format!("{}/{}", n / 4 + 1, n % 4 + 1).as_bytes());
+    }
+}
+
+#[test]
+fn a_prefix_that_was_asked_for_names_the_reads() {
+    let input = shared::files(2, 4000, 45);
+    let params = Params {
+        name_prefix: Some("GSM1".to_string()),
+        ..shuffled(shared::params())
+    };
+    let archive = pack(&input, params);
+    for (n, r) in records(&archive, 2).iter().enumerate() {
+        assert_eq!(
+            r.name,
+            format!("GSM1.{}/{}", n / 2 + 1, n % 2 + 1).as_bytes()
+        );
     }
 }
 

@@ -183,6 +183,11 @@ pub struct Params {
     /// are clustered (more than four reads, or no [`Params::shared_reference`]) or
     /// for which the shared reference does not pay. Opt-in.
     pub regenerate_names: bool,
+    /// What renumbered names start with, followed by `.` and the number: a sample or
+    /// run identifier. It replaces whatever the names were, counting ones too. Without
+    /// it, an SRA run accession that every name starts with is used. Only where names
+    /// are regenerated. See [`valid_name_prefix`].
+    pub name_prefix: Option<String>,
     /// Put overlapping long reads in the same block, wherever they are in the file,
     /// if that makes the archive smaller ([`crate::feature::GROUPED`]). The original
     /// read order is stored and restored. Honoured by [`compress_auto`] for
@@ -359,6 +364,7 @@ impl Default for Params {
             keep_order: false,
             rescue: true,
             regenerate_names: false,
+            name_prefix: None,
             group_reads: false,
             spool: SpoolOptions::default(),
             threads: 0,
@@ -846,6 +852,25 @@ pub(crate) fn spot_base(def: &[u8]) -> &[u8] {
 #[must_use]
 pub fn spot_name(def: &[u8]) -> &[u8] {
     spot_base(def)
+}
+
+/// Whether `prefix` can start a read name: 1 to 128 printable ASCII characters, none
+/// of them a blank, so that it stays one word of one line.
+#[must_use]
+pub fn valid_name_prefix(prefix: &str) -> bool {
+    (1..=128).contains(&prefix.len()) && prefix.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// The SRA run accession a read name starts with (`SRR123.45 …`), if it does.
+pub(crate) fn accession_of(header: &[u8]) -> Option<&[u8]> {
+    let name = header.split(|&b| b == b' ' || b == b'\t').next()?;
+    if !matches!(name.get(..3), Some(b"SRR" | b"ERR" | b"DRR")) {
+        return None;
+    }
+    let dot = name.iter().position(|&b| b == b'.')?;
+    let run = &name[3..dot];
+    let numbered = name.get(dot + 1).is_some_and(u8::is_ascii_digit);
+    (!run.is_empty() && run.iter().all(u8::is_ascii_digit) && numbered).then(|| &name[..dot])
 }
 
 /// Running tally of spots whose members disagree on their base name.

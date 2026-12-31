@@ -384,6 +384,13 @@ enum Command {
         /// for unusual name conventions the detector doesn't recognize).
         #[arg(long, value_enum, help_heading = "Advanced")]
         platform: Option<Platform>,
+        /// Name the reads that `--order shuffle` renumbers after this identifier.
+        ///
+        /// A run accession or sample name: reads become `<ID>.1`, `<ID>.2`, …, with
+        /// `/1`, `/2` for the reads of a pair or spot. Without it, an SRA accession
+        /// that every name starts with is used.
+        #[arg(long, value_name = "ID", value_parser = name_prefix, help_heading = "Advanced")]
+        name_prefix: Option<String>,
         /// Keep your own metadata, a JSON file, in the archive.
         ///
         /// Any valid JSON, such as sample details, stored compressed and just as it is
@@ -843,6 +850,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             keep_order,
             quality_bin,
             platform,
+            name_prefix,
             temp_dir,
             metadata,
             source_info,
@@ -892,6 +900,15 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             let reorders = order != ReadOrder::Preserve;
             if encrypt && reorders {
                 anyhow::bail!("--encrypt does not support --order any/shuffle");
+            }
+            if name_prefix.is_some() && asked != ReadOrder::Shuffle {
+                anyhow::bail!(
+                    "--name-prefix names the reads that --order shuffle renumbers; \
+                     add --order shuffle, or leave it out to keep the original names"
+                );
+            }
+            if name_prefix.is_some() && keep_order {
+                anyhow::bail!("--name-prefix cannot be used with --keep-order, which keeps names");
             }
             if inputs.len() > 1 && !allow_mismatched_names {
                 refuse_unrelated_inputs(&inputs)?;
@@ -1012,6 +1029,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 keep_order: keep_order && reorders,
                 rescue: !no_rescue && reorders,
                 regenerate_names: order == ReadOrder::Shuffle,
+                name_prefix,
                 // The library compares the result with the ungrouped archive and
                 // keeps the smaller, at more than twice the time.
                 group_reads: best,
@@ -3785,6 +3803,15 @@ fn default_fastq_name(stem: &str, fasta: bool, gzip: bool) -> PathBuf {
 fn size_change(saved_pct: f64) -> String {
     let word = if saved_pct < 0.0 { "larger" } else { "smaller" };
     format!("{:.0}% {word}", saved_pct.abs())
+}
+
+/// Parse `--name-prefix`.
+fn name_prefix(s: &str) -> Result<String, String> {
+    if fqxv::valid_name_prefix(s) {
+        Ok(s.to_string())
+    } else {
+        Err("use 1 to 128 printable ASCII characters, without blanks".to_string())
+    }
 }
 
 fn default_archive_name(inputs: &[PathBuf]) -> anyhow::Result<PathBuf> {
