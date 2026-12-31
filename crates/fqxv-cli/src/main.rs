@@ -213,11 +213,11 @@ enum Command {
         /// interleaved per spot. Order is preserved for `--split`.
         #[arg(num_args = 1.., required = true)]
         inputs: Vec<PathBuf>,
-        /// Output `.fqxv` path (default: alongside the input).
+        /// Output `.fqxv` path or directory (default: the current directory).
         ///
         /// Defaults to the first input's name with the FASTQ/gzip extension
         /// replaced by `.fqxv` (`reads.fastq.gz` -> `reads.fqxv`), written
-        /// alongside the input; mate files lose the part that tells them apart
+        /// to the current directory, or into `-o` if that is a directory; mate files lose the part that tells them apart
         /// (`s_1.fastq s_2.fastq` -> `s.fqxv`). Required when the input is stdin (`-`).
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -879,6 +879,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 anyhow::bail!("--encrypt does not support --order any/shuffle");
             }
             let output = match output {
+                Some(dir) if dir.is_dir() => Some(dir.join(default_archive_name(&inputs)?)),
                 Some(p) => Some(p),
                 // Nothing is written, so stdin needs no name.
                 None if estimate.is_some() => None,
@@ -3641,21 +3642,23 @@ fn member_labels_for(inputs: &[PathBuf]) -> Vec<String> {
 }
 
 /// Derive the default archive name from the inputs: the first one's name without
-/// its gzip suffix and FASTQ extension, plus `.fqxv`, in the first input's
-/// directory (`path/to/reads.fastq.gz` -> `path/to/reads.fqxv`). Several inputs
+/// its gzip suffix and FASTQ extension, plus `.fqxv`, without its directory
+/// (`path/to/reads.fastq.gz` -> `reads.fqxv`). Several inputs
 /// whose names differ only in the mate token also lose that token
 /// (`s_1.fastq.gz s_2.fastq.gz` -> `s.fqxv`). Errors on stdin (`-`), which has no
 /// name to derive from.
 fn default_archive_name(inputs: &[PathBuf]) -> anyhow::Result<PathBuf> {
     let first = &inputs[0];
     if first.as_os_str() == "-" {
-        anyhow::bail!("reading FASTQ from stdin (-) has no name to derive from; pass -o/--output");
+        anyhow::bail!(
+            "reading FASTQ from stdin (-) has no name to derive from; pass -o/--output with a file name"
+        );
     }
     let stems: Vec<String> = inputs.iter().map(|p| fastq_stem(p)).collect();
     let shared = name_without_mate(&stems);
     let base = shared.as_deref().unwrap_or(&stems[0]);
     let base = if base.is_empty() { "out" } else { base };
-    Ok(first.with_file_name(format!("{base}.fqxv")))
+    Ok(PathBuf::from(format!("{base}.fqxv")))
 }
 
 /// A file name without its gzip suffix and FASTQ extension.
@@ -3761,9 +3764,9 @@ mod tests {
             default_archive_name(&inputs).unwrap()
         };
         let cases: &[(&[&str], &str)] = &[
-            (&["d/s.fastq.gz"], "d/s.fqxv"),
+            (&["d/s.fastq.gz"], "s.fqxv"),
             (&["s_1.fastq.gz"], "s_1.fqxv"),
-            (&["d/s_1.fastq.gz", "d/s_2.fastq.gz"], "d/s.fqxv"),
+            (&["d/s_1.fastq.gz", "d/s_2.fastq.gz"], "s.fqxv"),
             (&["s.R1.fq", "s.R2.fq"], "s.fqxv"),
             (
                 &["s_S1_L001_R1_001.fastq.gz", "s_S1_L001_R2_001.fastq.gz"],
