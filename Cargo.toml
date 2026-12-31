@@ -35,6 +35,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 ctrlc = { version = "3", features = ["termination"] }
 flate2 = "1"
+console = "0.16"
 indicatif = "0.18"
 # fqxv-cli only: to leave SIGHUP ignored under `nohup`.
 libc = "0.2"

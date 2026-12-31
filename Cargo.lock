@@ -646,6 +646,7 @@ version = "0.11.0"
 dependencies = [
  "anyhow",
  "clap",
+ "console",
  "ctrlc",
  "flate2",
  "fqxv",

@@ -6,8 +6,8 @@
 //!   progress (verify, decompress, recover, or the reorder compress path, whose
 //!   work isn't tracked by input consumption).
 //! * [`Bar`] — a live readout of a compress driven by a bytes-read counter. When
-//!   the input size is known (a file) it renders a real percentage bar; for a
-//!   stream of unknown length (stdin) it degrades to a bytes + rate spinner, so
+//!   the input size is known (a file) it renders a bar; for a stream of unknown
+//!   length (stdin) it shows the bytes and rate alone, so
 //!   a pause waiting on an upstream producer reads as `0 B` rather than a hang.
 //!
 //! On a non-TTY (CI logs, redirects) both print the start message as a plain
@@ -21,7 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use indicatif::{ProgressBar, ProgressStyle};
+use console::Term;
+use indicatif::{HumanCount, ProgressBar, ProgressState, ProgressStyle};
 
 /// Braille tick frames, matching the rnabioco tooling look.
 const TICK_STRINGS: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -128,28 +129,93 @@ pub(crate) enum Unit {
     Reads,
 }
 
-/// A live readout driven by `counter`. `total` is the end value when known —
-/// then a real percentage bar with an ETA is drawn; `None` (a stdin stream, or
-/// an archive whose read count isn't in the footer) degrades to a rate spinner,
-/// which still shows the run is moving.
+/// A live readout driven by `counter`, laid out as `sracha` draws its own: a label,
+/// the elapsed time, the bar, then the amounts, the rate and the time left. `total` is
+/// the end value when known; `None` (a stdin stream, or an archive whose read count
+/// isn't in the footer) leaves out the bar and counts up.
 #[derive(Debug)]
 pub(crate) struct Bar {
     pb: Option<ProgressBar>,
+}
+
+/// Columns the full layout needs: its longest line, with read counts in the hundreds of
+/// millions.
+const FULL_WIDTH: u16 = 136;
+
+/// The templates for one terminal width. A line wider than the terminal wraps, and is
+/// then redrawn over two rows.
+struct Layout {
+    bytes: &'static str,
+    reads: &'static str,
+    stream_bytes: &'static str,
+    stream_reads: &'static str,
+    finishing: &'static str,
+}
+
+/// `sracha`'s columns. A long label is cut so that the columns after it stay put.
+macro_rules! full {
+    ($rest:literal) => {
+        concat!("  {prefix:<30!} {elapsed_precise} ", $rest)
+    };
+}
+
+/// For narrow terminals: a shorter label, and a bar that takes what is left.
+macro_rules! compact {
+    ($rest:literal) => {
+        concat!("  {prefix:<22!} {elapsed_precise} ", $rest)
+    };
+}
+
+const FULL: Layout = Layout {
+    // The time left earns its width: these runs are minutes long.
+    bytes: full!(
+        "[{bar:40.cyan}] {decimal_bytes}/{decimal_total_bytes}  {decimal_bytes_per_sec}  eta {eta}"
+    ),
+    reads: full!("[{bar:40.cyan}] {human_pos}/{human_len} reads  {read_rate}/s  eta {eta}"),
+    stream_bytes: full!("{decimal_bytes}  {decimal_bytes_per_sec}"),
+    stream_reads: full!("{human_pos} reads  {read_rate}/s"),
+    finishing: full!("[{bar:40.cyan}] input read, finishing"),
+};
+
+const COMPACT: Layout = Layout {
+    bytes: compact!("[{wide_bar:.cyan}] {percent}%  eta {eta}"),
+    reads: compact!("[{wide_bar:.cyan}] {percent}%  eta {eta}"),
+    stream_bytes: compact!("{decimal_bytes}  {decimal_bytes_per_sec}"),
+    stream_reads: compact!("{human_pos} reads"),
+    finishing: compact!("[{wide_bar:.cyan}] finishing"),
+};
+
+/// The style every bar shares.
+fn style(template: &str) -> ProgressStyle {
+    ProgressStyle::with_template(template)
+        .expect("valid progress template")
+        .progress_chars("━╸─")
+        .with_key(
+            "read_rate",
+            |state: &ProgressState, out: &mut dyn std::fmt::Write| {
+                // A lost rate is not worth failing a run over.
+                let _ = write!(out, "{}", HumanCount(state.per_sec() as u64));
+            },
+        )
 }
 
 impl Bar {
     /// A byte-counted bar — the compress input-consumption case.
     pub(crate) fn start(
         message: impl Into<String>,
+        label: impl Into<String>,
         quiet: bool,
         counter: Arc<AtomicU64>,
         total: Option<u64>,
     ) -> Self {
-        Self::start_with_unit(message, quiet, counter, total, Unit::Bytes)
+        Self::start_with_unit(message, label, quiet, counter, total, Unit::Bytes)
     }
 
+    /// `label` names the run on a terminal; `message` is the plain line printed instead
+    /// where stderr is not one.
     pub(crate) fn start_with_unit(
         message: impl Into<String>,
+        label: impl Into<String>,
         quiet: bool,
         counter: Arc<AtomicU64>,
         total: Option<u64>,
@@ -158,49 +224,25 @@ impl Bar {
         if quiet {
             return Self { pb: None };
         }
-        let message = message.into();
         if !std::io::stderr().is_terminal() {
-            eprintln!("{message}");
+            eprintln!("{}", message.into());
             return Self { pb: None };
         }
-        let pb = match total {
-            Some(len) => {
-                let pb = ProgressBar::new(len);
-                // ETA earns its width here: these runs are minutes long, and
-                // "how much longer" is the question a percentage alone leaves open.
-                let template = match unit {
-                    Unit::Bytes => {
-                        "{spinner:.cyan} {msg} [{bar:24.cyan/blue}] {decimal_bytes}/{decimal_total_bytes} ({percent}%, {eta} left)"
-                    }
-                    Unit::Reads => {
-                        "{spinner:.cyan} {msg} [{bar:24.cyan/blue}] {human_pos}/{human_len} reads ({percent}%, {eta} left)"
-                    }
-                };
-                pb.set_style(
-                    ProgressStyle::with_template(template)
-                        .expect("valid bar template")
-                        .tick_strings(TICK_STRINGS)
-                        .progress_chars("=>-"),
-                );
-                pb
-            }
-            None => {
-                let pb = ProgressBar::new_spinner();
-                let template = match unit {
-                    Unit::Bytes => {
-                        "{spinner:.cyan} {msg} {decimal_bytes} in ({decimal_bytes_per_sec})"
-                    }
-                    Unit::Reads => "{spinner:.cyan} {msg} {human_pos} reads",
-                };
-                pb.set_style(
-                    ProgressStyle::with_template(template)
-                        .expect("valid stream template")
-                        .tick_strings(TICK_STRINGS),
-                );
-                pb
-            }
+        let (_, columns) = Term::stderr().size();
+        let layout = if columns >= FULL_WIDTH {
+            &FULL
+        } else {
+            &COMPACT
         };
-        pb.set_message(message);
+        let template = match (total, unit) {
+            (Some(_), Unit::Bytes) => layout.bytes,
+            (Some(_), Unit::Reads) => layout.reads,
+            (None, Unit::Bytes) => layout.stream_bytes,
+            (None, Unit::Reads) => layout.stream_reads,
+        };
+        let pb = total.map_or_else(ProgressBar::new_spinner, ProgressBar::new);
+        pb.set_style(style(template));
+        pb.set_prefix(label.into());
         pb.enable_steady_tick(Duration::from_millis(100));
         // Feed the bar from the shared counter until it is finished. `is_finished`
         // flips on `finish_and_clear`, so the thread exits when the caller
@@ -215,13 +257,7 @@ impl Bar {
                 // A full bar would look stuck.
                 if reading && total.is_some_and(|total| at >= total) {
                     reading = false;
-                    feeder.set_style(
-                        ProgressStyle::with_template(
-                            "{spinner:.cyan} {msg} input read, finishing ({elapsed} so far)",
-                        )
-                        .expect("valid template")
-                        .tick_strings(TICK_STRINGS),
-                    );
+                    feeder.set_style(style(layout.finishing));
                 }
                 std::thread::sleep(REFRESH);
             }

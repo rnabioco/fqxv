@@ -1100,6 +1100,12 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             // the slow work. The streaming path tracks input consumption, so it
             // gets a live bar (a percentage when the input size is known, a
             // bytes + rate readout for a stdin stream of unknown length).
+            // Named after the archive, or after the input where it goes to stdout.
+            let named = match inputs.first() {
+                Some(first) if output.as_os_str() == "-" => first,
+                _ => &output,
+            };
+            let label = progress_label("compress", named);
             let spin_msg = if clusters {
                 "compressing (reorder — this can take a while)…"
             } else {
@@ -1126,7 +1132,8 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                     }
                 };
                 let reader = watch_q93(warn_crlf(reader, &inputs[0])?);
-                let bar = progress::Bar::start(spin_msg, cli.quiet, Arc::clone(&counter), total);
+                let bar =
+                    progress::Bar::start(spin_msg, &label, cli.quiet, Arc::clone(&counter), total);
                 let stats = match interleaved {
                     None => fqxv::compress_auto(reader, out, params)?,
                     Some(g) if g > 1 => fqxv::compress_interleaved(reader, out, params, g)?,
@@ -1149,7 +1156,8 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                         warn_crlf(reader, p).map(watch_q93)
                     })
                     .collect::<anyhow::Result<_>>()?;
-                let bar = progress::Bar::start(spin_msg, cli.quiet, Arc::clone(&counter), total);
+                let bar =
+                    progress::Bar::start(spin_msg, &label, cli.quiet, Arc::clone(&counter), total);
                 let stats = fqxv::compress_multi(readers, out, params)?;
                 bar.abandon();
                 (stats, counter.load(Ordering::Relaxed))
@@ -1514,6 +1522,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 let lines = Arc::new(AtomicU64::new(0));
                 let bar = progress::Bar::start_with_unit(
                     "decompressing…",
+                    progress_label("decompress", &input),
                     no_progress,
                     Arc::clone(&done),
                     expected,
@@ -3668,6 +3677,15 @@ impl FastqSink {
 fn is_gzip_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
+}
+
+/// What a progress line calls a run: the command and the file name.
+fn progress_label(verb: &str, path: &Path) -> String {
+    let name = match path.file_name() {
+        Some(name) if path.as_os_str() != "-" => name.to_string_lossy(),
+        _ => "stdin".into(),
+    };
+    format!("{verb} {name}")
 }
 
 const NO_OUTPUT: &str = "no output specified: pass -o FILE (\".gz\" for BGZF), --split PREFIX for \
