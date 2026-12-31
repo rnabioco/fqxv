@@ -8,13 +8,13 @@ at the repo root. Overrides:
   FQXV_FIXTURE  path to an existing archive to test instead of the built one
   FQXV_BIN      path to the `fqxv` CLI (else PATH, else target/{release,debug})
 """
+
 import os
 import pathlib
 import subprocess
 
-import pytest
-
 import fqxv
+import pytest
 
 
 def _write_fastq(dest_dir):
@@ -84,6 +84,7 @@ def test_read_metadata(tmp_path, fqxv_cli):
     archive = _build_fixture(fqxv_cli, tmp_path)
     raw = (tmp_path / "tiny.fastq").read_bytes()
     meta = fqxv.read_metadata(archive)
+    assert meta is not None
     assert len(meta["sources"][0].pop("fastq_xxh128")) == 32
     assert meta == {
         "sources": [
@@ -261,7 +262,7 @@ def test_verify_passes_on_good_archive(archive):
 
 
 def test_verify_rejects_non_archive():
-    with pytest.raises(Exception):
+    with pytest.raises(fqxv.FqxvError):
         fqxv.verify(b"definitely not an fqxv archive")
 
 
@@ -315,8 +316,16 @@ def longread_archive(tmp_path_factory, fqxv_cli):
     # --block-reads 100 → 3 row groups over 300 reads.
     subprocess.run(
         [
-            fqxv_cli, "--quiet", "compress", "--platform", "nanopore",
-            "--block-reads", "100", str(fastq), "-o", str(archive),
+            fqxv_cli,
+            "--quiet",
+            "compress",
+            "--platform",
+            "nanopore",
+            "--block-reads",
+            "100",
+            str(fastq),
+            "-o",
+            str(archive),
         ],
         check=True,
         capture_output=True,
@@ -356,12 +365,16 @@ def test_estimate_archive_bytes_matches_cli(request, fqxv_cli, fixture_name, lev
     The long-read fixture additionally exercises the tiler knobs (`level_to_tile`),
     which short reads never touch."""
     fastq = request.getfixturevalue(fixture_name)
-    out = subprocess.run(
-        [fqxv_cli, "compress", "--level", str(level), "--estimate", "tsv", fastq],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip().splitlines()
+    out = (
+        subprocess.run(
+            [fqxv_cli, "compress", "--level", str(level), "--estimate", "tsv", fastq],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        .stdout.strip()
+        .splitlines()
+    )
     # TSV: "file\tinput_bytes\test_fqxv_bytes\tratio" then one data row.
     cli_bytes = int(out[1].split("\t")[2])
     py_bytes = fqxv.estimate(fastq, level=level).archive_bytes

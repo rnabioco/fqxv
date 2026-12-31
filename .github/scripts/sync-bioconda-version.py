@@ -57,7 +57,9 @@ GITHUB_RELEASE = "https://api.github.com/repos/rnabioco/fqxv/releases/latest"
 # replaced by the first successful run just like a stale real tag would.
 CONTAINER_TAG_RE = re.compile(r"(?<=/fqxv:)[^\s'\"`]+")
 # `conda 'bioconda::fqxv=0.7.0'` and `pixi add "bioconda::fqxv==0.7.0"`
-CONDA_PIN_RE = re.compile(r"(?<=bioconda::fqxv==)(\d[\d.]*)|(?<=bioconda::fqxv=)(\d[\d.]*)")
+CONDA_PIN_RE = re.compile(
+    r"(?<=bioconda::fqxv==)(\d[\d.]*)|(?<=bioconda::fqxv=)(\d[\d.]*)"
+)
 # `fqxv = { version = "==0.7.0", channel = "bioconda" }` and `- fqxv=0.7.0`
 TOML_PIN_RE = re.compile(r'(?<=fqxv = \{ version = "==)(\d[\d.]*)')
 YAML_PIN_RE = re.compile(r"(?<=^  - fqxv=)(\d[\d.]*)", re.MULTILINE)
@@ -117,10 +119,8 @@ def latest_conda_version() -> str:
 def latest_release() -> tuple[str, int]:
     """The latest GitHub release as `(version, age in days)`."""
     release = fetch_json(GITHUB_RELEASE)
-    published = datetime.datetime.fromisoformat(
-        release["published_at"].replace("Z", "+00:00")
-    )
-    age = datetime.datetime.now(datetime.timezone.utc) - published
+    published = datetime.datetime.fromisoformat(release["published_at"])
+    age = datetime.datetime.now(datetime.UTC) - published
     return release["tag_name"].removeprefix("v"), age.days
 
 

@@ -4,15 +4,15 @@ must all read them, from either copy of the table.
 
 Run after ``maturin develop``:  pytest crates/fqxv-python/tests/test_static_quality.py
 """
+
 import os
+import pathlib
 import random
 import subprocess
 
-import pytest
-
 import fqxv
-import fqxv.remote as remote
-
+import pytest
+from fqxv import remote
 from test_remote import _RangeHandler, server  # noqa: F401  (pytest fixture)
 
 
@@ -30,7 +30,10 @@ def _compress(cli, tmp_path_factory, name, fifth_value_from=None):
         rare = "I" if fifth_value_from is not None and i >= fifth_value_from else "#"
         for mate, fh in enumerate(handles):
             seq = "".join(rng.choices("ACGT", k=100))
-            qual = "".join(quality[b] if rng.random() > 0.05 else rng.choice("#" + rare) for b in seq)
+            qual = "".join(
+                quality[b] if rng.random() > 0.05 else rng.choice("#" + rare)
+                for b in seq
+            )
             fh.write(f"@spot{i}/{mate + 1}\n{seq}\n+\n{qual}\n")
     for fh in handles:
         fh.close()
@@ -69,15 +72,19 @@ def test_local_projection_matches_a_full_decode(archive):
     local = list(fqxv.open(archive))
     assert len(local) == 24_000
     assert fqxv.read_qualities(archive) == [r.quality for r in local]
-    assert fqxv.read_qualities(archive, groups=[1]) == [r.quality for r in local[8000:16000]]
+    assert fqxv.read_qualities(archive, groups=[1]) == [
+        r.quality for r in local[8000:16000]
+    ]
     block = fqxv.read_block(archive, 2)
     assert [(r.name, r.sequence, r.quality) for r in block] == [
         (r.name, r.sequence, r.quality) for r in local[16000:]
     ]
-    assert [r.quality for r in fqxv.open(archive, streams="quality")] == [r.quality for r in local]
+    assert [r.quality for r in fqxv.open(archive, streams="quality")] == [
+        r.quality for r in local
+    ]
 
 
-def test_remote_projection_fetches_the_table_once(server, archive):
+def test_remote_projection_fetches_the_table_once(server, archive):  # noqa: F811
     local = list(fqxv.open(archive))
     arc = remote.RemoteArchive.open(server)
     assert arc.qualities() == [r.quality for r in local]
@@ -92,7 +99,7 @@ def test_either_copy_of_the_table_is_enough(archive, tmp_path):
     index = fqxv.open_index(archive)
     ranges = index.quality_table_ranges()
     assert ranges is not None and len(ranges) == 2
-    data = bytearray(open(archive, "rb").read())
+    data = bytearray(pathlib.Path(archive).read_bytes())
     want = [r.quality for r in fqxv.open(archive)]
     for start, end in ranges:
         bad = bytearray(data)
@@ -119,8 +126,10 @@ def test_a_block_that_needs_no_table_is_read_without_it(mixed_archive, tmp_path)
     assert (info.blocks, info.static_quality_blocks) == (3, 2)
     want = [(r.name, r.sequence, r.quality) for r in fqxv.read_block(mixed_archive, 2)]
     assert len(want) == 8000
-    data = bytearray(open(mixed_archive, "rb").read())
-    for start, end in fqxv.open_index(mixed_archive).quality_table_ranges():
+    data = bytearray(pathlib.Path(mixed_archive).read_bytes())
+    table_ranges = fqxv.open_index(mixed_archive).quality_table_ranges()
+    assert table_ranges is not None
+    for start, end in table_ranges:
         data[(start + end) // 2] ^= 0x20
     path = str(tmp_path / "both.fqxv")
     with open(path, "wb") as fh:
@@ -137,10 +146,19 @@ def test_a_block_that_needs_no_table_is_read_without_it(mixed_archive, tmp_path)
             fqxv.read_qualities(path, groups=[group])
 
 
-def test_an_archive_without_a_table_has_none_to_verify(mixed_archive, tmp_path, fqxv_cli):
+def test_an_archive_without_a_table_has_none_to_verify(
+    mixed_archive, tmp_path, fqxv_cli
+):
     plain = str(tmp_path / "plain.fqxv")
     subprocess.run(
-        [fqxv_cli, "--quiet", "decompress", mixed_archive, "-o", str(tmp_path / "reads.fastq")],
+        [
+            fqxv_cli,
+            "--quiet",
+            "decompress",
+            mixed_archive,
+            "-o",
+            str(tmp_path / "reads.fastq"),
+        ],
         check=True,
         capture_output=True,
     )

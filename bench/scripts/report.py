@@ -8,6 +8,7 @@ size relative to the gzip baseline, bits/base, throughput, and peak RSS.
 The gzip row is the "baseline of record": `vs_gzip` is how many times smaller a
 tool is than plain `.fastq.gz` (higher is better).
 """
+
 from __future__ import annotations
 
 import csv
@@ -24,7 +25,9 @@ RESULTS_DIR = Path(
 
 def load_tsv(path: Path) -> list[dict[str, str]]:
     with path.open() as fh:
-        return list(csv.DictReader((r for r in fh if not r.startswith("#")), delimiter="\t"))
+        return list(
+            csv.DictReader((r for r in fh if not r.startswith("#")), delimiter="\t")
+        )
 
 
 def main() -> None:
@@ -44,9 +47,13 @@ def main() -> None:
         m = meta.get(ds, {})
         nbases = int(m.get("n_bases", 0) or 0)
         orig = int(m.get("orig_bytes", 0) or 0)
-        gzip_bytes = next((int(r["comp_bytes"]) for r in rows if r["tool"] == "gzip"), 0)
+        gzip_bytes = next(
+            (int(r["comp_bytes"]) for r in rows if r["tool"] == "gzip"), 0
+        )
 
-        print(f"\n### {ds}  ({fmt_bytes(orig)}, {int(m.get('n_records', 0) or 0):,} reads, {fmt_bytes(nbases)} bases)")
+        print(
+            f"\n### {ds}  ({fmt_bytes(orig)}, {int(m.get('n_records', 0) or 0):,} reads, {fmt_bytes(nbases)} bases)"
+        )
         print(hdr)
         print("-" * len(hdr))
         for r in sorted(rows, key=lambda x: float(x["comp_bytes"]) or 1e18):
@@ -56,25 +63,36 @@ def main() -> None:
             # Guard on > 0, not merely non-zero: -1 is the "not measured"
             # sentinel (a tool whose binary is absent, rt=miss), and dividing by
             # it printed a negative throughput as if it were a measurement.
-            c_mb = (orig / 1e6) / float(r["c_secs"]) if float(r["c_secs"] or 0) > 0 else 0.0
-            d_mb = (orig / 1e6) / float(r["d_secs"]) if float(r["d_secs"] or 0) > 0 else 0.0
+            c_mb = (
+                (orig / 1e6) / float(r["c_secs"])
+                if float(r["c_secs"] or 0) > 0
+                else 0.0
+            )
+            d_mb = (
+                (orig / 1e6) / float(r["d_secs"])
+                if float(r["d_secs"] or 0) > 0
+                else 0.0
+            )
             rss = int(r["c_rss_kb"])
             det = r.get("deterministic", "n/a")
             print(
                 f"{r['tool']:<13} {fmt_bytes(cb):>10} {r['ratio']:>7} "
                 f"{vs_gzip:>7.2f}x {bpb:>10.3f} {c_mb:>8.1f} {d_mb:>8.1f} "
-                f"{(fmt_bytes(rss*1024) if rss>=0 else 'n/a'):>8} "
+                f"{(fmt_bytes(rss * 1024) if rss >= 0 else 'n/a'):>8} "
                 f"{r['rt_ok']:>4} {det:>4}"
             )
             # Per-stream breakdown (fqxv rows carry names/seq/qual bytes; other
             # tools store -1). Shows where the bits go — the lever for tuning.
-            nb, sb, qb = (int(r.get(k, -1) or -1) for k in ("names_bytes", "seq_bytes", "qual_bytes"))
+            nb, sb, qb = (
+                int(r.get(k, -1) or -1)
+                for k in ("names_bytes", "seq_bytes", "qual_bytes")
+            )
             if nb >= 0 and sb >= 0 and qb >= 0 and (nb + sb + qb) > 0:
                 tot = nb + sb + qb
                 print(
-                    f"{'':<13} └─ names {fmt_bytes(nb)} ({100*nb/tot:.0f}%)  "
-                    f"seq {fmt_bytes(sb)} ({100*sb/tot:.0f}%)  "
-                    f"qual {fmt_bytes(qb)} ({100*qb/tot:.0f}%)"
+                    f"{'':<13} └─ names {fmt_bytes(nb)} ({100 * nb / tot:.0f}%)  "
+                    f"seq {fmt_bytes(sb)} ({100 * sb / tot:.0f}%)  "
+                    f"qual {fmt_bytes(qb)} ({100 * qb / tot:.0f}%)"
                 )
             # Quality distortion (lossy rows only; -1 = lossless / not measured).
             # The fidelity half of the lossy tradeoff: how far the reconstructed
@@ -143,7 +161,7 @@ def render_sra_compare(rows: list[dict[str, str]]) -> None:
         verdict = "smaller than" if geo < 1 else "larger than"
         print(
             f"lossless fqxv (--max) is {geo:.2f}x the .sra size on average "
-            f"(geomean over {len(lossless_ratios)} runs) — {1/geo:.2f}x {verdict} .sra."
+            f"(geomean over {len(lossless_ratios)} runs) — {1 / geo:.2f}x {verdict} .sra."
         )
 
 

@@ -21,6 +21,9 @@ Repository = "https://github.com/rnabioco/fqxv"
 requires = ["maturin>=1.7,<2"]
 build-backend = "maturin"
 
+# Present so that ruff takes its target from `requires-python` and suggests nothing newer.
+[tool.ruff]
+
 [tool.maturin]
 # abi3 wheels: one wheel per platform, forward-compatible with CPython >= 3.9.
 features = ["pyo3/extension-module"]

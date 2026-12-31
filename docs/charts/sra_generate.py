@@ -73,7 +73,9 @@ def load_rows() -> list[dict]:
 
 
 def spec_for(rows: list[dict], theme: dict) -> dict:
-    order = [f"{r['platform']}\n{r['accession']}" for r in rows]  # group order = TSV order
+    order = [
+        f"{r['platform']}\n{r['accession']}" for r in rows
+    ]  # group order = TSV order
     fmt_domain = [name for _, name in SERIES]
     color_range = [theme["colors"][key] for key, _ in SERIES]
 
@@ -154,7 +156,11 @@ def spec_for(rows: list[dict], theme: dict) -> dict:
                     "fontSize": 11,
                 },
                 "encoding": {
-                    "x": {"field": "gb", "type": "quantitative", "scale": {"domain": [0, vmax * 1.2]}},
+                    "x": {
+                        "field": "gb",
+                        "type": "quantitative",
+                        "scale": {"domain": [0, vmax * 1.2]},
+                    },
                     "yOffset": {"field": "format", "sort": fmt_domain},
                     "text": {"field": "vlabel"},
                 },

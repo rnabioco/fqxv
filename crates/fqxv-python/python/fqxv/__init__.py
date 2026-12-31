@@ -9,18 +9,19 @@ than downloading the whole file.
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _version
 
+from . import remote
 from ._fqxv import (
     Estimate,
     FqxvError,
     GroupLoc,
     Index,
-    SequenceReader,
     Info,
     Reader,
     Record,
+    SequenceReader,
     decode_names_bytes,
-    decode_read_order_bytes,
     decode_qualities_bytes,
+    decode_read_order_bytes,
     decode_sequences_bytes,
     decompress_to_bytes,
     decompress_to_path,
@@ -39,14 +40,13 @@ from ._fqxv import (
     read_sequences,
     verify,
 )
-from . import remote
 
 try:
     __version__ = _version("fqxv")
 except PackageNotFoundError:  # pragma: no cover - source tree without an install
     __version__ = "0.0.0"
 
-__all__ = [
+__all__ = [  # noqa: RUF022 (grouped by purpose)
     "__version__",
     # Classes
     "Estimate",

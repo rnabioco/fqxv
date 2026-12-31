@@ -2,17 +2,18 @@
 
 Uses the golden fixture of the Rust crate, whose reads are numbered in file order.
 """
+
 import pathlib
 import threading
-from http.server import ThreadingHTTPServer
-
-import pytest
 
 import fqxv
-import fqxv.remote as remote
-from test_remote import _RangeHandler
+import pytest
+from fqxv import remote
+from test_remote import _RangeServer
 
-ARCHIVE = pathlib.Path(__file__).resolve().parents[2] / "fqxv/tests/fixtures/grouped.fqxv"
+ARCHIVE = (
+    pathlib.Path(__file__).resolve().parents[2] / "fqxv/tests/fixtures/grouped.fqxv"
+)
 NAMES = [f"read_{i:05} runid=fixture".encode() for i in range(160)]
 
 
@@ -39,7 +40,9 @@ def test_columns_come_in_original_order():
     assert fqxv.read_names(ARCHIVE, groups=[1]) == block
 
     data = ARCHIVE.read_bytes()
-    start, end = index.read_order_range()
+    order_range = index.read_order_range()
+    assert order_range is not None
+    start, end = order_range
     index.verify_read_order(data[start:end])
     order = fqxv.decode_read_order_bytes(data[start:end])
     assert [n for n, g in zip(NAMES, order) if g == 1] == block
@@ -76,11 +79,10 @@ def test_encrypted():
 
 
 def test_remote_columns_come_in_original_order():
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
-    httpd.directory = str(ARCHIVE.parent)
+    httpd = _RangeServer(str(ARCHIVE.parent))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
-        host, port = httpd.server_address
+        host, port = httpd.server_address[:2]
         url = f"http://{host}:{port}/{ARCHIVE.name}"
         local = list(fqxv.open(ARCHIVE))
         # A 16-byte tail makes the client work out a grouped footer's size.
