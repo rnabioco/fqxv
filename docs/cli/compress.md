@@ -342,7 +342,7 @@ and human, and for Nanopore and HiFi runs:
 
 | Input | Default mode | `--fast` |
 | --- | --- | --- |
-| Short reads | within 9% (12% with `--max-lossy`), except as below | within 4% |
+| Short reads | within 9% (12% with `--max-lossy`), except as below | within 5% |
 | Long reads | within 12% | within 12% |
 
 Where it is off:
