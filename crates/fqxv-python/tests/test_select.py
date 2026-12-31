@@ -15,9 +15,8 @@ import pathlib
 import random
 import subprocess
 
-import pytest
-
 import fqxv
+import pytest
 
 
 def _compress(cli, fastq, archive, *args):

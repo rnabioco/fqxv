@@ -6,14 +6,13 @@ Run after ``maturin develop``:  pytest crates/fqxv-python/tests/test_static_qual
 """
 
 import os
+import pathlib
 import random
 import subprocess
 
-import pytest
-
 import fqxv
-import fqxv.remote as remote
-
+import pytest
+from fqxv import remote
 from test_remote import _RangeHandler, server  # noqa: F401  (pytest fixture)
 
 
@@ -85,7 +84,7 @@ def test_local_projection_matches_a_full_decode(archive):
     ]
 
 
-def test_remote_projection_fetches_the_table_once(server, archive):
+def test_remote_projection_fetches_the_table_once(server, archive):  # noqa: F811
     local = list(fqxv.open(archive))
     arc = remote.RemoteArchive.open(server)
     assert arc.qualities() == [r.quality for r in local]
@@ -100,7 +99,7 @@ def test_either_copy_of_the_table_is_enough(archive, tmp_path):
     index = fqxv.open_index(archive)
     ranges = index.quality_table_ranges()
     assert ranges is not None and len(ranges) == 2
-    data = bytearray(open(archive, "rb").read())
+    data = bytearray(pathlib.Path(archive).read_bytes())
     want = [r.quality for r in fqxv.open(archive)]
     for start, end in ranges:
         bad = bytearray(data)
@@ -127,7 +126,7 @@ def test_a_block_that_needs_no_table_is_read_without_it(mixed_archive, tmp_path)
     assert (info.blocks, info.static_quality_blocks) == (3, 2)
     want = [(r.name, r.sequence, r.quality) for r in fqxv.read_block(mixed_archive, 2)]
     assert len(want) == 8000
-    data = bytearray(open(mixed_archive, "rb").read())
+    data = bytearray(pathlib.Path(mixed_archive).read_bytes())
     table_ranges = fqxv.open_index(mixed_archive).quality_table_ranges()
     assert table_ranges is not None
     for start, end in table_ranges:

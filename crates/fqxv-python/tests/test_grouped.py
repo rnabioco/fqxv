@@ -5,12 +5,10 @@ Uses the golden fixture of the Rust crate, whose reads are numbered in file orde
 
 import pathlib
 import threading
-from http.server import ThreadingHTTPServer
-
-import pytest
 
 import fqxv
-import fqxv.remote as remote
+import pytest
+from fqxv import remote
 from test_remote import _RangeServer
 
 ARCHIVE = (

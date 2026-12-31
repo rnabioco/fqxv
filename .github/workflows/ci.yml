@@ -102,6 +102,19 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  python-lint:
+    name: Python lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      # Pinned, so that a new release of either cannot fail an unrelated PR.
+      - run: uvx ruff@0.17.8 check .
+      - run: uvx ruff@0.17.8 format --check .
+      # Settings are in ty.toml, which covers the package, tests and scripts.
+      - run: uvx ty@1.5.0 check
+
   clippy:
     name: Clippy
     # Also stands in for `cargo check`: same targets, same features.
@@ -143,18 +156,22 @@ jobs:
       - run: cargo build -p fqxv-cli
       - name: Build and install the bindings
         run: |
-          uv pip install --system maturin pytest ty
+          uv pip install --system maturin pytest
           maturin build --out dist --manifest-path crates/fqxv-python/Cargo.toml
           uv pip install --system dist/*.whl
-      # Type-check the package against its own stubs (`_fqxv.pyi` + `py.typed`), so
-      # a stub that drifts from the binding surface fails a PR. `ty` resolves the
-      # compiled `_fqxv` through the stub, so this needs no extra config.
-      - name: Type-check the bindings (ty)
-        run: ty check crates/fqxv-python/python/fqxv/
       - name: Smoke-test the bindings
         env:
           FQXV_BIN: target/debug/fqxv
         run: python -m pytest crates/fqxv-python/tests/ -v
+      # The wheel is abi3, so the one built above must also work on the oldest Python
+      # that `requires-python` allows.
+      - name: Smoke-test the bindings on Python 3.9
+        env:
+          FQXV_BIN: target/debug/fqxv
+        run: |
+          uv venv -p 3.9 py39
+          uv pip install -p py39 pytest dist/*.whl
+          py39/bin/python -m pytest crates/fqxv-python/tests/ -v
 
   compat:
     name: Format compatibility

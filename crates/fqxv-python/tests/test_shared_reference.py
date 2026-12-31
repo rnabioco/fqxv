@@ -5,12 +5,10 @@ Uses the golden fixtures of the Rust crate.
 
 import pathlib
 import threading
-from http.server import ThreadingHTTPServer
-
-import pytest
 
 import fqxv
-import fqxv.remote as remote
+import pytest
+from fqxv import remote
 from test_remote import _RangeServer
 
 FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "fqxv/tests/fixtures"

@@ -13,9 +13,8 @@ import os
 import pathlib
 import subprocess
 
-import pytest
-
 import fqxv
+import pytest
 
 
 def _write_fastq(dest_dir):
@@ -263,7 +262,7 @@ def test_verify_passes_on_good_archive(archive):
 
 
 def test_verify_rejects_non_archive():
-    with pytest.raises(Exception):
+    with pytest.raises(fqxv.FqxvError):
         fqxv.verify(b"definitely not an fqxv archive")
 
 

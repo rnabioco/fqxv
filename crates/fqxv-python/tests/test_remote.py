@@ -21,10 +21,9 @@ import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import pytest
-
 import fqxv
-import fqxv.remote as remote
+import pytest
+from fqxv import remote
 
 
 # --------------------------------------------------------------------------- #

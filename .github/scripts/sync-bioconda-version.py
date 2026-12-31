@@ -119,10 +119,8 @@ def latest_conda_version() -> str:
 def latest_release() -> tuple[str, int]:
     """The latest GitHub release as `(version, age in days)`."""
     release = fetch_json(GITHUB_RELEASE)
-    published = datetime.datetime.fromisoformat(
-        release["published_at"].replace("Z", "+00:00")
-    )
-    age = datetime.datetime.now(datetime.timezone.utc) - published
+    published = datetime.datetime.fromisoformat(release["published_at"])
+    age = datetime.datetime.now(datetime.UTC) - published
     return release["tag_name"].removeprefix("v"), age.days
 
 
