@@ -5,7 +5,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 authors = ["Jay Hesselberth <jay.hesselberth@gmail.com>"]
 edition = "2024"
 rust-version = "1.95"
@@ -15,21 +15,21 @@ keywords = ["bioinformatics", "compression", "fastq", "genomics", "rans"]
 categories = ["compression", "science"]
 
 [workspace.dependencies]
-fqxv = { path = "crates/fqxv", version = "0.10.0" }
+fqxv = { path = "crates/fqxv", version = "0.11.0" }
 # Internal crates (path + version so they can be published independently).
-fqxv-align = { path = "crates/fqxv-align", version = "0.10.0" }
-fqxv-bytes = { path = "crates/fqxv-bytes", version = "0.10.0" }
-fqxv-crypt = { path = "crates/fqxv-crypt", version = "0.10.0" }
-fqxv-dna = { path = "crates/fqxv-dna", version = "0.10.0" }
-fqxv-fqzcomp = { path = "crates/fqxv-fqzcomp", version = "0.10.0" }
-fqxv-lroverlap = { path = "crates/fqxv-lroverlap", version = "0.10.0" }
-fqxv-qtable = { path = "crates/fqxv-qtable", version = "0.10.0" }
-fqxv-range = { path = "crates/fqxv-range", version = "0.10.0" }
-fqxv-rans = { path = "crates/fqxv-rans", version = "0.10.0" }
-fqxv-reorder = { path = "crates/fqxv-reorder", version = "0.10.0" }
-fqxv-seq = { path = "crates/fqxv-seq", version = "0.10.0" }
-fqxv-shortref = { path = "crates/fqxv-shortref", version = "0.10.0" }
-fqxv-tokenizer = { path = "crates/fqxv-tokenizer", version = "0.10.0" }
+fqxv-align = { path = "crates/fqxv-align", version = "0.11.0" }
+fqxv-bytes = { path = "crates/fqxv-bytes", version = "0.11.0" }
+fqxv-crypt = { path = "crates/fqxv-crypt", version = "0.11.0" }
+fqxv-dna = { path = "crates/fqxv-dna", version = "0.11.0" }
+fqxv-fqzcomp = { path = "crates/fqxv-fqzcomp", version = "0.11.0" }
+fqxv-lroverlap = { path = "crates/fqxv-lroverlap", version = "0.11.0" }
+fqxv-qtable = { path = "crates/fqxv-qtable", version = "0.11.0" }
+fqxv-range = { path = "crates/fqxv-range", version = "0.11.0" }
+fqxv-rans = { path = "crates/fqxv-rans", version = "0.11.0" }
+fqxv-reorder = { path = "crates/fqxv-reorder", version = "0.11.0" }
+fqxv-seq = { path = "crates/fqxv-seq", version = "0.11.0" }
+fqxv-shortref = { path = "crates/fqxv-shortref", version = "0.11.0" }
+fqxv-tokenizer = { path = "crates/fqxv-tokenizer", version = "0.11.0" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }

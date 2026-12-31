@@ -20,6 +20,45 @@ be announced as a breaking change; see the
 
 <!-- towncrier release notes start -->
 
+## [0.11.0] - 2026-12-31
+
+### Added
+- **Warning when a lossy table discards Q93.** `compress` now warns if the input holds
+  Q93 (`~`), a marker in PacBio HiFi data, and the quality table (`ont`, `bin8`, `bin4` or
+  `bin2`) folds it into a lower value. `--quality-bin hifi` keeps it.
+
+### Changed
+- **Nanopore archives are 2 to 6% smaller, and slower to decompress** (#486). By default and at `--level 9`,
+  Nanopore sequence is coded with a k-mer graph of all earlier reads, which takes 25 to 40% off it.
+  Decompressing a default archive takes 1.8 to 3.5 times as long (57 s against 17 s for a 0.6 GB
+  run on 16 threads). `--fast` is unchanged. fqxv 0.10 cannot read these archives and asks for
+  an upgrade; those of older releases are read as before.
+- **Nanopore archives are another 0.4 to 2.4% smaller, and written twice as fast.** The k-mer
+  graph coder of #486 now codes a block on up to 32 threads, in lanes whose bytes do not depend
+  on the thread count. Where it is far ahead of the other codecs on the first reads, and lanes
+  cost little there (#490: on amplicons they cost 2 to 10% of the sequence, so those are coded
+  as before), a file is coded by it alone, in blocks of up to 1 GiB of bases, or one block for a
+  file of up to 1.5 GiB. Its constants were tuned again as well. On three E. coli runs the sequence is 3 to 28%
+  smaller than in #486 (21.6 MB instead of 29.8 MB for 1.35 Gbase), compression takes 39 to 124 s
+  instead of 91 to 256 s on 16 threads, and decompression the same or up to 15% less.
+  `--level 9` archives are 1.1 to 1.6% smaller; at that level a 300 Mbase file decompresses
+  in 60% of the time, but the 1.35 Gbase file, now one block with one quality stream, takes
+  2.7 times as long. Such a block is held in memory whole: the 1.35 Gbase file takes 12 GB to
+  compress and 6.7 GB to decompress by default, on any number of threads.
+- **Short reads that run into an adapter take less space** (#492). By default, the adapter and
+  what else follows a short insert is now coded by a template learned from the reads and stored in
+  the archive, and only the insert is placed on the shared reference. Nothing is trimmed, and
+  no option is needed. Paired archives of four Illumina runs were 3 to 18% smaller, and two of single reads 1.5 and 9%. Where such reads
+  are found, the first 24 million spots are coded both ways and the smaller is kept, so
+  compressing those runs took 31 to 72% longer. Other files give the same bytes as before.
+  fqxv 0.10 cannot read the new archives and asks for an upgrade.
+
+### Fixed
+- **A small damaged or hostile archive no longer keeps the reader busy for long** (#496).
+  One wrong read length could claim gigabases that the block does not hold, and the sequence and
+  quality decoders then made them up: a file of 77 kB took 44 seconds and 2.3 GB. They now stop
+  where a stream's bytes end and report the block as damaged. Every valid archive reads as before.
+
 ## [0.10.0] - 2026-12-30
 
 ### Changed
