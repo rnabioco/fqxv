@@ -20,6 +20,34 @@ be announced as a breaking change; see the
 
 <!-- towncrier release notes start -->
 
+## [0.11.1] - 2026-12-31
+
+**This release changes command-line defaults.** Scripts that rely on where `compress`
+writes without `-o`, or that give it files whose read names differ, need updating. The
+archive format is unchanged.
+
+### Changed
+- **Mate files get one archive name** (#502). Without `-o`, the archive is named for what they share:
+  `s_1.fastq.gz s_2.fastq.gz` gives `s.fqxv`, not `s_1.fqxv`. Scripts that expect the
+  old name need updating or `-o`.
+
+  The default archive is now written to the current directory, not next to the input,
+  and `-o <directory>` writes it into that directory instead of refusing it as an
+  existing file.
+- **Files that are not mates are refused** (#504). `compress` now stops when the first reads of the
+  files given together have different names, as when one glob matches two samples.
+  `--allow-mismatched-names` compresses them anyway.
+
+  **`decompress` needs no destination** (#504). Without `-o`, `--split` or `-Z` it writes to the
+  current directory under the archive's name: `s.fqxv` gives `s_1.fastq.gz` and
+  `s_2.fastq.gz`, or `s.fastq.gz` for single-end reads.
+
+### Fixed
+- **Smaller CLI annoyances** (#505). `decompress -o` and `--split` accept a directory. An
+  `--estimate` larger than its input says so instead of showing a negative saving. A
+  destination that cannot be written is reported before `decompressing…`. Errors are one
+  line, and a directory given to `compress` is named as one.
+
 ## [0.11.0] - 2026-12-31
 
 ### Added
