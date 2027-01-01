@@ -194,8 +194,8 @@ Notes and limits:
 - **Archives of short reads made by default** store a reference that their blocks share.
   `fqxv` can repair a short run of damage in it. If part of it is lost beyond repair, the
   blocks that need that part are skipped, which can be all that follow.
-- **Encrypted archives** can be recovered only if the index at the end is intact. If it is
-  lost, compress the source again.
+- **Encrypted archives** are recovered in the same way, with their passphrase. If nothing
+  opens, the command fails and writes no file: the passphrase is wrong, or nothing is intact.
 - An archive made with the deprecated `--order any --no-rescue`, or a reordered one from an older release,
   cannot be partly recovered. `decompress` without `--recover` is the only way to read it.
 

@@ -286,8 +286,10 @@ pub use decompress::{
 // shared by every decode entry point that reads blocks directly (not through
 // `decompress` itself).
 pub use compress::{spot_name, valid_name_prefix};
+#[cfg(test)]
+pub(crate) use decompress::MAX_ORDINAL_SEARCH;
 pub(crate) use decompress::{
-    Opened, SearchRoom, cipher_for_header, decode_grouped, read_listed_block,
+    Opened, Ordinals, SearchRoom, cipher_for_header, decode_grouped, read_listed_block,
 };
 pub use estimate::{Estimate, estimate};
 pub use grouped::decode_read_order;
