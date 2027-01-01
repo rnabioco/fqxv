@@ -39,7 +39,7 @@ FASTQ archiving splits into a few families:
 [^stream]: **Forward streaming** = decompresses from a pipe as the bytes arrive (e.g. `aws s3
     cp s3://bkt/reads.fqxv - | fqxv decompress -`). For long-read archives with grouped reads,
     `fqxv` holds reads back to restore their order, in a temporary file above 2 GiB
-    (`--any-order` avoids that), and default short-read archives keep a reference in memory
+    (`--stored-order` avoids that), and default short-read archives keep a reference in memory
     that grows with the file. `SPRING` and `CoLoRd` need scratch disk and several passes;
     `CRAM` and `SRA` need a source they can seek in.
 [^ra]: **Seekable random access** = fetch one block, or only the read names, with range
@@ -78,16 +78,16 @@ FASTQ archiving splits into a few families:
 | --- | --- | --- | --- | --- |
 | default | smallest that keeps everything | kept | kept | kept |
 | `--fast` | larger | kept | kept | kept |
-| `--order shuffle` | smallest | discarded | replaced by numbers | kept (mates stay together) |
+| `--renumber` | smallest | discarded | replaced by numbers | kept (mates stay together) |
 
-Lossy quality (`--quality-bin`, or `--max-lossy`) can be added to any of these.
+Lossy quality (`--lossy-quality`) can be added to any of these.
 
 ## Choosing a format
 
 - **A lossless archive for storage:** `fqxv`, or `fqxv --fast` on smaller machines.
 - **Reading from S3 or HTTP:** `fqxv` streams from a pipe and can fetch single columns.
-- **Smallest short-read archive:** `fqxv --order shuffle` or `SPRING`. On both
-  [benchmark](benchmarks.md) sets `fqxv` was smaller, in shuffle mode and in the default
+- **Smallest short-read archive:** `fqxv --renumber` or `SPRING`. On both
+  [benchmark](benchmarks.md) sets `fqxv` was smaller, with `--renumber` and in the default
   mode, which keeps order. `SPRING` wins on an MGI/BGISEQ set.
 - **Long reads:** on PacBio HiFi `fqxv` was the smallest on every set, by 17% on an
   ordinary-coverage Revio WGS run, 7% on a ~300× Sequel II set and 10% on a Revio amplicon

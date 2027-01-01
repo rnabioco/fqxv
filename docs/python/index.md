@@ -19,9 +19,9 @@ maturin develop            # from crates/fqxv-python/
 ## Iterating records
 
 `fqxv.open()` streams records from any archive, in the original file order unless the archive
-was made with `--order any` or `shuffle` (check `fqxv.inspect(path).keep_order` if that
+was made with `--renumber` or the deprecated `--order any` (check `fqxv.inspect(path).keep_order` if that
 matters; mates stay together either way). Records are decoded in the background and memory
-stays bounded for most archives. Those made with `--order any --no-rescue`, and reordered ones
+stays bounded for most archives. Those made with the deprecated `--order any --no-rescue`, and reordered ones
 from older releases, are held in memory whole.
 
 A long-read archive written without `--fast` may store overlapping reads together
@@ -225,7 +225,7 @@ original order, `None` for every other archive.
 
 !!! note "Reordered archives"
 
-    Some reordered archives have no index (`--order any` or `shuffle` with `--no-rescue`, or
+    Some reordered archives have no index (the deprecated `--no-rescue` with `--order any` or `--renumber`, or
     without it from release 0.8 or older, or for very short reads), and these functions raise
     `fqxv.FqxvError` on them. Use `fqxv.open()` instead, with `streams=` if you need only part.
     To test, call `info = fqxv.inspect(path)`: there is no index if `info.reordered` and not
@@ -265,7 +265,7 @@ lowercase token detected from the sample (`"illumina"`, `"nanopore"`, `"pacbio"`
 `"unknown"`), which is not spelled like `Info.platform`, which is the human label.
 
 Keyword arguments: `level` (1-9, or `None`, the default, for what `fqxv compress` does
-with no `--level`; `5` is `--fast`), `quality_binning` (`"lossless"`, `"bin8"`, `"bin4"`,
+with no `--fast-level`; `5` is `--fast`), `quality_binning` (`"lossless"`, `"bin8"`, `"bin4"`,
 `"bin2"`, `"ont"`, `"hifi"`), `sample_reads` (to compress fewer than the default of about
 a million reads, which is quicker and rougher), and `threads`. A list of sources is
 interleaved into one archive, and a cross-platform mix is rejected.

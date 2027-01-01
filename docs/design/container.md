@@ -452,7 +452,7 @@ decoded without touching the rest of the file.
 ## Row-group sizing (short and long reads)
 
 A row group is cut at whichever comes first: `block_reads` reads (set by
-`--level`) or a raw-sequence **byte budget**. For fixed short reads
+`--fast-level`) or a raw-sequence **byte budget**. For fixed short reads
 (Illumina) the read count binds and the byte budget never triggers. For long,
 ragged reads (nanopore) the byte budget binds first — otherwise a read-count
 block of, say, 1M × 10 kb reads would be a ~10 GB row group that destroys
@@ -473,7 +473,7 @@ writer settles on the first reads of a Nanopore file) are cut at 1 GiB, and a fi
 to 1.5 GiB of bases is one block: that coder and the qualities of such a block are
 parallel within the block. A reader therefore takes blocks of up to 2 GiB of bases, and
 payloads of up to 2 GiB as before.
-The CLI's default takes this budget too; `--level 9` pins the cap back, and an explicit
+The CLI's default takes this budget too; `--fast-level 9` pins the cap back, and an explicit
 `--block-reads` also pins it so the read count alone governs. The budget is a
 pure function of input and parameters — platform comes from the caller or
 content/name detection, never the pool — so thread-count determinism survives.
@@ -499,9 +499,9 @@ before it, and at least 67 Mbase, until blocks are of full size. A block of qual
 on one thread, so the two or three blocks that a file of 4 million reads had kept only as
 many threads busy. On three files of 400 to 600 Mbase, 44 threads decoded 1.7 to 3.4× as
 fast and compressed 1.3 to 2.0× as fast, for 0.14% and 0.09% more size on two and 0.5% less
-on the third. `--level 9` keeps full-size blocks, as does `--block-reads 4194304`.
+on the third. `--fast-level 9` keeps full-size blocks, as does `--block-reads 4194304`.
 
-**`--order shuffle` cuts small files into more blocks than the level says**, up to six, of
+**`--renumber` cuts small files into more blocks than the level says**, up to six, of
 at least 67 Mbase each. On three files of 400 to 600 Mbase this made decoding 1.2 to 3.4× as
 fast on 44 threads, for 0.05 to 0.4% of size. An explicit `--block-reads` is taken as given.
 
@@ -554,7 +554,7 @@ otherwise in an unnamed temporary file (`--temp-dir`, `$TMPDIR`), so memory is
 bounded by the blocks being coded, one per thread, and the sketch. With 32 threads,
 compression peaked at 18 GB on 1.35 Gbase of human HiFi (6 blocks), 41 GB on 5.4 Gbase
 (21) and 61 GB on 37.7 Gbase (145), and decompression of the last at 19 GB. A decoder that does not care about
-order skips all that: `fqxv decompress --any-order` emits block by block, and
+order skips all that: `fqxv decompress --stored-order` emits block by block, and
 `decompress_records_par` hands out records with their original index as blocks
 finish.
 
@@ -587,7 +587,7 @@ With `Params::shared_reference`, which the CLI sets by default, short-read seque
 coded as positions on a reference that is assembled from the reads and stored between the blocks
 (`SHARED_REFERENCE` feature bit, sequence method 6). Reads keep their file order, unless
 the `UNORDERED` bit is set as well: then the spots of each chunk are sorted by position
-and named anew, as `--order shuffle` has it. With the `READ_TAILS` bit, the adapter and what else
+and named anew, as `--renumber` has it. With the `READ_TAILS` bit, the adapter and what else
 follows the insert of a read is coded by a template from the chunk's extend frame
 ([how](shared-reference.md#reads-that-run-past-their-insert)).
 [The design](shared-reference.md) has the algorithm and the reasons; this is the layout.
@@ -699,7 +699,7 @@ restores the `G` separate files.
 
 ## Reordered archives
 
-`--order any` and `--order shuffle` with `--no-rescue` use a distinct whole-file,
+The deprecated `--no-rescue` with `--order any` or `--renumber` uses a distinct whole-file,
 globally-clustered layout (flag bit3,
 global-reorder) that is self-describing and carries no footer or terminator —
 decode dispatches on the flag before reading any block, so the footer index
@@ -757,7 +757,7 @@ byte, so blocks may mix versions and decode dispatches on the byte:
   super-contigs) and stored once in the `global reference` frame.
 
 Exactly one block-local codec is coded per archive: v3 on the adaptive rescue path
-(the default where the clustered layout is used) and v2 under `--no-rescue`, since v3 generalizes
+(the default where the clustered layout is used) and v2 under the deprecated `--no-rescue`, since v3 generalizes
 v2 and degenerates to the same coding, making it the block-local floor on its own.
 v4 is a candidate only on the rescue path, coded per block alongside the
 block-local one; the smaller wins, and the whole-file layout is adopted only when
@@ -883,7 +883,7 @@ drives every frame CRC by decoding into a sink instead.
 
 Read name + description, sequence, and quality bytes are preserved exactly. The
 `+` separator line is normalized to a bare `+` (its optional repeated header is
-not retained), matching SPRING and fqz_comp. With `--quality-bin`, quality is
+not retained), matching SPRING and fqz_comp. With `--lossy-quality`, quality is
 mapped through the chosen binning table (Illumina, ONT, or PacBio HiFi) before
 coding — an explicit, opt-in lossy transform.
 

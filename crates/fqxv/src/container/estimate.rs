@@ -1,4 +1,4 @@
-//! Quick estimate of the size of a `--level` archive from a bounded input sample:
+//! Quick estimate of the size of a `--fast-level` archive from a bounded input sample:
 //! [`estimate`], which is used to tell the platform of an input from its first reads.
 //! `fqxv compress --estimate` and the Python `estimate` code part of the input instead
 //! ([`super::estimate_compressed`]), which is slower and models the settings given.

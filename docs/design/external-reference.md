@@ -168,6 +168,6 @@ does not make the archive smaller. The last is required: keep the read-derived r
 ## Not measured
 
 One genome build, two human WGS samples, and one human RNA-seq study (two cell types, one
-library type). No other species, poly-A library or tumour. Also: `--order shuffle`, T2T-CHM13
+library type). No other species, poly-A library or tumour. Also: `--renumber`, T2T-CHM13
 or a pangenome, indel correction (estimated at 10 to 20 MB on HG001), a transcript FASTA as a
 hint, parity against damage to the one large rewrite frame, recovery and random access.

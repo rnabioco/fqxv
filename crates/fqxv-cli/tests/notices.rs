@@ -38,12 +38,12 @@ fn options_without_effect_warn() {
     assert!(said(&["--keep-order"]).contains("--keep-order has no effect"));
     assert!(said(&["--no-rescue"]).contains("--no-rescue has no effect"));
     assert!(!said(&["--block-reads", "50"]).contains("warning:"));
-    assert!(!said(&["--order", "any", "--block-reads", "50"]).contains("warning:"));
+    assert!(!said(&["--order", "any", "--block-reads", "50"]).contains("does not apply"));
     let reordered = &["--order", "any", "--no-rescue", "--block-reads", "50"];
     assert!(said(reordered).contains("--block-reads does not apply"));
     // Where they act, or are only reordered by default, nothing is said of them.
-    assert!(!said(&["--order", "any", "--keep-order", "--no-rescue"]).contains("warning:"));
-    assert!(!said(&["--interleaved", "5", "--no-rescue"]).contains("--no-rescue"));
+    assert!(!said(&["--order", "any", "--keep-order", "--no-rescue"]).contains("no effect"));
+    assert!(!said(&["--reads-per-spot", "5", "--no-rescue"]).contains("--no-rescue has no effect"));
     // `--max` puts `--order` back to `preserve`.
     let max = said(&["--max", "--order", "any", "--keep-order"]);
     assert!(max.contains("--keep-order has no effect"), "{max}");
@@ -59,16 +59,16 @@ fn shuffle_says_what_it_discards() {
         "-o",
         a.to_str().unwrap(),
     ];
-    let shuffle = [&base[..], &["--order", "shuffle"]].concat();
+    let shuffle = [&base[..], &["--renumber"]].concat();
     let said = |extra: &[&str]| fqxv(&[&shuffle, extra].concat());
 
     assert!(said(&[]).contains("discards the original read order"));
-    let kept = said(&["--keep-order"]);
+    let kept = fqxv(&[&base[..], &["--order", "shuffle", "--keep-order"]].concat());
     assert!(kept.contains("overrides --order shuffle") && !kept.contains("discards"));
-    assert!(said(&["--interleaved", "2"]).contains("discards the original read order"));
+    assert!(said(&["--reads-per-spot", "2"]).contains("discards the original read order"));
     for clustered in [
-        &["--interleaved", "5"][..],
-        &["--interleaved", "2", "--no-rescue"],
+        &["--reads-per-spot", "5"][..],
+        &["--reads-per-spot", "2", "--no-rescue"],
     ] {
         let kept = said(clustered);
         assert!(kept.contains("order and names are kept") && !kept.contains("discards"));
@@ -87,7 +87,7 @@ fn reordering_a_large_input_says_what_it_holds() {
     f.set_len(3 << 30).unwrap();
     let out = Command::new(FQXV)
         .args(["compress", i.to_str().unwrap(), "-o", a.to_str().unwrap()])
-        .args(["--order", "any", "--no-rescue", "--interleaved", "1"])
+        .args(["--order", "any", "--no-rescue", "--reads-per-spot", "1"])
         .output()
         .unwrap();
     std::fs::remove_file(&i).unwrap();
@@ -160,21 +160,20 @@ fn losing_q93_warns() {
     };
 
     for table in ["ont", "bin8", "bin4", "bin2"] {
-        let told = said(&[&with], &["--quality-bin", table]);
+        let told = said(&[&with], &[&format!("--lossy-quality={table}")]);
         assert_eq!(told.matches(LOST).count(), 1, "{table}: {told}");
         assert!(told.contains(&format!("warning: the {table} quality table")));
-        assert!(told.contains("use --quality-bin hifi"), "{told}");
-        assert!(!said(&[&without], &["--quality-bin", table]).contains(LOST));
+        assert!(told.contains("use --lossy-quality=hifi"), "{told}");
+        assert!(!said(&[&without], &[&format!("--lossy-quality={table}")]).contains(LOST));
     }
-    assert!(!said(&[&with], &["--quality-bin", "hifi"]).contains(LOST));
+    assert!(!said(&[&with], &["--lossy-quality=hifi"]).contains(LOST));
     assert!(!said(&[&with], &[]).contains(LOST));
-    assert!(!said(&[&with], &["--quality-bin", "lossless"]).contains(LOST));
-    assert_eq!(said(&[&with], &["--quality-bin", "ont", "-q"]), "");
+    assert_eq!(said(&[&with], &["--lossy-quality=ont", "-q"]), "");
     // Q93 in the second of two inputs only.
-    assert!(said(&[&without, &with], &["--quality-bin", "ont"]).contains(LOST));
-    let max_lossy = ["--max-lossy", "--platform", "nanopore"];
-    assert!(said(&[&with], &max_lossy).contains(LOST));
-    assert!(!said(&[&with], &["--max-lossy", "--platform", "pacbio"]).contains(LOST));
+    assert!(said(&[&without, &with], &["--lossy-quality=ont"]).contains(LOST));
+    let lossy_quality = ["--lossy-quality", "--platform", "nanopore"];
+    assert!(said(&[&with], &lossy_quality).contains(LOST));
+    assert!(!said(&[&with], &["--lossy-quality", "--platform", "pacbio"]).contains(LOST));
 
     // Piped input, which cannot be peeked at.
     let piped = |file: &PathBuf, extra: &[&str]| {
@@ -188,8 +187,8 @@ fn losing_q93_warns() {
         assert!(done.status.success(), "{told}");
         told
     };
-    assert!(piped(&with, &["--quality-bin", "ont"]).contains(LOST));
-    assert!(piped(&with, &max_lossy).contains(LOST));
-    assert!(!piped(&without, &["--quality-bin", "ont"]).contains(LOST));
-    assert!(!piped(&with, &["--quality-bin", "hifi"]).contains(LOST));
+    assert!(piped(&with, &["--lossy-quality=ont"]).contains(LOST));
+    assert!(piped(&with, &lossy_quality).contains(LOST));
+    assert!(!piped(&without, &["--lossy-quality=ont"]).contains(LOST));
+    assert!(!piped(&with, &["--lossy-quality=hifi"]).contains(LOST));
 }

@@ -1519,7 +1519,7 @@ impl PyEstimate {
 /// library behind `fqxv compress --estimate`. It compresses the first reads and projects
 /// the whole input from them.
 ///
-/// With no `level` it is the default of the command; `level` is its `--level` (5 is
+/// With no `level` it is the default of the command; `level` is its `--fast-level` (5 is
 /// `--fast`). `sample_reads` lowers how many reads are compressed, from about a million.
 ///
 /// `source` may also be a list/tuple of sources — paired mates (R1/R2), 10x

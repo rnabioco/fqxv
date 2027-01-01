@@ -127,7 +127,7 @@ fn grouped_archive_from_stdin() {
     assert_eq!(names.len(), 160);
     assert!(names.is_sorted(), "reads are numbered in file order");
 
-    let stored = decode(&["--any-order"]);
+    let stored = decode(&["--stored-order"]);
     assert_ne!(stored, names);
     names = stored;
     names.sort();

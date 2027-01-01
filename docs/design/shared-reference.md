@@ -568,9 +568,9 @@ the user set a lower one.
 
 **`--max` and `--order`.** For short reads, `--max` uses the shared reference and
 always keeps file order, except for spots of more than four reads, which it still reorders. It was smaller than today's `--max` on all seven datasets.
-`--order any` gives the same archive, and `--order shuffle` the one described next.
+The deprecated `--order any` gives the same archive, and `--renumber` the one described next.
 
-**Without the order** (#384). `--order shuffle` sorts the spots of each chunk by the
+**Without the order** (#384). `--renumber` sorts the spots of each chunk by the
 position of their first placed read. That position is then coded as its distance from the
 one before, under a context of how large recent distances were; all else is coded as
 usual. The spots are numbered anew. Feature bit 7 (`0x80`, `UNORDERED`) marks such an
@@ -578,7 +578,7 @@ archive, and the top bit of the histogram's first byte marks a chunk that is sor
 reader needs nothing else, and tables, parity, recovery and random access work as they
 do otherwise. Archive sizes in MB, on 16 threads:
 
-| set | default | clustered `--order shuffle -l 9`, before | sorted |
+| set | default | clustered `--renumber -l 9`, before | sorted |
 | --- | --- | --- | --- |
 | NovaSeq RNA-seq, DRR174812 read 1 | 206.3 | 191.3 | **165.1** |
 | NovaSeq human, NA12878 chr21 read 1 | 64.5 | 54.0 | **38.6** |
@@ -593,7 +593,7 @@ Three choices follow from the measurements:
   0.1, more than the 43 MB that sorting saves in sequence. So `--order any`, which keeps
   names, keeps the order too.
 - *Whole spots are sorted*, so mates stay together and in order. Up to release 0.8
-  `--order shuffle` kept the order and names of pairs, which cost more than it saved.
+  `--renumber` (then `--order shuffle`) kept the order and names of pairs, which cost more than it saved.
 - *Each chunk is sorted alone*, so memory does not grow with the file. A chunk's
   qualities and bases are held, packed, until it has been placed.
 
@@ -662,7 +662,7 @@ clustered as before and pairs get the plain layout, with their order and names.
 
 **An existing bug.** Before this, `--max` was killed at 778 GB on this human genome, in a
 job with a 745 GiB limit. The clustered layout holds the whole file and its indexes in memory. This
-design avoids that for `--max`, and since #384 for `--order any` and `shuffle`. With
+design avoids that for `--max`, and since #384 for `--order any` and `--renumber`. With
 `--no-rescue` they use the same path and would still fail. No issue has been filed.
 
 ## Implementation plan

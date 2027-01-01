@@ -286,7 +286,7 @@ pub(crate) fn decompress_summary(input: &Path, dest: &str, stats: &Stats, secs: 
 }
 
 /// Say how decompressed reads differ from the ones that were compressed, or `None` if they
-/// do not. `quality` is whether quality was written, `stored_order` whether `--any-order`
+/// do not. `quality` is whether quality was written, `stored_order` whether `--stored-order`
 /// was given.
 pub(crate) fn departure_note(info: &Info, quality: bool, stored_order: bool) -> Option<String> {
     let mut parts = Vec::new();
@@ -300,7 +300,7 @@ pub(crate) fn departure_note(info: &Info, quality: bool, stored_order: bool) -> 
     } else if !info.keep_order {
         parts.push("read order was not kept".to_string());
     } else if info.grouped && stored_order {
-        parts.push("reads are in stored order (--any-order)".to_string());
+        parts.push("reads are in stored order (--stored-order)".to_string());
     }
     (!parts.is_empty()).then(|| format!("note: differs from the original: {}", parts.join("; ")))
 }

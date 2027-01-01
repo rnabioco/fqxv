@@ -208,14 +208,14 @@ Round-trip tests over random data almost never generate these:
 - ✅ **Selectable lossy quality tiers.** SPRING offers lossless / Illumina-8-bin /
   QVZ / binary-threshold; we have `QualityBinning` (`Lossless`/`Bin8`/`Bin4`/`Bin2`
   plus `BinOnt`/`BinHifi`). The **binary 2-level threshold** ask is shipped as
-  `Bin2` (`--quality-bin bin2`; fixed Q25 cutpoint — a user-selectable threshold
+  `Bin2` (`--lossy-quality=bin2`; fixed Q25 cutpoint — a user-selectable threshold
   value would extend it).
 - **Hex-aware / UUID name tokenization.** htscodecs #131 (columnar by token
   type, leading-zero preservation) and #130 (transpose for UUID4). Adaptive:
   detect name style and switch strategy; regresses on Illumina if non-adaptive.
 - **fqzcomp READ1/READ2 + strand selectors.** CRAM 3.1 uses multiple parameter
   sets at higher levels and per-record strand/mate hints; ties into our
-  interleaved-spots invariant and `--level` mapping.
+  interleaved-spots invariant and `--fast-level` mapping.
 - **Archive introspection / partial decode.** *Partly shipped.* Introspection is
   done (`fqxv info`, and the `FQXF` footer index gives per-stream
   `(offset, length, crc32c)`); random-access column projection over HTTP `Range`
@@ -240,13 +240,13 @@ Round-trip tests over random data almost never generate these:
 
 - ✅ `fqxv-cli` now has integration tests (`crates/fqxv-cli/tests/`):
   `batch.rs` (`info`/`verify`/`estimate` batch shapes, `--verify`, bad-input and
-  `--interleaved 0` error paths), `quality_bin.rs` (compress→decompress with
-  `--quality-bin`), `stdin_stream.rs` (stdin round-trip + `--split`-from-stdin
-  rejection), `modes.rs` (the default, `--fast`, `--max`, `--max-lossy`), `notices.rs`
+  `--reads-per-spot 0` error paths), `quality_bin.rs` (compress→decompress with
+  `--lossy-quality=TABLE`), `stdin_stream.rs` (stdin round-trip + `--split`-from-stdin
+  rejection), `modes.rs` (the default, `--fast`, `--max`, `--lossy-quality`), `notices.rs`
   (warnings), `encryption.rs`, `rm_source.rs`, `shared_reference.rs`, `origin.rs`
   (source files and metadata), `summary.rs`, `errors.rs` (messages that name the file) and
   `reporting.rs` (cut archives, wrong passphrases, closed pipes, exit statuses). Plus the `resolve_threads` unit test for `--threads 0`.
-- ✅ The `--level` → order/block mapping is pinned by `levels_keep_their_settings`
+- ✅ The `--fast-level` → order/block mapping is pinned by `levels_keep_their_settings`
   (`Params::for_level`, in the container tests).
 - ▶ Remaining CLI gap: no end-to-end CLI test drives `--threads 0` (only the `resolve_threads`
   unit test does).

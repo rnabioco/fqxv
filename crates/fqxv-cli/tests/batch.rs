@@ -266,7 +266,7 @@ fn interleaved_zero_is_rejected() {
             src.to_str().unwrap(),
             "-o",
             dir.join("out.fqxv").to_str().unwrap(),
-            "--interleaved",
+            "--reads-per-spot",
             "0",
         ])
         .output()
@@ -274,7 +274,7 @@ fn interleaved_zero_is_rejected() {
     assert!(!out.status.success(), "--interleaved 0 must be rejected");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("--interleaved") && stderr.contains("0 is not in"),
+        stderr.contains("--reads-per-spot") && stderr.contains("0 is not in"),
         "expected a clear range error, got: {stderr}"
     );
 
@@ -284,7 +284,7 @@ fn interleaved_zero_is_rejected() {
         src.to_str().unwrap(),
         "-o",
         dir.join("ok.fqxv").to_str().unwrap(),
-        "--interleaved",
+        "--reads-per-spot",
         "1",
         "--force",
     ]);

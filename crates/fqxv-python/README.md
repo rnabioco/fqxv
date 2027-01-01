@@ -82,7 +82,7 @@ package's), so archives written today stay readable by later releases — and an
 archive this build cannot read is refused with an error, never misread.
 
 Projection and `open_index` are unavailable for globally-reordered archives
-(`--order any` or `shuffle` with `--no-rescue`; also without it, and `--max`, in releases
+(the deprecated `--no-rescue` with `--order any` or `--renumber`; also without it, and `--max`, in releases
 up to 0.8), whose streams are mutually
 dependent (long-read archives are never stored that way); use `fqxv.open()` to iterate those — `streams=` selection works on
 every layout. Two selection caveats: long-read archives code quality against the

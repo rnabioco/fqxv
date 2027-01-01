@@ -64,7 +64,7 @@ fn explain_fastq(inputs: &[PathBuf], error: &Error) -> Option<String> {
         }
         Error::PartialSpot(g) => format!(
             "{all}: {error}. The file may be cut short; if its reads are not in groups of {g}, \
-             pass --interleaved 1"
+             pass --reads-per-spot 1"
         ),
         // Reading an input fails with an error that names it ([`NamedReader`]).
         Error::Io(io) if io.raw_os_error().is_some() => {

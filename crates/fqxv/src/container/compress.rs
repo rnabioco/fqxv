@@ -249,7 +249,7 @@ pub struct Params {
     /// it **chunked** ([`LONGREAD_QUALITY_CHUNKS`] segments: a serial warmup
     /// plus K−1 chunks that encode and decode in parallel), for a measured
     /// ~0.2–0.4% of archive size. `1` pins the serial (smallest) layout — the
-    /// CLI's `--level 9` does this — and an explicit K ≥ 2 forces that segment
+    /// CLI's `--fast-level 9` does this — and an explicit K ≥ 2 forces that segment
     /// count. Short-read platforms are
     /// always serial (their quality decodes block-parallel already); the coder
     /// also falls back to serial for blocks too small to be worth segmenting.
@@ -399,7 +399,7 @@ const UNITS_SAMPLE_BYTES: usize = 4 << 20;
 const NAMES_MIN_SAVING: usize = 1 << 12;
 
 impl Params {
-    /// The parameters of an effort level, 1 to 9: what the CLI's `--level` sets, with
+    /// The parameters of an effort level, 1 to 9: what the CLI's `--fast-level` sets, with
     /// everything else at its default. A higher value acts as 9.
     ///
     /// - The sequence context order rises to 11 at level 5. Levels 8 and 9 add the hashed

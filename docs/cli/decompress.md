@@ -31,7 +31,7 @@ fqxv decompress <INPUT> [-o <OUTPUT> | --split <PREFIX> | -Z]
 | `--no-gzip` | Write plain `.fastq` for `--split` and the default outputs instead of `.fastq.gz`. |
 | `--fasta` | Write FASTA instead of FASTQ. Quality scores are not decoded, which is much faster. For k-mer counters, classifiers and aligners that ignore base qualities. See [below](#sequence-only-decode-fasta). |
 | `--recover` | Best-effort decode of a corrupted archive: skip damaged blocks and write the rest. See [below](#recovering-a-corrupted-archive). |
-| `--any-order` | Let reads come out as they are stored. Only matters for long-read archives whose reads were grouped; see [below](#grouped-long-read-archives). |
+| `--stored-order` | Let reads come out as they are stored. Only matters for long-read archives whose reads were grouped; see [below](#grouped-long-read-archives). |
 | `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system temporary directory), for the same archives. |
 | `-f, --force` | Overwrite output FASTQ file(s) if they already exist. By default an existing `-o` file or `--split` mate file is left untouched and the command errors before decoding. Ignored when writing to stdout (`-Z` / `-o -`). |
 | `--threads <N>` | Worker threads (0 = all cores). |
@@ -107,7 +107,7 @@ note: differs from the original: quality scores were rounded to 2 levels
 ```
 
 It names rounded quality scores, read order or names that were discarded when compressing, and
-reads that `--any-order` left as they are stored. `-q` leaves it out.
+reads that `--stored-order` left as they are stored. `-q` leaves it out.
 
 ## Grouped long-read archives
 
@@ -122,11 +122,11 @@ Long-read archives also take up to a few gigabytes of memory per thread to decod
 Linux fewer blocks are decoded at once when that much is not available; `--threads`
 lowers the use further.
 
-If order does not matter, `--any-order` starts writing at once and uses no temporary
+If order does not matter, `--stored-order` starts writing at once and uses no temporary
 space:
 
 ```bash
-fqxv decompress hifi.fqxv --any-order -Z | minimap2 -ax map-hifi ref.fa -
+fqxv decompress hifi.fqxv --stored-order -Z | minimap2 -ax map-hifi ref.fa -
 ```
 
 ## Notes
@@ -196,7 +196,7 @@ Notes and limits:
   blocks that need that part are skipped, which can be all that follow.
 - **Encrypted archives** can be recovered only if the index at the end is intact. If it is
   lost, compress the source again.
-- An archive made with `--order any --no-rescue`, or a reordered one from an older release,
+- An archive made with the deprecated `--order any --no-rescue`, or a reordered one from an older release,
   cannot be partly recovered. `decompress` without `--recover` is the only way to read it.
 
 ## Encryption

@@ -537,7 +537,7 @@ fn tile_env(var: &str, default: usize) -> usize {
 /// The tiler's encode options for `platform` under `params`, shared by the real
 /// candidate and the `FQXV_DIAG_TILECHUNK` measurement below so the two can
 /// never drift apart. Band and best-of-N fan-out come from the effort level the
-/// caller resolved (`--level`/`--max`); the env vars override for rebuild-free
+/// caller resolved (`--fast-level`/`--max`); the env vars override for rebuild-free
 /// A/B measurement.
 fn tile_opts(platform: Platform, params: &Params) -> fqxv_lroverlap::EncodeOpts {
     let mut opts = fqxv_lroverlap::EncodeOpts {

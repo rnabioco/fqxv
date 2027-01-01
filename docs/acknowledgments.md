@@ -45,8 +45,8 @@ These are the algorithmic references for the read-reordering engine in
 - **CoLoRd**: Kokot, Gudyś, Li & Deorowicz, *Nature Methods* 2022. The
   algorithmic reference for long-read compression, and the tool we measure
   against in [Long-read support](design/longread.md). Its platform-specific
-  quality tables are the source of the cutpoints in our `--quality-bin ont` and
-  `--quality-bin hifi` bins, and its edit-script approach (code each read
+  quality tables are the source of the cutpoints in our `--lossy-quality=ont` and
+  `--lossy-quality=hifi` bins, and its edit-script approach (code each read
   against a similar earlier read) is the shape the `fqxv-lroverlap` sequence
   work follows.
 - **minimap2**: Heng Li, *Bioinformatics* 2018. Its minimizer indexing and

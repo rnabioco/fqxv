@@ -56,8 +56,7 @@ NNGGCC\n\
         "-o",
         arc_path.to_str().unwrap(),
         "--force",
-        "--quality-bin",
-        "bin4",
+        "--lossy-quality=bin4",
         "--threads",
         "1",
     ]);

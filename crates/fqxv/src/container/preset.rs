@@ -11,7 +11,7 @@ pub const MAX_SHARED_SPOT: usize = 4;
 impl Params {
     /// The parameters of `fqxv compress` for reads in spots of `spot` (the number of
     /// inputs, or of reads a spot that an interleaved input was said to hold): with
-    /// `--level`, or with none, the default. A caller changes only what its own options
+    /// `--fast-level`, or with none, the default. A caller changes only what its own options
     /// name.
     ///
     /// The default finds redundancy across reads: the shared reference for short reads
@@ -21,7 +21,7 @@ impl Params {
         let Some(level) = level else {
             let shares = spot <= MAX_SHARED_SPOT;
             return Params {
-                // Long reads are cut for parallel decoding, which `--level 9` is not.
+                // Long reads are cut for parallel decoding, which `--fast-level 9` is not.
                 block_seq_bytes: 0,
                 quality_chunks: 0,
                 group_reads: true,

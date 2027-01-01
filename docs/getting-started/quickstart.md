@@ -77,14 +77,14 @@ fqxv decompress sample.fqxv -Z | bwa mem -p ref.fa -    # interleaved, to an ali
 ## Lossy quality (optional)
 
 Quality scores are kept exactly unless you ask otherwise. Rounding them makes the archive
-smaller. `--max-lossy` picks the coarsest table for your platform, and `--quality-bin` names
-one:
+smaller. `--lossy-quality` picks the coarsest table for your platform, and `--lossy-quality=TABLE` names
+one (the `=` is required):
 
 ```bash
-fqxv compress reads.fastq.gz --max-lossy
-fqxv compress reads.fastq.gz --quality-bin bin8       # Illumina: bin8, bin4 or bin2
-fqxv compress ont.fastq.gz --quality-bin ont          # Nanopore
-fqxv compress hifi.fastq.gz --quality-bin hifi        # PacBio HiFi
+fqxv compress reads.fastq.gz --lossy-quality
+fqxv compress reads.fastq.gz --lossy-quality=bin8   # Illumina: bin8, bin4 or bin2
+fqxv compress ont.fastq.gz --lossy-quality=ont      # Nanopore
+fqxv compress hifi.fastq.gz --lossy-quality=hifi    # PacBio HiFi
 ```
 
 Use the table for your platform. See [Lossy quality

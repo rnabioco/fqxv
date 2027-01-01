@@ -43,7 +43,7 @@ Duplicates collapse to a single op; the unique reads still get the context model
 Each sequence block leads with a **version byte**: 2 for the single-contig codec
 above, 3 for the literal-rescue variant that attaches reads v2 would strand. One or
 the other is coded, not both — v3 generalizes v2 and otherwise degenerates to the
-same coding, so it is the block-local floor on its own, and `--no-rescue` picks the
+same coding, so it is the block-local floor on its own, and the deprecated `--no-rescue` picks the
 faster v2 path.
 
 **Global reference.** Beyond the block-local codecs, the container can also
@@ -65,8 +65,8 @@ order-k `fqxv-seq`** pass over a fixed 64 contig blocks. Both are in-tree and
 clean-room: there is no external/C compressor in this path — the earlier xz
 (`liblzma`) reference coder was removed, and the LZMA here is `fqxv-seq`'s own.
 
-This is the adaptive `rescue` path (default under `--order any`; `--no-rescue`
-turns it off). It is adopted only when the reference frame plus the per-block
+This is the adaptive `rescue` path (default under the deprecated `--order any`;
+`--no-rescue` turns it off). It is adopted only when the reference frame plus the per-block
 winners (v4 where it is smaller, the block-local codec otherwise) beat the
 block-local total, so it can only ever shrink the archive. See [Container
 Format → Reordered archives](container.md#reordered-archives) for the on-disk frame
@@ -84,18 +84,18 @@ not preserved.
 
 ## End to end, and the real-world caveats
 
-`fqxv compress --order any --no-rescue` turns on this read reordering. Without
-`--no-rescue`, `--order any` and `--order shuffle` use a [shared
+The deprecated `fqxv compress --order any --no-rescue` turns on this read reordering.
+Without `--no-rescue`, `--order any` and `--renumber` use a [shared
 reference](shared-reference.md) for spots of up to four short reads, as the default does.
-Both still reorder reads that average less than 32 bases, and `shuffle` those for which
+Both still reorder reads that average less than 32 bases, and `--renumber` those for which
 the reference does not pay. On single-end
 input the reads emerge clustered (order not preserved). On grouped (paired /
 single-cell) input a permutation is stored so the mate interleaving is
 reconstructed on decompress and `--split` — grouped reorder is therefore always
 order-preserving. For single-end input, whether the original order is kept is
 picked adaptively (a stored permutation wins for counter-style names that
-delta-code to almost nothing in original order); the Advanced `--keep-order` flag
-forces it on, and `--order shuffle` opts into discarding order entirely by
+delta-code to almost nothing in original order); the deprecated `--keep-order`
+flag forces it on, and `--renumber` opts into discarding order entirely by
 regenerating purely positional names from a template (reorder-lossy — reads are
 renumbered, sequence and quality preserved exactly). All modes round-trip
 exactly (or exactly as a set for single-end `any`). On a **full, real** deep
@@ -103,7 +103,7 @@ dataset (E. coli, 2.19 M variable-length reads) the whole-archive gain is modest
 
 | mode | size | vs plain |
 | --- | --- | --- |
-| plain (`--order preserve`) | 255.8 MB | — |
+| plain (order kept) | 255.8 MB | — |
 | `--order any` (order not kept) | 247.4 MB | −3.3% |
 | reorder + stored permutation | 253.9 MB | −0.7% |
 
@@ -125,7 +125,7 @@ Three things erode the idealized gain on real data:
 Two of those three have since been addressed: contig placement removed the
 equal-length requirement, and the whole-file global reference collects the
 cross-block overlaps the block-local codecs stranded. Name scrambling is the one
-that stands — which is why `--order shuffle`, the mode that stops paying for names
+that stands — which is why `--renumber`, the mode that stops paying for names
 at all by regenerating them from a counter template, is the mode that reaches the
 SPRING/PgRC tier (and, on both benchmark datasets, past SPRING; see
 [Benchmarks](../benchmarks.md)). The remaining lever is the permutation itself:

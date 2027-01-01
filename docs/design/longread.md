@@ -8,14 +8,14 @@ against the field (CoLoRd, NanoSpring, ENANO/RENANO).
 In the analysis on this page `--max` is the CLI's default, by its old name, and "default"
 is `--fast`. The tables under [Where the bytes are](#where-the-bytes-are-measured) use the
 current names. One thing has changed: the default now takes `--fast`'s block budget (which differs
-on Nanopore only) and quality segments, to decode in parallel (#273). `--level 9` keeps the serial
+on Nanopore only) and quality segments, to decode in parallel (#273). `--fast-level 9` keeps the serial
 layout.
 
 Where each lever stands:
 
 | Lever | Status |
 | --- | --- |
-| Quality binning (`--quality-bin ont` / `hifi`) | **shipped** — usable from the CLI |
+| Quality binning (`--lossy-quality=ont` / `hifi`) | **shipped** — usable from the CLI |
 | Quality base-context (long-read) | **shipped** — sequence-conditioned context-mixing took HiFi quality *below* CoLoRd |
 | Overlap sequence codec (`fqxv-lroverlap`) | **shipped** — auto-selected for long-read blocks (not Nanopore, where tiling replaces it), kept only when it beats order-k; a shared whole-file reference codes the HiFi sequence stream ~10× smaller. See [Wiring](#wiring-and-the-per-block-coverage-cap). |
 | Raw-LZMA sequence method | **shipped** — ordinary-coverage long reads (Revio WGS: seq 1.39 → 0.68 bits/base, archive 9.7× → 17×). |
@@ -53,7 +53,7 @@ The container and codecs were hardened for long reads already:
   — a single read can be 4.29 Gbp; no truncation, no per-read overflow.
 - Blocks are cut by a **raw-sequence byte budget** — 64 MiB for Nanopore,
   256 MiB otherwise (`LONGREAD_BLOCK_SEQ_BYTES` / `MAX_BLOCK_SEQ_BYTES`,
-  overridable via `Params::block_seq_bytes`; the CLI's `--level 9` pins the cap) — not just a
+  overridable via `Params::block_seq_bytes`; the CLI's `--fast-level 9` pins the cap) — not just a
   read count, so a file of 14 kb reads does not collapse into one giant row
   group. The Nanopore budget is deliberately smaller: block count is the decode
   parallelism ceiling, and 256 MiB left typical single-flowcell ONT files at
@@ -147,7 +147,7 @@ serial). It is the same kind of coder, a mixture of binary context models, with 
 - **Adaptive counters and a final correction.** Sparse contexts learn quickly and
   then settle, and an adaptive probability map corrects the mixed prediction.
 - **Ranked symbols for small alphabets.** With eight levels or fewer (Revio, or
-  `--quality-bin`), a quality is coded as "the most frequent one? the second?"
+  `--lossy-quality`), a quality is coded as "the most frequent one? the second?"
   rather than bit by bit, which is smaller and about twice as fast.
 
 The model takes up to 430 to 500 MiB per concurrently coded chunk for a full-range alphabet
@@ -232,7 +232,7 @@ the block.
 collapse almost everything into the top bin. CoLoRd ships platform-specific
 tables (ONT 4-level, HiFi 5-level with Q93 kept separate). fqxv now ships the
 same two: `QualityBinning::BinOnt` and `BinHifi` (header tags 4 and 5), exposed
-as `--quality-bin ont` and `--quality-bin hifi`. There is published evidence that
+as `--lossy-quality=ont` and `--lossy-quality=hifi`. There is published evidence that
 ONT Q-resolution can be reduced with little downstream effect (Bonito → 4
 levels), so this is a safe, large lossy lever — measured at 3.4× on the ONT
 quality stream above.

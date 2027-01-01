@@ -1,4 +1,4 @@
-//! End-to-end tests of the default, `--fast`, `--max-lossy` and the deprecated `--max`.
+//! End-to-end tests of the default, `--fast`, `--lossy-quality` and the deprecated `--max`.
 
 use std::fs;
 use std::process::{Command, Output};
@@ -81,14 +81,14 @@ fn max_is_the_default_and_fast_is_level_5() {
     let (default, said) = archive(i, "m3.fqxv", &[]);
     assert!(!said.contains("deprecated"), "{said}");
     // Whatever else is asked for, `--max` stays lossless and in order.
-    let (max, said) = archive(i, "m3m.fqxv", &["--max", "--order", "shuffle", "-l", "2"]);
+    let (max, said) = archive(i, "m3m.fqxv", &["--max", "--renumber", "-l", "2"]);
     assert!(said.contains("deprecated"), "{said}");
     assert!(max == default);
 
     let (fast, _) = archive(i, "m3f.fqxv", &["--fast"]);
     assert_eq!(fast[6], 0);
     assert!(fast.len() > default.len());
-    assert!(fast == archive(i, "m3l.fqxv", &["--level", "5"]).0);
+    assert!(fast == archive(i, "m3l.fqxv", &["--fast-level", "5"]).0);
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn wide_spots_keep_their_order_and_can_be_encrypted() {
     let i = input.to_str().unwrap();
     fs::write(&input, reads(1, 6000)).unwrap();
     for extra in [&[][..], &["--encrypt"]] {
-        let args = [&["--interleaved", "6"], extra].concat();
+        let args = [&["--reads-per-spot", "6"], extra].concat();
         archive(i, "m4.fqxv", &args);
         let a = tmp("m4.fqxv");
         let out = run(&["decompress", a.to_str().unwrap(), "-Z"]).stdout;
@@ -119,7 +119,7 @@ fn varied(name: &str, n: usize, len: usize, low: u8) -> Vec<u8> {
 }
 
 #[test]
-fn max_lossy_rounds_quality_and_nothing_else() {
+fn lossy_quality_rounds_quality_and_nothing_else() {
     // Names from SRA say nothing of the platform, so length and quality must.
     let cases = [
         ("short", varied("SRR1", 3000, 100, b'#'), 2, "3"),
@@ -131,7 +131,7 @@ fn max_lossy_rounds_quality_and_nothing_else() {
         fs::write(&input, &fastq).unwrap();
         let file = format!("m5_{name}.fqxv");
         // A stream has no name to record, and the archives are compared below.
-        let args = ["--max-lossy", "--source-info", "checksums"];
+        let args = ["--lossy-quality", "--source-info", "checksums"];
         let (bytes, said) = archive(input.to_str().unwrap(), &file, &args);
         assert!(
             said.contains(&format!("to {levels} levels")),
@@ -152,7 +152,7 @@ fn max_lossy_rounds_quality_and_nothing_else() {
                 "-q",
                 "compress",
                 "-",
-                "--max-lossy",
+                "--lossy-quality",
                 "-f",
                 "--threads",
                 "2",
@@ -168,15 +168,55 @@ fn max_lossy_rounds_quality_and_nothing_else() {
 }
 
 #[test]
+fn max_lossy_is_a_deprecated_name_for_lossy_quality() {
+    let input = tmp("m6.fastq");
+    fs::write(&input, varied("SRR4", 3000, 100, b'#')).unwrap();
+    let path = input.to_str().unwrap();
+    let args = ["--lossy-quality", "--source-info", "checksums"];
+    let (new, said) = archive(path, "m6_new.fqxv", &args);
+    assert!(!said.contains("deprecated"), "{said}");
+    let args = ["--max-lossy", "--source-info", "checksums"];
+    let (old, said) = archive(path, "m6_old.fqxv", &args);
+    assert!(said.contains("--max-lossy is deprecated"), "{said}");
+    assert!(new == old);
+}
+
+#[test]
+fn old_spellings_warn_and_write_what_the_new_ones_write() {
+    let input = tmp("m7.fastq");
+    fs::write(&input, varied("SRR5", 3000, 100, b'#')).unwrap();
+    let path = input.to_str().unwrap();
+    let made = |file: &str, extra: &[&str]| {
+        let args = [extra, &["--source-info", "checksums"]].concat();
+        archive(path, file, &args)
+    };
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&["--order", "shuffle"], &["--renumber"]),
+        (&["--quality-bin", "bin4"], &["--lossy-quality=bin4"]),
+        (&["--level", "3"], &["--fast-level", "3"]),
+        (&["--interleaved", "2"], &["--reads-per-spot", "2"]),
+        (&["--order", "preserve"], &[]),
+    ];
+    for (i, (old, new)) in cases.into_iter().enumerate() {
+        let (was, said) = made(&format!("m7_{i}_old.fqxv"), old);
+        assert!(said.contains("is deprecated"), "{old:?}: {said}");
+        let (is, said) = made(&format!("m7_{i}_new.fqxv"), new);
+        assert!(!said.contains("is deprecated"), "{new:?}: {said}");
+        assert!(was == is, "{old:?}");
+    }
+    // A lossy table can be named with --fast, and the bare flag picks one.
+    assert!(
+        made("m7_fast.fqxv", &["--fast", "--lossy-quality"])
+            .1
+            .contains("to 2 levels")
+    );
+}
+
+#[test]
 fn modes_that_contradict_each_other_are_refused() {
-    for other in [
-        &["--fast"][..],
-        &["-l", "3"],
-        &["--quality-bin", "bin8"],
-        &["--max"],
-    ] {
+    for other in [&["--quality-bin", "bin8"][..], &["--max-lossy"], &["--max"]] {
         let out = Command::new(FQXV)
-            .args(["compress", "x.fastq", "--max-lossy"])
+            .args(["compress", "x.fastq", "--lossy-quality"])
             .args(other)
             .output()
             .unwrap();

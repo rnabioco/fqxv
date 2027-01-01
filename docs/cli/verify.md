@@ -128,7 +128,7 @@ fqxv verify archives/ --tsv | awk -F'\t' '$3=="fail"'
   the damaged blocks.
 - `--quick` is typically a few times faster on an archive with many blocks, but it is a
   **weaker** check: it misses damage outside the blocks.
-- Archives made with `--order any --no-rescue`, and reordered ones from older releases, are
+- Archives made with the deprecated `--order any --no-rescue`, and reordered ones from older releases, are
   checked by decompressing them (one `streams (decode)` check).
 - Archives of short reads made by default also get a `reference frames` check, for the data
   that their blocks share. It says which damage `decompress --recover` can repair.
