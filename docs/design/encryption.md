@@ -329,27 +329,25 @@ correct ordinal, so each still authenticates. `mac_footer`/`verify_footer`
 (above) closes that specific gap for any reader that checks the footer with a
 passphrase. In a grouped archive the read-order frame closes it for every reader.
 
-**Marker-scan recovery (`decompress_recover`'s footer-unreadable fallback) is
-refused for encrypted archives — not merely out of scope, but actually
-unsafe to attempt naively.** `recover_via_scan` finds blocks by scanning for
-the `BLOCK_MAGIC` sync marker, and its block-ordinal counter only advances on
-a *successfully CRC-validated* frame; a frame whose CRC fails is silently
-absorbed as noise and the counter does not advance past it. For a plaintext
-archive that's harmless (the counter is cosmetic there). For an encrypted
-archive it is not: if an interior frame's CRC has failed, every block after
-it would be opened under an assumed ordinal one (or more) lower than the true
-one it was sealed under, turning one genuinely corrupt block into a cascade
-of spurious AEAD failures on blocks that were otherwise intact. Rather than
-attempt this and silently lose more data than the corruption alone caused,
-`decompress_recover` refuses scan recovery outright for an encrypted archive
-once the footer is confirmed unreadable, with a message directing the caller
-to recompress from source. **Footer-driven recovery is unaffected**: the
-footer's row-group index gives each block's *true* ordinal directly
-(`footer.groups.iter().enumerate()`), regardless of what corruption exists in
-the blocks themselves, so it remains the fully supported recovery path. It checks the
-footer's tag first: the tag lies under the footer's own CRC, so if that holds and the tag
-does not, the passphrase is wrong, and recovery says so instead of reporting every block
-as corrupt.
+**Marker-scan recovery (`decompress_recover`'s footer-unreadable fallback) searches for
+each block's ordinal.** Without the footer, a block found by its `BLOCK_MAGIC` marker does
+not say which it is, and counting the blocks found goes wrong as soon as one is lost.
+Authentication tells: the nonce and AAD bind the ordinal, so a block opens under that one
+and no other, and a search cannot accept it under a wrong one. Each block is tried at the
+ordinal after the last one that opened, then at higher ones: 16 of them, and four more for
+each block of its size that would fit between it and the last one that opened, up to
+`MAX_ORDINAL_SEARCH` (1024). Every failure authenticates the whole block, so the attempts
+beyond the expected one are also limited together, to 16 times the archive's size. The search only goes forwards, so a duplicated
+block is not written twice. The frames of a shared reference have ordinals of their own and
+are found the same way. With a wrong passphrase nothing opens, which is an error, and
+nothing is written. As for any archive without its footer, missing trailing blocks cannot
+be counted.
+
+**Footer-driven recovery** needs no search: the footer's row-group index gives each block's
+ordinal (`footer.groups.iter().enumerate()`), whatever corruption the blocks have. It is
+the recommended path. It checks the footer's tag first: the tag lies under the footer's own
+CRC, so if that holds and the tag does not, the passphrase is wrong, and recovery says so
+instead of reporting every block as corrupt.
 
 ### Determinism
 

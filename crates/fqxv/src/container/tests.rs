@@ -2801,6 +2801,65 @@ fn longread_routing_roundtrips_and_never_loses_to_the_plain_layout() {
     }
 }
 
+/// A damaged long-read reference costs the blocks coded against it and no others (#522).
+#[test]
+fn recovery_goes_on_without_a_damaged_long_read_reference() {
+    // Deep reads, and a last block of reads that are like nothing else.
+    let mut input = deep_longread_fastq(120, 2000, 20, 4000, 300);
+    let other_at = input.len();
+    let (_, seq) = random_reads(60, 2000);
+    for (i, s) in seq.chunks(2000).take(60).enumerate() {
+        input.extend_from_slice(format!("@x{i}\n").as_bytes());
+        input.extend_from_slice(s);
+        input.extend_from_slice(b"\n+\n");
+        input.extend(std::iter::repeat_n(b'I', s.len()));
+        input.push(b'\n');
+    }
+    // As in the test below. SAFETY: before any compress spawns threads.
+    unsafe {
+        std::env::set_var("FQXV_SEQ_NO_LZMA", "1");
+        std::env::set_var("FQXV_SEQ_NO_MATCH", "1");
+    }
+    let params = Params {
+        threads: 2,
+        seq_order: 0,
+        block_reads: 60,
+        ..Params::default()
+    };
+    let mut archive = Vec::new();
+    compress_auto(&input[..], &mut archive, params).unwrap();
+    assert_ne!(archive[HDR_OFF_FLAGS] & FLAG_GLOBAL_REFERENCE, 0);
+    assert_eq!(footer_of(&archive).groups.len(), 3);
+
+    let mut bad = archive.clone();
+    bad[HEADER_LEN + 4 + CRC_LEN + 10] ^= 1;
+    let end = footer_of(&archive).start as usize;
+    // With the footer and without it.
+    for (cut, footer_lost) in [(bad.len(), false), (end, true)] {
+        let mut out = Vec::new();
+        let rec = decompress_recover(io::Cursor::new(&bad[..cut]), &mut out, 2).unwrap();
+        assert_eq!(rec.footer_lost, footer_lost);
+        assert_eq!((rec.blocks_recovered, rec.blocks_skipped), (1, 2));
+        assert_eq!(rec.reads_lost, if footer_lost { 0 } else { 120 });
+        assert!(out == input[other_at..]);
+    }
+}
+
+/// The golden archive of that layout, all of whose blocks need the reference (#522).
+#[test]
+fn a_damaged_golden_reference_is_reported_as_blocks_lost() {
+    let mut archive = include_bytes!("../../tests/fixtures/longread_ref.fqxv").to_vec();
+    let groups = footer_of(&archive).groups.len() as u64;
+    let reads = footer_of(&archive).total_reads;
+    let header = read_header(&mut &archive[..]).unwrap();
+    archive[header.frames_end() as usize + 4 + CRC_LEN + 10] ^= 1;
+    let mut out = Vec::new();
+    let rec = decompress_recover(io::Cursor::new(&archive), &mut out, 1).unwrap();
+    assert_eq!((rec.blocks_recovered, rec.blocks_skipped), (0, groups));
+    assert_eq!(rec.reads_lost, reads);
+    assert!(out.is_empty());
+}
+
 #[test]
 fn shared_reference_longread_roundtrips_across_blocks() {
     // The whole-file shared-reference layout (issue #168): deep-tiling long reads
@@ -5371,6 +5430,118 @@ fn decompress_recover_skips_a_corrupted_block_in_an_encrypted_archive() {
     assert_eq!(rec.blocks_recovered, footer.groups.len() as u64 - 1);
 }
 
+/// A lost footer does not lose the ordinals of an encrypted archive's blocks: only the one
+/// a block was sealed under opens it (#523).
+#[test]
+fn an_encrypted_archive_is_recovered_without_its_footer() {
+    let input = make_reads("x", 40);
+    let passphrase = b"recovery test";
+    let params = Params {
+        block_reads: 8,
+        ..Params::default()
+    };
+    let archive = compress_encrypted(&input, passphrase, params);
+    let footer = footer_of(&archive);
+    assert_eq!(footer.groups.len(), 5);
+    let end = footer.start as usize - (BLOCK_MAGIC.len() + 8);
+    let recover = |a: &[u8], pass: &[u8]| {
+        let mut out = Vec::new();
+        let rec = decompress_recover(io::Cursor::new(a), &mut out, decode_opts(1, pass));
+        (rec, out)
+    };
+    let lines: Vec<&[u8]> = input.split_inclusive(|&b| b == b'\n').collect();
+    let blocks: Vec<Vec<u8>> = lines.chunks(4 * 8).map(<[_]>::concat).collect();
+    let without = |lost: &[usize]| -> Vec<u8> {
+        let kept = blocks.iter().enumerate().filter(|b| !lost.contains(&b.0));
+        kept.flat_map(|b| b.1.clone()).collect()
+    };
+
+    let (rec, out) = recover(&archive[..end], passphrase);
+    let rec = rec.unwrap();
+    assert!(rec.footer_lost);
+    assert_eq!((rec.blocks_recovered, rec.blocks_skipped), (5, 0));
+    assert!(out == input);
+
+    // Damage to the first, a middle and the last block shifts none of the others. A
+    // block changed under a checksum that holds is as lost as one whose checksum does not.
+    for lost in [&[0][..], &[2], &[4], &[0, 1, 2], &[1, 3]] {
+        for reseal in [false, true] {
+            let mut bad = archive[..end].to_vec();
+            for &i in lost {
+                let start = footer.groups[i].0 as usize;
+                let next = end.min(footer.block_bounds(i).1 as usize);
+                let body = start + FRAME_HEAD_LEN;
+                bad[body] ^= 1;
+                if reseal {
+                    let crc = crc32c(&bad[body..next]);
+                    bad[body - 4..body].copy_from_slice(&crc.to_le_bytes());
+                }
+            }
+            let (rec, out) = recover(&bad, passphrase);
+            let rec = rec.unwrap_or_else(|e| panic!("lost {lost:?} {reseal}: {e}"));
+            assert!(out == without(lost), "lost {lost:?} {reseal}");
+            assert_eq!(rec.blocks_recovered, 5 - lost.len() as u64);
+        }
+    }
+
+    // A block taken out is counted, and one that is there twice is written once.
+    let (a, b) = (footer.groups[1].0 as usize, footer.groups[2].0 as usize);
+    let cut = [&archive[..a], &archive[b..end]].concat();
+    let (rec, out) = recover(&cut, passphrase);
+    assert_eq!(rec.unwrap().blocks_skipped, 1);
+    assert!(out == without(&[1]));
+    let twice = [&archive[..b], &archive[a..end]].concat();
+    let (_, out) = recover(&twice, passphrase);
+    assert!(out == input);
+
+    // The wrong passphrase opens nothing and writes nothing.
+    let (e, out) = recover(&archive[..end], b"not it");
+    assert!(matches!(e, Err(Error::Crypt(_))), "{e:?}");
+    assert!(out.is_empty());
+}
+
+#[test]
+fn the_search_for_an_ordinal_is_bounded() {
+    let tried = std::cell::Cell::new(0);
+    let never = |_| -> Option<()> {
+        tried.set(tried.get() + 1);
+        None
+    };
+    let attempts = |ordinals: &mut Ordinals, at| {
+        tried.set(0);
+        assert!(ordinals.open(at, 100, never).is_none());
+        tried.get()
+    };
+    // For one piece: little where it follows the last, and never more than the cap.
+    assert_eq!(attempts(&mut Ordinals::new(0, 1 << 40), 0), 17);
+    assert_eq!(attempts(&mut Ordinals::new(0, 1 << 40), 500), 37);
+    let far = attempts(&mut Ordinals::new(0, 1 << 40), 1 << 30);
+    assert_eq!(far, MAX_ORDINAL_SEARCH + 1);
+    // For all of them: after that, only the expected ordinal of each is tried.
+    let mut ordinals = Ordinals::new(0, 100);
+    let spent: u64 = (0..100).map(|i| attempts(&mut ordinals, i * 100)).sum();
+    assert_eq!(spent, 100 + 16);
+    assert_eq!((ordinals.next, ordinals.unopened), (0, 100));
+    // The expected one still opens.
+    let found = ordinals.open(10_000, 100, |n| (n == 0).then_some(()));
+    assert_eq!(found, Some(((), 0, 0)));
+}
+
+/// The encrypted golden archive, cut short (#523).
+#[test]
+fn a_cut_golden_encrypted_archive_is_recovered() {
+    let archive = include_bytes!("../../tests/fixtures/encrypted.fqxv");
+    let opts = decode_opts(1, b"fqxv-golden-fixture-passphrase");
+    let mut whole = Vec::new();
+    decompress(&archive[..], &mut whole, opts.clone()).unwrap();
+    let cut = &archive[..archive.len() - 20];
+    let mut out = Vec::new();
+    let rec = decompress_recover(io::Cursor::new(cut), &mut out, opts).unwrap();
+    assert!(rec.footer_lost);
+    assert_eq!((rec.stats.reads, rec.blocks_skipped), (300, 0));
+    assert!(out == whole);
+}
+
 /// `verify` without a passphrase runs only the keyless CRC checks; a forged
 /// footer that recomputes those checks consistently (something an attacker
 /// without the passphrase can always do) slips past them — but `verify` given
@@ -6191,8 +6362,12 @@ fn a_damaged_encrypted_grouped_archive_recovers_what_it_can() {
             .any(|c| c.name == "read order" && !c.ok)
     );
 
-    // The footer lost: positions, and so nonces, are not known without it.
-    assert!(recover(&archive[..archive.len() - 1], decode_opts(1, SEALED)).is_err());
+    // The footer lost: every read is found by scanning, but not its place.
+    let (rec, out) = recover(&archive[..archive.len() - 1], decode_opts(1, SEALED)).unwrap();
+    assert!(rec.footer_lost && rec.order_lost);
+    assert_eq!(rec.blocks_skipped, 0);
+    assert_eq!(record_set(&out), record_set(&input));
+    assert!(recover(&archive[..archive.len() - 1], decode_opts(1, b"not it")).is_err());
 }
 
 #[test]

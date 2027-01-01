@@ -554,9 +554,34 @@ fn encrypted_archives_are_recovered_by_their_footer() {
             recover(&bad, with(None, 1)),
             Err(Error::PasswordRequired)
         ));
-        // Positions, and so nonces, are not known without the footer.
-        assert!(recover(&bad[..bad.len() - 1], key(1)).is_err());
     }
+}
+
+#[test]
+fn encrypted_archives_are_recovered_without_their_footer() {
+    let input = mixed(44);
+    let l = layout(&input);
+    let (head, mid, tail) = pieces(&pack(&input, secret()));
+    let whole = join(&head, &mid, &tail);
+    let (got, rec) = recover(&whole[..whole.len() - 1], key(2)).unwrap();
+    assert!(got == interleaved(&input));
+    assert_eq!((rec.blocks_skipped, rec.frames_lost), (0, 0));
+    assert!(rec.footer_lost);
+    // A damaged piece shifts none of those after it.
+    for i in 0..mid.len() {
+        let mut bad = mid.clone();
+        ruin(&mut bad[i]);
+        let bad = join(&head, &bad, &tail);
+        let (kept, ..) = l.without(i);
+        let (got, _) = recover(&bad[..bad.len() - 1], key(2)).unwrap();
+        assert!(got == kept, "piece {i}");
+    }
+    let cut = &whole[..whole.len() - 1];
+    let mut out = Vec::new();
+    let wrong = with(Some(b"not it"), 1);
+    let e = decompress_recover(IoCursor::new(cut), &mut out, wrong).unwrap_err();
+    assert!(matches!(e, Error::Crypt(_)), "{e}");
+    assert!(out.is_empty());
 }
 
 // --- random access ----------------------------------------------------------------

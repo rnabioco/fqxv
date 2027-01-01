@@ -592,7 +592,8 @@ pub struct Recovery {
     pub stats: Stats,
     /// Blocks decoded successfully.
     pub blocks_recovered: u64,
-    /// Blocks skipped because their CRC failed or they would not decode.
+    /// Blocks skipped because their CRC failed or they would not decode. Without a footer,
+    /// an encrypted archive also counts those missing between blocks that opened.
     pub blocks_skipped: u64,
     /// Reads lost to the skipped blocks (from the footer's per-group counts). Not all
     /// that is lost if [`Recovery::footer_lost`].
@@ -624,7 +625,9 @@ pub struct Recovery {
 /// per-block `BLOCK_MAGIC` sync marker**: it needs no index and resynchronizes past
 /// a corrupt length prefix or a bad block, so every intact block is still
 /// recovered (loss counts aren't available without the footer, so `reads_lost` is
-/// 0 in that mode and [`Recovery::footer_lost`] is set). Only the plain layout is
+/// 0 in that mode and [`Recovery::footer_lost`] is set). In an encrypted archive a
+/// block found this way is opened by trying the positions it can have had; if nothing
+/// opens at all, as with a wrong passphrase, that is an error. Only the plain layout is
 /// recoverable; the globally-clustered reorder layout is all-or-nothing (its streams are mutually dependent) and
 /// returns an error directing the caller to plain [`decompress`].
 ///
@@ -660,9 +663,6 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
         verify_footer_tag(c, f)?;
     }
     r.seek(SeekFrom::Start(header.header_len))?;
-    // Read the whole-file shared reference frame (if any) before seeking around, so
-    // reference-coded blocks can be recovered. A corrupt frame fails closed here —
-    // its blocks then simply won't decode and are skipped like any other bad block.
     // Without either copy of the quality table, the blocks coded from it will not
     // decode and are skipped like any other bad block; the rest are still recovered.
     let qtable = read_quality_table(&mut r, &header, cipher.as_ref()).unwrap_or_else(|e| {
@@ -670,7 +670,13 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
         None
     });
     r.seek(SeekFrom::Start(header.frames_end()))?;
-    let reference = read_reference_frame(&mut r, header.flags, cipher.as_ref())?;
+    // Likewise the whole-file long-read reference. Blocks are found by their offsets or
+    // markers, so where a damaged frame ends does not matter.
+    let reference =
+        read_reference_frame(&mut r, header.flags, cipher.as_ref()).unwrap_or_else(|e| {
+            warn!(error = %e, "long-read reference is damaged; blocks coded against it are lost");
+            None
+        });
     let shared = Shared::new(reference.as_ref(), qtable.as_ref());
     let order = read_order_frame(&mut r, &header, cipher.as_ref()).unwrap_or_else(|e| {
         warn!(error = %e, "read order is damaged; recovering reads in stored order");
@@ -682,18 +688,8 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     // scanning for block sync markers: that needs no index and resynchronizes past
     // a corrupt length prefix or a bad block.
     //
-    // Scan recovery is refused for an encrypted archive: each block's AEAD nonce
-    // is derived from its position in read order, and the scan's block counter
-    // only advances on a *successfully validated* frame (see `recover_via_scan`).
-    // If a middle frame's CRC has failed and was silently absorbed as noise, every
-    // later block's assumed position — and so its derived nonce — desyncs from
-    // the true one it was sealed under, turning one corrupt block into a cascade
-    // of spurious AEAD failures on otherwise-intact blocks. The footer's row-group
-    // index has no such gap (each entry is the true ordinal regardless of what
-    // corruption exists in the blocks themselves), so footer-driven recovery is
-    // unaffected and remains the recommended path.
     let restore = order.as_ref().filter(|_| !opts.stored_order);
-    if header.is_shared() && (footer.is_ok() || cipher.is_none()) {
+    if header.is_shared() {
         let (footer, cipher) = (footer.as_ref().ok(), cipher.as_ref());
         let table = qtable.as_ref();
         let mut rec = recover_shared(&mut r, &pool, &header, footer, writer, &opts, cipher, table)?;
@@ -726,15 +722,9 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
         }
         Ok(_) => return Err(Error::Malformed("footer disagrees with the read order")),
         Err(footer_err) => {
-            if cipher.is_some() {
-                return Err(Error::Malformed(
-                    "encrypted archive's footer is unreadable; marker-scan recovery is not \
-                     supported for encrypted archives (block positions cannot be trusted \
-                     without it) — recompress from source instead",
-                ));
-            }
             debug!(error = %footer_err, "footer unreadable; scanning for block markers");
-            let mut rec = recover_via_scan(&mut r, &pool, writer, shared, header.frames_end())?;
+            let (start, cipher) = (header.frames_end(), cipher.as_ref());
+            let mut rec = recover_via_scan(&mut r, &pool, writer, shared, start, cipher)?;
             // The scan cannot tell which block a frame was, so it cannot place reads.
             rec.order_lost = header.is_grouped();
             rec.footer_lost = true;
@@ -786,6 +776,71 @@ impl SearchRoom {
             "too many false block markers to search for blocks",
         ))?;
         Ok(())
+    }
+}
+
+/// The most ordinals past the expected one that a piece found by its marker is tried at.
+/// Each failure authenticates the whole piece.
+pub(crate) const MAX_ORDINAL_SEARCH: u64 = 1024;
+
+/// The ordinals of an encrypted archive's blocks, or of its reference frames, found
+/// without the footer. A piece is sealed under its ordinal, which gives its nonce and
+/// associated data, so no other one opens it. They are searched for forwards only, so
+/// none is taken twice.
+pub(crate) struct Ordinals {
+    /// The lowest ordinal the next piece can have. 0 if nothing has opened.
+    pub(crate) next: u64,
+    /// Pieces that did not open since the last one that did.
+    pub(crate) unopened: u64,
+    /// Where the last piece that opened ends.
+    end: u64,
+    /// What may still be spent on ordinals other than the expected one.
+    room: SearchRoom,
+}
+
+impl Ordinals {
+    /// For a search through the `len` bytes of a file from `start`.
+    pub(crate) fn new(start: u64, len: u64) -> Self {
+        Ordinals {
+            next: 0,
+            unopened: 0,
+            end: start,
+            room: SearchRoom::new(len),
+        }
+    }
+
+    /// Open a piece of `len` bytes at `at` with `attempt`, which is given an ordinal.
+    /// Returns what it made, the ordinal, and how many ordinals were passed over to reach
+    /// it.
+    pub(crate) fn open<T>(
+        &mut self,
+        at: u64,
+        len: u64,
+        mut attempt: impl FnMut(u64) -> Option<T>,
+    ) -> Option<(T, u64, u64)> {
+        // Lost pieces take up room, so the more of it lies between the last piece that
+        // opened and this one, the further this one is searched. One that opens nowhere
+        // thereby leaves enough to search for those after it.
+        let between = at.saturating_sub(self.end) / len.max(1);
+        let reach = between
+            .saturating_mul(4)
+            .saturating_add(16)
+            .min(MAX_ORDINAL_SEARCH);
+        for passed in 0..=reach {
+            // The expected one comes to once through the file, so it is free.
+            if passed > 0 && self.room.spend(len).is_err() {
+                break;
+            }
+            let ordinal = self.next + passed;
+            if let Some(opened) = attempt(ordinal) {
+                self.next = ordinal + 1;
+                self.unopened = 0;
+                self.end = at + len;
+                return Some((opened, ordinal, passed));
+            }
+        }
+        self.unopened += 1;
+        None
     }
 }
 
@@ -886,13 +941,16 @@ fn recover_via_footer<R: Read + Seek, W: Write>(
 /// exceptional break-glass operation, so the transient copy is worth the
 /// simplicity. Without the footer there are no per-group read counts, so
 /// `reads_lost` stays 0 — the recovered counts are still reported, and
-/// `blocks_skipped` counts frames whose CRC passed but which would not decode.
+/// `blocks_skipped` counts frames whose CRC passed but which would not decode. With
+/// `cipher`, it also counts the blocks that are known to be missing from the ordinals of
+/// those that opened.
 fn recover_via_scan<R: Read + Seek, W: Write>(
     r: &mut BufReader<R>,
     pool: &rayon::ThreadPool,
     writer: W,
     shared: Shared<'_>,
     blocks_start: u64,
+    cipher: Option<&fqxv_crypt::ArchiveCipher>,
 ) -> Result<Recovery> {
     // Past the archive's own header, not the ext-empty constant, and past the
     // quality table's frames: a header that carries an extension region is longer,
@@ -907,6 +965,8 @@ fn recover_via_scan<R: Read + Seek, W: Write>(
     let mut w = BufWriter::new(writer);
     let mut pos = 0usize;
     let mut idx = 0u64;
+    let mut ordinals = Ordinals::new(0, region.len() as u64);
+    let mut missing = 0u64;
     while pos < region.len() {
         let Some(rel) = find_block_marker(&region[pos..]) else {
             break;
@@ -914,7 +974,33 @@ fn recover_via_scan<R: Read + Seek, W: Write>(
         let m = pos + rel;
         match read_frame_at(&region, m, &mut room)? {
             Some((len, payload)) => {
-                match pool.install(|| decode_block(payload, shared)) {
+                pos = m + FRAME_HEAD_LEN + len; // past this frame (validated to fit)
+                let at = (pos - len) as u64;
+                let payload = match cipher {
+                    None => {
+                        idx += 1;
+                        Cow::Borrowed(payload)
+                    }
+                    Some(c) => {
+                        let open = |n| c.open_block(n, payload).ok();
+                        let Some((plain, ordinal, passed)) = ordinals.open(at, len as u64, open)
+                        else {
+                            debug!(off = m, "scan: block does not open");
+                            continue;
+                        };
+                        if passed > 0 {
+                            warn!(
+                                block = ordinal,
+                                missing = passed,
+                                "scan: blocks before are lost"
+                            );
+                        }
+                        missing += passed;
+                        idx = ordinal + 1;
+                        Cow::Owned(plain)
+                    }
+                };
+                match pool.install(|| decode_block(&payload, shared)) {
                     Ok((reads, fastq)) => {
                         w.write_all(&fastq)?;
                         rec.stats.reads += reads;
@@ -923,18 +1009,22 @@ fn recover_via_scan<R: Read + Seek, W: Write>(
                         rec.blocks_recovered += 1;
                     }
                     Err(e) => {
-                        warn!(block = idx, off = m, error = %e, "scan: frame CRC ok but won't decode");
+                        warn!(block = idx - 1, off = m, error = %e, "scan: frame CRC ok but won't decode");
                         rec.blocks_skipped += 1;
                     }
                 }
-                idx += 1;
-                pos = m + FRAME_HEAD_LEN + len; // past this frame (validated to fit)
             }
             // Terminator, bad length, short frame, or a false-positive marker:
             // resync one byte on and keep scanning.
             None => pos = m + 1,
         }
     }
+    // Every block is sealed, so one that is there and does not open was tried with the
+    // wrong key. Nothing has been written.
+    if cipher.is_some() && ordinals.next == 0 && ordinals.unopened > 0 {
+        return Err(fqxv_crypt::Error::Open.into());
+    }
+    rec.blocks_skipped += missing + ordinals.unopened;
     w.flush()?;
     Ok(rec)
 }

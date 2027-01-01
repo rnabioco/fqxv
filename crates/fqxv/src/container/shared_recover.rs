@@ -11,7 +11,7 @@ use fqxv_shortref::ChunkLiterals;
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// A frame of literals that blocks still to come may ask for.
 struct Shelved {
@@ -178,9 +178,7 @@ impl<W: Write> Salvage<'_, W> {
 }
 
 /// [`decompress_recover`] for this layout. With `footer`, every frame and block is found
-/// where it is listed. Without it, they are found by their markers, which an encrypted
-/// archive does not allow: what a piece is encrypted with depends on how many come
-/// before it.
+/// where it is listed. Without it, they are found by their markers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn recover_shared<R: Read + Seek, W: Write>(
     r: &mut BufReader<R>,
@@ -204,7 +202,7 @@ pub(crate) fn recover_shared<R: Read + Seek, W: Write>(
     };
     match footer {
         Some(footer) => by_footer(&mut s, r, footer, cipher)?,
-        None => by_markers(&mut s, r, header.frames_end())?,
+        None => by_markers(&mut s, r, header.frames_end(), cipher)?,
     }
     s.flush()?;
     s.w.flush()?;
@@ -256,6 +254,7 @@ fn by_markers<R: Read + Seek, W: Write>(
     s: &mut Salvage<'_, W>,
     r: &mut BufReader<R>,
     start: u64,
+    cipher: Option<&fqxv_crypt::ArchiveCipher>,
 ) -> Result<()> {
     let end = r.seek(SeekFrom::End(0))?;
     let mut scan = Scan {
@@ -268,10 +267,34 @@ fn by_markers<R: Read + Seek, W: Write>(
     };
     // Frames found, and how many there must have been.
     let (mut found, mut expected) = (0u64, 0u64);
-    let mut blocks = 0;
+    // Blocks and frames are each numbered from 0. Without a cipher only `next` is used, to
+    // count the blocks.
+    let len = end.saturating_sub(start);
+    let (mut blocks, mut frames) = (Ordinals::new(start, len), Ordinals::new(start, len));
     while let Some(piece) = scan.next()? {
+        // The scan is now past the piece, and past its head.
+        let end = scan.pos;
         match piece {
             Piece::Block(payload) => {
+                let (payload, index) = match cipher {
+                    None => {
+                        blocks.next += 1;
+                        (payload, blocks.next - 1)
+                    }
+                    Some(c) => {
+                        let open = |n| c.open_block(n, &payload).ok();
+                        let len = payload.len() as u64;
+                        let Some((plain, index, passed)) = blocks.open(end - len, len, open) else {
+                            debug!("block does not open");
+                            continue;
+                        };
+                        if passed > 0 {
+                            warn!(block = index, missing = passed, "blocks before are lost");
+                            s.rec.blocks_skipped += passed;
+                        }
+                        (plain, index)
+                    }
+                };
                 let refs = BlockView::parse(&payload)
                     .ok()
                     .filter(|v| v.seq.first() == Some(&SEQ_METHOD_SHARED))
@@ -279,20 +302,47 @@ fn by_markers<R: Read + Seek, W: Write>(
                 if let Some((refs, _)) = refs {
                     expected = expected.max(u64::from(refs.literals) + 1);
                 }
-                s.block(blocks, None, Ok(payload))?;
-                blocks += 1;
+                s.block(index, None, Ok(payload))?;
             }
-            Piece::Frame(payload, repaired) => match Frame::parse(payload) {
-                Ok(frame) => {
-                    found += 1;
-                    expected = expected.max(u64::from(frame.ordinal) + 1);
-                    s.rec.frames_repaired += u64::from(repaired);
-                    s.frame(frame)?;
+            Piece::Frame(payload, repaired) => {
+                let frame = match cipher {
+                    None => Frame::parse(payload),
+                    Some(c) => {
+                        let open = |n| {
+                            let n = u32::try_from(n).ok()?;
+                            c.open_shared_frame(n, &payload).ok()
+                        };
+                        let len = payload.len() as u64;
+                        let Some((plain, n, _)) = frames.open(end - len, len, open) else {
+                            debug!("reference frame does not open");
+                            continue;
+                        };
+                        Frame::parse(plain).and_then(|f| {
+                            if u64::from(f.ordinal) != n {
+                                return Err(Error::Malformed("reference frame out of order"));
+                            }
+                            Ok(f)
+                        })
+                    }
+                };
+                match frame {
+                    Ok(frame) => {
+                        found += 1;
+                        expected = expected.max(u64::from(frame.ordinal) + 1);
+                        s.rec.frames_repaired += u64::from(repaired);
+                        s.frame(frame)?;
+                    }
+                    Err(e) => warn!(error = %e, "skipping reference frame"),
                 }
-                Err(e) => warn!(error = %e, "skipping reference frame"),
-            },
+            }
         }
     }
+    // Nothing opened at all: the wrong key, and nothing has been written.
+    let unopened = blocks.unopened + frames.unopened;
+    if cipher.is_some() && blocks.next + frames.next == 0 && unopened > 0 {
+        return Err(fqxv_crypt::Error::Open.into());
+    }
+    s.rec.blocks_skipped += blocks.unopened;
     s.rec.frames_lost = expected.saturating_sub(found);
     Ok(())
 }
