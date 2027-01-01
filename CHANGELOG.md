@@ -20,6 +20,20 @@ be announced as a breaking change; see the
 
 <!-- towncrier release notes start -->
 
+## [0.13.0] - 2027-01-01
+
+### Changed
+- **`compress` and `decompress` options are named for what they do** (#516). `--renumber`
+  (was `--order shuffle`) discards read order and names. `--lossy-quality[=TABLE]` (was
+  `--max-lossy` and `--quality-bin`) rounds quality scores, and now works with `--fast`.
+  `--fast-level` (was `--level`), `--reads-per-spot` (was `--interleaved`) and
+  `decompress --stored-order` (was `--any-order`). The old spellings still work but are hidden
+  and warn, as do `--order`, `--keep-order` and `--no-rescue`.
+
+### Fixed
+- **The time left on a progress bar no longer reads as years** after a pause in reading the
+  input. It is now worked out from the average speed since the start.
+
 ## [0.12.0] - 2026-12-31
 
 ### Changed
