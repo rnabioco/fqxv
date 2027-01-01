@@ -4474,26 +4474,168 @@ fn recover_scans_past_a_corrupt_block_without_footer() {
     );
 }
 
-#[test]
-fn truncated_at_block_boundary_streams_prefix() {
-    let full = multiblock_archive(40, 8);
-    // The trailer's back-pointer gives footer_offset; the terminator frame
-    // (marker + [8] 0) sits just before it, so subtracting its size lands on a
-    // clean block boundary.
-    let n = full.len();
-    let footer_offset =
-        u64::from_le_bytes(full[n - TRAILER_LEN..n - 4].try_into().unwrap()) as usize;
-    let truncated = &full[..footer_offset - (BLOCK_MAGIC.len() + 8)];
+/// Where each block of `archive` lies.
+fn block_spans(archive: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let span = |&(off, _): &(u64, u32)| {
+        let at = off as usize;
+        let len = u64::from_le_bytes(archive[at + 4..at + 12].try_into().unwrap());
+        at..at + FRAME_HEAD_LEN + len as usize
+    };
+    footer_of(archive).groups.iter().map(span).collect()
+}
 
-    // Streaming decode reads every whole block, then stops at the clean EOF.
-    let mut out_trunc = Vec::new();
-    decompress(truncated, &mut out_trunc, 1).expect("prefix decodes");
-    let mut out_full = Vec::new();
-    decompress(&full[..], &mut out_full, 1).unwrap();
-    assert_eq!(
-        out_trunc, out_full,
-        "boundary-truncated file yields all blocks"
+/// An archive of several blocks in each layout that ends in a footer, and what opens
+/// it.
+fn footed_archives() -> Vec<(&'static str, Vec<u8>, DecodeOptions)> {
+    let input = make_reads("x", 40);
+    let small = Params {
+        block_reads: 8,
+        ..Params::default()
+    };
+    let shared = compress_bytes(
+        &super::shared_tests::files(1, 2000, 1)[0],
+        super::shared_tests::params(),
     );
+    assert!(footer_of(&shared).frames.is_some());
+    let longreads = dealt_longreads(30);
+    vec![
+        ("plain", compress_bytes(&input, small.clone()), 1.into()),
+        ("shared", shared, 1.into()),
+        ("grouped", grouped_archive(&longreads), 1.into()),
+        (
+            "encrypted",
+            compress_encrypted(&input, SEALED, small),
+            decode_opts(1, SEALED),
+        ),
+        (
+            "encrypted grouped",
+            sealed_grouped_archive(&longreads, sealed_params(2)),
+            decode_opts(1, SEALED),
+        ),
+    ]
+}
+
+/// Every way of streaming an archive refuses `damaged`.
+fn refused_by_every_decoder(damaged: &[u8], opts: &DecodeOptions, what: &str) {
+    for stored_order in [false, true] {
+        let opts = DecodeOptions {
+            stored_order,
+            ..opts.clone()
+        };
+        let r = decompress(damaged, io::sink(), opts.clone());
+        assert!(r.is_err(), "{what}: decompress: {r:?}");
+        let r = decompress_split(damaged, &mut [io::sink()], opts.clone());
+        assert!(r.is_err(), "{what}: split: {r:?}");
+        let r = content_stats(damaged, opts.clone());
+        assert!(r.is_err(), "{what}: stats: {r:?}");
+        for sel in [StreamSelection::ALL, StreamSelection::NAMES_ONLY] {
+            let r = decompress_records_select(damaged, opts.clone(), sel, |_| ());
+            assert!(r.is_err(), "{what}: records: {r:?}");
+            let r = decompress_records_par_select(
+                damaged,
+                opts.clone(),
+                sel,
+                || (),
+                |(), _, _| Ok(()),
+                |(), ()| (),
+            );
+            assert!(r.is_err(), "{what}: parallel records: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn stream_rejects_removed_block() {
+    for (what, archive, opts) in footed_archives() {
+        decompress(&archive[..], io::sink(), opts.clone()).expect(what);
+        let blocks = block_spans(&archive);
+        assert!(blocks.len() >= 2, "{what}: needs several blocks");
+        for span in [blocks[0].clone(), blocks[blocks.len() - 1].clone()] {
+            let mut damaged = archive.clone();
+            damaged.drain(span);
+            refused_by_every_decoder(&damaged, &opts, what);
+        }
+    }
+}
+
+#[test]
+fn stream_rejects_repeated_block() {
+    for (what, archive, opts) in footed_archives() {
+        let first = block_spans(&archive)[0].clone();
+        let mut damaged = archive[..first.end].to_vec();
+        damaged.extend_from_slice(&archive[first.clone()]);
+        damaged.extend_from_slice(&archive[first.end..]);
+        refused_by_every_decoder(&damaged, &opts, what);
+    }
+}
+
+#[test]
+fn stream_rejects_missing_terminator() {
+    for (what, archive, opts) in footed_archives() {
+        let blocks = block_spans(&archive);
+        let (first, last) = (&blocks[0], &blocks[blocks.len() - 1]);
+        let footer = footer_of(&archive).start as usize;
+        // Before the first block, between blocks, within a marker, before the
+        // terminator, before the footer and within the trailer.
+        for cut in [
+            first.start,
+            first.end,
+            first.end + 2,
+            last.end,
+            footer,
+            archive.len() - 1,
+        ] {
+            refused_by_every_decoder(&archive[..cut], &opts, &format!("{what} cut at {cut}"));
+        }
+    }
+    let full = multiblock_archive(40, 8);
+    let cut = &full[..block_spans(&full)[1].end];
+    let r = decompress(cut, io::sink(), 1);
+    assert!(matches!(r, Err(Error::Truncated)), "{r:?}");
+}
+
+/// The counts of a footer that is sound in itself are held against the blocks.
+#[test]
+fn stream_rejects_a_footer_with_other_counts() {
+    let archive = multiblock_archive(40, 8);
+    for forged in [
+        with_groups(&archive, |f| f.total_reads += 1),
+        with_groups(&archive, |f| f.groups[1].1 += 1),
+    ] {
+        let r = decompress(&forged[..], io::sink(), 1);
+        assert!(matches!(r, Err(Error::Malformed(_))), "{r:?}");
+    }
+}
+
+/// Trailing blocks cut off and the footer rewritten to match: only the tag tells.
+#[test]
+fn decompress_checks_footer_tag() {
+    let archive = compress_encrypted(
+        &make_reads("x", 40),
+        SEALED,
+        Params {
+            block_reads: 8,
+            ..Params::default()
+        },
+    );
+    let mut footer = footer_of(&archive);
+    let dropped = block_spans(&archive).pop().unwrap();
+    let mut forged = archive[..dropped.start].to_vec();
+    forged.extend_from_slice(&BLOCK_MAGIC);
+    forged.extend_from_slice(&0u64.to_le_bytes());
+    let offset = forged.len() as u64;
+    let (_, reads) = footer.groups.pop().unwrap();
+    footer.stream_locs.pop();
+    footer.total_reads -= u64::from(reads);
+    let mut body = footer.body_bytes();
+    body.extend_from_slice(&footer.footer_tag.unwrap());
+    forged.extend_from_slice(&body);
+    forged.extend_from_slice(&crc32c(&body).to_le_bytes());
+    forged.extend_from_slice(&offset.to_le_bytes());
+    forged.extend_from_slice(&FOOTER_MAGIC);
+
+    let r = decompress(&forged[..], io::sink(), decode_opts(1, SEALED));
+    assert!(matches!(r, Err(Error::Crypt(_))), "{r:?}");
 }
 
 #[test]
@@ -5749,6 +5891,17 @@ fn forge_grouped(head: &[u8], order: Option<&[u8]>, blocks: &[Vec<u8>]) -> Vec<u
     out
 }
 
+/// `forged` followed by the footer of `archive`, which the trailer points to where it
+/// now stands.
+fn with_footer_of(mut forged: Vec<u8>, archive: &[u8]) -> Vec<u8> {
+    let start = footer_of(archive).start as usize;
+    let offset = forged.len() as u64;
+    forged.extend_from_slice(&archive[start..archive.len() - TRAILER_LEN]);
+    forged.extend_from_slice(&offset.to_le_bytes());
+    forged.extend_from_slice(&FOOTER_MAGIC);
+    forged
+}
+
 #[test]
 fn encrypted_grouped_archives_read_the_same_everywhere() {
     let input = dealt_longreads(30);
@@ -5917,6 +6070,7 @@ fn pieces_of_an_encrypted_grouped_archive_cannot_be_moved() {
     // A forgery must fail whether or not the reads are put back in order, and in the
     // first case before anything is written.
     let refused = |a: &[u8]| {
+        let a = &with_footer_of(a.to_vec(), &archive)[..];
         for stored_order in [false, true] {
             let opts = DecodeOptions {
                 stored_order,
@@ -5931,7 +6085,7 @@ fn pieces_of_an_encrypted_grouped_archive_cannot_be_moved() {
         }
     };
     let mut out = Vec::new();
-    let whole = forge_grouped(&head, Some(&order), &blocks);
+    let whole = with_footer_of(forge_grouped(&head, Some(&order), &blocks), &archive);
     decompress(&whole[..], &mut out, decode_opts(2, SEALED)).unwrap();
     assert!(out == input);
 

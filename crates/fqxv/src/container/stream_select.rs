@@ -197,7 +197,7 @@ pub(crate) fn decompress_select<R: Read>(
 ) -> Result<Stats> {
     let opts = opts.into();
     let pool = build_pool_within(opts.threads, opts.memory)?;
-    let mut r = BufReader::new(reader);
+    let mut r = Counted::new(BufReader::new(reader));
     let header = read_header(&mut r)?;
 
     let mut out_bytes = 0u64;

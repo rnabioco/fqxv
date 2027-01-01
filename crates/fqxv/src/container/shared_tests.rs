@@ -154,6 +154,40 @@ pub(super) fn join(head: &[u8], mid: &[Vec<u8>], tail: &[u8]) -> Vec<u8> {
     [head, &mid.concat(), tail].concat()
 }
 
+/// [`join`] of pieces that are not those of `of`, with the terminator and a footer
+/// that lists the blocks among them.
+pub(super) fn refoot(of: &[u8], head: &[u8], mid: &[Vec<u8>]) -> Vec<u8> {
+    let mut footer = footer_of(of);
+    footer.groups.clear();
+    footer.stream_locs.clear();
+    footer.total_reads = 0;
+    let mut out = head.to_vec();
+    for p in mid {
+        if !is_frame(p) {
+            let n = BlockView::parse(&p[payload_of(p)]).unwrap().n_reads;
+            let offset = out.len() as u64;
+            footer.groups.push((offset, n as u32));
+            footer.stream_locs.push(
+                [StreamLoc {
+                    offset,
+                    ..StreamLoc::default()
+                }; 3],
+            );
+            footer.total_reads += n as u64;
+        }
+        out.extend_from_slice(p);
+    }
+    out.extend_from_slice(&BLOCK_MAGIC);
+    out.extend_from_slice(&0u64.to_le_bytes());
+    let offset = out.len() as u64;
+    let body = footer.body_bytes();
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32c(&body).to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&FOOTER_MAGIC);
+    out
+}
+
 #[test]
 fn round_trips_for_every_group_size() {
     for g in 1..=4 {
@@ -566,19 +600,19 @@ fn a_frame_of_another_archive_is_refused() {
 fn parity_of_any_length_is_skipped() {
     let input = files(1, 2500, 15);
     let archive = pack(&input, params());
-    let (head, mut mid, tail) = pieces(&archive);
+    let (head, mut mid, _) = pieces(&archive);
     for p in mid.iter_mut().filter(|p| is_frame(p)) {
         p.truncate(payload_of(p).end);
         p[FRAME_HEAD - 4..FRAME_HEAD].copy_from_slice(&77u32.to_le_bytes());
         p.extend_from_slice(&[0xa5; 77]);
     }
-    assert!(unpack(&join(&head, &mid, &tail)).unwrap() == input[0]);
+    assert!(unpack(&refoot(&archive, &head, &mid)).unwrap() == input[0]);
     // None, as written before there was any.
     for p in mid.iter_mut().filter(|p| is_frame(p)) {
         p.truncate(payload_of(p).end);
         p[FRAME_HEAD - 4..FRAME_HEAD].fill(0);
     }
-    assert!(unpack(&join(&head, &mid, &tail)).unwrap() == input[0]);
+    assert!(unpack(&refoot(&archive, &head, &mid)).unwrap() == input[0]);
 }
 
 #[test]

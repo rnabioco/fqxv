@@ -42,7 +42,7 @@ const BODY_HEAD: usize = 5;
 /// hostile section can make a reader allocate.
 const MAX_RECORDS: usize = 16 << 20;
 /// Longest a section can be: its records may be stored as they are.
-const MAX_SECTION: usize =
+pub(crate) const MAX_SECTION: usize =
     MAX_RECORDS + BODY_HEAD + fqxv_crypt::TAG_LEN + MAGIC_METADATA.len() + TAIL_LEN;
 
 const CODED_RAW: u8 = 0;

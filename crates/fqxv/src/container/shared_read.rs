@@ -340,13 +340,13 @@ enum Item {
     Frame(Vec<u8>),
 }
 
-/// Read the next block or frame, or `None` at the end of the region, under the rules of
+/// Read the next block or frame, or `None` at the terminator, under the rules of
 /// [`read_block`]. With `skip`, a frame's payload is passed over and comes back empty.
 fn read_item<R: Read>(r: &mut R, block: u64, frame: u32, skip: bool) -> Result<Option<Item>> {
     let mut magic = [0u8; 4];
     match r.read_exact(&mut magic) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(Error::Truncated),
         Err(e) => return Err(e.into()),
     }
     match magic {

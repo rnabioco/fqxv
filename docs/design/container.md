@@ -345,8 +345,14 @@ exception is a [grouped](#grouped-long-reads) archive, which streams only when
 asked for its reads in stored order. A
 **seeking** reader instead jumps to the EOF trailer, follows `footer_offset` back
 to the footer, and reads the row-group index directly. The terminator is what
-lets the same file serve both: the streaming reader stops before the footer, the
-seeking reader skips straight past it.
+lets the same file serve both: the streaming reader knows where the blocks end,
+the seeking reader skips straight past it.
+
+Blocks carry no ordinal, so a streaming decoder then reads the rest of the input and
+holds the footer's block count, reads per block and total reads (and, if encrypted,
+its tag) against what it decoded. Input that ends before the terminator, or a footer
+that does not match, is an error. The reads are already written by then, so the exit
+status is the signal.
 
 ## Footer index, `info`, and random access
 
@@ -435,7 +441,7 @@ requests: `RemoteArchive` fetches the footer tail with `parse_index_suffix`, the
 reads one column with `Index.stream_range` / `verify_stream` and `decode_*_bytes`
 (a custom async client can drive those primitives directly for concurrent fetches).
 Whole-archive **streaming** decode needs no index at all — it reads the blocks
-front-to-back and stops at the terminator frame — so it works over any forward byte
+front-to-back and checks the footer after the last one — so it works over any forward byte
 stream: `fqxv decompress -` (pipe in `aws s3 cp s3://… -`, `curl`, …) on the CLI,
 and `fqxv.open(file_like)` / `fqxv.remote.stream(url)` in Python.
 
