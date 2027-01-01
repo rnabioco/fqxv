@@ -312,7 +312,7 @@ fn a_standalone_frame_ends_the_loss() {
         second.push(p);
     }
     let twice = [l.mid.clone(), second].concat();
-    let archive = join(&l.head, &twice, &[]);
+    let archive = refoot(&l.archive, &l.head, &twice);
     assert!(unpack(&archive).unwrap() == [&whole[..], &whole].concat());
     let mut bad = twice;
     ruin(&mut bad[0]);
@@ -440,7 +440,10 @@ fn encrypted_archives_read_the_same_everywhere() {
         Err(Error::EncryptedArchiveNotSupported)
     ));
     let len = archive.len() as u64;
-    assert!(Index::from_suffix(&archive, len).is_err());
+    assert!(matches!(
+        Index::from_suffix(&archive, len),
+        Err(Error::EncryptedArchiveNotSupported)
+    ));
 
     // The wrong passphrase, and none.
     for password in [None, Some(&b"wrong"[..])] {
@@ -504,9 +507,8 @@ fn encrypted_pieces_cannot_be_moved() {
         let mut lost = mid.clone();
         lost.remove(i);
         let lost = join(&head, &lost, &tail);
-        // Only the footer knows about the last block.
-        let last = i + 1 == mid.len();
-        assert_eq!(open(&lost).is_ok(), last);
+        // Of the last block, only the footer knows.
+        assert!(open(&lost).is_err());
         assert!(verify(IoCursor::new(&lost), key(1)).is_err());
     }
     // A frame listed as another kind: the footer's tag covers the list.

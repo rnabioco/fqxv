@@ -308,7 +308,7 @@ where
 {
     let opts = opts.into();
     let pool = build_pool_within(opts.threads, opts.memory)?;
-    let mut r = BufReader::new(reader);
+    let mut r = Counted::new(BufReader::new(reader));
     let header = read_header(&mut r)?;
     let states = StatePool::new(&init);
     let stats = if header.flags & FLAG_GLOBAL_REORDER != 0 {
@@ -338,7 +338,7 @@ fn peek_block_reads(payload: &[u8]) -> Result<u32> {
 /// header.
 #[allow(clippy::too_many_arguments)]
 fn par_visit_plain<R, S, I, V>(
-    mut r: BufReader<R>,
+    mut r: Counted<BufReader<R>>,
     pool: &rayon::ThreadPool,
     header: &Header,
     sel: StreamSelection,
@@ -362,7 +362,9 @@ where
         ..Stats::default()
     };
     let mut base = 0u64;
+    let mut per_block = Vec::new();
     let sink = |(reads, bytes): (u64, u64)| {
+        per_block.push(reads);
         stats.reads += reads;
         stats.blocks += 1;
         stats.out_bytes += bytes;
@@ -387,6 +389,7 @@ where
             finish,
             sink,
         )?;
+        check_end(&mut r, cipher, &per_block)?;
         return Ok(stats);
     }
     decode_ordered(
@@ -417,6 +420,7 @@ where
     if let Some(o) = order {
         o.check_complete(stats.blocks)?;
     }
+    check_end(&mut r, cipher, &per_block)?;
     Ok(stats)
 }
 
@@ -470,7 +474,7 @@ where
 /// is unverifiable and skipped), then visit contiguous index ranges in
 /// parallel. `r` is positioned just past the header.
 fn par_visit_reordered<R, S, I, V>(
-    r: BufReader<R>,
+    r: Counted<BufReader<R>>,
     pool: &rayon::ThreadPool,
     header: &Header,
     sel: StreamSelection,

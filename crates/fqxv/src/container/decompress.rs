@@ -129,7 +129,7 @@ impl Opened {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode<R: Read, T: Send>(
         &self,
-        r: &mut R,
+        r: &mut Counted<R>,
         pool: &rayon::ThreadPool,
         header: &Header,
         opts: &DecodeOptions,
@@ -138,6 +138,7 @@ impl Opened {
         mut sink: impl FnMut(T) -> Result<()>,
     ) -> Result<Stats> {
         let mut stats = Stats::default();
+        let mut per_block = Vec::new();
         let sink = |(reads, block): (u64, T)| {
             if let Some(o) = &self.order {
                 o.check_block(stats.blocks, reads)?;
@@ -146,6 +147,7 @@ impl Opened {
             trace!(reads, "block decoded");
             stats.reads += reads;
             stats.blocks += 1;
+            per_block.push(reads);
             Ok(())
         };
         let cipher = self.cipher.as_ref();
@@ -173,13 +175,14 @@ impl Opened {
         if let Some(o) = &self.order {
             o.check_complete(stats.blocks)?;
         }
+        check_end(r, cipher, &per_block)?;
         Ok(stats)
     }
 }
 
 /// [`decode_grouped`], writing the reads to `writer` as FASTQ.
 fn write_grouped<R: Read, W: Write>(
-    r: &mut R,
+    r: &mut Counted<R>,
     pool: &rayon::ThreadPool,
     order: &ReadOrder,
     cipher: Option<&fqxv_crypt::ArchiveCipher>,
@@ -202,7 +205,7 @@ fn write_grouped<R: Read, W: Write>(
 /// read-order frame. Nothing is emitted until every block has been decoded and
 /// checked. Returns the read and block counts.
 pub(crate) fn decode_grouped<R: Read>(
-    r: &mut R,
+    r: &mut Counted<R>,
     pool: &rayon::ThreadPool,
     order: &ReadOrder,
     cipher: Option<&fqxv_crypt::ArchiveCipher>,
@@ -212,6 +215,7 @@ pub(crate) fn decode_grouped<R: Read>(
 ) -> Result<Stats> {
     let mut stats = Stats::default();
     let mut restorer = Restorer::new(&opts.spool, cipher.is_some());
+    let mut per_block = Vec::new();
     decode_ordered(
         r,
         pool,
@@ -228,12 +232,14 @@ pub(crate) fn decode_grouped<R: Read>(
         |(reads, framed)| {
             order.check_block(stats.blocks, reads)?;
             restorer.push(&framed)?;
+            per_block.push(reads);
             stats.reads += reads;
             stats.blocks += 1;
             Ok(())
         },
     )?;
     order.check_complete(stats.blocks)?;
+    check_end(r, cipher, &per_block)?;
     restorer.finish(order, emit)?;
     Ok(stats)
 }
@@ -289,7 +295,7 @@ fn decompress_blocks<R: Read, W: Write>(
 ) -> Result<Stats> {
     let pool = build_pool_within(opts.threads, opts.memory)?;
     let batch = pool.current_num_threads().max(1);
-    let mut r = BufReader::new(reader);
+    let mut r = Counted::new(BufReader::new(reader));
     let header = read_header(&mut r)?;
     // Whole-file globally-clustered reorder (both keep-order modes) uses a
     // distinct layout — two stream partitions and, with keep-order, a global
@@ -524,7 +530,7 @@ pub fn decompress_split<R: Read, W: Write>(
     tracing::Span::current().record("threads", opts.threads);
     let pool = build_pool_within(opts.threads, opts.memory)?;
     let batch = pool.current_num_threads().max(1);
-    let mut r = BufReader::new(reader);
+    let mut r = Counted::new(BufReader::new(reader));
     let header = read_header(&mut r)?;
     let g = header.group_size as usize;
     if writers.len() != g {

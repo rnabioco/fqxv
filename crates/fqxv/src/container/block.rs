@@ -2227,23 +2227,22 @@ pub(crate) fn split_fastq_of(
     Ok((n_reads as u64, outs))
 }
 
-/// Read one framed, CRC-checked block, or `None` at the terminator / a clean EOF.
+/// Read one framed, CRC-checked block, or `None` at the terminator.
 /// `index` names the block in any corruption error.
 ///
 /// The frame is `[4 BLOCK_MAGIC][8 payload_len][4 crc32c(payload)][payload]`. A
 /// zero-length block (magic + `len == 0`) is the terminator that separates the
 /// block region from the footer, so a streaming (non-seekable) decoder stops here
-/// without reading into the footer. A clean EOF (no bytes, or a partial marker) is
-/// also treated as the end, which keeps truncated pre-footer streams decoding what
-/// they can. The CRC is verified before the payload is handed to the entropy
+/// without reading into the footer; [`check_end`] reads that once all blocks are
+/// decoded. Input that ends before the terminator is [`Error::Truncated`]. The CRC is verified before the payload is handed to the entropy
 /// decoders so corruption surfaces as a clean [`Error::Corrupt`] rather than
 /// garbage output.
 pub(crate) fn read_block<R: Read>(r: &mut R, index: u64) -> Result<Option<Vec<u8>>> {
     let mut magic = [0u8; BLOCK_MAGIC.len()];
     match r.read_exact(&mut magic) {
         Ok(()) => {}
-        // No marker (or only a partial one) left: a clean end of the block region.
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        // The terminator never came.
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(Error::Truncated),
         Err(e) => return Err(e.into()),
     }
     if magic != BLOCK_MAGIC {

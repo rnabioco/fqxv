@@ -97,9 +97,9 @@ trailer (at EOF):
 
 The on-disk format is versioned `major.minor` (currently **1.0**, independent of
 the crate version). A reader refuses an archive whose **major** differs from its
-own — that archive is wire-incompatible — but tolerates a newer **minor**, since a
-minor bump only adds backward-compatible things (a skippable header extension
-record, or a new optional codec gated by a `required_features` bit). See
+own — that archive is wire-incompatible — but tolerates a newer **minor**, which is
+informational: whatever an older reader cannot handle is refused by a
+`required_features` bit, a critical extension tag or an unknown method byte. See
 [Versioning and evolution policy](#versioning-and-evolution-policy) for what
 warrants which.
 
@@ -345,8 +345,14 @@ exception is a [grouped](#grouped-long-reads) archive, which streams only when
 asked for its reads in stored order. A
 **seeking** reader instead jumps to the EOF trailer, follows `footer_offset` back
 to the footer, and reads the row-group index directly. The terminator is what
-lets the same file serve both: the streaming reader stops before the footer, the
-seeking reader skips straight past it.
+lets the same file serve both: the streaming reader knows where the blocks end,
+the seeking reader skips straight past it.
+
+Blocks carry no ordinal, so a streaming decoder then reads the rest of the input and
+holds the footer's block count, reads per block and total reads (and, if encrypted,
+its tag) against what it decoded. Input that ends before the terminator, or a footer
+that does not match, is an error. The reads are already written by then, so the exit
+status is the signal.
 
 ## Footer index, `info`, and random access
 
@@ -435,7 +441,7 @@ requests: `RemoteArchive` fetches the footer tail with `parse_index_suffix`, the
 reads one column with `Index.stream_range` / `verify_stream` and `decode_*_bytes`
 (a custom async client can drive those primitives directly for concurrent fetches).
 Whole-archive **streaming** decode needs no index at all — it reads the blocks
-front-to-back and stops at the terminator frame — so it works over any forward byte
+front-to-back and checks the footer after the last one — so it works over any forward byte
 stream: `fqxv decompress -` (pipe in `aws s3 cp s3://… -`, `curl`, …) on the CLI,
 and `fqxv.open(file_like)` / `fqxv.remote.stream(url)` in Python.
 
@@ -896,9 +902,10 @@ version changes only when the bytes on disk do.
 The format has four escalating ways to add something, and the choice is decided by
 one question: *what must an old reader do when it meets this?*
 
-- **Minor bump alone** — the old reader may ignore it and still decode every byte
-  correctly. This covers a new **non-critical** extension record and nothing else.
-  Old readers skip the record; the minor is informational (nothing branches on it).
+- **A non-critical extension record** — the old reader may ignore it and still
+  decode every byte correctly. Old readers skip the record. This needs no minor
+  bump: the extension region is self-describing, and the minor is informational
+  (nothing branches on it).
   The per-member slot labels (tag `0x01`) are the worked example: they change only
   what `decompress_split` *names* its outputs, so an archive that carries them
   decodes to identical reads on a reader that has never heard of them. The
@@ -967,7 +974,7 @@ plausible-looking newer archive now stops at a clear error instead of being
 mis-read as valid.
 
 **On major bumps.** A major bump is a last resort. The extension mechanisms are
-sized so it should not be needed: 53 unused `required_features` bits, a TLV
+sized so it should not be needed: 52 unused `required_features` bits, a TLV
 extension region that can hold up to 64 KiB of skippable or critical header
 records, and 248 unused sequence method-byte values. Between them, foreseeable
 evolution — new codecs, new metadata, new whole-file structures — fits inside
