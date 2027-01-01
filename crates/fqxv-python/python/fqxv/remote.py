@@ -43,17 +43,14 @@ going through groups in order fetches each part once. A client driving the primi
 itself uses ``fqxv.SequenceReader``.
 
 The globally-reordered layout (``--order any`` or ``shuffle`` with ``--no-rescue``, and
-without it up to release 0.8) has no footer index and cannot be projected; :func:`fqxv.parse_index_suffix` raises for it. An encrypted archive
-also cannot be projected — whole-block encryption means a single stream can't be
-decrypted without its whole block — but the error is less precise here than for
-:func:`fqxv.open_index` (which reads the header first and raises a clear "archive
-is encrypted" error): :func:`fqxv.parse_index_suffix` is IO-free and never sees the
-header, so on an encrypted archive it just fails the footer's own checksum and
-raises a generic ``fqxv.FqxvError``. :class:`RemoteArchive.open` (and so
+without it up to release 0.8) has no footer index and cannot be projected;
+:func:`fqxv.parse_index_suffix` raises for it. It raises for an encrypted archive too,
+as :func:`fqxv.open_index` does: whole-block encryption means a single stream can't be
+decrypted without its whole block. :class:`RemoteArchive.open` (and so
 :func:`open_index`/:func:`read_names`/:func:`read_sequences`/:func:`read_qualities`
-here) go through that IO-free path. Use :func:`stream` / :func:`download` with
-``password=`` instead for an encrypted archive — those decode the whole archive
-and support encryption.
+here) goes through :func:`fqxv.parse_index_suffix`. Use :func:`stream` /
+:func:`download` with ``password=`` instead for an encrypted archive — those decode the
+whole archive and support encryption.
 """
 
 from __future__ import annotations

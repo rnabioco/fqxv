@@ -440,7 +440,10 @@ fn encrypted_archives_read_the_same_everywhere() {
         Err(Error::EncryptedArchiveNotSupported)
     ));
     let len = archive.len() as u64;
-    assert!(Index::from_suffix(&archive, len).is_err());
+    assert!(matches!(
+        Index::from_suffix(&archive, len),
+        Err(Error::EncryptedArchiveNotSupported)
+    ));
 
     // The wrong passphrase, and none.
     for password in [None, Some(&b"wrong"[..])] {

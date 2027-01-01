@@ -146,15 +146,10 @@ impl Index {
     /// suffix does not reach back to the footer start, returns
     /// [`SuffixParse::NeedAtLeast`] with the exact tail length to refetch.
     ///
-    /// **Encrypted archives**: this is IO-free by design — it never reads the
-    /// header, only the tail — so it has no way to know an archive is encrypted
-    /// before parsing its footer, unlike [`Index::read`]. An encrypted archive's
-    /// footer carries an extra 16-byte authentication tag this parser doesn't
-    /// know to expect, so its size matches no layout and this returns
-    /// [`Error::Malformed`] rather than the
-    /// clearer [`Error::EncryptedArchiveNotSupported`] `Index::read` gives. This
-    /// is a known, accepted rough edge of the suffix-only path; callers that can
-    /// fetch the header first should use [`Index::read`] to get the precise error.
+    /// Returns [`Error::EncryptedArchiveNotSupported`] for an encrypted archive, as
+    /// [`Index::read`] does. This never reads the header, so it tells one by its footer:
+    /// the CRC holds and the footer has a known shape once the 16-byte authentication
+    /// tag of an encrypted archive is taken out.
     pub fn from_suffix(suffix: &[u8], file_len: u64) -> Result<SuffixParse> {
         if suffix.len() as u64 > file_len {
             return Err(Error::Malformed("suffix longer than the archive"));
@@ -173,7 +168,16 @@ impl Index {
         }
         let start = (footer_offset - suffix_start) as usize;
         let end = (body_end - suffix_start) as usize;
-        let footer = parse_footer_body(&suffix[start..end], footer_offset, false)?;
+        let body = &suffix[start..end];
+        let footer = parse_footer_body(body, footer_offset, false).map_err(|e| {
+            if matches!(e, Error::Malformed(_))
+                && parse_footer_body(body, footer_offset, true).is_ok()
+            {
+                Error::EncryptedArchiveNotSupported
+            } else {
+                e
+            }
+        })?;
         Ok(SuffixParse::Parsed(Index::from_footer(footer)?))
     }
 
