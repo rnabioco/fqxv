@@ -191,6 +191,9 @@ Notes and limits:
   output file is written, when the archive is damaged and no reads could be recovered.
 - **A truncated file** has lost the index at its end. The remaining blocks are still found
   and recovered, but the number of missing reads cannot be known.
+- **A damaged header** is read from a second copy near the end of the archive. Archives
+  written before 0.14 have none, and the `--renumber` layout that has no footer has none
+  either.
 - **Archives of short reads made by default** store a reference that their blocks share.
   `fqxv` can repair a short run of damage in it. If part of it is lost beyond repair, the
   blocks that need that part are skipped, which can be all that follow.

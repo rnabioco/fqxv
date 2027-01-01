@@ -41,10 +41,11 @@ pub(crate) fn check_end<R: Read>(
     const DIFFERS: Error = Error::Malformed(
         "the footer does not match the blocks: the archive has data missing, repeated or added",
     );
-    // The metadata section, the footer and the trailer. Bounded, so that endless input
+    // The header copy, the metadata section, the footer and the trailer. Bounded, so that endless input
     // behind a terminator is not all held.
-    let cap = (metadata::MAX_SECTION + FOOTER_GROUP_BYTES * reads.len() + TRAILER_LEN) as u64
-        + MAX_FRAME_ENTRIES;
+    let sections = MAX_HEADER_COPY + metadata::MAX_SECTION;
+    let cap =
+        (sections + FOOTER_GROUP_BYTES * reads.len() + TRAILER_LEN) as u64 + MAX_FRAME_ENTRIES;
     let start = r.pos;
     let mut rest = Vec::new();
     r.take(cap + 1).read_to_end(&mut rest)?;

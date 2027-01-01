@@ -566,13 +566,15 @@ impl FooterIndex {
 /// passphrase detect a tail-truncation attack that drops only the trailing
 /// blocks behind a forged terminator+footer (position-bound block AAD alone
 /// catches only *interior* reordering/truncation; see `docs/design/encryption.md`).
-/// `metadata`, if any, goes between the terminator and the footer.
+/// A copy of `header`, the bytes at the start of the archive, and `metadata`, if any, go
+/// between the terminator and the footer.
 /// `footer_crc` covers the tag too, so the tag's own bytes stay bit-rot-protected
 /// exactly like the rest of the body.
 pub(crate) fn write_footer<W: Write>(
     w: &mut CrcWriter<W>,
     index: &FooterIndex,
     total_reads: u64,
+    header: &[u8],
     metadata: Option<&MetadataSource>,
     cipher: Option<&fqxv_crypt::ArchiveCipher>,
 ) -> Result<u64> {
@@ -580,10 +582,12 @@ pub(crate) fn write_footer<W: Write>(
     // scan-based recovery treats it like any other boundary. Fed through the tee.
     w.write_all(&BLOCK_MAGIC)?;
     w.write_all(&0u64.to_le_bytes())?;
-    // Past the terminator, where only a reader that looks for it will see it.
+    // Past the terminator, where only a reader that looks for them will see them.
+    let header_copy = header_copy_section(header);
+    w.write_all(&header_copy)?;
     let metadata = metadata_section(metadata, cipher)?;
     w.write_all(&metadata)?;
-    let before_footer = (BLOCK_MAGIC.len() + 8 + metadata.len()) as u64;
+    let before_footer = (BLOCK_MAGIC.len() + 8 + header_copy.len() + metadata.len()) as u64;
     let footer_offset = index.offset + before_footer;
 
     if index

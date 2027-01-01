@@ -160,9 +160,9 @@ impl QualityTable {
     }
 
     /// Everything the table adds to a plain-layout archive: the frames, the header
-    /// record and the footer entry.
+    /// record and its copy, and the footer entry.
     pub(crate) fn overhead(&self) -> usize {
-        self.frames_len() + QUALITY_TABLE_EXT_BYTES + FOOTER_TABLE_BYTES
+        self.frames_len() + 2 * QUALITY_TABLE_EXT_BYTES + FOOTER_TABLE_BYTES
     }
 
     /// What it adds to a clustered-layout archive, which has no footer.

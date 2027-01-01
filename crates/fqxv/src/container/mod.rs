@@ -108,9 +108,12 @@
 //!   [ ] block payload
 //! [4] BLOCK_MAGIC  [8] 0  (zero-length terminator frame: a streaming, non-seekable
 //!         decoder stops here; seekable readers jump to the footer via the trailer)
+//! header copy section, for recovery when the header is damaged; not needed to decode,
+//!   and absent before 0.14. The bytes are described in `header_copy.rs`.
 //! source metadata section (present iff the header has tag 0x02; not needed to decode):
 //!   what the archive was made from and the user's JSON. The bytes are described in
-//!   `metadata.rs`. In the reorder layout it follows the `output_digest` frame.
+//!   `metadata.rs`. In the reorder layout, which has no header copy, it follows the
+//!   `output_digest` frame.
 //! footer (row-group index — lets `inspect`/random access seek, not scan):
 //!   [4] n_row_groups (LE)
 //!   per row group: [8] byte_offset (LE, points at the group's frame marker)
@@ -216,6 +219,7 @@ mod end;
 mod estimate;
 mod format;
 mod grouped;
+mod header_copy;
 mod input;
 mod inspect;
 mod memory;
@@ -252,6 +256,7 @@ pub(crate) use compress::*;
 pub(crate) use end::*;
 pub(crate) use format::*;
 pub(crate) use grouped::*;
+pub(crate) use header_copy::*;
 pub(crate) use input::*;
 pub(crate) use inspect::*;
 pub(crate) use memory::*;
@@ -295,7 +300,7 @@ pub(crate) use decompress::{
 };
 pub use estimate::{Estimate, estimate};
 pub use grouped::decode_read_order;
-pub use inspect::{ContentStats, Info, Platform, QUAL_MAX, inspect, peek};
+pub use inspect::{ContentStats, Info, Platform, QUAL_MAX, inspect, peek, peek_recover};
 pub use metadata::{Checksum, Metadata, MetadataSource, SourceFile, read_metadata};
 pub use preset::{MAX_SHARED_SPOT, member_labels};
 pub use project::{EstimateSource, Projection, estimate_compressed, estimate_compressed_sampled};

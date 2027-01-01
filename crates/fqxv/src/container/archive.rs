@@ -21,6 +21,8 @@ pub(crate) struct Archive<'a, W: Write> {
     /// The reference frames so far, in a shared-reference layout.
     pub(crate) chain: Chain,
     metadata: Option<&'a MetadataSource>,
+    /// The header as written, for its second copy.
+    header: Vec<u8>,
     cipher: Option<&'a fqxv_crypt::ArchiveCipher>,
 }
 
@@ -39,9 +41,17 @@ impl<'a, W: Write> Archive<'a, W> {
         assert_eq!(params.encrypt.is_some(), seal.is_some());
         let mut out = CrcWriter::new(BufWriter::new(writer));
         let encryption = seal.map(|s| &s.1);
+        let mut header = Vec::new();
         let header_len = write_header(
-            &mut out, params, group_size, platform, encryption, features, table,
+            &mut header,
+            params,
+            group_size,
+            platform,
+            encryption,
+            features,
+            table,
         )?;
+        out.write_all(&header)?;
         let mut index = FooterIndex::new_at(header_len);
         if let Some(t) = table {
             t.write_frames(&mut out)?;
@@ -58,6 +68,7 @@ impl<'a, W: Write> Archive<'a, W> {
             index,
             chain: Chain::default(),
             metadata: params.metadata.as_ref(),
+            header,
             cipher: seal.map(|s| &s.0),
         })
     }
@@ -90,7 +101,14 @@ impl<'a, W: Write> Archive<'a, W> {
     /// Write the footer.
     pub(crate) fn finish(mut self) -> Result<Stats> {
         let (index, reads) = (&self.index, self.stats.reads);
-        write_footer(&mut self.out, index, reads, self.metadata, self.cipher)?;
+        write_footer(
+            &mut self.out,
+            index,
+            reads,
+            &self.header,
+            self.metadata,
+            self.cipher,
+        )?;
         self.out.flush()?;
         self.stats.out_bytes = self.out.written();
         Ok(self.stats)

@@ -700,7 +700,9 @@ fn literals_may_come_chunks_ahead() {
         platform: Platform::Illumina,
         required_features: crate::feature::SHARED_REFERENCE,
     };
-    let at = write_header_prefix(&mut out, &prefix, &[]).unwrap();
+    let mut header = Vec::new();
+    let at = write_header_prefix(&mut header, &prefix, &[]).unwrap();
+    out.write_all(&header).unwrap();
     let mut index = FooterIndex::new_at(at);
     let (mut stats, mut chain) = (Stats::default(), Chain::default());
     let mut pieces = Vec::new();
@@ -729,7 +731,7 @@ fn literals_may_come_chunks_ahead() {
         let payload = join_block_payload(&digests, b.n_reads(), &names, &seq, &qual).unwrap();
         write_block(&mut out, b.n_reads(), payload, st, ix, None).unwrap();
     }
-    write_footer(&mut out, &index, stats.reads, None, None).unwrap();
+    write_footer(&mut out, &index, stats.reads, &header, None, None).unwrap();
     for threads in [1, 4] {
         let mut got = Vec::new();
         decompress(&archive[..], &mut got, threads).unwrap();
