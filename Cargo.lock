@@ -738,6 +738,7 @@ dependencies = [
 name = "fqxv-range"
 version = "0.13.1"
 dependencies = [
+ "fqxv-bytes",
  "proptest",
  "thiserror",
 ]

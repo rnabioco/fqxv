@@ -30,8 +30,9 @@
 //! assert_eq!(out_seq, seq);
 //! ```
 
-use fqxv_bytes::{ReaderError, read_lens, write_lens, write_varint};
+use fqxv_bytes::{ReaderError, write_lens, write_varint};
 use fqxv_dna::{BASE_LUT, SYM2BASE};
+use fqxv_range::lens;
 use fqxv_range::{Decoder, Encoder, OVERRUN_CHECK, prefetch};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use thiserror::Error;
@@ -469,6 +470,15 @@ pub fn encode_until(
     Ok((out.len() <= limit.load(Relaxed)).then_some(out))
 }
 
+/// A stream from [`encode`] of reads of `lens`, with those lengths in `form`, which
+/// only a reader of the container's `CODED_LENS` feature takes. Use
+/// [`lens::Form::Coded`]: a sequence stream is where the lengths are kept.
+#[must_use]
+pub fn recode_lens(stream: Vec<u8>, lens: &[u32], form: lens::Form) -> Vec<u8> {
+    // Version, order and the two of the hashed tier come first.
+    lens::replace(stream, 4, lens, form)
+}
+
 /// How many bases a stream of one read states it holds, without decoding them.
 ///
 /// # Errors
@@ -481,7 +491,7 @@ pub fn stated_bases(src: &[u8]) -> Result<usize> {
     if ByteReader::new(r.rest()).varint()? != 1 {
         return Err(Error::Malformed("not a stream of one read"));
     }
-    let lens = read_lens(&mut r)?;
+    let lens = lens::read(&mut r, usize::MAX, None)?;
     lens.first()
         .map(|&l| l as usize)
         .ok_or(Error::Malformed("not a stream of one read"))
@@ -529,7 +539,7 @@ pub fn decode_bounded(
     if stated > max_reads as u64 {
         return Err(Error::Malformed("more reads than expected"));
     }
-    let lens = read_lens(&mut r)?;
+    let lens = lens::read(&mut r, max_reads, None)?;
     let exceptions = read_exceptions(&mut r)?;
 
     let payload_len = r.rest().len();

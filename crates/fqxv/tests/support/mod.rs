@@ -218,6 +218,30 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
             "multiblock",
         ],
     ),
+    // Coded read lengths, in each sequence method that holds them and in quality.
+    (
+        "lens_orderk",
+        &[
+            "lens_feature",
+            "seq:0",
+            "seq_lens:2",
+            "qual_lens:3",
+            "multiblock",
+        ],
+    ),
+    (
+        "lens_shared",
+        &[
+            "lens_feature",
+            "shared_reference",
+            "seq:6",
+            "qual_lens:3",
+            "group:2",
+        ],
+    ),
+    ("lens_reorder", &["lens_feature", "reorder", "qual_lens:2"]),
+    ("lens_match", &["lens_feature", "seq:5", "qual_lens:3"]),
+    ("lens_graph", &["lens_feature", "seq:7", "qual_lens:3"]),
     // Encryption.
     ("encrypted", &["encrypted", "ext:0x81"]),
     (
@@ -343,7 +367,24 @@ impl<'a> Cur<'a> {
 /// Quality stream: `[version][binning][mode][k][syms; k]`, then for the chunked
 /// modes a qtable (mode 6 only) and the chunk variant. Mode 7 has a tree tag, the
 /// context buckets, then the chunk variant and segment count.
+/// The form of the read lengths in a quality stream that has some other than plain.
+fn lens_traits(q: &[u8], out: &mut BTreeSet<String>) {
+    if fqxv_fqzcomp::lens_elsewhere(q) {
+        out.insert("qual_lens:3".to_string());
+        return;
+    }
+    // A short-read stream: `[version][binning][mode 0][k][k symbols][reads][form]`.
+    if q.get(..3).is_some_and(|h| h[0] == 2 && h[2] == 0) {
+        let mut at = 4 + usize::from(q[3]);
+        fqxv_bytes::read_varint(q, &mut at).expect("read count");
+        if q[at] > 1 {
+            out.insert(format!("qual_lens:{}", q[at]));
+        }
+    }
+}
+
 fn quality_traits(q: &[u8], out: &mut BTreeSet<String>) {
+    lens_traits(q, out);
     // Coded from the archive's quality table: `[0x40][8 table digest][1 group]`.
     if q[0] == 0x40 {
         out.insert("qual:static".to_string());
@@ -484,6 +525,9 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
     if features & 2048 != 0 {
         out.insert("tails_feature".to_string());
     }
+    if features & 4096 != 0 {
+        out.insert("lens_feature".to_string());
+    }
     if features & 512 != 0 {
         out.insert("matched_feature".to_string());
     }
@@ -576,6 +620,12 @@ pub(crate) fn traits(a: &[u8]) -> BTreeSet<String> {
         let seq_len = p.u32();
         let seq = p.take(seq_len);
         out.insert(format!("seq:{}", seq[0]));
+        // Order-k and graph streams: `[method][4 bytes][reads][form]`.
+        if matches!(seq[0], 0 | 7) {
+            let mut at = 5;
+            fqxv_bytes::read_varint(seq, &mut at).expect("read count");
+            out.insert(format!("seq_lens:{}", seq[at]));
+        }
         // Order-k: `[method][version][k][hash order][hash bits]`.
         if seq[0] == 0 && seq[3] != 0 {
             out.insert("seq_hashed".to_string());

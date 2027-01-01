@@ -19,4 +19,9 @@ fuzz_target!(|data: &[u8]| {
     for n in [64usize, 4096, SEQ.len()] {
         let _ = decode(&SEQ[..n]);
     }
+    // A stream that stores no read lengths takes those of the sequence: reads of 64.
+    for n in [64usize, 4096] {
+        let lens = vec![64; n / 64];
+        let _ = fqxv_fqzcomp::decode_with_lens(data, &SEQ[..n], Some(&lens), 1 << 20);
+    }
 });

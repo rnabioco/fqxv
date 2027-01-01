@@ -22,10 +22,10 @@ pub use container::{
     SharedReference, SourceFile, SpoolOptions, Stats, Stream, StreamSelection, SuffixParse,
     Verdict, VerifyCheck, VerifyReport, compress, compress_auto, compress_interleaved,
     compress_multi, content_stats, decode_block_contents, decode_block_contents_with_table,
-    decode_names, decode_quality, decode_quality_with_seq, decode_quality_with_table,
-    decode_read_order, decode_sequence, decompress, decompress_fasta, decompress_records,
-    decompress_records_par, decompress_records_par_select, decompress_records_select,
-    decompress_recover, decompress_split, estimate, estimate_compressed,
+    decode_names, decode_quality, decode_quality_with_lens, decode_quality_with_seq,
+    decode_quality_with_table, decode_read_order, decode_sequence, decompress, decompress_fasta,
+    decompress_records, decompress_records_par, decompress_records_par_select,
+    decompress_records_select, decompress_recover, decompress_split, estimate, estimate_compressed,
     estimate_compressed_sampled, expected_reads, inspect, member_labels, peek,
     quality_needs_matches, quality_needs_sequence, quality_needs_table, read_metadata, spot_name,
     valid_name_prefix, verify, verify_quick, verify_report, verify_roundtrip,
@@ -175,6 +175,11 @@ pub mod feature {
     /// each other where they overlap. A reader without this would refuse such a chunk as
     /// damaged; the bit has it ask for an upgrade.
     pub const READ_TAILS: u64 = 1 << 11;
+    /// Variable read lengths may be entropy-coded in sequence methods 0, 5 and 7, and
+    /// left out of quality streams, which then take them from the block's sequence
+    /// (in the globally reordered layout they are coded there too). A reader without
+    /// this would take either form for reads of one length.
+    pub const CODED_LENS: u64 = 1 << 12;
 }
 
 /// The union of every [`feature`] bit this build understands. A `required_features`
@@ -191,7 +196,8 @@ pub const KNOWN_FEATURES: u64 = feature::GLOBAL_REFERENCE
     | feature::NAME_UNITS
     | feature::QUALITY_MATCH
     | feature::SEQUENCE_GRAPH
-    | feature::READ_TAILS;
+    | feature::READ_TAILS
+    | feature::CODED_LENS;
 
 /// Errors returned by the archiver.
 #[derive(Debug, Error)]

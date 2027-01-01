@@ -618,9 +618,10 @@ pub(crate) fn code_adaptive(
     lens: &[u32],
     quals: &[u8],
     binning: QualityBinning,
+    coded_lens: Option<u8>,
 ) -> Result<Vec<u8>> {
     let coded = timed(0, || fqxv_fqzcomp::encode(lens, quals, binning))?;
-    Ok(coded)
+    Ok(lens_left_out(coded, lens, coded_lens))
 }
 
 /// The quality stream of a block from the archive's table, if it has one.
@@ -655,6 +656,8 @@ pub(crate) struct EitherWay<'a> {
     pub(crate) table: Option<&'a QualityTable>,
     /// Reads in a spot.
     pub(crate) group: usize,
+    /// [`Params::coded_lens`], for the adaptive stream.
+    pub(crate) coded_lens: Option<u8>,
     /// Both ways side by side. For few blocks: many keep every thread busy as it is, and
     /// then a thread that waits for one takes up another.
     pub(crate) at_once: bool,
@@ -686,7 +689,7 @@ pub(crate) fn code_either(
     how: &EitherWay<'_>,
     binning: QualityBinning,
 ) -> Result<EitherQuality> {
-    let adaptive = || code_adaptive(&b.lens, &b.qual, binning);
+    let adaptive = || code_adaptive(&b.lens, &b.qual, binning, how.coded_lens);
     let Some(table) = how.table else {
         return Ok(EitherQuality::new(adaptive()?, None));
     };
@@ -864,7 +867,7 @@ pub(crate) fn decode_clustered_quality(
         return pool.install(|| {
             payloads
                 .par_iter()
-                .map(|p| Ok(decode_block_quality(p, &[])?))
+                .map(|p| Ok(decode_block_quality(p, &[], None)?))
                 .collect()
         });
     }
@@ -904,7 +907,7 @@ pub(crate) fn decode_clustered_quality(
             .enumerate()
             .map(|(b, p)| {
                 if !is_static(p) {
-                    return Ok(decode_block_quality(p, &[])?);
+                    return Ok(decode_block_quality(p, &[], None)?);
                 }
                 let range = starts[b]..starts[b] + block_reads[b];
                 let mut lens = Vec::with_capacity(range.len());

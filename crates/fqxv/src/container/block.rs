@@ -574,13 +574,29 @@ fn tile_candidate(
 /// The match-model candidate (see [`SEQ_METHOD_MATCH`]), or `None` for a block with
 /// more bases than one of its streams can hold. `FQXV_SEQ_NO_MATCH` disables it, for
 /// A/B measurement and for tests that need a layout it would otherwise win.
-fn match_candidate(lens: &[u32], seq: &[u8]) -> Result<Option<Vec<u8>>> {
+fn match_candidate_plain(lens: &[u32], seq: &[u8]) -> Result<Option<Vec<u8>>> {
     if seq.len() > fqxv_seq::matchcm::MAX_BASES || std::env::var_os("FQXV_SEQ_NO_MATCH").is_some() {
         return Ok(None);
     }
     let mut out = vec![SEQ_METHOD_MATCH];
     out.extend_from_slice(&fqxv_seq::matchcm::encode(lens, seq)?);
     Ok(Some(out))
+}
+
+/// [`match_candidate`] with the lengths as `params` have them.
+fn match_candidate(lens: &[u32], seq: &[u8], params: &Params) -> Result<Option<Vec<u8>>> {
+    Ok(match_candidate_plain(lens, seq)?.map(|s| {
+        recode_tagged(s, |s| {
+            fqxv_seq::matchcm::recode_lens(s, lens, params.sequence_lens())
+        })
+    }))
+}
+
+/// `stream` past its method byte put through `recode`.
+fn recode_tagged(mut stream: Vec<u8>, recode: impl FnOnce(Vec<u8>) -> Vec<u8>) -> Vec<u8> {
+    let coded = stream.split_off(1);
+    stream.extend_from_slice(&recode(coded));
+    stream
 }
 
 /// Whether to code the k-mer graph candidate (see [`SEQ_METHOD_GRAPH`]).
@@ -613,7 +629,9 @@ fn graph_candidate(
         fqxv_seq::graphcm::encode_in_one_lane
     };
     let mut out = vec![SEQ_METHOD_GRAPH];
-    out.extend_from_slice(&encode(lens, seq)?);
+    let coded = encode(lens, seq)?;
+    let form = params.sequence_lens();
+    out.extend_from_slice(&fqxv_seq::graphcm::recode_lens(coded, lens, form));
     Ok(Some(out))
 }
 
@@ -744,7 +762,22 @@ impl OrderK {
         }
         let (k, order) = (usize::from(params.seq_order), usize::from(order));
         let bits = u32::from(bits);
-        Ok(fqxv_seq::encode_until(lens, seq, k, order, bits, limit)?)
+        let form = params.sequence_lens();
+        if form == LensForm::Plain {
+            return Ok(fqxv_seq::encode_until(lens, seq, k, order, bits, limit)?);
+        }
+        // The limit is for the stream as it is kept, which has the shorter lengths: no
+        // longer than this past it before they are put in.
+        let spare = lens.len().saturating_mul(5);
+        let loose = AtomicUsize::new(
+            limit
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(spare),
+        );
+        let coded = fqxv_seq::encode_until(lens, seq, k, order, bits, &loose)?;
+        Ok(coded
+            .map(|c| fqxv_seq::recode_lens(c, lens, form))
+            .filter(|c| c.len() <= limit.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     fn smaller(plain: Option<Vec<u8>>, hashed: Option<Vec<u8>>) -> Result<Self> {
@@ -846,7 +879,7 @@ pub(crate) fn narrow_by_sample(
     let lens = &lens[..lens.len() / 4];
     let seq = &seq[..lens.iter().map(|&l| l as usize).sum()];
     let size = |c: Option<Vec<u8>>| c.map(|c| c.len());
-    let matched = size(match_candidate(lens, seq)?);
+    let matched = size(match_candidate(lens, seq, params)?);
     let overlap = size(overlap_candidate(lens, seq, platform, contenders.overlap)?);
     let tile = size(tile_candidate(
         lens,
@@ -909,7 +942,7 @@ impl PlainCandidates {
                 contenders,
             });
         }
-        let matched = match_candidate(lens, seq)?;
+        let matched = match_candidate(lens, seq, params)?;
         Self::encode_with(lens, seq, params, platform, contenders, against, matched)
     }
 
@@ -1235,6 +1268,7 @@ impl SharedProbe {
         seq: &[u8],
         platform: Platform,
         reference: &fqxv_lroverlap::Reference,
+        params: &Params,
     ) -> Result<Self> {
         let against = shared_ref_stream(lens, seq, platform, reference)?;
         if std::env::var_os("FQXV_DIAG_SEQ").is_some() {
@@ -1247,7 +1281,7 @@ impl SharedProbe {
                 against.len() as f64 * 8.0 / bases as f64,
             );
         }
-        let matched = match_candidate(lens, seq)?;
+        let matched = match_candidate(lens, seq, params)?;
         Ok(Self { against, matched })
     }
 
@@ -1316,7 +1350,7 @@ pub(crate) fn encode_sequence_stream_shared(
     reference: &fqxv_lroverlap::Reference,
     contenders: Contenders,
 ) -> Result<(Vec<u8>, Vec<u8>, Contenders)> {
-    SharedProbe::encode(lens, seq, platform, reference)?
+    SharedProbe::encode(lens, seq, platform, reference, params)?
         .into_both(lens, seq, params, platform, contenders)
 }
 
@@ -1499,14 +1533,24 @@ fn encode_quality(
     } else {
         fqxv_fqzcomp::encode_seq_chunked_binmix
     };
-    encode(
+    let coded = encode(
         &b.lens,
         &b.qual,
         &b.seq,
         params.quality_binning,
         try_quantizer,
         chunking,
-    )
+    )?;
+    Ok(lens_left_out(coded, &b.lens, params.coded_lens))
+}
+
+/// A quality stream of a block whose sequence stream has its reads in the same order:
+/// without their lengths, if `coded_lens` ([`Params::coded_lens`]) says so.
+pub(crate) fn lens_left_out(coded: Vec<u8>, lens: &[u32], coded_lens: Option<u8>) -> Vec<u8> {
+    match coded_lens {
+        Some(1..) => fqxv_fqzcomp::recode_lens(coded, lens, LensForm::Elsewhere),
+        _ => coded,
+    }
 }
 
 /// Whether a block of these reads will have its quality coded in mode 7.
@@ -1883,12 +1927,14 @@ const MAX_BLOCK_QUALS: usize = 2 * super::compress::GRAPH_BLOCK_SEQ_BYTES;
 const _: () = assert!(MAX_BLOCK_QUALS > super::compress::GRAPH_BLOCK_MOST_SEQ_BYTES);
 
 /// Decode a block's quality stream, given its bases if the stream is conditioned
-/// on them (`&[]` otherwise).
+/// on them (`&[]` otherwise), and the read lengths of the sequence stream if the
+/// quality stream stores none (`None` otherwise: [`fqxv_fqzcomp::lens_elsewhere`]).
 pub(crate) fn decode_block_quality(
     qual: &[u8],
     seq: &[u8],
+    lens: Option<&[u32]>,
 ) -> fqxv_fqzcomp::Result<(Vec<u32>, Vec<u8>)> {
-    fqxv_fqzcomp::decode_seq_bounded(qual, seq, MAX_BLOCK_QUALS)
+    fqxv_fqzcomp::decode_with_lens(qual, seq, lens, MAX_BLOCK_QUALS)
 }
 
 /// Decoded block streams: (n_reads, names, per-read lengths, sequence, quality).
@@ -1991,7 +2037,9 @@ pub(crate) fn decode_block_parts_select(
                     Ok((lens, seq)) if from_table => {
                         decode_static(qual_s, shared.quality, lens, seq).map(|q| (lens.clone(), q))
                     }
-                    Ok((_, seq)) => decode_block_quality(qual_s, seq).map_err(Error::from),
+                    Ok((lens, seq)) => {
+                        decode_block_quality(qual_s, seq, Some(lens)).map_err(Error::from)
+                    }
                     // Sequence decode failed; the block errors on `seq_r?` below,
                     // before this is looked at.
                     Err(_) => Ok((Vec::new(), Vec::new())),
@@ -2005,7 +2053,7 @@ pub(crate) fn decode_block_parts_select(
             rayon::join(
                 || {
                     if want_qual {
-                        decode_block_quality(qual_s, &[]).map_err(Error::from)
+                        decode_block_quality(qual_s, &[], None).map_err(Error::from)
                     } else {
                         Ok((Vec::new(), Vec::new()))
                     }

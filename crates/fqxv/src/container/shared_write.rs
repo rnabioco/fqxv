@@ -156,7 +156,7 @@ pub(crate) fn clusters(params: &Params, group: usize) -> bool {
 
 /// Reads shorter than this on average, as from small RNAs, hold few 24-mers or none, by
 /// which reads find their place. Clustering does better on them.
-const SHORTEST_TO_PLACE: u64 = 32;
+pub(crate) const SHORTEST_TO_PLACE: u64 = 32;
 
 /// What a block takes besides its sequence.
 #[derive(Default)]
@@ -356,6 +356,10 @@ where
     if let Some(b) = &first {
         // On the names a parsed block would give, without waiting for all of it.
         params.settle_names(|| b.head(NAMES_SAMPLE))?;
+        if params.coded_lens.is_none() {
+            let group = usize::from(group_size.max(1));
+            params.settle_lens(&b.head(NAMES_SAMPLE.next_multiple_of(group)), group);
+        }
     }
     let long = first.as_ref().is_none_or(TextBlock::is_long);
     let mean = first.as_ref().map_or(0, TextBlock::mean_len);

@@ -2601,7 +2601,8 @@ fn a_file_the_reference_wins_outright_is_the_same_on_any_number_of_threads() {
     };
     let reference = fqxv_lroverlap::build_reference(&lens, &seq, &opts).unwrap();
     let (lens_0, seq_0) = (&lens[..40], &seq[..200_000]);
-    let probe = SharedProbe::encode(lens_0, seq_0, Platform::PacBio, &reference).unwrap();
+    let probe =
+        SharedProbe::encode(lens_0, seq_0, Platform::PacBio, &reference, &params(1)).unwrap();
     assert!(
         reference_wins_outright(
             probe.against.len(),
@@ -7205,6 +7206,8 @@ fn a_block_whose_lengths_outrun_its_streams_is_refused() {
     let mut qual = vec![2, 0, 0, 2, b'#', b'F'];
     fqxv_bytes::write_lens(&mut qual, &lens);
     qual.resize(qual.len() + 80, 0x5a);
-    let e = decode_block_quality(&qual, &[]).unwrap_err().to_string();
+    let e = decode_block_quality(&qual, &[], None)
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("payload ends"), "{e}");
 }

@@ -91,14 +91,17 @@ def _total_size(content_range: str | None, body_len: int) -> int:
 
 
 def _decode_column(
-    stream_name: str, coded: bytes, seq: bytes | None = None
+    stream_name: str, coded: bytes, seqs: list[bytes] | None = None
 ) -> list[bytes]:
     if stream_name == "names":
         return _fqxv.decode_names_bytes(coded)
     if stream_name == "sequence":
         return _fqxv.decode_sequences_bytes(coded)
     if stream_name == "quality":
-        return _fqxv.decode_qualities_bytes(coded, seq)
+        if seqs is None:
+            return _fqxv.decode_qualities_bytes(coded)
+        lengths = [len(s) for s in seqs]
+        return _fqxv.decode_qualities_bytes(coded, b"".join(seqs), lengths)
     raise ValueError(
         f"unknown stream {stream_name!r}; expected names, sequence, or quality"
     )
@@ -255,7 +258,7 @@ class RemoteArchive:
             return self.index.decode_qualities_with_table(
                 qcoded, seqs, self._quality_table()
             )
-        return _decode_column("quality", qcoded, b"".join(seqs))
+        return _decode_column("quality", qcoded, seqs)
 
     def qualities(self, groups: Iterable[int] | None = None) -> list[bytes]:
         """Fetch and decode the qualities. Long-read quality is coded against the

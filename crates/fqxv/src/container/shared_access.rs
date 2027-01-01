@@ -133,7 +133,7 @@ impl SequenceReader {
         let half = self.sequence_half(group, fetch, is_matched(coded))?;
         let (lens, mut bases, matches) = half;
         if !is_static(coded) {
-            let quals = decode_quality_with_seq(coded, &bases)?.1;
+            let quals = decode_quality_with_lens(coded, &lens, &bases)?.1;
             return Ok((lens, bases, quals));
         }
         if self.table.is_none() {

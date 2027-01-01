@@ -349,12 +349,25 @@ pub fn decode_sequence(coded: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
 /// quality)`. The lengths match the sequence stream's.
 ///
 /// Long-read archives condition quality on the sequence, so their quality streams
-/// cannot be projected alone — [`quality_needs_sequence`] reports this and
-/// [`decode_quality_with_seq`] decodes them given the block's decoded bases. This
+/// cannot be projected alone, and neither can a stream that stores no read lengths —
+/// [`quality_needs_sequence`] reports both, and [`decode_quality_with_lens`] decodes
+/// them given the block's decoded sequence. This
 /// function errors cleanly (never panics) on such a stream.
 pub fn decode_quality(coded: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     refuse_static(coded)?;
-    Ok(decode_block_quality(coded, &[])?)
+    refuse_elsewhere(coded)?;
+    Ok(decode_block_quality(coded, &[], None)?)
+}
+
+/// A stream that stores no read lengths says so, instead of failing as damaged.
+fn refuse_elsewhere(coded: &[u8]) -> Result<()> {
+    if fqxv_fqzcomp::lens_elsewhere(coded) {
+        return Err(Error::Malformed(
+            "this quality stream stores no read lengths; decode it with \
+             decode_quality_with_lens",
+        ));
+    }
+    Ok(())
 }
 
 /// A stream coded from the quality table says so, instead of failing as some
@@ -369,8 +382,9 @@ fn refuse_static(coded: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Whether a projected quality stream was coded against its sequence and so must
-/// be decoded with [`decode_quality_with_seq`] rather than [`decode_quality`].
+/// Whether a projected quality stream takes its block's decoded sequence, for its
+/// bases or for its read lengths, and so must be decoded with
+/// [`decode_quality_with_lens`] rather than [`decode_quality`].
 pub fn quality_needs_sequence(coded: &[u8]) -> bool {
     is_static(coded) || fqxv_fqzcomp::needs_sequence(coded)
 }
@@ -411,7 +425,7 @@ pub fn decode_quality_with_table(
     if is_static(coded) {
         return Ok((lens.to_vec(), decode_static(coded, Some(table), lens, seq)?));
     }
-    Ok(decode_block_quality(coded, seq)?)
+    Ok(decode_block_quality(coded, seq, Some(lens))?)
 }
 
 /// Decode a projected **quality** stream that was coded against its sequence
@@ -420,7 +434,21 @@ pub fn decode_quality_with_table(
 /// stream `seq` is ignored, so this is always safe to call.
 pub fn decode_quality_with_seq(coded: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     refuse_static(coded)?;
-    Ok(decode_block_quality(coded, seq)?)
+    refuse_elsewhere(coded)?;
+    Ok(decode_block_quality(coded, seq, None)?)
+}
+
+/// [`decode_quality_with_seq`] given the read lengths of the sequence stream too
+/// (`lens` and `seq` as [`decode_sequence`] returns them), which a stream that
+/// stores none needs ([`crate::feature::CODED_LENS`]). Takes any quality stream
+/// that does not [need the quality table](quality_needs_table).
+pub fn decode_quality_with_lens(
+    coded: &[u8],
+    lens: &[u32],
+    seq: &[u8],
+) -> Result<(Vec<u32>, Vec<u8>)> {
+    refuse_static(coded)?;
+    Ok(decode_block_quality(coded, seq, Some(lens))?)
 }
 
 /// Decoded contents of one block: parallel per-read names and lengths, plus the

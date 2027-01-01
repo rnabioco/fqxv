@@ -502,7 +502,7 @@ impl Setup<'_> {
                 Event::Names(i, coded.map(|c| (c, digest)).map_err(Error::from))
             }
             Job::Adaptive(i, q) => {
-                let coded = code_adaptive(&q.lens, &q.qual, binning);
+                let coded = code_adaptive(&q.lens, &q.qual, binning, self.params.coded_lens);
                 let digest = bases_digest(&q.lens, &apply_binning(&q.qual, binning));
                 Event::Adaptive(i, coded.map(|c| (c, digest)))
             }

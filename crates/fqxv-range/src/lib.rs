@@ -22,6 +22,7 @@
 
 use thiserror::Error;
 
+pub mod lens;
 pub mod wide;
 
 /// Errors returned by the range coder.

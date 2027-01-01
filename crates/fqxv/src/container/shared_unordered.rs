@@ -679,6 +679,7 @@ impl Setup<'_> {
         let quality = EitherWay {
             table: fitted.as_ref(),
             group,
+            coded_lens: params.coded_lens,
             at_once: sorted.blocks.len() * 2 <= pool.current_num_threads(),
         };
         let mut parts = Vec::with_capacity(sorted.blocks.len());

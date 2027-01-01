@@ -10,6 +10,8 @@ fn params() -> Params {
         block_reads: 8000,
         threads: 2,
         static_quality: true,
+        // Read lengths stay as they were; `lens_tests` has them coded.
+        coded_lens: Some(0),
         ..Params::default()
     }
 }
