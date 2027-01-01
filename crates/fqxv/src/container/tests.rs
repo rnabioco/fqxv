@@ -5995,7 +5995,10 @@ fn encrypted_grouped_archives_read_the_same_everywhere() {
         Index::read(cursor()),
         Err(Error::EncryptedArchiveNotSupported)
     ));
-    assert!(Index::from_suffix(&archive, archive.len() as u64).is_err());
+    assert!(matches!(
+        Index::from_suffix(&archive, archive.len() as u64),
+        Err(Error::EncryptedArchiveNotSupported)
+    ));
 
     // Without the passphrase, or with another, an error and no output.
     let wrong = decode_opts(2, b"wrong");
