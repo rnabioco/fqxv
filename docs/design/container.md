@@ -97,9 +97,9 @@ trailer (at EOF):
 
 The on-disk format is versioned `major.minor` (currently **1.0**, independent of
 the crate version). A reader refuses an archive whose **major** differs from its
-own — that archive is wire-incompatible — but tolerates a newer **minor**, since a
-minor bump only adds backward-compatible things (a skippable header extension
-record, or a new optional codec gated by a `required_features` bit). See
+own — that archive is wire-incompatible — but tolerates a newer **minor**, which is
+informational: whatever an older reader cannot handle is refused by a
+`required_features` bit, a critical extension tag or an unknown method byte. See
 [Versioning and evolution policy](#versioning-and-evolution-policy) for what
 warrants which.
 
@@ -896,9 +896,10 @@ version changes only when the bytes on disk do.
 The format has four escalating ways to add something, and the choice is decided by
 one question: *what must an old reader do when it meets this?*
 
-- **Minor bump alone** — the old reader may ignore it and still decode every byte
-  correctly. This covers a new **non-critical** extension record and nothing else.
-  Old readers skip the record; the minor is informational (nothing branches on it).
+- **A non-critical extension record** — the old reader may ignore it and still
+  decode every byte correctly. Old readers skip the record. This needs no minor
+  bump: the extension region is self-describing, and the minor is informational
+  (nothing branches on it).
   The per-member slot labels (tag `0x01`) are the worked example: they change only
   what `decompress_split` *names* its outputs, so an archive that carries them
   decodes to identical reads on a reader that has never heard of them. The
@@ -967,7 +968,7 @@ plausible-looking newer archive now stops at a clear error instead of being
 mis-read as valid.
 
 **On major bumps.** A major bump is a last resort. The extension mechanisms are
-sized so it should not be needed: 53 unused `required_features` bits, a TLV
+sized so it should not be needed: 52 unused `required_features` bits, a TLV
 extension region that can hold up to 64 KiB of skippable or critical header
 records, and 248 unused sequence method-byte values. Between them, foreseeable
 evolution — new codecs, new metadata, new whole-file structures — fits inside
