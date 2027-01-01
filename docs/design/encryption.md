@@ -158,7 +158,8 @@ row-group offsets, read counts, and `total_reads` — a tail-truncation
 attacker would otherwise leave unchecked (see [Nonce/AAD
 scheme](#nonceaad-scheme-and-what-it-does-and-does-not-defeat) below).
 `footer_crc` covers the tag too, so its own bytes stay bit-rot-protected like
-the rest of the body. Checking it needs the passphrase (`verify`'s
+the rest of the body. Decompression checks it once the last block is decoded.
+Checking it needs the passphrase (`verify`'s
 `opts.password`), so `verify`/`verify_report` treat it as an *additional*
 check layered on the existing keyless ones, explicitly reported as skipped
 — not silently omitted — when no password is supplied.
@@ -383,11 +384,6 @@ Two claims that don't conflict:
   unconditionally; the chosen params still travel per-archive, so a future
   release can both expose a CLI override and raise the shipped default
   without breaking any archive already written.
-- **Solving streaming-decode tail-truncation detection.** `fqxv decompress -`
-  (piped, non-seekable) never reads the footer and so cannot detect a
-  truncated tail regardless of encryption — a pre-existing limitation for
-  plaintext archives too, not something this feature regresses or resolves. A
-  [grouped](#grouped-long-reads-the-read-order-sealed) archive is the exception.
 - **Passphrase rotation without a full re-compress.** Changing the passphrase
   means re-running `compress --encrypt` with a new passphrase (fresh
   salt/nonce_id/key) — the same as re-encrypting from scratch.
