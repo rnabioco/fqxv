@@ -102,9 +102,9 @@ round trip was checked against the reference read again from disk.
 wrong one, fails before any output, with its own exit status:
 
 ```text
-Error: x.fqxv was compressed against a reference and cannot be read without it
+error: x.fqxv was compressed against a reference and cannot be read without it
   needs: hg38.fa.gz, MD5 <md5>, from <url>; pass it with --reference FILE
-Error: x.fqxv: hg19.fa.gz is not the reference this archive needs
+error: x.fqxv: hg19.fa.gz is not the reference this archive needs
   chr1: length 248956422 and MD5 <md5> wanted; the file's chr1 is 249250621 long
 ```
 
