@@ -109,7 +109,8 @@ struct Cli {
     /// Silence all output except errors.
     ///
     /// Suppresses the progress indicator, the end-of-run summary and warnings,
-    /// including those about discarded data.
+    /// including those about discarded data. What `decompress --recover` could not
+    /// recover is still reported.
     #[arg(
         short,
         long,
@@ -815,7 +816,7 @@ fn main() -> anyhow::Result<()> {
     }
     // On one line, causes and all: returning the error would list them under it.
     if let Err(e) = done {
-        eprintln!("Error: {e:#}");
+        eprintln!("error: {e:#}");
         std::process::exit(1);
     }
     Ok(())
@@ -912,7 +913,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                     "read order is kept by default",
                 ),
                 (order == Some(ReadOrder::Any), "--order any", "leave it out"),
-                (keep_order, "--keep-order", "leave it out, with --order"),
+                (keep_order, "--keep-order", "leave it out"),
                 (no_rescue, "--no-rescue", "leave it out"),
             ] {
                 if given {
@@ -1008,14 +1009,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             let verify = verify || rm_source;
             // Whether all reads are clustered, for which they are held in memory.
             let clusters = reorders && !shares;
-            warn_ineffective(
-                asked,
-                reorders,
-                clusters,
-                keep_order,
-                no_rescue,
-                block_reads,
-            );
+            warn_ineffective(asked, clusters, keep_order, block_reads);
             let recorder = match source_info {
                 SourceInfo::None => None,
                 _ => Some(origin::Recorder::new(source_info == SourceInfo::All)),
@@ -1043,16 +1037,17 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 if from_stdin {
                     head = Some((first, reader, counter));
                 }
-                if !cli.quiet {
-                    eprintln!(
-                        "lossy: rounding quality scores to {} levels",
-                        binning_levels(binning).1
-                    );
-                }
                 binning
             } else {
                 quality_bin.into()
             };
+            if quality_binning != fqxv::QualityBinning::Lossless {
+                warn!(
+                    "--lossy-quality rounds quality scores to {} levels; \
+                     the originals cannot be recovered",
+                    binning_levels(quality_binning).1
+                );
+            }
             // Resolved before any output file is created, so a passphrase typo or
             // a cancelled prompt never leaves a partial archive behind.
             let encrypt_spec = if encrypt {
@@ -1471,9 +1466,11 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 sink.finish()?;
                 let secs = t0.elapsed().as_secs_f64();
                 sp.abandon();
+                // Nothing is lost by a repair, so `--quiet` silences this one. What
+                // follows reports loss and is printed regardless.
                 if rec.frames_repaired > 0 {
-                    eprintln!(
-                        "warning: repaired {} damaged reference frame(s) — nothing is lost by \
+                    warn!(
+                        "repaired {} damaged reference frame(s) — nothing is lost by \
                          that, but recompress the output to have an intact archive",
                         rec.frames_repaired
                     );
@@ -2927,37 +2924,24 @@ fn warn_redundant_binning(inputs: &[PathBuf], binning: fqxv::QualityBinning) {
 }
 
 /// Warn about options that do nothing in this run. `asked` is the order that was asked
-/// for; `reorders` is whether reads are reordered, which wide spots are by default, and
-/// `clusters` whether that is by clustering them all.
+/// for, and `clusters` whether all reads are reordered together. A deprecated option that
+/// merely does nothing is left to its deprecation warning.
 ///
 /// A warning and not an error: none of these leaves the archive short of what was asked,
 /// and scripts pass them.
 fn warn_ineffective(
     asked: ReadOrder,
-    reorders: bool,
     clusters: bool,
     keep_order: bool,
-    no_rescue: bool,
     block_reads: Option<usize>,
 ) {
-    if keep_order {
-        match asked {
-            ReadOrder::Preserve => {
-                warn!("--keep-order has no effect: read order is kept unless --order any is given");
-            }
-            ReadOrder::Any => {}
-            ReadOrder::Shuffle => {
-                warn!("--keep-order overrides --order shuffle: read order and names are kept");
-            }
-        }
-    }
-    if no_rescue && !reorders {
-        warn!("--no-rescue has no effect: these reads are not reordered");
+    if keep_order && asked == ReadOrder::Shuffle {
+        warn!("--keep-order overrides --order shuffle: read order and names are kept");
     }
     if clusters && block_reads.is_some_and(|n| n > 0) {
         warn!(
-            "--block-reads does not apply to reads that are reordered (--no-rescue, or more \
-             than four reads per spot); it is used only if this input turns out \
+            "--block-reads does not apply to reads that are all reordered together, as with \
+             more than four reads per spot; it is used only if this input turns out \
              smaller without reordering"
         );
     }
@@ -2968,8 +2952,8 @@ fn warn_ineffective(
 fn warn_shuffle(kept: bool) {
     if kept {
         warn!(
-            "--renumber does not apply to more than four reads per spot, or to several with \
-             --no-rescue: read order and names are kept"
+            "--renumber does not apply to reads of a spot that are all reordered together, as \
+             with more than four per spot: read order and names are kept"
         );
     } else {
         warn!(
