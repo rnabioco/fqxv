@@ -182,7 +182,7 @@ fn only_the_quality_changes() {
     assert_eq!((p.names_bytes, p.seq_bytes), (t.names_bytes, t.seq_bytes));
     assert_eq!(
         plain.len() - tabled.len(),
-        (p.qual_bytes - t.qual_bytes) as usize - QUALITY_TABLE_EXT_BYTES - FOOTER_TABLE_BYTES
+        (p.qual_bytes - t.qual_bytes) as usize - 2 * QUALITY_TABLE_EXT_BYTES - FOOTER_TABLE_BYTES
     );
 }
 

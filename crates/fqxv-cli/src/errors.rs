@@ -80,6 +80,11 @@ fn explain_archive(path: &Path, recover: bool, error: &Error) -> Option<String> 
     let ends = matches!(error, Error::Truncated)
         || matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof);
     Some(match error {
+        // A header copy that is whole says it was one.
+        Error::BadMagic if !recover && !stdin && has_header_copy(path) => format!(
+            "{name} has a damaged header. To get back its reads: fqxv decompress --recover \
+             {name} -o FILE"
+        ),
         Error::BadMagic => format!("{name} is not an fqxv archive"),
         // Too short for a header, which hides that it is something else.
         _ if ends && !stdin && !has_magic(path) => format!("{name} is not an fqxv archive"),
@@ -111,6 +116,10 @@ pub(crate) fn has_magic(path: &Path) -> bool {
     File::open(path)
         .and_then(|mut f| f.read_exact(&mut magic))
         .is_ok_and(|()| magic == *b"FQXV")
+}
+
+fn has_header_copy(path: &Path) -> bool {
+    File::open(path).is_ok_and(|f| fqxv::peek_recover(f).is_ok())
 }
 
 fn footer(path: &Path) -> Option<fqxv::Result<Option<u64>>> {

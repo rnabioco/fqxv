@@ -1388,10 +1388,13 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 piped = Some(Box::new(io::Cursor::new(copy).chain(inner)));
                 header
             } else {
-                fqxv::peek(
-                    File::open(&input)
-                        .with_context(|| format!("opening input {}", input.display()))?,
-                )?
+                let file = File::open(&input)
+                    .with_context(|| format!("opening input {}", input.display()))?;
+                // Recovery can do without the header at the start.
+                match recover {
+                    true => fqxv::peek_recover(file)?,
+                    false => fqxv::peek(file)?,
+                }
             };
             // With no destination named, write to the current directory under the
             // archive's name: mate files for grouped reads, one file otherwise.

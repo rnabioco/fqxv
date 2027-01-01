@@ -70,6 +70,9 @@ repeated until the terminator:
                                 (see [Shared reference for short
                                  reads](#shared-reference-for-short-reads))
 [4]  "FQXB" [8] 0               (zero-length terminator frame)
+header copy (absent before 0.14; not needed to decode):
+  [4]  "FQXH"  [ ] header  [4] CRC-32C (LE)  [4] section length (LE)  [4] "FQXH"
+                                (see [Header copy](#header-copy))
 source metadata (present iff the header has tag 0x02; a reader may ignore it):
   [4]  "FQXM"  [ ] body  [4] CRC-32C (LE)  [4] section length (LE)  [4] "FQXM"
                                 (see [Source metadata](#source-metadata))
@@ -371,6 +374,40 @@ stream names is that of the table itself. A table is never combined with more th
 two reads per spot or with the long-read layouts (`GLOBAL_REFERENCE` in the plain
 layout, `GROUPED`). The design and its
 measurements are in [static-table quality](static-quality.md).
+
+## Header copy
+
+Between the terminator and the footer stands the gap that a streaming reader never
+reaches and a seeking one jumps over. It holds, in this order, a second copy of the
+header and the [source metadata](#source-metadata) section:
+
+```text
+[4]  "FQXH"
+[ ]  the header as at the start of the file, its own CRC-32C included
+[4]  CRC-32C of everything above (LE)
+[4]  length of the whole section (LE)
+[4]  "FQXH"
+```
+
+It takes 16 bytes more than the header, so 41 bytes at the least. `decompress
+--recover` reads it when the header at the start fails any of its checks, and only
+then, so it never overrides a good header. It searches back from the end for the
+closing marker, which needs neither the trailer nor the footer. A file cut before the
+copy has lost it.
+
+No feature bit announces it, and it changes no offset that a reader computes: the
+footer's block offsets come before it, and `footer_offset` counts it. Releases before
+0.14 decode such archives as before. Archives that they wrote have no copy, and
+`--recover` reports the damaged header as before.
+
+The copy is not authenticated, and neither is the header. Of an encrypted archive it
+holds what the header holds (salt, nonce id and KDF costs, none of them secret), and
+the same limits on the costs apply. A forged copy gains nothing over a forged header:
+blocks and reference frames do not open under the wrong key or domain, and the footer
+tag is checked as always.
+
+The globally-clustered reorder layout has no copy. It has no terminator, and
+`--recover` refuses it.
 
 ## Streaming vs. seeking
 

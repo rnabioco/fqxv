@@ -620,6 +620,9 @@ pub struct Recovery {
 /// skipped block is logged (with its lost read count) and reported in
 /// [`Recovery`]. Output is interleaved FASTQ (as [`decompress`]).
 ///
+/// A damaged header is read from its second copy near the end of the archive. Archives
+/// written before 0.14 have none.
+///
 /// If the footer itself is unreadable — the common truncated-tail case, which also
 /// loses the trailing blocks — recovery falls back to **scanning for the
 /// per-block `BLOCK_MAGIC` sync marker**: it needs no index and resynchronizes past
@@ -648,7 +651,10 @@ pub fn decompress_recover<R: Read + Seek, W: Write>(
     let opts = opts.into();
     let pool = build_pool_within(opts.threads, opts.memory)?;
     let mut r = BufReader::new(reader);
-    let header = read_header(&mut r)?;
+    let (header, from_copy) = read_header_or_copy(&mut r)?;
+    if from_copy {
+        warn!("the header is damaged; using the copy near the end of the archive");
+    }
     if header.flags & FLAG_GLOBAL_REORDER != 0 {
         return Err(Error::Malformed(
             "recover supports only the plain layout; reordered archives decode all-or-nothing",

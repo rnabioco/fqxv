@@ -516,7 +516,8 @@ fn encrypted_pieces_cannot_be_moved() {
     let mut tail = tail;
     tail[entry] ^= 3;
     let crc_at = tail.len() - TRAILER_LEN - CRC_LEN;
-    let crc = crc32c(&tail[FRAME_HEAD_LEN - CRC_LEN..crc_at]);
+    let footer_at = footer_of(&archive).start as usize - (archive.len() - tail.len());
+    let crc = crc32c(&tail[footer_at..crc_at]);
     tail[crc_at..crc_at + CRC_LEN].copy_from_slice(&crc.to_le_bytes());
     let forged = join(&head, &mid, &tail);
     let footer = footer_of(&forged);

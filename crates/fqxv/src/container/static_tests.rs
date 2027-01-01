@@ -231,12 +231,12 @@ fn the_archive_shrinks_by_what_the_quality_saves() {
         let (plain, tabled) = (pack(&f, off.clone()), pack(&f, params()));
         assert!(tabled.len() < plain.len());
         // Nothing else changes size: the quality streams and the table's frames
-        // (`qual_bytes` counts both), its header record and its footer entry.
+        // (`qual_bytes` counts both), its header record, twice, and its footer entry.
         let (i, p) = (info(&tabled), info(&plain));
         assert_eq!((i.names_bytes, i.seq_bytes), (p.names_bytes, p.seq_bytes));
         assert_eq!(
             tabled.len() + (p.qual_bytes - i.qual_bytes) as usize,
-            plain.len() + QUALITY_TABLE_EXT_BYTES + FOOTER_TABLE_BYTES
+            plain.len() + 2 * QUALITY_TABLE_EXT_BYTES + FOOTER_TABLE_BYTES
         );
         // The buffered writer too.
         if g == 2 {

@@ -527,7 +527,20 @@ impl ContentStats {
 pub fn peek<R: Read>(reader: R) -> Result<Info> {
     let mut r = reader;
     let header = read_header(&mut r)?;
-    Ok(Info {
+    Ok(header_info(&header))
+}
+
+/// [`peek`] for [`decompress_recover`](crate::decompress_recover): where the header is
+/// damaged, its copy near the end of the archive is read instead.
+pub fn peek_recover<R: Read + Seek>(reader: R) -> Result<Info> {
+    let mut r = reader;
+    let (header, _) = read_header_or_copy(&mut r)?;
+    Ok(header_info(&header))
+}
+
+/// What a header alone says.
+fn header_info(header: &Header) -> Info {
+    Info {
         seq_order: header.seq_order,
         quality_binning: header.quality_binning,
         plus_normalized: header.flags & FLAG_PLUS_NORMALIZED != 0,
@@ -545,7 +558,7 @@ pub fn peek<R: Read>(reader: R) -> Result<Info> {
         shared_reference: header.is_shared(),
         static_quality: header.quality_table.is_some(),
         ..Info::default()
-    })
+    }
 }
 
 /// Read a `[u32 len][u32 crc][bytes]` frame's length and skip the CRC + bytes

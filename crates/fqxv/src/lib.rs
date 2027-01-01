@@ -26,7 +26,7 @@ pub use container::{
     decode_quality_with_table, decode_read_order, decode_sequence, decompress, decompress_fasta,
     decompress_records, decompress_records_par, decompress_records_par_select,
     decompress_records_select, decompress_recover, decompress_split, estimate, estimate_compressed,
-    estimate_compressed_sampled, expected_reads, inspect, member_labels, peek,
+    estimate_compressed_sampled, expected_reads, inspect, member_labels, peek, peek_recover,
     quality_needs_matches, quality_needs_sequence, quality_needs_table, read_metadata, spot_name,
     valid_name_prefix, verify, verify_quick, verify_report, verify_roundtrip,
 };
