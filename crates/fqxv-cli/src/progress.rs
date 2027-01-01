@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use console::Term;
-use indicatif::{HumanCount, ProgressBar, ProgressState, ProgressStyle};
+use indicatif::{
+    DecimalBytes, HumanCount, HumanDuration, ProgressBar, ProgressState, ProgressStyle,
+};
 
 /// Braille tick frames, matching the rnabioco tooling look.
 const TICK_STRINGS: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -169,32 +171,66 @@ macro_rules! compact {
 const FULL: Layout = Layout {
     // The time left earns its width: these runs are minutes long.
     bytes: full!(
-        "[{bar:40.cyan}] {decimal_bytes}/{decimal_total_bytes}  {decimal_bytes_per_sec}  eta {eta}"
+        "[{bar:40.cyan}] {decimal_bytes}/{decimal_total_bytes}  {average_rate}  eta {time_left}"
     ),
-    reads: full!("[{bar:40.cyan}] {human_pos}/{human_len} reads  {read_rate}/s  eta {eta}"),
-    stream_bytes: full!("{decimal_bytes}  {decimal_bytes_per_sec}"),
+    reads: full!("[{bar:40.cyan}] {human_pos}/{human_len} reads  {read_rate}/s  eta {time_left}"),
+    stream_bytes: full!("{decimal_bytes}  {average_rate}"),
     stream_reads: full!("{human_pos} reads  {read_rate}/s"),
     finishing: full!("[{bar:40.cyan}] input read, finishing"),
 };
 
 const COMPACT: Layout = Layout {
-    bytes: compact!("[{wide_bar:.cyan}] {percent}%  eta {eta}"),
-    reads: compact!("[{wide_bar:.cyan}] {percent}%  eta {eta}"),
-    stream_bytes: compact!("{decimal_bytes}  {decimal_bytes_per_sec}"),
+    bytes: compact!("[{wide_bar:.cyan}] {percent}%  eta {time_left}"),
+    reads: compact!("[{wide_bar:.cyan}] {percent}%  eta {time_left}"),
+    stream_bytes: compact!("{decimal_bytes}  {average_rate}"),
     stream_reads: compact!("{human_pos} reads"),
     finishing: compact!("[{wide_bar:.cyan}] finishing"),
 };
 
+/// The average speed since the start, per second.
+///
+/// `indicatif` weighs recent speed, which falls tenfold in about 15 s without progress.
+/// A compress stops reading for minutes while it codes what it has read, and that made
+/// the time left read as years.
+fn average_rate(done: u64, elapsed: Duration) -> f64 {
+    let secs = elapsed.as_secs_f64();
+    if secs > 0.0 { done as f64 / secs } else { 0.0 }
+}
+
+/// The time left at the average speed so far, if anything is done to go by.
+fn time_left(done: u64, total: u64, elapsed: Duration) -> Option<Duration> {
+    (done > 0).then(|| elapsed.mul_f64(total.saturating_sub(done) as f64 / done as f64))
+}
+
 /// The style every bar shares.
 fn style(template: &str) -> ProgressStyle {
+    // A lost number is not worth failing a run over, hence the ignored results.
     ProgressStyle::with_template(template)
         .expect("valid progress template")
         .progress_chars("━╸─")
         .with_key(
             "read_rate",
             |state: &ProgressState, out: &mut dyn std::fmt::Write| {
-                // A lost rate is not worth failing a run over.
-                let _ = write!(out, "{}", HumanCount(state.per_sec() as u64));
+                let rate = average_rate(state.pos(), state.elapsed());
+                let _ = write!(out, "{}", HumanCount(rate as u64));
+            },
+        )
+        .with_key(
+            "average_rate",
+            |state: &ProgressState, out: &mut dyn std::fmt::Write| {
+                let rate = average_rate(state.pos(), state.elapsed());
+                let _ = write!(out, "{}/s", DecimalBytes(rate as u64));
+            },
+        )
+        .with_key(
+            "time_left",
+            |state: &ProgressState, out: &mut dyn std::fmt::Write| {
+                let total = state.len().unwrap_or(0);
+                let _ = match time_left(state.pos(), total, state.elapsed()) {
+                    // As `{eta}` writes it.
+                    Some(left) => write!(out, "{:#}", HumanDuration(left)),
+                    None => write!(out, "-"),
+                };
             },
         )
 }
@@ -278,5 +314,26 @@ impl Drop for Bar {
         if let Some(pb) = self.pb.take() {
             pb.finish_and_clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pause_in_reading_does_not_send_the_time_left_to_years() {
+        let total = 27_000_000_000;
+        let done = total / 4;
+        let at = |secs| time_left(done, total, Duration::from_secs(secs)).unwrap();
+        assert_eq!(at(100), Duration::from_secs(300));
+        // Four more minutes with nothing read.
+        assert_eq!(at(340), Duration::from_secs(1020));
+        assert_eq!(time_left(0, total, Duration::from_secs(5)), None);
+        assert_eq!(
+            time_left(total, total, Duration::from_secs(5)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(average_rate(0, Duration::ZERO), 0.0);
     }
 }
