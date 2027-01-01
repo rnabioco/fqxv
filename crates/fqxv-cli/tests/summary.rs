@@ -35,7 +35,7 @@ fn summary_reports_what_the_archive_holds() {
         "{detailed}"
     );
 
-    let set = compress(&["--platform", "nanopore", "--quality-bin", "bin2"]);
+    let set = compress(&["--platform", "nanopore", "--lossy-quality=bin2"]);
     assert!(
         set.contains("· Oxford Nanopore (set) · LOSSY quality (2 levels)\n"),
         "{set}"
@@ -45,7 +45,7 @@ fn summary_reports_what_the_archive_holds() {
     assert!(!decompress(&["--fasta"]).contains("note:"));
     assert!(!decompress(&["-q"]).contains("note:"));
 
-    let shuffled = compress(&["--order", "shuffle"]);
+    let shuffled = compress(&["--renumber"]);
     assert!(
         shuffled.contains("· lossless sequence and quality · order and names discarded\n"),
         "{shuffled}"

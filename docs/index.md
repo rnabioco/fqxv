@@ -25,9 +25,8 @@ read order. There are three differences from the input file:
 - Windows line endings become Unix line endings;
 - a gzipped input is not rebuilt byte for byte. The FASTQ text inside it is what is kept.
 
-You can also give something up for a smaller archive. [`--quality-bin` and
-`--max-lossy`](cli/compress.md#lossy-quality-binning) round quality scores, and [`--order
-shuffle`](cli/compress.md#discarding-order-and-names) discards read order and names.
+You can also give something up for a smaller archive. [`--lossy-quality`](cli/compress.md#lossy-quality-binning)
+rounds quality scores, and [`--renumber`](cli/compress.md#discarding-order-and-names) discards read order and names.
 
 Archives are checksummed, and [`--verify`](cli/compress.md#verifying-on-write) decodes a new
 archive before you delete the source. The same input gives the same archive bytes on any

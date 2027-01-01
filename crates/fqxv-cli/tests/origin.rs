@@ -76,7 +76,12 @@ fn names_and_checksums_are_recorded_by_default() {
     assert!(i.get("metadata").is_none());
 
     let path = d.join("x.fastq.gz");
-    for how in [&[][..], &["--fast"], &["--order", "any"], &["--max-lossy"]] {
+    for how in [
+        &[][..],
+        &["--fast"],
+        &["--order", "any"],
+        &["--lossy-quality"],
+    ] {
         let args = ["compress", path.to_str().unwrap(), "-f", "-o", "gz.fqxv"];
         ok(&d, &[&args, how].concat());
         let i = info(&d, &["gz.fqxv"]);
@@ -85,7 +90,7 @@ fn names_and_checksums_are_recorded_by_default() {
         assert_eq!(s["bytes"], gz.len(), "{how:?}");
         assert_eq!(s["md5"], gz_md5, "{how:?}");
         assert_eq!(s["fastq_xxh128"], READS_XXH, "{how:?}");
-        assert_eq!(s["fastq_restored"], how != ["--max-lossy"], "{how:?}");
+        assert_eq!(s["fastq_restored"], how != ["--lossy-quality"], "{how:?}");
     }
     let said = ok(&d, &["info", "plain.fqxv"]);
     assert!(
@@ -124,7 +129,7 @@ fn less_is_recorded_on_request() {
 #[test]
 fn a_stream_has_checksums_and_no_name() {
     let d = dir("stream");
-    for how in [&[][..], &["--max-lossy"]] {
+    for how in [&[][..], &["--lossy-quality"]] {
         let mut child = Command::new(FQXV)
             .args([&["compress", "-", "-f", "-o", "x.fqxv"], how].concat())
             .current_dir(&d)

@@ -8,9 +8,10 @@ The tables compare three lossless modes of `fqxv`:
 
 - **`fqxv`** (the default): the smallest archive that gives everything back.
 - **`fqxv --fast`**: faster and much lighter on memory, also keeps everything.
-- **`fqxv --order shuffle`**: keeps sequences and qualities but discards read order and
+- **`fqxv --renumber`**: keeps sequences and qualities but discards read order and
   replaces names with numbers (mates stay together). SPRING also discards order, but keeps
-  names. These rows add `-l 9`.
+  names. These rows add `-l 9`. The releases measured here, and the charts, call this mode
+  `--order shuffle`.
 
 ## What the default costs
 
@@ -21,7 +22,7 @@ The default spends memory and time to get a smaller archive. On a 30x human geno
 | --- | ---: | ---: | ---: |
 | `fqxv` (default) | 9.97 GB | 37.9 GB | 18 min 7 s |
 | `fqxv --fast` | 31.65 GB | **10.2 GB** | **4 min 41 s** |
-| `fqxv --order shuffle` | **8.77 GB** | 39.3 GB | 23 min 2 s |
+| `fqxv --renumber` | **8.77 GB** | 39.3 GB | 23 min 2 s |
 
 The default archive is 3.2× smaller than the `--fast` one, for 3.7× the memory and 3.9× the
 time. **On a smaller machine, use `--fast`.** On the 4M-read sets below the default peaks at
@@ -36,7 +37,7 @@ time. **On a smaller machine, use `--fast`.** On the 4M-read sets below the defa
 
 | Tool | Ratio | Compress | Decompress | Compress memory | Lossless | Deterministic |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`fqxv --order shuffle`** | **29.2×** | 97 MB/s | 540 MB/s | 5.4 GB | seq+qual (renumbered) | **yes** |
+| **`fqxv --renumber`** | **29.2×** | 97 MB/s | 540 MB/s | 5.4 GB | seq+qual (renumbered) | **yes** |
 | **`fqxv`** (default) | 24.6× | 110 MB/s | 552 MB/s | 6.4 GB | **yes (order-preserving)** | **yes** |
 | SPRING | 22.0× | 104 MB/s | 242 MB/s | 5.8 GB | reordered | — |
 | `fqxv --fast` | 9.9× | 353 MB/s | 208 MB/s | 2.5 GB | **yes** | **yes** |
@@ -61,7 +62,7 @@ fqz_comp, and 10 to 11× as fast as zstd -19 and xz -9.*
 
 | Tool | Ratio | Compress | Decompress | Compress memory | Lossless | Deterministic |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`fqxv --order shuffle`** | **13.28×** | 119 MB/s | 390 MB/s | 4.4 GB | seq+qual (renumbered) | **yes** |
+| **`fqxv --renumber`** | **13.28×** | 119 MB/s | 390 MB/s | 4.4 GB | seq+qual (renumbered) | **yes** |
 | **`fqxv`** (default) | 11.00× | 148 MB/s | 375 MB/s | 5.1 GB | **yes (order-preserving)** | **yes** |
 | SPRING | 10.32× | 96 MB/s | 242 MB/s | 4.7 GB | reordered | — |
 | `fqxv --fast` | 7.81× | 386 MB/s | 247 MB/s | 2.3 GB | **yes** | **yes** |
@@ -75,15 +76,15 @@ fqz_comp, and 10 to 11× as fast as zstd -19 and xz -9.*
 - **The default is smaller than SPRING on both sets** (24.6× against 22.0×, and 11.00×
   against 10.32×) and keeps read order. It compresses about as fast on NovaSeq and 1.5× as
   fast on GAIIx, and decompresses 1.6 to 2.3× as fast.
-- **`--order shuffle` is the smallest**, 16 to 17% smaller than the default, in 1.1 to 1.2
+- **`--renumber` is the smallest**, 16 to 17% smaller than the default, in 1.1 to 1.2
   times the time and with less memory. SPRING keeps read names, which cost it 12.4 MB on the
-  GAIIx set and almost nothing on NovaSeq. The lead of shuffle is larger than that.
+  GAIIx set and almost nothing on NovaSeq. The lead of `--renumber` is larger than that.
 - **On NovaSeq X** (15.2M Arabidopsis reads, ERR13510779, whole R1 file) the default is 21.7×
-  and `--order shuffle` 28.0×, against 16.1× for SPRING.
+  and `--renumber` 28.0×, against 16.1× for SPRING.
 - **SPRING is still smaller on some data.** It wins on an MGI/BGISEQ set
   ([`bench/RESULTS.md`](https://github.com/rnabioco/fqxv/blob/main/bench/RESULTS.md)). On
   22 bp miRNA reads the default (10.23×) is behind SPRING (12.22×) and fqz_comp (12.94×),
-  and `--order shuffle` is the smallest at 15.14×.
+  and `--renumber` is the smallest at 15.14×.
 - **The default decompresses faster than `--fast`**, 1.5× on GAIIx and 2.7× on NovaSeq, and
   faster than gzip on both. zstd and xz are faster still (see [Decode
   scaling](decode-scaling.md)).
@@ -202,7 +203,7 @@ use `--fast` there.
 
 ## Lossy quality
 
-`--quality-bin` rounds quality scores for a smaller archive; sequences, names and order are
+`--lossy-quality` rounds quality scores for a smaller archive; sequences, names and order are
 kept. The tables give the ratio of **default-mode** archives of whole files (R1 alone for
 paired runs), so they differ from the 4M-read tables above. The mean absolute error per base
 (mean \|Δ\|, Phred) is in parentheses or in its own column.
@@ -257,10 +258,10 @@ reads, GCF_000005845.2):
 | --- | --- | --- |
 | lossless (default) | **byte-identical** | every field, including the coordinate-sorted file |
 | `--order any` | **byte-identical** | kept the order of this single-end input |
-| `--order shuffle` | differs | reads are renamed and reordered, as asked |
-| `--quality-bin bin8` | same alignments; QUAL differs | mean \|Δ\| 1.10, max 4 Phred (72.7% of bases) |
-| `--quality-bin bin4` | same alignments; QUAL differs | mean \|Δ\| 2.79, max 10 Phred (96.7%) |
-| `--quality-bin bin2` | same alignments; QUAL differs | mean \|Δ\| 1.90, max 13 Phred (78.0%) |
+| `--renumber` | differs | reads are renamed and reordered, as asked |
+| `--lossy-quality=bin8` | same alignments; QUAL differs | mean \|Δ\| 1.10, max 4 Phred (72.7% of bases) |
+| `--lossy-quality=bin4` | same alignments; QUAL differs | mean \|Δ\| 2.79, max 10 Phred (96.7%) |
+| `--lossy-quality=bin2` | same alignments; QUAL differs | mean \|Δ\| 1.90, max 13 Phred (78.0%) |
 
 With quality binning no read moved; only the quality strings changed.
 

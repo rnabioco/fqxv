@@ -3622,7 +3622,7 @@ fn block_seq_budget_resolves_per_platform_and_clamps() {
 /// Quality chunking resolves per platform on auto (0): the long-read platforms
 /// take the measured warm-clone operating point (K = 8, ONT's fixed 8 MiB
 /// warmup vs HiFi's total/K), short-read platforms stay serial, and `1` (the
-/// CLI's `--level 9`) pins serial everywhere. Pure-function test for the same
+/// CLI's `--fast-level 9`) pins serial everywhere. Pure-function test for the same
 /// reason as the block budget above — the coder's own eligibility floor is
 /// 16 MiB of quality, far too big to exercise end-to-end here (the fqzcomp
 /// crate pins the wire round-trips; real-data validation covers the composed

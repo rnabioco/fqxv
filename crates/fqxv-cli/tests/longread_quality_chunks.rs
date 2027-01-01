@@ -90,6 +90,6 @@ fn default_segments_pacbio_quality_and_level_9_does_not() {
         assert!(fs::read(&out).unwrap() == input, "{threads} threads");
     }
 
-    let (serial, _) = compress("revio.9.fqxv", &["--level", "9", "--threads", "4"]);
+    let (serial, _) = compress("revio.9.fqxv", &["--fast-level", "9", "--threads", "4"]);
     assert_eq!(copies(&serial), [0]);
 }

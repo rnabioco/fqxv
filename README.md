@@ -32,10 +32,10 @@ data ([full benchmarks](docs/benchmarks.md),
 | Oxford Nanopore (MinION) | **3.4×** | CoLoRd 3.2× | 1.9× |
 | Oxford Nanopore (PromethION) | **6.6×** | CoLoRd 6.0× | 2.6× |
 
-The Illumina rows use `--order shuffle`, which discards read order and replaces names with
-numbers (mates stay together). SPRING also reorders, but keeps names. The default, which keeps
-order and names, is still ahead of SPRING on NovaSeq 6000 (28.2×), NovaSeq X (21.7×), GAIIx
-(10.7×) and MiSeq (7.6×). The long-read rows use the default, which keeps both, and compare
+The Illumina rows use `--renumber`, which discards read order and replaces names with
+numbers (mates stay together; v0.12.0, which was measured, calls it `--order shuffle`). SPRING
+also reorders, but keeps names. The default, which keeps order and names, is still ahead of
+SPRING on NovaSeq 6000 (28.2×), NovaSeq X (21.7×), GAIIx (10.7×) and MiSeq (7.6×). The long-read rows use the default, which keeps both, and compare
 with CoLoRd at its best-ratio preset (`-p ratio -q org`). On MGI/BGISEQ data SPRING is still
 smaller.
 
@@ -118,7 +118,7 @@ fqxv decompress sample.fqxv --split out                    # out_R1.fastq.gz, ou
 
 `--fast` needs much less time and memory and makes a larger archive. `--verify` decodes a new
 archive before reporting success, and `--rm-source` also deletes the source once the two have
-been compared. Quality is lossless unless you ask for `--max-lossy` or `--quality-bin`. See
+been compared. Quality is lossless unless you ask for `--lossy-quality`. See
 the [command reference](https://rnabioco.github.io/fqxv/cli/) or `fqxv --help`.
 
 **Older releases cannot read most new archives**, so upgrade everywhere they will be read.

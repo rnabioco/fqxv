@@ -6,7 +6,7 @@
 #
 # Both binaries and the file must be on a filesystem the compute node sees (not /tmp);
 # they are copied to the node's own disk before anything is timed. Round trip is not
-# checked with flags that change the reads (--quality-bin, --max-lossy, --order).
+# checked with flags that change the reads (--quality-bin, --lossy-quality, --order).
 #
 # Env: FQXV_REPS (default 1; the fastest counts, sides alternate), FQXV_SRUN_OPTS
 #      (default "-p <partition> -c 16 --mem 64G -t 1:00:00"; for an allocation you
@@ -48,7 +48,7 @@ cp "$file" "$in"
 
 check=1
 for a in "$@"; do
-  case "$a" in --quality-bin* | --max-lossy* | --order*) check=0 ;; esac
+  case "$a" in --quality-bin* | --lossy-quality* | --max-lossy* | --renumber | --order*) check=0 ;; esac
 done
 
 declare -A best_c best_d rss_c rss_d bytes rt

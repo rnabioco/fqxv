@@ -158,7 +158,7 @@ LZMA over the 2-bit-packed consensus — whichever comes out smaller.
   random access, and the versioning/evolution policy a third-party reader would be
   written against.
 - [Read Reordering](reordering.md) — the clustering and differential coding behind
-  `--order any --no-rescue`, spots of more than four reads, and older archives.
+  the deprecated `--order any --no-rescue`, spots of more than four reads, and older archives.
 - [Long-read support](longread.md) — what works on ONT/PacBio today, the
   measured per-stream gap to CoLoRd, and the overlap codec that closes it.
 - [Shared reference for short reads](shared-reference.md) — coding short reads

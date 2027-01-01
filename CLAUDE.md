@@ -142,7 +142,7 @@ ones. Build understanding bottom-up:
   the slice coder, and the `Encoder` that assembles the reference from the reads. The container uses it when
   `Params::shared_reference` is set, which the CLI does by default; the design is
   `docs/design/shared-reference.md` (#342). With
-  `--order shuffle` spots are sorted by position and renamed
+  `--renumber` spots are sorted by position and renamed
   (`container/shared_unordered.rs`, `feature::UNORDERED`). `tail.rs` finds where inserts end
   and learns the template of what follows (adapter, index, dark cycles); only inserts are
   placed on the reference (`feature::READ_TAILS`). Its decoders use no floating point,
@@ -241,11 +241,11 @@ written.
   dropped (as SPRING/fqz_comp do); name, sequence, and quality are otherwise
   preserved exactly. This is the one documented deviation from byte-losslessness.
 - **CLI modes.** The default is the smallest lossless archive (level 9 plus the shared
-  reference or read grouping). `--fast` is `--level 5`; `--level 1-9` maps to sequence
+  reference or read grouping). `--fast` is `--fast-level 5`; `--fast-level 1-9` maps to sequence
   context order and block size in `Params::for_level`, which the Python `estimate` uses
-  too. `--max-lossy` adds quality binning. `--max` is a deprecated, hidden name for the
+  too. `--lossy-quality` adds quality binning. `--max` is a deprecated, hidden name for the
   default and must stay lossless. On Nanopore the default gives up a percent or two
-  for parallel decode (`level_params`); `--level 9` does not.
+  for parallel decode (`level_params`); `--fast-level 9` does not.
 - **Encryption stays per-block.** When `Params.encrypt`/an archive's
   `feature::ENCRYPTED` bit is set, sealing/opening must stay a per-block,
   order-free operation (`fqxv_crypt::ArchiveCipher`) — never a stream cipher

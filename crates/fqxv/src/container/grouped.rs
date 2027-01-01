@@ -622,7 +622,7 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
         if largest > block_reads {
             warn!(
                 "grouping overlapping reads made the archive smaller, with up to {largest} reads \
-                 per block; --block-reads {block_reads} is not used for it (--level 9 does not \
+                 per block; --block-reads {block_reads} is not used for it (--fast-level 9 does not \
                  group reads)"
             );
         }

@@ -21,7 +21,7 @@ bars in this document were written **before** the measurements landed.
 > model. The costs and model sizes measured below are those of modes 3-6.
 >
 > The CLI's default, which took over from `--max`, chunks both, as `--fast` does.
-> `--level 9` chunks neither.
+> `--fast-level 9` chunks neither.
 
 ## Problem
 

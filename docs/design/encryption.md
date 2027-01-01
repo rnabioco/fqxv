@@ -235,7 +235,7 @@ read count of each block. The size of the read-order frame adds nothing to that,
 it is coded with an order-0 model of the block numbers, whose size follows from those
 counts. But here the blocks were chosen by content. That an archive is grouped says that
 its reads overlap enough to be worth it, and uneven blocks say a little about how large
-the sets of overlapping reads are. `--fast` or `--level` avoid that.
+the sets of overlapping reads are. `--fast` or `--fast-level` avoid that.
 
 **Two archives are made and one is kept.** The encoder writes the grouped archive and the
 ungrouped one and compares them. Each has its own salt and `nonce_id`, and so its own
@@ -260,11 +260,11 @@ This does not cover:
 - the FASTQ given to `compress`, and what `decompress` writes, which are the caller's;
 - the size of the file, which is about that of the FASTQ.
 
-`decompress --any-order` needs no temporary file, nor do `--fast` and `--level`.
+`decompress --stored-order` needs no temporary file, nor do `--fast` and `--fast-level`.
 
 ### Reorder layout: not supported
 
-`--encrypt` is refused with `--order any` and `--order shuffle` (`FLAG_GLOBAL_REORDER`),
+`--encrypt` is refused with `--renumber` and the deprecated `--order any` (`FLAG_GLOBAL_REORDER`),
 before any I/O, in the one function that every way to that layout goes through
 (`encode_reordered`). This was a gap in the first release. It is now a decision (#293):
 
@@ -275,9 +275,9 @@ before any I/O, in the one function that every way to that layout goes through
   it has decoders of its own to change. Nothing of the plain layout's scheme carries over as it is.
 - What it offered was a better ratio for short reads. The default now gets that from the
   shared reference, which keeps the read order and can be encrypted.
-- `--order shuffle` uses the shared reference too now. That could be encrypted, but the
+- `--renumber` uses the shared reference too now. That could be encrypted, but the
   option is still refused, because it may fall back to this layout.
-- What is left is `--order any` or `shuffle` for data where dropping the order is still
+- What is left is `--renumber` or the deprecated `--order any` for data where dropping the order is still
   smaller. Whoever needs that can encrypt the finished archive with another tool. It has
   no random access or recovery to lose by that.
 
@@ -377,8 +377,8 @@ Two claims that don't conflict:
   extension shape without disturbing archives already written.
 - **Per-stream AEAD / preserving `fqxv.remote` column projection** on
   encrypted archives (scope decision 3) — `Index::read` refuses outright.
-- **Encrypting the `FLAG_GLOBAL_REORDER` layout** (`--order
-  any`/`shuffle`): see [above](#reorder-layout-not-supported).
+- **Encrypting the `FLAG_GLOBAL_REORDER` layout** (`--renumber`
+  or the deprecated `--order any`): see [above](#reorder-layout-not-supported).
 - **CLI-tunable Argon2id cost.** `KdfParams::DEFAULT` is used
   unconditionally; the chosen params still travel per-archive, so a future
   release can both expose a CLI override and raise the shipped default

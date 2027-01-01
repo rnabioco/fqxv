@@ -56,7 +56,7 @@ fn bad_input_is_named() {
         ),
         ("not.txt --fast", "not.txt: read 1: "),
         ("not.txt --estimate", "not.txt: read 1: "),
-        ("not.txt --max-lossy", "not.txt: read 1: "),
+        ("not.txt --lossy-quality", "not.txt: read 1: "),
         ("cut.fq", "cut.fq: read 2: invalid FASTQ: no '+' line"),
         ("cut.fq --order any --no-rescue", "cut.fq: read 2: "),
         (
@@ -73,7 +73,7 @@ fn bad_input_is_named() {
             "short.fq ends after 1 read, before the others",
         ),
         (
-            "good.fq --interleaved 2",
+            "good.fq --reads-per-spot 2",
             "good.fq: the number of reads is not a multiple of 2",
         ),
         ("cut.fq.gz", "cut.fq.gz: the gzip data ends too early"),

@@ -260,7 +260,7 @@ same. `"complete": true` does not mean that the archive is intact: use
 | `quality table` | Size of the [quality table](../design/static-quality.md) and the number of blocks that use it. Appears for short reads with at most four quality values. |
 | `plus line` | Whether the `+` line was normalized. |
 | `format` | On-disk container format version, `vMAJOR.MINOR` (currently `v1.0`). |
-| `whole-file crc` | Stored whole-file CRC-32C (hex), which `verify` recomputes. Shown as `—` and left out of `--json` for archives made with `--order any --no-rescue`. |
+| `whole-file crc` | Stored whole-file CRC-32C (hex), which `verify` recomputes. Shown as `—` and left out of `--json` for archives made with the deprecated `--order any --no-rescue`. |
 | `names` / `sequence` / `quality` | Compressed bytes of each, and their share of the total. Left out for an [encrypted](#encryption) archive. |
 | `source file` / `source md5` / `fastq xxh128` | Name of each input file, the MD5 of the file as given (gzipped input only), and the XXH3-128 hash of its FASTQ. See [above](#source-files-and-metadata). |
 | `encrypted` | Whether the archive is [encrypted](#encryption). If so, the total encrypted size replaces the second table. |

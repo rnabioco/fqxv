@@ -114,8 +114,8 @@ pub(crate) fn compress_clustered_forced<R: Read + Send, W: Write>(
 }
 
 /// Why encryption and [`Params::reorder`] are refused together.
-pub(crate) const NO_ENCRYPTED_REORDER: &str = "encryption is not supported with read reordering (--order any/shuffle) \
-     in this release; use --order preserve (the default)";
+pub(crate) const NO_ENCRYPTED_REORDER: &str = "encryption is not supported with read reordering (--renumber, --order any) \
+     in this release; keep the read order (the default)";
 
 /// Whole-file reorder entry point. Adapts to the input: long reads skip reorder
 /// (the deep-context path wins for far less cost), and short reads are coded both

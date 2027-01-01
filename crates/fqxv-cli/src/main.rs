@@ -67,7 +67,7 @@ Examples:
   # Download from SRA with sracha (rnabioco/sracha-rs) and archive in one pass,
   # nothing hitting disk: -Z streams interleaved FASTQ to stdout, '-' reads it,
   # and the spot layout (paired, or single-cell up to R1/R2/I1/I2) is detected
-  # from the read names (override with --interleaved N)
+  # from the read names (override with --reads-per-spot N)
   sracha get -Z --split interleaved SRR2584863 | fqxv compress - -o SRR2584863.fqxv
 ";
 
@@ -234,19 +234,38 @@ enum Command {
         /// `--level 5`.
         #[arg(long)]
         fast: bool,
-        /// Smallest archive, at the cost of quality detail (lossy).
+        /// Round quality scores for a smaller archive (lossy).
         ///
-        /// Changes the data. Compresses as the default does, and rounds quality
-        /// scores to the coarsest table for the platform: 2 levels for short reads,
-        /// 4 for Nanopore, 5 for PacBio. The original scores cannot be recovered.
-        /// Sequence, names and read order are kept exactly. `--quality-bin` picks a
-        /// gentler table.
-        #[arg(long, conflicts_with_all = ["fast", "level", "quality_bin", "max"])]
+        /// Changes the data: the original scores cannot be recovered. Sequence, names
+        /// and read order are not affected. By itself it takes the coarsest table for
+        /// the platform: 2 levels for short reads, 4 for Nanopore, 5 for PacBio.
+        /// `--lossy-quality=TABLE` names one instead.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "TABLE",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "auto",
+            conflicts_with_all = ["max", "quality_bin", "max_lossy"]
+        )]
+        lossy_quality: Option<LossyTable>,
+        /// Discard read order and names for a smaller archive.
+        ///
+        /// Original read names and their order cannot be recovered: the reads are
+        /// numbered instead, which makes short-read archives much smaller. Sequence and
+        /// quality are not affected, and the reads of a pair or spot stay together and
+        /// in their order. Paired and single-cell input keeps its order and names if it
+        /// has more than four reads per spot, or if its reads hardly overlap.
+        #[arg(long, conflicts_with_all = ["order", "keep_order"])]
+        renumber: bool,
+        /// Deprecated: the old name of `--lossy-quality`.
+        #[arg(long, hide = true, conflicts_with_all = ["fast", "fast_level", "level", "quality_bin", "max"])]
         max_lossy: bool,
         /// Deprecated: maximum lossless compression is now the default.
         ///
         /// Accepted so that existing scripts keep working, and lossless as before.
-        /// Overrides `--level` and `--order`, as it always did.
+        /// Overrides `--fast-level` and `--renumber`.
         #[arg(long, hide = true, conflicts_with = "fast")]
         max: bool,
         /// Re-decode the archive after writing to confirm it round-trips.
@@ -266,9 +285,8 @@ enum Command {
         /// name there) and whether an input ends in a newline. Only then, with the
         /// archive flushed to disk, are they deleted. After any error or interruption they are all still
         /// there. Refused for stdin, symbolic links, an input that is also the output,
-        /// and options that do not keep everything (`--max-lossy`, `--quality-bin`,
-        /// `--order shuffle`, and `--order any` without `--keep-order`).
-        #[arg(long, conflicts_with_all = ["estimate", "max_lossy"])]
+        /// and options that do not keep everything (`--lossy-quality` and `--renumber`).
+        #[arg(long, conflicts_with_all = ["estimate", "lossy_quality", "max_lossy"])]
         rm_source: bool,
         /// Estimate the ratio and archive size from a sample, then exit.
         ///
@@ -277,9 +295,8 @@ enum Command {
         /// further to tell how much more the reads of the whole file repeat each other.
         /// It takes seconds to a minute, and a few GB of memory, and is usually within
         /// 10% of the archive. An input that fits in the sample is coded whole, and its
-        /// size is exact. Where all reads are reordered together (`--order any` or
-        /// `shuffle` with `--no-rescue`, or spots of more than four reads), the archive may
-        /// be smaller.
+        /// size is exact. Where all reads are reordered together (spots of more than four
+        /// reads), the archive may be smaller.
         /// Pass `tsv` for a two-line machine-readable table (`file`, `input_bytes`,
         /// `est_fqxv_bytes`, `ratio`) instead of the human report.
         #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "human", value_name = "FORMAT")]
@@ -289,57 +306,30 @@ enum Command {
         /// Higher levels raise the sequence context order (up to level 5) and the
         /// block size, and from level 8 add a hashed high-order model, for a better
         /// ratio at more time and memory. No level looks for redundancy across short
-        /// reads, so even 9 is usually larger than the default without `--level`.
+        /// reads, so even 9 is usually larger than the default.
         #[arg(
-            short,
+            short = 'l',
             long,
             value_name = "N",
             help_heading = "Advanced",
             value_parser = clap::value_parser!(u8).range(1..=9)
         )]
+        fast_level: Option<u8>,
+        /// Deprecated: the old name of `--fast-level`.
+        #[arg(long, hide = true, conflicts_with = "fast_level", value_parser = clap::value_parser!(u8).range(1..=9))]
         level: Option<u8>,
-        /// Opt-in lossy quality binning.
-        ///
-        /// Changes the data. Quantizes quality scores to a fixed set of levels
-        /// (Illumina 8/4/2-bin, or the Nanopore/HiFi CoLoRd cutpoints) for a
-        /// smaller quality stream at the cost of exact fidelity.
-        #[arg(long, value_enum, default_value_t = QualityBin::Lossless, value_name = "TABLE", help_heading = "Advanced")]
-        quality_bin: QualityBin,
-        /// Read-order guarantee.
-        ///
-        /// `preserve` restores the original order on decompress. `any` lets
-        /// single-end reads come back in a different order where that makes the
-        /// archive smaller. Names cost more out of order than the order itself, so
-        /// for short reads that is rare, and the archive is mostly the same as with
-        /// `preserve`. `shuffle` discards the original order and all original names, and
-        /// numbers the reads instead, which makes short-read archives much smaller.
-        /// Sequence and quality are kept exactly, and mates (or the reads of a
-        /// single-cell spot) stay together and in their order. Paired/grouped input
-        /// keeps its order and names with `any`, and with `shuffle` only if it has more
-        /// than four reads per spot, `--no-rescue` is given, or reads hardly overlap.
-        #[arg(long, value_enum, default_value_t = ReadOrder::Preserve, help_heading = "Advanced")]
-        order: ReadOrder,
-        /// With `--order any`, force original read order to be restored.
-        ///
-        /// Stores a permutation and codes names/quality in original order. By
-        /// default single-end reorder picks this automatically when it makes the
-        /// archive smaller — counter-style names (e.g. an incrementing `.N N`)
-        /// delta-code to almost nothing in original order, so the permutation
-        /// beats a scrambled-name stream. Pass this to force it on.
-        #[arg(long, help_heading = "Advanced")]
+        /// Deprecated: use `--lossy-quality=TABLE`.
+        #[arg(long, value_enum, value_name = "TABLE", hide = true)]
+        quality_bin: Option<QualityBin>,
+        /// Deprecated: `shuffle` is `--renumber`, `preserve` is the default.
+        #[arg(long, value_enum, hide = true)]
+        order: Option<ReadOrder>,
+        /// Deprecated: with `--order any`, restore the original read order.
+        #[arg(long, hide = true)]
         keep_order: bool,
-        /// With `--order any`, disable the adaptive assembly codecs.
-        ///
-        /// Clusters the reads, with the faster single-contig sequence codec only, and
-        /// holds the whole input in memory: at least twice the size of the uncompressed
-        /// FASTQ. Without this, short reads are coded against a reference built from
-        /// them instead, as they are by default. Where that does not pay, reorder
-        /// codes each block with every codec and keeps the smaller — plus, when
-        /// a shared global reference nets a whole-file win, stores it once and
-        /// codes reads as positions on it (never worse than block-local) —
-        /// recovering reads the single-contig codec would strand as literals at
-        /// a higher encode cost. No effect unless reads are reordered.
-        #[arg(long = "no-rescue", help_heading = "Advanced")]
+        /// Deprecated: cluster the reads, with the single-contig sequence codec only.
+        /// Holds the whole input in memory.
+        #[arg(long = "no-rescue", hide = true)]
         no_rescue: bool,
         /// Reads per row group (block); overrides the level's block size.
         ///
@@ -353,7 +343,7 @@ enum Command {
         /// nanopore reads yields ~28 MB blocks for more decode parallelism.
         /// Every block costs about 5 kB whatever it holds, so blocks of a few hundred
         /// short reads or fewer make a much larger archive.
-        /// Ignored where reads are reordered (`--order any`), which clusters globally,
+        /// Ignored where all reads are reordered together (spots of more than four reads),
         /// and where grouping long reads makes the archive smaller.
         #[arg(long, value_name = "N", help_heading = "Advanced")]
         block_reads: Option<usize>,
@@ -364,26 +354,29 @@ enum Command {
         /// for instance two samples matched by one glob.
         #[arg(long, help_heading = "Advanced")]
         allow_mismatched_names: bool,
-        /// Force single-input interleaving, in members per spot.
+        /// Reads per spot in a single interleaved input.
         ///
         /// Auto-detected from read names by default, for 2 (paired, as from
         /// `sracha get -Z`) through 4 (single-cell R1/R2/I1/I2); pass to force a
         /// value, including 1 for single-end, or for spots wider than 4. Ignored
-        /// with multiple inputs. A group size of 0 is meaningless and rejected.
+        /// with multiple inputs. 0 is rejected.
         #[arg(
             long,
             value_name = "N",
             help_heading = "Advanced",
             value_parser = clap::value_parser!(u8).range(1..)
         )]
+        reads_per_spot: Option<u8>,
+        /// Deprecated: the old name of `--reads-per-spot`.
+        #[arg(long, hide = true, conflicts_with = "reads_per_spot", value_parser = clap::value_parser!(u8).range(1..))]
         interleaved: Option<u8>,
-        /// Sequencing platform to record (default: auto-detect).
+        /// Sequencing platform (default: auto-detect).
         ///
-        /// Auto-detected from the read names by default; pass to force it (e.g.
-        /// for unusual name conventions the detector doesn't recognize).
+        /// Recorded in the archive, and used to pick block sizes, codecs and the
+        /// `--lossy-quality` table. Pass it where the platform is not recognized.
         #[arg(long, value_enum, help_heading = "Advanced")]
         platform: Option<Platform>,
-        /// Name the reads that `--order shuffle` renumbers after this identifier.
+        /// Name the reads that `--renumber` numbers after this identifier.
         ///
         /// A run accession or sample name: reads become `<ID>.1`, `<ID>.2`, …, with
         /// `/1`, `/2` for the reads of a pair or spot. Without it, an SRA accession
@@ -408,7 +401,7 @@ enum Command {
         /// Directory for temporary files (default: `$TMPDIR`, or the system's).
         ///
         /// Used only on long reads, only above 2 GiB of FASTQ, and not with `--fast`
-        /// or `--level`. Needs about as much space as the uncompressed FASTQ.
+        /// or `--fast-level`. Needs about as much space as the uncompressed FASTQ.
         #[arg(long, value_name = "DIR", help_heading = "Advanced")]
         temp_dir: Option<PathBuf>,
         /// Encrypt the archive with a passphrase (ChaCha20-Poly1305, per-block AEAD).
@@ -417,7 +410,7 @@ enum Command {
         /// environment variable, or (interactively, with confirmation) a hidden
         /// terminal prompt — in that order. There is no recovery without it:
         /// losing the passphrase means losing the archive. Not supported together
-        /// with --order any/shuffle. Spots of more than four reads are then not
+        /// with --renumber. Spots of more than four reads are then not
         /// reordered, so those archives are larger. Reads that wait in a temporary
         /// file are encrypted there too.
         #[arg(long, help_heading = "Encryption")]
@@ -438,12 +431,12 @@ enum Command {
         ///
         /// Read order is preserved, and the reference is dropped if it does not make the
         /// archive smaller. Needs a release that reads this layout to decompress.
-        #[arg(long, hide = true, conflicts_with = "order")]
+        #[arg(long, hide = true, conflicts_with_all = ["order", "renumber"])]
         shared_reference: bool,
         /// Experimental: code four-value qualities from a table fitted to the file.
         ///
         /// The default does so already for files that keep their read order. This asks
-        /// for it with `--fast`, `--level` or `--order` too. Each block keeps whichever
+        /// for it with `--fast`, `--fast-level` or `--renumber` too. Each block keeps whichever
         /// quality stream is smaller, so the archive is never larger than without this.
         /// Needs a release that reads such archives to decompress.
         #[arg(long, hide = true)]
@@ -529,6 +522,9 @@ enum Command {
         /// decoding everything before the first read can be written; with this flag
         /// output starts at once and needs no temporary space.
         #[arg(long, help_heading = "Advanced")]
+        stored_order: bool,
+        /// Deprecated: the old name of `--stored-order`.
+        #[arg(long, hide = true)]
         any_order: bool,
         /// Directory for temporary files (default: `$TMPDIR`, or the system's).
         ///
@@ -695,6 +691,37 @@ enum QualityBin {
     Hifi,
 }
 
+/// What `--lossy-quality` rounds to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LossyTable {
+    /// The coarsest table for the platform (default).
+    Auto,
+    /// Illumina standard 8-level binning.
+    Bin8,
+    /// Illumina documented 4-level binning (NovaSeq X / RTA4).
+    Bin4,
+    /// Custom 2-level binning.
+    Bin2,
+    /// Oxford Nanopore 4-level binning (CoLoRd ONT cutpoints).
+    Ont,
+    /// PacBio HiFi 5-level binning (CoLoRd HiFi cutpoints, Q93 kept).
+    Hifi,
+}
+
+impl LossyTable {
+    /// The table named, unless it is to be picked from the reads.
+    fn table(self) -> Option<QualityBin> {
+        match self {
+            LossyTable::Auto => None,
+            LossyTable::Bin8 => Some(QualityBin::Bin8),
+            LossyTable::Bin4 => Some(QualityBin::Bin4),
+            LossyTable::Bin2 => Some(QualityBin::Bin2),
+            LossyTable::Ont => Some(QualityBin::Ont),
+            LossyTable::Hifi => Some(QualityBin::Hifi),
+        }
+    }
+}
+
 /// Sequencing platform override for `compress --platform` (absent = auto-detect).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Platform {
@@ -827,8 +854,12 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             level,
             block_reads,
             fast,
+            fast_level,
+            lossy_quality,
+            renumber,
             max_lossy,
             max,
+            reads_per_spot,
             interleaved,
             allow_mismatched_names,
             order,
@@ -854,12 +885,53 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             if max {
                 warn!(
                     "--max is deprecated: maximum lossless compression is now the default \
-                     (for the smallest lossy archive, see --max-lossy)"
+                     (for the smallest lossy archive, see --lossy-quality)"
                 );
             }
+            for (given, old, instead) in [
+                (max_lossy, "--max-lossy", "use --lossy-quality"),
+                (
+                    quality_bin.is_some(),
+                    "--quality-bin",
+                    "use --lossy-quality=TABLE",
+                ),
+                (level.is_some(), "--level", "use --fast-level"),
+                (
+                    interleaved.is_some(),
+                    "--interleaved",
+                    "use --reads-per-spot",
+                ),
+                (
+                    order == Some(ReadOrder::Shuffle),
+                    "--order shuffle",
+                    "use --renumber",
+                ),
+                (
+                    order == Some(ReadOrder::Preserve),
+                    "--order preserve",
+                    "read order is kept by default",
+                ),
+                (order == Some(ReadOrder::Any), "--order any", "leave it out"),
+                (keep_order, "--keep-order", "leave it out, with --order"),
+                (no_rescue, "--no-rescue", "leave it out"),
+            ] {
+                if given {
+                    warn!("{old} is deprecated: {instead}");
+                }
+            }
+            // The coarsest table for the platform, which is picked from the reads.
+            let coarsest = max_lossy || lossy_quality == Some(LossyTable::Auto);
+            let named_table = lossy_quality.and_then(LossyTable::table);
+            let quality_bin = named_table.or(quality_bin).unwrap_or(QualityBin::Lossless);
+            let level = fast_level.or(level);
+            let interleaved = reads_per_spot.or(interleaved);
+            let order = match order {
+                _ if renumber => ReadOrder::Shuffle,
+                order => order.unwrap_or(ReadOrder::Preserve),
+            };
             // By default, use whatever finds redundancy across reads. The library
             // picks by the input — a shared reference for short reads, grouping for
-            // long ones — and keeps it only if it is smaller. `--fast` and `--level`
+            // long ones — and keeps it only if it is smaller. `--fast` and `--fast-level`
             // turn that off.
             let level = (!max && (fast || level.is_some())).then(|| level.unwrap_or(5));
             let best = level.is_none();
@@ -887,12 +959,12 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             // where they are coded against the shared reference.
             let reorders = order != ReadOrder::Preserve;
             if encrypt && reorders {
-                anyhow::bail!("--encrypt does not support --order any/shuffle");
+                anyhow::bail!("--encrypt does not support --renumber or --order any");
             }
             if name_prefix.is_some() && asked != ReadOrder::Shuffle {
                 anyhow::bail!(
-                    "--name-prefix names the reads that --order shuffle renumbers; \
-                     add --order shuffle, or leave it out to keep the original names"
+                    "--name-prefix names the reads that --renumber numbers; \
+                     add --renumber, or leave it out to keep the original names"
                 );
             }
             if name_prefix.is_some() && keep_order {
@@ -915,12 +987,14 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             let sources = match &output {
                 Some(output) if rm_source => {
                     if quality_bin != QualityBin::Lossless {
-                        anyhow::bail!("--rm-source cannot be combined with lossy --quality-bin");
+                        anyhow::bail!(
+                            "--rm-source cannot be combined with lossy --quality-bin or --lossy-quality"
+                        );
                     }
                     if asked == ReadOrder::Shuffle || asked == ReadOrder::Any && !keep_order {
                         anyhow::bail!(
                             "--rm-source needs read order and names kept: \
-                             use --order preserve (the default) or --order any --keep-order"
+                             leave out --renumber and --order"
                         );
                     }
                     let sources = sources::Sources::check(&inputs, output)?;
@@ -947,15 +1021,15 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
                 _ => Some(origin::Recorder::new(source_info == SourceInfo::All)),
             }
             .filter(|_| estimate.is_none());
-            // With `--max-lossy`, picked from the first reads. Those of stdin cannot be
+            // The coarsest table is picked from the first reads. Those of stdin cannot be
             // read twice, so they are kept to be put back in front of the rest.
             let mut head = None;
-            let quality_binning = if max_lossy {
+            let quality_binning = if coarsest {
                 let from_stdin = inputs.iter().any(|p| is_stdin(p));
                 if from_stdin && (estimate.is_some() || inputs.len() > 1) {
                     anyhow::bail!(
-                        "--max-lossy cannot read `-` with --estimate or several inputs; \
-                         name a table with --quality-bin instead"
+                        "--lossy-quality cannot read `-` with --estimate or several inputs; \
+                         name a table with --lossy-quality=TABLE instead"
                     );
                 }
                 let counter = Arc::new(AtomicU64::new(0));
@@ -1206,7 +1280,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             if q93_lost.load(Ordering::Relaxed) {
                 warn!(
                     "the {} quality table does not keep Q93 (`~`): the Q93 values in the input \
-                     are lost in the archive; use --quality-bin hifi to keep them",
+                     are lost in the archive; use --lossy-quality=hifi to keep them",
                     binning_levels(quality_binning).0
                 );
             }
@@ -1270,10 +1344,15 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
             recover,
             force,
             fasta,
+            stored_order,
             any_order,
             temp_dir,
             password_file,
         } => {
+            if any_order {
+                warn!("--any-order is deprecated: use --stored-order");
+            }
+            let any_order = stored_order || any_order;
             // Input is a local path or stdin (`-`). stdin streams the archive body
             // straight into the decoder (`decompress` only needs `Read`) — the way
             // to read from S3/HTTP is to pipe a transfer tool in (see `is_stdin`).
@@ -2721,7 +2800,7 @@ fn first_reads(reader: &mut dyn Read) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// The coarsest quality table that suits reads like `first`, for `--max-lossy`.
+/// The coarsest quality table that suits reads like `first`, for `--lossy-quality`.
 ///
 /// Long reads of unknown origin get the HiFi table: it equals the Nanopore one below
 /// Q93, and the Illumina tables would flatten HiFi quality.
@@ -2841,7 +2920,7 @@ fn warn_redundant_binning(inputs: &[PathBuf], binning: fqxv::QualityBinning) {
         " Use lossless instead."
     };
     warn!(
-        "input quality already has only {distinct} distinct {levels}; --quality-bin {name} \
+        "input quality already has only {distinct} distinct {levels}; --lossy-quality={name} \
          targets {target_levels} and re-quantizes {pct:.0}% of sampled bases — this adds \
          distortion for little or no size gain.{hint}"
     );
@@ -2873,7 +2952,7 @@ fn warn_ineffective(
         }
     }
     if no_rescue && !reorders {
-        warn!("--no-rescue has no effect: reads are not reordered without --order any");
+        warn!("--no-rescue has no effect: these reads are not reordered");
     }
     if clusters && block_reads.is_some_and(|n| n > 0) {
         warn!(
@@ -2889,12 +2968,12 @@ fn warn_ineffective(
 fn warn_shuffle(kept: bool) {
     if kept {
         warn!(
-            "--order shuffle acts as --order any on several reads per spot with --no-rescue, \
-             and on more than four: read order and names are kept"
+            "--renumber does not apply to more than four reads per spot, or to several with \
+             --no-rescue: read order and names are kept"
         );
     } else {
         warn!(
-            "--order shuffle discards the original read order and all original read names, \
+            "--renumber discards the original read order and all original read names, \
              and numbers the reads instead; neither can be recovered (the reads of a pair \
              or spot stay together)"
         );

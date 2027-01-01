@@ -64,7 +64,7 @@ fn inputs_go_once_the_archive_holds_them() {
         &["--encrypt"],
         &["--block-reads", "100"],
         &["--order", "any", "--keep-order"],
-        &["--interleaved", "5"],
+        &["--reads-per-spot", "5"],
         &["-q"],
     ];
     for extra in cases {
@@ -121,9 +121,11 @@ fn what_cannot_be_kept_or_deleted_safely_is_refused() {
     no(&["crlf.fq"], "Windows line endings");
     no(&["."], "not a regular file");
     no(&["a.fq", "--quality-bin", "bin8"], "lossy --quality-bin");
+    no(&["a.fq", "--lossy-quality=bin8"], "cannot be used with");
+    no(&["a.fq", "--lossy-quality"], "cannot be used with");
     no(&["a.fq", "--max-lossy"], "cannot be used with");
     no(&["a.fq", "--estimate"], "cannot be used with");
-    no(&["a.fq", "--order", "shuffle"], "needs read order");
+    no(&["a.fq", "--renumber"], "needs read order");
     no(
         &["a.fq", "--order", "shuffle", "--keep-order"],
         "needs read order",

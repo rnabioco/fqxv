@@ -3,14 +3,14 @@
 > **Status: implemented, and on by default for short reads in their original order.**
 > The coder is `fqxv-qtable`. The default mode uses it together with the [shared
 > reference](shared-reference.md); see [With the shared
-> reference](#with-the-shared-reference). `--fast`, `--level` and `--order any` use it
+> reference](#with-the-shared-reference). `--fast`, `--fast-level` and the deprecated `--order any` use it
 > only with the hidden `--static-quality` (`Params::static_quality`). The sizes and
 > speeds under [Evidence](#evidence) come from a prototype that codes only the quality stream of
 > paired NovaSeq reads. [In the container](#in-the-container) has what was measured
 > on step 3, before the shared reference had a table.
 
 On this page `--max` is what it was up to 0.8: reads reordered into the clustered layout.
-That is now `--order any`; `--max` is a deprecated name for the default, which codes short
+That is now the deprecated `--order any`; `--max` is a deprecated name for the default, which codes short
 reads against a [shared reference](shared-reference.md). "Default" here is now `--fast`.
 
 ## Summary
@@ -250,7 +250,7 @@ What was decided, and why:
 | The stream holds no read lengths | They and the bases come from the block's sequence stream. Decoding quality alone therefore decodes that block's sequence too, as it already does for long reads. |
 | Each block keeps the smaller stream | Both coders run on every block that the table can code, and a tie keeps today's. The table is written only if it pays for itself: in the first block of the plain layout, over all blocks of the clustered one, where everything is in memory. See [the first-block gate](#the-first-block-gate). An archive made with the flag is then never larger than one made without, which is step 4's first acceptance test, at the cost of coding quality twice. |
 | The table is fitted to the first block when streaming | A streaming compressor has to write the table before the second block is read. A buffered one (interleaved input, `--max`, `--order any`) fits it to an even sample of the whole input. See [Where the table comes from](#where-the-table-comes-from). |
-| Lossy binning comes first | `--quality-bin` is applied before the fit and before coding, so a binned file with four values or fewer qualifies. |
+| Lossy binning comes first | `--lossy-quality` is applied before the fit and before coding, so a binned file with four values or fewer qualifies. |
 | In the clustered layout, quality keeps the read's own direction | That layout stores some reads reverse-complemented and, today, their qualities reversed. A block coded from the table is coded forwards with the read's own bases, since the table knows cycles; the decoder turns the stored read back first. See [the clustered layout](#the-clustered-layout). |
 | A footer entry as well | A reader that sees only the archive's tail (`Index::from_suffix`) finds the table there, and one from before this change refuses the footer by its size. |
 
@@ -323,7 +323,7 @@ So with small row groups the flag does nothing but cost time. The DRR174812 pair
   2 use smaller ones, and a table was kept at level 1 on SRR30762237 (62 blocks).
 - With the shared reference the gate asks more blocks; see [below](#with-the-shared-reference).
   The plain layout still asks one, which matters only for `--static-quality` with
-  `--fast` or `--level`. The buffered plain path, which holds every block before it
+  `--fast` or `--fast-level`. The buffered plain path, which holds every block before it
   writes the header, could add up all of them as the clustered layout does.
 
 ### With the shared reference
@@ -380,7 +380,7 @@ opens with `0x41` instead of `0x40`, and the archive sets `required_features` bi
   with the table, take fewer bytes. Otherwise the archive is the bytes it would have been.
 - **Never larger than without a table.** The size of each block's adaptive stream is
   remembered. A later block that would exceed it is coded the adaptive way again.
-- **Not with `--order any` or `shuffle`,** which keep the table that goes by the bases.
+- **Not with `--renumber` or the deprecated `--order any`,** which keep the table that goes by the bases.
   Their readers would accept the bit.
 - `SharedReference::quality_matches` set to `false` turns it off.
 

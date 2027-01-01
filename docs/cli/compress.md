@@ -30,11 +30,13 @@ the same labels.
 | `-f, --force` | Overwrite the output archive if it already exists. By default `compress` refuses to clobber an existing file and errors before doing any work. |
 | `--verify` | After writing the archive, re-read and fully decode it to confirm it round-trips before reporting success. Recommended before you delete the source FASTQ. See [Verifying on write](#verifying-on-write). |
 | `--rm-source` | Delete the input files, but only once the archive has been compared with them and flushed to disk. Implies `--verify`. See [Deleting the source](#deleting-the-source). |
-| `--fast` | Compress quickly and in less memory, for a larger archive. Still lossless. The same as `--level 5`. See [Choosing a mode](#choosing-a-mode). |
-| `--max-lossy` | Smallest archive, at the cost of quality detail: **changes the data**. Rounds quality scores to the coarsest table for the platform (2 levels for short reads, 4 for Nanopore, 5 for PacBio) and otherwise compresses as the default does. See [Choosing a mode](#choosing-a-mode). |
+| `--fast` | Compress quickly and in less memory, for a larger archive. Still lossless. The same as `--fast-level 5`. See [Choosing a mode](#choosing-a-mode). |
+| `--lossy-quality` | A smaller archive, at the cost of quality detail: **changes the data**. Rounds quality scores to the coarsest table for the platform (2 levels for short reads, 4 for Nanopore, 5 for PacBio) and otherwise compresses as the default does, or as `--fast` does if that is given too. See [Choosing a mode](#choosing-a-mode). |
+| `--lossy-quality=<TABLE>` | The same, with a named table (the `=` is required): `auto` (what the bare flag does), `bin8`, `bin4`, `bin2` (Illumina), `ont`, `hifi` (long read). See [Lossy quality binning](#lossy-quality-binning). |
+| `--renumber` | A smaller short-read archive: **discards the original read order and all original names**, and numbers the reads instead, with a warning. See [Discarding order and names](#discarding-order-and-names). |
 | `--estimate [<FORMAT>]` | Predict the archive size and compression ratio from a sample of the input, then exit **without writing anything**. Bare `--estimate` prints the human report; `--estimate tsv` prints a two-line table (`file`, `input_bytes`, `est_fqxv_bytes`, `ratio`). Conflicts with `--verify`. See [Estimating compression](#estimating-compression). |
 | `--metadata <FILE>` | Store a JSON document of your own in the archive, compressed. `fqxv info` prints it. See [Source files and metadata](#source-files-and-metadata). |
-| `--name-prefix <ID>` | With `--order shuffle`, name the reads `<ID>.1`, `<ID>.2`, …: a run accession or sample name. See [below](#discarding-order-and-names). |
+| `--name-prefix <ID>` | With `--renumber`, name the reads `<ID>.1`, `<ID>.2`, …: a run accession or sample name. See [below](#discarding-order-and-names). |
 | `--allow-mismatched-names` | Compress files given together even if their first reads are named differently. Without it they are refused, since they are then usually not mates: two samples matched by one glob, for instance. |
 | `--threads <N>` | Worker threads (default 0 = all available cores). |
 
@@ -42,27 +44,38 @@ the same labels.
 
 | Option | Description |
 | --- | --- |
-| `-l, --level <N>` | Effort 1–9 for `--fast` compression; implies `--fast`. Other values are refused. Higher levels give a smaller archive for more time and memory. `--fast` alone is level 5. |
-| `--block-reads <N>` | Reads per block. Smaller blocks give finer random access and faster decompression on many threads, for a larger archive. Not used with `--no-rescue`, which warns, or where [grouping long reads](#grouping-long-reads) makes the archive smaller. See [Row-group sizing](#row-group-sizing). |
-| `--order <MODE>` | Read order: `preserve` (default), `any` (single-end reads may come back in another order if that makes the archive smaller, which for short reads it rarely does), or `shuffle` (discards the original order and all original names, and numbers the reads instead, with a warning; see [below](#discarding-order-and-names)). |
-| `--interleaved <N>` | Interleaving of a *single* input, in members per spot (1 = single-end, 2 = paired as from `sracha get -Z`). Auto-detected from read names by default. Ignored with multiple inputs. |
-| `--keep-order` | With `--order any`, always keep the original read order. Without `--order any` it does nothing, and warns. |
-| `--no-rescue` | With `--order any` or `shuffle`, use a faster and simpler way of reordering, which usually gives a larger archive. Holds the whole input in memory: at least twice the size of the uncompressed FASTQ, and often much more. Without reordering it does nothing, and warns. |
-| `--quality-bin <MODE>` | `lossless` (default), or a lossy table: `bin8`, `bin4`, `bin2` (Illumina), `ont`, `hifi` (long read). See [Lossy quality binning](#lossy-quality-binning). |
-| `--platform <NAME>` | Sequencing platform to record: `illumina`, `nanopore`, `pacbio`, `mgi`. Auto-detected from read names by default; pass to override. |
+| `-l, --fast-level <N>` | Effort 1–9 for `--fast` compression; implies `--fast`. Other values are refused. Higher levels give a smaller archive for more time and memory. `--fast` alone is level 5. |
+| `--block-reads <N>` | Reads per block. Smaller blocks give finer random access and faster decompression on many threads, for a larger archive. Not used where reads are reordered together (spots of more than four reads), which warns, or where [grouping long reads](#grouping-long-reads) makes the archive smaller. See [Row-group sizing](#row-group-sizing). |
+| `--reads-per-spot <N>` | Interleaving of a *single* input, in reads per spot (1 = single-end, 2 = paired as from `sracha get -Z`). Auto-detected from read names by default. Ignored with multiple inputs. |
+| `--platform <NAME>` | Sequencing platform: `illumina`, `nanopore`, `pacbio`, `mgi`. Auto-detected from read names by default; pass it where the platform is not recognized. It is recorded in the archive, and also decides block sizes, the codecs used and the `--lossy-quality` table. |
 | `--source-info <WHAT>` | What to record about the input files: `all` (default: names, sizes and checksums), `checksums` (no names) or `none`. See [Source files and metadata](#source-files-and-metadata). |
-| `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system temporary directory). Used only on more than 2 GiB of long reads, and not with `--fast` or `--level`. |
+| `--temp-dir <DIR>` | Directory for temporary files (default: `$TMPDIR`, or the system temporary directory). Used only on more than 2 GiB of long reads, and not with `--fast` or `--fast-level`. |
 
 ### Encryption options
 
 | Option | Description |
 | --- | --- |
-| `--encrypt` | Encrypt the archive with a passphrase (ChaCha20-Poly1305). Not supported together with `--order any`/`shuffle`. Spots of more than four reads are then not reordered, so those archives are larger. **There is no recovery without the passphrase.** See [Encryption](#encryption). |
+| `--encrypt` | Encrypt the archive with a passphrase (ChaCha20-Poly1305). Not supported together with `--renumber`. Spots of more than four reads are then not reordered, so those archives are larger. **There is no recovery without the passphrase.** See [Encryption](#encryption). |
 | `--password-file <PATH>` | Read the passphrase from the contents of a file (a single trailing newline is stripped). Requires `--encrypt`. |
+
+### Old option names
+
+These still work, with a deprecation warning, but `--help` does not list them.
+
+| Old | Now |
+| --- | --- |
+| `--max-lossy` | `--lossy-quality` |
+| `--quality-bin <TABLE>` | `--lossy-quality=<TABLE>`. Lossless is the default, so there is no `lossless` table. |
+| `--level <N>` | `--fast-level <N>` (`-l` is unchanged) |
+| `--interleaved <N>` | `--reads-per-spot <N>` |
+| `--order shuffle` | `--renumber` |
+| `--order preserve` | leave it out: it is the default |
+| `--order any`, `--keep-order`, `--no-rescue` | no replacement |
+| `decompress --any-order` | `decompress --stored-order` |
 
 ## Choosing a mode
 
-| | default | `--fast` | `--max-lossy` |
+| | default | `--fast` | `--lossy-quality` |
 | --- | --- | --- | --- |
 | Names, order, sequence | kept exactly | kept exactly | kept exactly |
 | Quality | kept exactly | kept exactly | rounded, cannot be recovered |
@@ -86,7 +99,7 @@ to decode in parallel.
 fewer blocks at once if the machine or the Slurm job has less than that free. This is slower
 and gives the same archive. Lower `--threads` to use less memory.
 
-**Nanopore.** `--level 9` gives an archive 0.5 to 0.8% smaller than the default, and
+**Nanopore.** `--fast-level 9` gives an archive 0.5 to 0.8% smaller than the default, and
 decompresses its qualities on one thread per block: three to four times as long on 16
 threads. Both code the sequence with a method that is [slow to
 decompress](../design/longread.md#the-k-mer-graph-coder). On three *E. coli* runs it made the
@@ -95,7 +108,7 @@ default archive 5 to 8% smaller. A 0.6 GB run takes 55 s to decompress on 16 thr
 is used alone, a block of 1.35 Gbase takes 12 GB to compress and 7 GB to decompress,
 whatever the number of threads.
 
-`--order shuffle` makes short-read archives [smaller still](#discarding-order-and-names) by
+`--renumber` makes short-read archives [smaller still](#discarding-order-and-names) by
 discarding their order and names.
 
 !!! warning "Older releases cannot read most new archives"
@@ -107,7 +120,7 @@ discarding their order and names.
 
     Maximum lossless compression used to need `--max`. It is now the default, and
     `--max` still works, still lossless, with a warning. It does not mean
-    `--max-lossy`.
+    `--lossy-quality`.
 
 ### Reading archives with fqxv 0.8
 
@@ -120,11 +133,11 @@ For fqxv 0.8 and older:
 | Reads | Mode | fqxv 0.8 |
 | --- | --- | --- |
 | Long (Nanopore, PacBio) | any | refuses |
-| Short | default, `--max-lossy`, `--order any` or `shuffle` | refuses, with few exceptions |
-| Short, names with flowcell coordinates or sample indexes, as most Illumina and Element runs have | `--fast`, `--level` | mostly refuses |
-| Short, other names, such as those of MGI and of `fasterq-dump` (`@SRR1.1 1`) | `--fast`, `--level` | reads |
+| Short | default, `--lossy-quality` or `--renumber` | refuses, with few exceptions |
+| Short, names with flowcell coordinates or sample indexes, as most Illumina and Element runs have | `--fast`, `--fast-level` | mostly refuses |
+| Short, other names, such as those of MGI and of `fasterq-dump` (`@SRR1.1 1`) | `--fast`, `--fast-level` | reads |
 
-With `--fast` and `--level` it depends on the read names. A small file, or one whose names
+With `--fast` and `--fast-level` it depends on the read names. A small file, or one whose names
 gain little from the newer coding, stays readable.
 
 fqxv 0.9 reads what 0.8 does and more, but refuses
@@ -187,11 +200,11 @@ fqxv compress sample_R1.fq.gz sample_R2.fq.gz -o sample.fqxv --threads 16
 fqxv compress R1.fq R2.fq I1.fq I2.fq -o sample.fqxv
 
 # lossy quality (Illumina 8-level binning)
-fqxv compress reads.fastq -o reads.fqxv --quality-bin bin8
+fqxv compress reads.fastq -o reads.fqxv --lossy-quality=bin8
 
 # lossy quality on long reads (match the table to the platform)
-fqxv compress ont_reads.fastq -o ont_reads.fqxv --quality-bin ont
-fqxv compress hifi_reads.fastq -o hifi_reads.fqxv --quality-bin hifi
+fqxv compress ont_reads.fastq -o ont_reads.fqxv --lossy-quality=ont
+fqxv compress hifi_reads.fastq -o hifi_reads.fqxv --lossy-quality=hifi
 
 # smaller blocks, for finer remote and parallel access
 fqxv compress reads.fastq.gz -o reads.fqxv --block-reads 65536
@@ -200,7 +213,7 @@ fqxv compress reads.fastq.gz -o reads.fqxv --block-reads 65536
 fqxv compress reads.fastq.gz --fast
 
 # smallest archive, discarding quality detail
-fqxv compress reads.fastq.gz --max-lossy
+fqxv compress reads.fastq.gz --lossy-quality
 
 # verify the archive round-trips before trusting (or deleting) the source
 fqxv compress reads.fastq.gz --verify
@@ -238,9 +251,9 @@ The third line describes the archive, and names whatever differs from the defaul
 | --- | --- |
 | `unknown platform` | The platform could not be told from the reads; give it with `--platform`. |
 | `Oxford Nanopore (set)` | The platform was given with `--platform`. |
-| `LOSSY quality (2 levels)` | Quality scores were rounded (`--max-lossy`, `--quality-bin`). |
-| `lossless sequence and quality · order and names discarded` | `--order shuffle` [took effect](#discarding-order-and-names). |
-| `read order not kept` | `--order any` gave up the order of the reads. |
+| `LOSSY quality (2 levels)` | Quality scores were rounded (`--lossy-quality`). |
+| `lossless sequence and quality · order and names discarded` | `--renumber` [took effect](#discarding-order-and-names). |
+| `read order not kept` | The order of the reads was given up (the deprecated `--order any`). |
 | `encrypted` | The archive needs its passphrase. |
 
 Sizes are decimal (1 MB is 1,000,000 bytes), here and in every other command. The size and
@@ -291,8 +304,7 @@ It is refused, before anything is written, for:
 
 - stdin, symbolic links, and anything else that is not a regular file;
 - an input that is also the output, under any name, or that is given twice;
-- `--max-lossy`, a lossy `--quality-bin`, `--order shuffle`, and `--order any` without
-  `--keep-order`;
+- `--lossy-quality` and `--renumber`;
 - files with Windows line endings, which archives do not keep.
 
 It works with `--encrypt`: the passphrase is then the only way back to the reads. Data
@@ -303,8 +315,8 @@ inputs.
 ## Estimating compression
 
 `--estimate` predicts the size of the archive that the same command would write, without
-writing one. It works with the default mode and with `--fast`, `--level`, `--max-lossy` and
-`--quality-bin`:
+writing one. It works with the default mode and with `--fast`, `--fast-level` and
+`--lossy-quality`:
 
 ```text
 2 FASTQ files (422.41 MB total)  →  estimated fqxv ~141.03 MB  (67% smaller, ~3.00x)
@@ -343,7 +355,7 @@ and human, and for Nanopore and HiFi runs:
 
 | Input | Default mode | `--fast` |
 | --- | --- | --- |
-| Short reads | within 9% (12% with `--max-lossy`), except as below | within 5% |
+| Short reads | within 9% (12% with `--lossy-quality`), except as below | within 5% |
 | Long reads | within 12% | within 12% |
 
 Where it is off:
@@ -352,8 +364,8 @@ Where it is off:
   NovaSeq X run, comes out larger than estimated: by 28% there.
 - The reads estimated from are the first in the file. If they are better or worse than the
   rest, so is the estimate.
-- Where all reads are reordered together (`--order any` or `shuffle` with `--no-rescue`,
-  or spots of more than four reads), the archive may be smaller, and the report says so.
+- Where all reads are reordered together (spots of more than
+  four reads), the archive may be smaller, and the report says so.
 - Standard input that is too long to be read through has no known length, so the figures
   are those of the reads compressed.
 
@@ -378,11 +390,11 @@ format](../design/container.md#row-group-sizing-short-and-long-reads).
 
 ## Discarding order and names
 
-`--order shuffle` makes short-read archives smaller than the default: by up to 40% for
+`--renumber` makes short-read archives smaller than the default: by up to 40% for
 single-end reads (2 to 32% on the six short-read [benchmark sets](../benchmarks.md)) and 10 to 25% for
 pairs, on inputs of up to 22 million spots. It warns about what it gives up:
 
-| | with `--order shuffle` |
+| | with `--renumber` |
 | --- | --- |
 | Sequence and quality | kept exactly |
 | Mates, and the reads of a 10x spot | stay together, in their order (R1, R2, ...) |
@@ -391,8 +403,7 @@ pairs, on inputs of up to 22 million spots. It warns about what it gives up:
 
 Neither order nor names can be recovered. Both are kept, however,
 
-- with `--keep-order`;
-- for spots of several reads with `--no-rescue`, or of more than four reads, with a warning;
+- for spots of more than four reads, with a warning;
 - for long reads, and for spots of several reads that overlap very little. The warning
   appears all the same; `fqxv info` on the archive says whether order was kept.
 
@@ -405,7 +416,7 @@ and 39.3 GB of memory on 32 threads.
 Long reads that overlap are usually far apart in the file. The default stores them together,
 which makes PacBio HiFi archives at ordinary coverage much smaller. The original order is
 recorded, and `decompress` restores it. If grouping does not make the archive smaller, it is
-not used. `--fast` and `--level` skip it.
+not used. `--fast` and `--fast-level` skip it.
 
 Grouping needs the whole input before anything can be written, from a file or a pipe. Up to
 2 GiB of FASTQ is held in memory, and more goes to a temporary file about as large as the
@@ -416,21 +427,21 @@ Paired and single-cell input is not grouped.
 
 ## Lossy quality binning
 
-Quality scores are kept exactly by default. `--quality-bin` rounds them to a few levels,
+Quality scores are kept exactly by default. `--lossy-quality` rounds them to a few levels,
 which shrinks the quality part of the archive, usually the largest one. Sequence and read
 names are not touched.
 
-| Mode | Levels | For |
+| Table | Levels | For |
 | --- | --- | --- |
-| `lossless` | all | the default |
 | `bin8` | 8 | Illumina standard binning |
 | `bin4` | 4 | Illumina 4-level (NovaSeq X / RTA4) |
 | `bin2` | 2 | Illumina, most aggressive |
 | `ont` | 4 | Oxford Nanopore (CoLoRd cutpoints) |
 | `hifi` | 5 | PacBio HiFi (CoLoRd cutpoints; Q93 kept exact) |
 
-`--max-lossy` picks the coarsest table for the platform it detects: `bin2`, `ont` or `hifi`.
-Long reads whose platform is unclear get `hifi`.
+`--lossy-quality` alone (or `=auto`) picks the coarsest table for the platform it detects, or
+that `--platform` gives: `bin2`, `ont` or `hifi`. Long reads whose platform is unclear get
+`hifi`. `--lossy-quality=<TABLE>` names the table. It combines with `--fast` and `--fast-level`.
 
 **Use the table for your platform.** The Illumina tables collapse the narrow high-quality
 range of HiFi into one level, and `ont` on HiFi data folds Q93 into the top bin, which
@@ -438,7 +449,7 @@ changed 99.4% of bases by a mean of 42.84 Phred when measured. `compress` warns 
 other than `hifi` is used on input that holds Q93 (`~`). On Nanopore data, which does not
 reach Q93, `ont` and `hifi` give the same result.
 
-On the `ecoli_ont` benchmark, `--quality-bin ont` took the default archive from 3.41× to
+On the `ecoli_ont` benchmark, `--lossy-quality=ont` took the default archive from 3.41× to
 9.45× (and `--fast` from 3.08× to 7.33×), at a mean error of 3.35 Phred. See
 [Benchmarks](../benchmarks.md#lossy-quality) for other data. Whether rounded qualities are
 good enough depends on your analysis.
@@ -464,7 +475,7 @@ quality. The size and number of reads of each block, and the layout, stay visibl
 passphrase, `verify` also detects blocks cut from the end of the archive (see [`fqxv
 verify`](verify.md#encryption)).
 
-`--encrypt` cannot be combined with `--order any` or `shuffle`. Temporary files are
+`--encrypt` cannot be combined with `--renumber`. Temporary files are
 encrypted, but the memory of the process is not protected from being swapped to disk. Column
 access over HTTP (`fqxv.remote` in Python) does not work on an encrypted archive, so the
 whole archive is fetched. See the [design of encryption](../design/encryption.md) for what it
