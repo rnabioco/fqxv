@@ -168,6 +168,7 @@ pub(crate) fn encode_reordered<W: Write>(
 
     let mut params = params;
     params.settle_names_of(&all)?;
+    params.settle_lens(&all, usize::from(group_size.max(1)));
 
     // Never-worse gate (#196). Reorder wins big on redundant short-read libraries
     // (Illumina RNA-seq, miRNA) but *loses* on low-redundancy ones — on a
@@ -316,6 +317,7 @@ fn encode_reordered_clustered<W: Write>(
     group_size: u8,
 ) -> Result<Stats> {
     params.settle_names_of(&all)?;
+    params.settle_lens(&all, usize::from(group_size.max(1)));
     check_lens(&all)?;
     let pool = build_pool_within(params.threads, params.memory)?;
     let offs = offsets(&all.lens);
@@ -847,11 +849,14 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W
                     None => None,
                 };
                 let fqz = if keep_order {
-                    fqxv_fqzcomp::encode(
+                    let coded = fqxv_fqzcomp::encode(
                         &all.lens[s..e],
                         &all.qual[offs[s]..offs[e]],
                         params.quality_binning,
-                    )?
+                    )?;
+                    // In an order of their own, these lengths are kept.
+                    let form = params.sequence_lens();
+                    fqxv_fqzcomp::recode_lens(coded, &all.lens[s..e], form)
                 } else {
                     let mut cl_lens: Vec<u32> = Vec::with_capacity(e - s);
                     let mut cl_qual: Vec<u8> = Vec::new();
@@ -865,7 +870,8 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W
                             cl_qual.extend_from_slice(q);
                         }
                     }
-                    fqxv_fqzcomp::encode(&cl_lens, &cl_qual, params.quality_binning)?
+                    let coded = fqxv_fqzcomp::encode(&cl_lens, &cl_qual, params.quality_binning)?;
+                    fqxv_fqzcomp::recode_lens(coded, &cl_lens, params.sequence_lens())
                 };
                 let from_table = from_table.filter(|t| t.len() < fqz.len());
                 Ok((fqz, from_table))
@@ -917,6 +923,7 @@ fn finish_reordered_clustered<W: Write>(prepared: ReorderPrepared<'_>, writer: W
             required_features |= crate::feature::NAME_UNITS;
         }
     }
+    required_features |= params.lens_feature();
     let mut ext = params.descriptive_ext(g);
     if let Some(t) = &table {
         required_features |= crate::feature::STATIC_QUALITY;

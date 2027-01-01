@@ -596,6 +596,22 @@ fn shared_tails(paired: bool) -> (Vec<u8>, Vec<u8>) {
     (out, interleave(&r1, &r2))
 }
 
+/// Short reads of a genome, 18 to 60 bases, with quality over a wide range.
+fn uneven_reads(seed: u64, mate: u8) -> Vec<u8> {
+    let mut r = rng(seed);
+    let reference = genome(&mut r, 5_000);
+    let mut r = rng(seed * 8 + u64::from(mate));
+    let mut out = Vec::new();
+    for i in 0..1_200 {
+        let len = 40 + r.below(40);
+        let at = r.below(reference.len() - len);
+        let q: Vec<u8> = (0..len).map(|_| 33 + r.quality(34, 38)).collect();
+        let name = format!("{} {mate}:N:0:ATCACG", illumina_name(i));
+        record(&mut out, &name, &reference[at..at + len], &q);
+    }
+    out
+}
+
 fn new_fixtures(f: &mut Fixtures<'_>) {
     let encrypt = || {
         Some(EncryptSpec {
@@ -1304,6 +1320,100 @@ fn new_fixtures(f: &mut Fixtures<'_>) {
             )
         },
     );
+    // Read lengths coded, or left to the sequence stream (`CODED_LENS`). Small inputs
+    // would not save enough for the writer to choose it, so it is asked for.
+    f.emit(
+        "lens_orderk",
+        Expect::Exact,
+        "uneven short reads: lengths coded in method 0, left out of quality",
+        || {
+            run(
+                uneven_reads(50, 1),
+                Params {
+                    block_reads: 500,
+                    coded_lens: Some(1),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+    f.emit(
+        "lens_shared",
+        Expect::Exact,
+        "G=2 uneven reads on a shared reference: quality without lengths",
+        || {
+            let [r1, r2] = [uneven_reads(51, 1), uneven_reads(51, 2)];
+            let mut out = Vec::new();
+            let readers: Vec<Box<dyn std::io::Read + Send>> =
+                vec![Box::new(&r1[..]), Box::new(&r2[..])];
+            let params = Params {
+                block_reads: 800,
+                coded_lens: Some(2),
+                shared_reference: Some(SharedReference {
+                    first_chunk_spots: 600,
+                    chunk_spots: 400,
+                    build_first_spots: 0,
+                    always: true,
+                    ..SharedReference::default()
+                }),
+                ..Params::default()
+            };
+            compress_multi(readers, &mut out, params).expect("lens_shared");
+            (out, interleave(&r1, &r2))
+        },
+    );
+    f.emit(
+        "lens_reorder",
+        Expect::Reordered,
+        "reorder layout: lengths coded in the quality stream",
+        || {
+            run(
+                uneven_reads(52, 1),
+                Params {
+                    reorder: true,
+                    keep_order: false,
+                    regenerate_names: true,
+                    rescue: true,
+                    coded_lens: Some(1),
+                    ..Params::default()
+                },
+            )
+        },
+    );
+    for (name, platform, note) in [
+        (
+            "lens_match",
+            Platform::PacBio,
+            "uneven long reads: lengths coded in method 5",
+        ),
+        (
+            "lens_graph",
+            Platform::Nanopore,
+            "uneven long reads: lengths coded in method 7",
+        ),
+    ] {
+        f.emit(name, Expect::Exact, note, || {
+            let mut r = rng(53);
+            let reference = genome(&mut r, 20_000);
+            let mut input = Vec::new();
+            for i in 0..160 {
+                let len = 1_500 + r.below(1_500);
+                let read = flat_reads(&mut r, 1, len, &reference, 5, |_| long_name(i));
+                input.extend_from_slice(&read);
+            }
+            run(
+                both_strands(&input),
+                Params {
+                    platform: Some(platform),
+                    block_reads: 80,
+                    coded_lens: Some(1),
+                    sequence_graph: platform == Platform::Nanopore,
+                    ..Params::default()
+                },
+            )
+        });
+    }
+
     f.emit(
         "encrypted_grouped",
         Expect::Exact,

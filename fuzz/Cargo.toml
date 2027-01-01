@@ -66,6 +66,13 @@ test = false
 [[bin]]
 bench = false
 doc = false
+name = "lens"
+path = "fuzz_targets/lens.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
 name = "reorder"
 path = "fuzz_targets/reorder.rs"
 test = false
@@ -100,9 +107,11 @@ test = false
 
 [dependencies]
 fqxv = { path = "../crates/fqxv" }
+fqxv-bytes = { path = "../crates/fqxv-bytes" }
 fqxv-fqzcomp = { path = "../crates/fqxv-fqzcomp" }
 fqxv-lroverlap = { path = "../crates/fqxv-lroverlap" }
 fqxv-qtable = { path = "../crates/fqxv-qtable" }
+fqxv-range = { path = "../crates/fqxv-range" }
 fqxv-rans = { path = "../crates/fqxv-rans" }
 fqxv-reorder = { path = "../crates/fqxv-reorder" }
 fqxv-seq = { path = "../crates/fqxv-seq" }

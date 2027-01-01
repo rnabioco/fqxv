@@ -44,5 +44,10 @@ shared_unordered	3777786	2660431452	the same reads with their spots sorted by po
 static_reorder	3006666	227576823	G=2 reorder layout with qualities coded from a quality table
 names_compact	2136002	255169157	G=2 names with flowcell coordinates on a grid; the middle block has other names
 names_units	748783	3574477375	names with UUIDs and number lists; the middle block has other names
+lens_orderk	506689	814767355	uneven short reads: lengths coded in method 0, left out of quality
+lens_shared	1013576	3669886956	G=2 uneven reads on a shared reference: quality without lengths
+lens_reorder	385969	213552946	reorder layout: lengths coded in the quality stream
+lens_match	716304	742349418	uneven long reads: lengths coded in method 5
+lens_graph	716304	742349418	uneven long reads: lengths coded in method 7
 encrypted_grouped	964872	4094830037	the reads of `grouped` encrypted: sealed read order
 encrypted_longread	1613576	1668252839	encrypted archive with a sealed long-read reference frame

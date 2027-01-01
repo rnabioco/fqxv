@@ -132,7 +132,8 @@ is encrypted), with one entry per reference file:
   loci, about 45 bytes each, so 9 to 20 KB. List only sequences that something is copied from.
   A transcript FASTA would not fit.
 - **Older readers.** A new required feature bit, `EXTERNAL_REFERENCE`: take the next free one
-  (`1 << 11` is `READ_TAILS`).
+  (`1 << 11` is `READ_TAILS`,
+  `1 << 12` is `CODED_LENS`).
 - **Dependencies.** `md-5` is a dependency of the CLI only; the library would need it, or take
   the digests from the CLI.
 - **Privacy.** Sequence names in a custom FASTA can be private. Settings like `--source none`

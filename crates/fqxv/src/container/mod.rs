@@ -200,7 +200,7 @@
 
 pub(crate) use crate::crc::{CrcWriter, Hasher, crc_holds, crc32c, crc32c_combine};
 pub(crate) use crate::{Error, FORMAT_MAJOR, FORMAT_MINOR, KNOWN_FEATURES, MAGIC, Result};
-pub(crate) use fqxv_fqzcomp::QualityBinning;
+pub(crate) use fqxv_fqzcomp::{LensForm, QualityBinning};
 pub(crate) use std::borrow::Cow;
 pub(crate) use std::fs::File;
 pub(crate) use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -301,9 +301,9 @@ pub use preset::{MAX_SHARED_SPOT, member_labels};
 pub use project::{EstimateSource, Projection, estimate_compressed, estimate_compressed_sampled};
 pub use random_access::{
     BlockContents, GroupLoc, Index, Stream, SuffixParse, decode_block_contents,
-    decode_block_contents_with_table, decode_names, decode_quality, decode_quality_with_seq,
-    decode_quality_with_table, decode_sequence, quality_needs_matches, quality_needs_sequence,
-    quality_needs_table,
+    decode_block_contents_with_table, decode_names, decode_quality, decode_quality_with_lens,
+    decode_quality_with_seq, decode_quality_with_table, decode_sequence, quality_needs_matches,
+    quality_needs_sequence, quality_needs_table,
 };
 pub use records::{Record, RecordReader, decompress_records};
 pub use records_par::{RecordRef, decompress_records_par, decompress_records_par_select};
@@ -318,6 +318,8 @@ pub use verify::{
     verify_roundtrip,
 };
 
+#[cfg(test)]
+mod lens_tests;
 #[cfg(test)]
 mod shared_damage_tests;
 #[cfg(test)]

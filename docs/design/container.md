@@ -18,7 +18,8 @@ seek to any of them without scanning the file.
                                  bit4 QUALITY_CTXMIX, bit5 STATIC_QUALITY,
                                  bit6 COMPACT_NAMES, bit7 UNORDERED,
                                  bit8 NAME_UNITS, bit9 QUALITY_MATCH,
-                                 bit10 SEQUENCE_GRAPH, bit11 READ_TAILS)
+                                 bit10 SEQUENCE_GRAPH, bit11 READ_TAILS,
+                                 bit12 CODED_LENS)
 [1]  sequence context order (k)
 [1]  quality binning tag        (0 lossless, 1 bin8, 2 bin4, 3 bin2,
                                  4 ont, 5 hifi)
@@ -141,6 +142,42 @@ reject the block rather than decode the three it recognizes. Otherwise a payload
 carrying a fourth stream would decode and pass every CRC and every content digest
 while silently discarding data. Adding a stream within format major 1 is not
 permitted; see [the gating rule](#versioning-and-evolution-policy).
+
+### Read lengths
+
+The `fqxv-seq` streams (sequence methods 0, 5 and 7), `fqxv-fqzcomp` quality streams and
+LZMA streams store their reads' lengths. Methods 0, 5 and 7 and quality streams hold them
+as one array:
+
+```text
+[ ]  varint number of reads
+[1]  form
+       0: a varint for each read
+       1: all equal; one varint (omitted with no reads)
+       2: coded. [varint total] [1 members] [varint len] [len bytes]
+       3: stored elsewhere. [varint total]
+```
+
+Forms 2 and 3 take the `CODED_LENS` feature bit: releases without it read any nonzero form
+byte as "all equal". `total` is the sum of the lengths, checked after decoding. Form 2 is an
+adaptive binary model, range-coded: for each length, how many bits it has (a tree of six
+decisions), then the bits below the highest, the first 12 of them modelled by those above
+and any others stored as they are. Read `i` uses the models of `i % members`, `members`
+being 1 to 4, so the mates of a spot are modelled apart. Form 3 is for a quality stream
+whose block has its reads in the sequence stream's order: the lengths are those of the
+sequence, as for static tables. The globally reordered layout, where quality can be in
+another order, uses form 2. Equal lengths stay form 1, and a form that would not be smaller
+stays form 0.
+
+Decoding a form-3 quality stream therefore takes the block's sequence. A client that
+[projects](#footer-index-info-and-random-access) quality alone fetches the sequence stream
+too, and in a shared-reference archive what that takes
+(`quality_needs_sequence`, `decode_quality_with_lens`).
+
+The bit is set only if coded lengths save at least 4 KiB on the first 65,536 reads, and a
+byte for each 3,072 bases of them. Variable-length short reads and amplicons do; reads of
+ten kilobases do not, and binned short reads in the default mode store no lengths in the
+first place. `Params::coded_lens = Some(0)` writes archives for older readers.
 
 ### Name stream versions
 
@@ -424,7 +461,8 @@ tail to refetch when the first suffix fell short of the footer). From it,
 `Index::byte_ranges(groups, stream)` yields the byte ranges to fetch,
 `Index::verify_stream` checks a fetched column against its CRC, and
 `decode_names` / `decode_sequence` / `decode_quality` (or `decode_block_contents`
-for a whole fetched block) turn the fetched bytes back into reads. Quality coded
+for a whole fetched block) turn the fetched bytes back into reads. A quality stream
+without [read lengths](#read-lengths) takes `decode_quality_with_lens`. Quality coded
 from a [quality table](#quality-tables) (`quality_needs_table`) also needs the
 table, from either of `Index::quality_table_ranges` through
 `Index::decode_quality_table`, and the row group's sequence:

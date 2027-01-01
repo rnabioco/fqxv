@@ -40,6 +40,7 @@ pub(super) struct RecodeJob {
     after: Arc<QualityTable>,
     group: usize,
     binning: QualityBinning,
+    coded_lens: Option<u8>,
     /// Without its names.
     part: Part,
     matches: Matches,
@@ -53,13 +54,14 @@ impl RecodeJob {
             after,
             group,
             binning,
+            coded_lens,
             mut part,
             matches,
             to,
         } = self;
         let coded = recode(&before, &after, &part, &matches, group).and_then(|new| {
             drop(matches);
-            put(&before, &mut part, new, binning)?;
+            put(&before, &mut part, new, binning, coded_lens)?;
             Ok(part.rest.qual)
         });
         // Received unless writing failed.
@@ -140,6 +142,7 @@ impl<'a> Recoder<'a> {
                             after: Arc::clone(after),
                             group: self.group,
                             binning: self.params.quality_binning,
+                            coded_lens: self.params.coded_lens,
                             part,
                             matches,
                             to,
@@ -202,7 +205,8 @@ impl<'a> Recoder<'a> {
         }
         let binning = self.params.quality_binning;
         let blocks = parts.par_iter_mut().zip(coded);
-        blocks.try_for_each(|(p, new)| put(before, p, new, binning))?;
+        let coded_lens = self.params.coded_lens;
+        blocks.try_for_each(|(p, new)| put(before, p, new, binning, coded_lens))?;
         Ok(Some(after))
     }
 }
@@ -228,14 +232,20 @@ fn recode(
 }
 
 /// Replace the qualities of a block.
-fn put(before: &QualityTable, p: &mut Part, new: Recoded, binning: QualityBinning) -> Result<()> {
+fn put(
+    before: &QualityTable,
+    p: &mut Part,
+    new: Recoded,
+    binning: QualityBinning,
+    coded_lens: Option<u8>,
+) -> Result<()> {
     let to = match new {
         Recoded::Kept => return Ok(()),
         Recoded::Matched(c) => c,
         Recoded::Adaptive => {
             // Binned already, which binning again does not change.
             let quals = decode_static(&p.rest.qual.coded, Some(before), &p.lens, &p.seq.to_vec())?;
-            code_adaptive(&p.lens, &quals, binning)?
+            code_adaptive(&p.lens, &quals, binning, coded_lens)?
         }
     };
     p.rest.qual.coded = to;

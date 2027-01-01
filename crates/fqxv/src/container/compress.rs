@@ -312,6 +312,13 @@ pub struct Params {
     /// [`Params::compact_names`] of `Some(false)`. `Some` settles it. Where it is allowed,
     /// so is the compact form.
     pub name_units: Option<bool>,
+    /// Code variable read lengths ([`crate::feature::CODED_LENS`]): entropy-coded in
+    /// the sequence stream, and left out of the quality stream where that is in the
+    /// same order. `Some(n)` does, with a model for each of `n` reads of a spot, and
+    /// `Some(0)` does not. `None` (the default) decides on the first reads of the
+    /// input: only if it saves enough there. Releases before the feature cannot read
+    /// an archive that has it.
+    pub coded_lens: Option<u8>,
     /// Memory, in bytes, that blocks of long reads may take together: fewer are coded
     /// at once if they would need more, but always one. `None` allows three quarters of
     /// what the machine and its control groups leave the process, read once at the
@@ -382,6 +389,7 @@ impl Default for Params {
             static_quality: false,
             compact_names: None,
             name_units: None,
+            coded_lens: None,
             memory: None,
             metadata: None,
         }
@@ -397,6 +405,12 @@ const UNITS_SAMPLE_BYTES: usize = 4 << 20;
 /// archive that earlier releases cannot read for less: names that are only counters save
 /// a frequency table or two, whatever their number.
 const NAMES_MIN_SAVING: usize = 1 << 12;
+/// How many bytes coded read lengths have to save on the first reads, and how many
+/// bases of those reads there may be for each byte saved: about 0.003 bits a base,
+/// some 1% of a HiFi archive. Reads of ten kilobases save less than that, and are left
+/// readable by earlier releases.
+const LENS_MIN_SAVING: u64 = 1 << 12;
+const LENS_BASES_PER_BYTE: u64 = 3 << 10;
 
 impl Params {
     /// The parameters of an effort level, 1 to 9: what the CLI's `--fast-level` sets, with
@@ -500,6 +514,73 @@ impl Params {
             self.name_units = Some(units);
         }
         Ok(())
+    }
+
+    /// Decide [`Params::coded_lens`], unless it is settled, on the reads `first`, which
+    /// come in spots of `group`.
+    pub(crate) fn settle_lens(&mut self, first: &RawBlock, group: usize) {
+        let n = first.n_reads().min(NAMES_SAMPLE);
+        let bases: usize = first.lens[..n].iter().map(|&l| l as usize).sum();
+        self.settle_lens_of(&first.lens[..n], &first.qual[..bases], group);
+    }
+
+    /// [`Params::settle_lens`] on the lengths and qualities of the first reads, at most
+    /// [`NAMES_SAMPLE`] of them. `quals` may be left empty for long reads.
+    pub(crate) fn settle_lens_of(&mut self, lens: &[u32], quals: &[u8], group: usize) {
+        if self.coded_lens.is_some() {
+            return;
+        }
+        let members = group.clamp(1, usize::from(u8::MAX)) as u8;
+        let bases: u64 = lens.iter().map(|&l| u64::from(l)).sum();
+        let mean = bases / lens.len().max(1) as u64;
+        let size = |form| {
+            let mut out = Vec::new();
+            fqxv_range::lens::write(&mut out, lens, form);
+            out.len() as u64
+        };
+        let plain = size(LensForm::Plain);
+        let coded = plain - size(LensForm::Coded { members });
+        let long = super::reorder::is_long_read(lens);
+        let placed = self.shared_reference.is_some() && !long && mean >= SHORTEST_TO_PLACE;
+        let saving = if self.reorder && !placed {
+            // The clustered layout: qualities in an order of their own.
+            coded
+        } else {
+            // Quality from a table stores no lengths to begin with.
+            let mut seen = [false; 256];
+            for &q in quals {
+                seen[usize::from(self.quality_binning.apply(q))] = true;
+            }
+            let table = static_wanted(self, group)
+                && !long
+                && !quals.is_empty()
+                && seen.iter().filter(|&&s| s).count() <= 4;
+            let quality = match table {
+                true => 0,
+                false => plain - size(LensForm::Elsewhere),
+            };
+            // A read placed on the shared reference has its length coded there.
+            quality + if placed { 0 } else { coded }
+        };
+        let on = saving >= LENS_MIN_SAVING && saving.saturating_mul(LENS_BASES_PER_BYTE) >= bases;
+        debug!(saving, bases, on, "read length coding settled");
+        self.coded_lens = Some(if on { members } else { 0 });
+    }
+
+    /// The form of the lengths in a sequence stream.
+    pub(crate) fn sequence_lens(&self) -> LensForm {
+        match self.coded_lens {
+            Some(members @ 1..) => LensForm::Coded { members },
+            _ => LensForm::Plain,
+        }
+    }
+
+    /// The bit of the forms that a stream's read lengths may take.
+    pub(crate) fn lens_feature(&self) -> u64 {
+        match self.coded_lens {
+            Some(1..) => crate::feature::CODED_LENS,
+            _ => 0,
+        }
     }
 
     /// Code a block's names in the form that was settled on.
@@ -1472,6 +1553,9 @@ pub(crate) fn write_plain_layout<W: Write>(
         // Whole spots, as everywhere.
         let head = ge.min(gs + NAMES_SAMPLE.next_multiple_of(usize::from(group_size.max(1))));
         params.settle_names(|| source.build(gs, head))?;
+        if params.coded_lens.is_none() {
+            params.settle_lens(&source.build(gs, head), usize::from(group_size.max(1)));
+        }
     }
     let ctxmix = source.any_takes_ctxmix(ranges);
     // Every long block takes that mode, and only those are offered the graph coder.
@@ -1762,6 +1846,18 @@ fn compress_longread_shared_ref<W: Write>(
         resolve_block_seq_bytes(&params, platform),
         g,
     );
+    // The sequence is coded before the layout is written, so this is settled first.
+    let mut params = params;
+    params.settle_lens(
+        &build_block(
+            buf,
+            &chunks,
+            &gstart,
+            0,
+            _n.min(NAMES_SAMPLE.next_multiple_of(g)),
+        ),
+        g,
+    );
     let num_blocks = ranges.len();
 
     let source = BlockSource::Parsed {
@@ -1841,7 +1937,8 @@ fn compress_longread_shared_ref<W: Write>(
     let blk0 = build_block(buf, &chunks, &gstart, ranges[0].0, ranges[0].1);
     let bases_0: u64 = blk0.lens.iter().map(|&l| u64::from(l)).sum();
     let (lens_0, seq_0) = (&blk0.lens, &blk0.seq);
-    let probe = pool.install(|| SharedProbe::encode(lens_0, seq_0, platform, &reference))?;
+    let probe =
+        pool.install(|| SharedProbe::encode(lens_0, seq_0, platform, &reference, &params))?;
     let outright = num_blocks > 1
         && probe.matched.as_ref().is_some_and(|m| {
             reference_wins_outright(
@@ -2137,6 +2234,7 @@ where
     // So does the names' form.
     if let Some(b) = &first {
         params.settle_names_of(b)?;
+        params.settle_lens(b, usize::from(group_size.max(1)));
     }
     let ctxmix = first
         .as_ref()

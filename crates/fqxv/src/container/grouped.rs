@@ -516,6 +516,7 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
     let names = input.first_names(NAMES_SAMPLE)?;
     params.settle_units_of(&names.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
     drop(names);
+    params.settle_lens_of(&lens[..lens.len().min(NAMES_SAMPLE)], &[], 1);
     let largest = blocks.iter().map(Vec::len).max().unwrap_or(0);
     let block_reads = params.block_reads;
     let first = input.block(&blocks[0])?;

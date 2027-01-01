@@ -352,9 +352,15 @@ names = fqxv.decode_names_bytes(coded)
 `parse_index_suffix(suffix, file_len)` returns `(Index, None)` when the fetched
 tail reached the footer, or `(None, need_at_least)` when it fell short. Then fetch
 that many trailing bytes and call again, which needs at most one extra request.
-For long reads, decoding quality needs the sequence:
-`quality_needs_sequence_bytes(coded)` reports that, and
-`decode_qualities_bytes(coded, seq)` takes the concatenated decoded bases of the group.
+For long reads, and for a column that leaves the read lengths out, decoding quality needs the
+sequence: `quality_needs_sequence_bytes(coded)` reports that, and
+`decode_qualities_bytes(coded, seq, lengths)` takes the concatenated decoded bases of the group
+and the length of each read:
+
+```python
+seqs = fqxv.decode_sequences_bytes(coded_seq)
+quals = fqxv.decode_qualities_bytes(coded, b"".join(seqs), [len(s) for s in seqs])
+```
 
 If `index.needs_reference`, sequence columns are decoded by a `SequenceReader` instead.
 It needs the start of the archive, and asks for the byte ranges it wants, so a late row
@@ -419,7 +425,7 @@ Functions that do no I/O, for your own remote client (`fqxv.remote` is built on 
 | `decode_read_order_bytes(coded)` | `list[int]` | The row group of each read in original order, from `Index.read_order_range()`; read `i` is the next unread one of its group |
 | `decode_names_bytes(coded)` | `list[bytes]` | Decode one fetched names column |
 | `decode_sequences_bytes(coded)` | `list[bytes]` | Decode one fetched sequence column |
-| `decode_qualities_bytes(coded, seq=None)` | `list[bytes]` | Decode one fetched quality column |
+| `decode_qualities_bytes(coded, seq=None, lengths=None)` | `list[bytes]` | Decode one fetched quality column |
 | `quality_needs_sequence_bytes(coded)` | `bool` | Whether that column needs `seq` |
 | `quality_needs_matches_bytes(coded)` | `bool` | Whether only `SequenceReader.qualities` can decode that column |
 | `SequenceReader(index, header, *, max_reference=None).sequences(group, fetch)` | `list[bytes]` | Sequence of one row group, also if `Index.needs_reference`; `max_reference` limits the reference, in bases |

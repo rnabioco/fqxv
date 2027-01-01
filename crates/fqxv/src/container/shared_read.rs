@@ -506,6 +506,8 @@ impl<F: Sync> Task<'_, F> {
             let view = BlockView::parse(&job.payload)?;
             if self.sel.quality && is_static(view.qual) {
                 quality.1 = decode_beside(view.qual, self.table, &lens, &mut seq, &matches)?;
+            } else if self.sel.quality && fqxv_fqzcomp::lens_elsewhere(view.qual) {
+                quality = decode_block_quality(view.qual, &[], Some(&lens))?;
             }
             let parts = view.finish(self.sel, self.sequence, names, (lens, seq), quality)?;
             (self.finish)(prep, parts)
@@ -526,11 +528,13 @@ impl<F: Sync> Task<'_, F> {
         let view = BlockView::parse(payload)?;
         match self.sel.quality {
             // Decoded when the sequence is there.
-            true if is_static(view.qual) => Ok((Vec::new(), Vec::new())),
+            true if is_static(view.qual) || fqxv_fqzcomp::lens_elsewhere(view.qual) => {
+                Ok((Vec::new(), Vec::new()))
+            }
             true if fqxv_fqzcomp::needs_sequence(view.qual) => Err(Error::Malformed(
                 "quality in a shared-reference archive depends on sequence",
             )),
-            true => Ok(decode_block_quality(view.qual, &[])?),
+            true => Ok(decode_block_quality(view.qual, &[], None)?),
             false => Ok((Vec::new(), Vec::new())),
         }
     }
@@ -874,6 +878,8 @@ pub(crate) fn decode_block_against(
     table: Option<&QualityTable>,
 ) -> Result<BlockParts> {
     let from_table = is_static(view.qual);
+    // Decoded once the sequence is there, which has the lengths.
+    let after = from_table || fqxv_fqzcomp::lens_elsewhere(view.qual);
     let (seq, (names, qual)) = rayon::join(
         || {
             let rf = (reference, coverage);
@@ -883,9 +889,9 @@ pub(crate) fn decode_block_against(
         || {
             rayon::join(
                 || fqxv_tokenizer::decode(view.names),
-                || match from_table {
+                || match after {
                     true => Ok((Vec::new(), Vec::new())),
-                    false => decode_block_quality(view.qual, &[]),
+                    false => decode_block_quality(view.qual, &[], None),
                 },
             )
         },
@@ -893,6 +899,8 @@ pub(crate) fn decode_block_against(
     let ((lens, mut seq, matches), mut qual) = (seq?, qual?);
     if from_table {
         qual.1 = decode_beside(view.qual, table, &lens, &mut seq, &matches)?;
+    } else if after {
+        qual = decode_block_quality(view.qual, &[], Some(&lens))?;
     }
     view.finish(StreamSelection::ALL, true, names?, (lens, seq), qual)
 }
@@ -1030,8 +1038,10 @@ where
 {
     let limit = reference_limit(opts.max_reference);
     let cap = pool.current_num_threads().max(1);
-    // Quality coded from the table needs the sequence it stands beside.
-    let sequence = sel.sequence || sel.quality && table.is_some();
+    // Quality coded from the table needs the sequence it stands beside, and so does
+    // quality that stores no read lengths.
+    let beside = table.is_some() || header.required_features & crate::feature::CODED_LENS != 0;
+    let sequence = sel.sequence || sel.quality && beside;
     let task = &Task {
         pool,
         sel,

@@ -427,7 +427,7 @@ pub(crate) fn write_header<W: Write>(
     // recorded by the sequence stream's method byte and rejected per block on
     // decode, not gated here. The graph coder is, wherever a block may be offered it.
     let mut ext = params.descriptive_ext(group_size);
-    let mut required_features = features | params.names_feature();
+    let mut required_features = features | params.names_feature() | params.lens_feature();
     if graph_wanted(platform, params) {
         required_features |= crate::feature::SEQUENCE_GRAPH;
     }
@@ -905,6 +905,7 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     let beside_grouping = crate::feature::QUALITY_CTXMIX
         | crate::feature::SEQUENCE_GRAPH
         | crate::feature::ENCRYPTED
+        | crate::feature::CODED_LENS
         | any_names;
     if required_features & crate::feature::GROUPED != 0
         && (required_features & !beside_grouping != crate::feature::GROUPED
@@ -921,7 +922,8 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
         | any_names
         | crate::feature::UNORDERED
         | crate::feature::QUALITY_MATCH
-        | crate::feature::READ_TAILS;
+        | crate::feature::READ_TAILS
+        | crate::feature::CODED_LENS;
     if required_features & crate::feature::SHARED_REFERENCE != 0
         && (required_features & !beside_shared != crate::feature::SHARED_REFERENCE
             || prefix[16] != FLAG_PLUS_NORMALIZED
@@ -959,7 +961,8 @@ pub(crate) fn read_header<R: Read>(r: &mut R) -> Result<Header> {
     // blocks of long reads in quality mode 7. A writer that combines the table with
     // anything else is newer than this build. Names may be in any form.
     if has_table {
-        let others = required_features & !(crate::feature::STATIC_QUALITY | any_names);
+        let any_form = any_names | crate::feature::CODED_LENS;
+        let others = required_features & !(crate::feature::STATIC_QUALITY | any_form);
         let layout_ok = if prefix[16] & FLAG_GLOBAL_REORDER != 0 {
             others & !crate::feature::GLOBAL_REFERENCE == 0
         } else {

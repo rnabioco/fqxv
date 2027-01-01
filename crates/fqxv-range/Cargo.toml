@@ -4,13 +4,14 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Binary range coder and adaptive frequency models for the fqxv FASTQ toolkit"
+description = "Binary range coder, adaptive frequency models and read-length coding for the fqxv FASTQ toolkit"
 repository.workspace = true
 license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+fqxv-bytes.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

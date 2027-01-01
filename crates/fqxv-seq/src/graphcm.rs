@@ -63,8 +63,9 @@
 
 use std::sync::OnceLock;
 
-use fqxv_bytes::{read_lens, write_lens};
+use fqxv_bytes::write_lens;
 use fqxv_dna::{BASE_LUT, SYM2BASE};
+use fqxv_range::lens;
 use fqxv_range::{Decoder, Encoder, prefetch};
 
 use crate::matchcm::{read_exceptions, write_exceptions, zeroed};
@@ -1729,6 +1730,14 @@ fn encode_on(lens: &[u32], seq: &[u8], lanes: Option<usize>, fast: bool) -> Resu
     Ok(out)
 }
 
+/// A stream from [`encode`] of reads of `lens`, with those lengths in `form`, as
+/// [`recode_lens`](crate::recode_lens).
+#[must_use]
+pub fn recode_lens(stream: Vec<u8>, lens: &[u32], form: lens::Form) -> Vec<u8> {
+    // Version, order, table size and lane count come first.
+    lens::replace(stream, 4, lens, form)
+}
+
 /// Inverse of [`encode`].
 ///
 /// # Errors
@@ -1748,7 +1757,7 @@ fn decode_on(src: &[u8], fast: bool) -> Result<(Vec<u32>, Vec<u8>)> {
     if !(8..=31).contains(&k) || !(MIN_TABLE_BITS..=MAX_TABLE_BITS).contains(&bits) {
         return Err(Error::Malformed("graphcm: parameters out of range"));
     }
-    let lens = read_lens(&mut r)?;
+    let lens = lens::read(&mut r, usize::MAX, None)?;
     let total = lens
         .iter()
         .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))

@@ -58,7 +58,9 @@
 pub use copies::CopyRoom;
 use std::borrow::Cow;
 
-use fqxv_bytes::{ReaderError, read_lens_bounded, sum_lens, varint_len, write_lens, write_varint};
+use fqxv_bytes::{ReaderError, varint_len, write_lens, write_varint};
+use fqxv_range::lens;
+pub use fqxv_range::lens::Form as LensForm;
 use fqxv_range::{Decoder, Encoder, OVERRUN_CHECK, SimpleModel};
 use thiserror::Error;
 
@@ -1969,7 +1971,58 @@ pub fn needs_sequence(src: &[u8]) -> bool {
     // enumerated match was an implicit extension point: an unknown mode read as
     // `false`, so a future stream would have been decoded WITHOUT its sequence
     // and died with a generic corruption error.
-    src.first() == Some(&FORMAT_VERSION) && matches!(src.get(2), Some(&m) if m != MODE_POS)
+    src.first() == Some(&FORMAT_VERSION)
+        && (matches!(src.get(2), Some(&m) if m != MODE_POS) || lens_elsewhere(src))
+}
+
+/// Where in a stream its read lengths are. `None` for one that is damaged or of a
+/// kind this reader does not know.
+fn lens_at(src: &[u8]) -> Option<usize> {
+    let mut r = ByteReader::new(src);
+    let [version, _binning, mode, k] = *r.take(4).ok()?.first_chunk()?;
+    let k = usize::from(k);
+    if version != FORMAT_VERSION || !(1..=QMAX).contains(&k) {
+        return None;
+    }
+    let syms = r.take(k).ok()?;
+    match mode {
+        MODE_POS | MODE_SEQ | MODE_SEQ_BINMIX => {}
+        MODE_SEQ_BINMIX_Q => {
+            r.take(2 * k).ok()?;
+        }
+        MODE_SEQ_BINMIX_CHUNKED => {
+            read_chunk_table(&mut r, 2).ok()?;
+        }
+        MODE_SEQ_BINMIX_CHUNKED_Q => {
+            r.take(2 * k).ok()?;
+            read_chunk_table(&mut r, 2).ok()?;
+        }
+        MODE_SEQ_CTXMIX => {
+            CtxmixTable::read(&mut r, syms).ok()?;
+            read_chunk_table(&mut r, 1).ok()?;
+        }
+        _ => return None,
+    }
+    Some(r.pos())
+}
+
+/// Whether a stream stores no read lengths, so that decoding it takes those of the
+/// block's sequence ([`decode_with_lens`]).
+#[must_use]
+pub fn lens_elsewhere(src: &[u8]) -> bool {
+    let Some(at) = lens_at(src) else { return false };
+    let mut r = ByteReader::new(&src[at..]);
+    r.varint().is_ok() && matches!(r.u8(), Ok(lens::FLAG_ELSEWHERE))
+}
+
+/// A stream of reads of `lens` with those lengths in `form`, which only a reader of
+/// the container's `CODED_LENS` feature takes.
+#[must_use]
+pub fn recode_lens(stream: Vec<u8>, lens: &[u32], form: LensForm) -> Vec<u8> {
+    match lens_at(&stream) {
+        Some(at) => lens::replace(stream, at, lens, form),
+        None => stream,
+    }
 }
 
 /// Decode a sequence-blind stream produced by [`encode`], returning
@@ -1996,6 +2049,17 @@ pub fn decode_seq(src: &[u8], seq: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
 /// The bound also limits the read count, which empty reads could otherwise raise
 /// without adding any quality: at most `max_quals` reads, or 2^20 if that is more.
 pub fn decode_seq_bounded(src: &[u8], seq: &[u8], max_quals: usize) -> Result<(Vec<u32>, Vec<u8>)> {
+    decode_with_lens(src, seq, None, max_quals)
+}
+
+/// [`decode_seq_bounded`] given the read lengths of the block's sequence, which a
+/// stream that is [`lens_elsewhere`] needs. Any other stream ignores them.
+pub fn decode_with_lens(
+    src: &[u8],
+    seq: &[u8],
+    given: Option<&[u32]>,
+    max_quals: usize,
+) -> Result<(Vec<u32>, Vec<u8>)> {
     let mut r = ByteReader::new(src);
     if r.u8()? != FORMAT_VERSION {
         return Err(Error::Malformed("unsupported version"));
@@ -2047,7 +2111,7 @@ pub fn decode_seq_bounded(src: &[u8], seq: &[u8], max_quals: usize) -> Result<(V
         _ => None,
     };
     let max_quals = max_quals.min(MAX_DECODED_QUALS);
-    let lens = read_lens_bounded(&mut r, max_quals.max(MIN_READ_BOUND))?;
+    let lens = lens::read(&mut r, max_quals.max(MIN_READ_BOUND), given)?;
 
     // Checked sum: a malformed stream can declare lengths whose total wraps
     // `usize`, which would under-allocate `quals` and then over-push.
@@ -2188,7 +2252,7 @@ pub fn decode_memory(src: &[u8]) -> Option<DecodeMemory> {
         }
     };
     // Summed, not collected: a few bytes can declare 2^28 reads.
-    let bases = usize::try_from(sum_lens(&mut r).ok()?).ok()?;
+    let bases = usize::try_from(lens::total(&mut r).ok()?).ok()?;
     Some(DecodeMemory {
         bases,
         model: match tree {

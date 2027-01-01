@@ -32,9 +32,9 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use fqxv_core::{
     Index, Params, Platform, QualityBinning, QualityTable, SequenceReader, Stream, StreamSelection,
-    SuffixParse, decode_names, decode_quality, decode_quality_with_seq, decode_quality_with_table,
-    decode_read_order, decode_sequence, quality_needs_matches, quality_needs_sequence,
-    quality_needs_table,
+    SuffixParse, decode_names, decode_quality, decode_quality_with_lens, decode_quality_with_seq,
+    decode_quality_with_table, decode_read_order, decode_sequence, quality_needs_matches,
+    quality_needs_sequence, quality_needs_table,
 };
 
 /// Map a stream name (`"names"`, `"sequence"`, `"quality"`, plus the obvious
@@ -846,7 +846,7 @@ fn project(
                         ))?;
                         decode_quality_with_table(&buf, &slens, &bases, table)?
                     } else {
-                        decode_quality_with_seq(&buf, &bases)?
+                        decode_quality_with_lens(&buf, &slens, &bases)?
                     }
                 } else {
                     decode_quality(&buf)?
@@ -1161,18 +1161,21 @@ fn decode_sequences_bytes<'py>(
 }
 
 /// Decode a fetched **quality** column into per-read quality bytes. Long-read
-/// quality is coded against the sequence: when [`quality_needs_sequence_bytes`]
-/// is true, pass that group's concatenated decoded bases as `seq`.
+/// quality is coded against the sequence, and some archives store read lengths with
+/// the sequence only: when [`quality_needs_sequence_bytes`] is true, pass that
+/// group's concatenated decoded bases as `seq` and its read lengths as `lengths`.
 #[pyfunction]
-#[pyo3(signature = (coded, seq = None))]
+#[pyo3(signature = (coded, seq = None, lengths = None))]
 fn decode_qualities_bytes<'py>(
     py: Python<'py>,
     coded: &[u8],
     seq: Option<&[u8]>,
+    lengths: Option<Vec<u32>>,
 ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
-    let (lens, qual) = match seq {
-        Some(seq) => decode_quality_with_seq(coded, seq).map_err(map_err)?,
-        None => decode_quality(coded).map_err(map_err)?,
+    let (lens, qual) = match (seq, lengths) {
+        (Some(seq), Some(lens)) => decode_quality_with_lens(coded, &lens, seq).map_err(map_err)?,
+        (Some(seq), None) => decode_quality_with_seq(coded, seq).map_err(map_err)?,
+        (None, _) => decode_quality(coded).map_err(map_err)?,
     };
     let mut out = Vec::new();
     slice_reads(&lens, &qual, &mut out);

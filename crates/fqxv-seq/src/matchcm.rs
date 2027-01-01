@@ -49,8 +49,9 @@
 //! assert_eq!((&l[..], &s[..]), (&lens[..], &seq[..]));
 //! ```
 
-use fqxv_bytes::{read_lens, write_lens, write_varint};
+use fqxv_bytes::{write_lens, write_varint};
 use fqxv_dna::{BASE_LUT, SYM2BASE};
+use fqxv_range::lens;
 use fqxv_range::{Decoder, Encoder, OVERRUN_CHECK};
 
 use crate::{ByteReader, Error, OVERRUN, Result, log2_floor};
@@ -786,6 +787,16 @@ pub fn encode(lens: &[u32], seq: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A stream from [`encode`] of reads of `lens`, with those lengths in `form`, as
+/// [`recode_lens`](crate::recode_lens).
+#[must_use]
+pub fn recode_lens(stream: Vec<u8>, lens: &[u32], form: lens::Form) -> Vec<u8> {
+    let total = lens.iter().map(|&l| l as usize).sum();
+    let mut params = Vec::new();
+    Params::for_block(total).write(&mut params);
+    lens::replace(stream, params.len(), lens, form)
+}
+
 /// Inverse of [`encode`].
 ///
 /// # Errors
@@ -793,7 +804,7 @@ pub fn encode(lens: &[u32], seq: &[u8]) -> Result<Vec<u8>> {
 pub fn decode(src: &[u8]) -> Result<(Vec<u32>, Vec<u8>)> {
     let mut r = ByteReader::new(src);
     let p = Params::read(&mut r)?;
-    let lens = read_lens(&mut r)?;
+    let lens = lens::read(&mut r, usize::MAX, None)?;
     let total = lens
         .iter()
         .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))

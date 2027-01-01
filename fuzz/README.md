@@ -22,6 +22,7 @@ explore the raw byte space with coverage feedback (finding cases mutation won't)
 | `matchcm` | `fqxv_seq::matchcm::decode` |
 | `graphcm` | `fqxv_seq::graphcm::decode` |
 | `fqzcomp` | `fqxv_fqzcomp::decode` |
+| `lens` | `fqxv_range::lens::{read, total}` |
 | `reorder` | `fqxv_reorder::decode_clustered_auto` + `GlobalReference::{decode,decode_blocked,decode_lzma,decode_packed}` |
 | `lroverlap` | `fqxv_lroverlap` decoders |
 | `shortref` | `fqxv_shortref::{Histogram::decode, decode_slice}` |

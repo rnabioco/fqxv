@@ -95,8 +95,9 @@ ones. Build understanding bottom-up:
   others, and they self-skip when the CPU lacks the feature, so a green run on a
   non-AVX-512 machine has not actually exercised that path. The `bench` feature
   exposes internal entry points for microbenchmarks only.
-- **`fqxv-range`** — serial binary range coder + adaptive bit models. The
-  arithmetic-coding primitive that `fqxv-fqzcomp` and `fqxv-seq` build on.
+- **`fqxv-range`** (→ bytes) — serial binary range coder + adaptive bit models. The
+  arithmetic-coding primitive that `fqxv-fqzcomp` and `fqxv-seq` build on. `lens.rs` has the
+  coded forms of the read-length arrays in their streams (`feature::CODED_LENS`).
 - **`fqxv-fqzcomp`** (→ range) — quality-score context model; owns
   `QualityBinning` (lossless default; `Bin8/Bin4/Bin2` lossy). Re-exported as
   `fqxv::QualityBinning`.
