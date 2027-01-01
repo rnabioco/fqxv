@@ -20,6 +20,14 @@ be announced as a breaking change; see the
 
 <!-- towncrier release notes start -->
 
+## [0.13.1] - 2027-01-01
+
+### Changed
+- **Messages are at the right level and no longer point to hidden options** (#519). Lossy
+  quality is now a `warning:`, also when the table is named. A deprecated option that does
+  nothing gives one warning, not two. `--quiet` silences the notice of a repaired archive
+  under `--recover`, but not what could not be recovered. Errors start with `error:`.
+
 ## [0.13.0] - 2027-01-01
 
 ### Changed
