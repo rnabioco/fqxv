@@ -20,6 +20,45 @@ be announced as a breaking change; see the
 
 <!-- towncrier release notes start -->
 
+## [0.14.0] - 2027-01-01
+
+### Added
+- **`decompress --recover` recovers encrypted archives whose index at the end is lost** (#523), such as truncated ones. A wrong passphrase fails and writes nothing.
+- **A damaged header no longer loses the archive** (#524). Archives carry a second copy of
+  the header near their end, which `decompress --recover` reads when the header at the start
+  is damaged. It adds the header plus 16 bytes: 44 bytes for a default single-end archive,
+  and about 120 for a paired, encrypted one with a quality table. Earlier releases read
+  such archives as before. Archives in the clustered layout of `--renumber` have no copy.
+
+### Fixed
+- **`decompress` fails on archives with missing or repeated blocks** (#521). A stream cut at a block boundary, or with a block removed or repeated, decoded with exit status 0. Decoding now requires the terminator and checks the footer's block and read counts against what was decoded, and an encrypted archive's footer tag. Data appended after the footer, such as a second concatenated archive, is now an error too. Reads may already have been written when the error is reported, so check the exit status.
+- **`decompress --recover` goes on without a damaged long-read reference** (#522). Blocks that do not need it are written, and the others are counted as lost.
+- **Reading the index of an encrypted archive from its tail says that it is encrypted** (#526). `Index::from_suffix`, and so `fqxv.parse_index_suffix` and `fqxv.remote`, reported a malformed footer; they now give the same error as `Index::read`.
+- Decompressing an encrypted archive now limits the long-read blocks in flight by the memory available, as for a plain one. It could run out of memory where the plain archive decoded.
+
+### Performance
+- **Compression of long reads takes less memory** (#517). Nanopore reads that are not
+  grouped are coded from the temporary file instead of being read back whole (unless
+  encrypted), and the input checksum thread holds a few MiB of input instead of as much as
+  gigabytes. Archives are unchanged.
+- **Archives of variable-length reads are smaller.** Read lengths were stored raw, often twice.
+  Where the first reads show that it pays, they are now entropy-coded, and the quality stream
+  leaves them to the sequence stream: about 14% smaller on small RNA, 2 to 3% on trimmed MiSeq
+  and PacBio amplicons, 1% on PacBio Revio WGS, and unchanged where reads have one length or are
+  very long. Such archives set the new `CODED_LENS` feature bit, so earlier releases cannot read them;
+  old archives read as before. Reading only the qualities of one now decodes the sequence too
+  (#527).
+- **Less allocation in long-read compression**. Alignment and minimizer buffers are now reused per
+  thread, and one-base gaps skip the DP. On a Revio HiFi run, a musl build compressed about twice
+  as fast; glibc builds changed little. Archives are byte-identical.
+- **The Linux release binaries are faster on many threads.** The static musl builds of the
+  `fqxv` command now use mimalloc, because musl's allocator takes one lock for all threads. At
+  32 threads, compressing PacBio Revio HiFi reads at the default level took 105 s instead of
+  289 s, and paired Illumina reads 30 s instead of 47 s. They can also use more memory, most
+  on decompression: up to 10 GB instead of 4 GB on the HiFi reads at 8 threads. Archives are
+  byte-identical. glibc, macOS and Windows builds, the library and the Python package are
+  unchanged.
+
 ## [0.13.1] - 2027-01-01
 
 ### Changed
