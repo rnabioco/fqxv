@@ -42,6 +42,8 @@ libc = "0.2"
 # fqxv-cli only: checksums of the source files, to match lists that others publish.
 md-5 = "0.11"
 memchr = "2"
+# fqxv-cli only, and only on musl: see the comment where it is declared the allocator.
+mimalloc = "0.1.52"
 noodles-bgzf = "0.53"
 noodles-fastq = "0.24"
 owo-colors = "4"

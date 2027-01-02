@@ -84,6 +84,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # The musl builds of the CLI compile mimalloc, which is C. `cross` brings its own
+      # compiler for aarch64. No CFLAGS, so the C keeps the target's CPU baseline.
       - name: Install musl tools (x86_64)
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |

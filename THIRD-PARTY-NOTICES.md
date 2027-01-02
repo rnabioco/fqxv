@@ -39,6 +39,37 @@ implement.
   (https://github.com/RustCrypto/hashes, MIT OR Apache-2.0). Used by the CLI to
   record the checksum of gzipped source files, not for security.
 
+## mimalloc (musl builds of the CLI)
+
+The `fqxv` binary built for a musl target, which includes the Linux release
+binaries, uses **mimalloc** (https://github.com/microsoft/mimalloc) as its memory
+allocator. It is compiled from C source by the **`libmimalloc-sys`** crate and
+called through the **`mimalloc`** crate
+(https://github.com/purpleprotocol/mimalloc_rust, MIT, © 2019 Octavian Oncescu).
+No other build of `fqxv` links it. mimalloc is distributed under this license:
+
+> MIT License
+>
+> Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
+
 ## CRAM 3.1 codecs (rANS Nx16, fqzcomp quality model, name tokenizer)
 
 - Specification: CRAM codecs specification, `samtools/hts-specs`
