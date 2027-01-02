@@ -31,6 +31,13 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use report::format_size;
 
+/// The release binaries for Linux are static musl builds, and musl's allocator takes one
+/// lock for all threads, which at 32 threads can triple the time to compress. The other
+/// targets keep their system allocator, and so do the library and the Python wheels.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Terminal color scheme for `--help` (shared with the rnabioco tooling look):
 /// yellow-bold headings, green-bold literals, cyan value placeholders.
 const STYLES: Styles = Styles::styled()

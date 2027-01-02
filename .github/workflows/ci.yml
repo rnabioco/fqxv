@@ -138,6 +138,46 @@ jobs:
           toolchain: "1.95"
       - run: cargo check --workspace
 
+  # release.yml ships static musl binaries, and only those compile mimalloc, which is C.
+  # Build them the way release.yml does, so a break shows here and not on a tag.
+  musl:
+    name: musl build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            cargo: cargo
+          - target: aarch64-unknown-linux-musl
+            cargo: cross
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl tools
+        if: matrix.cargo == 'cargo'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install cross
+        if: matrix.cargo == 'cross'
+        run: command -v cross || cargo install cross --git https://github.com/cross-rs/cross
+      # `run` and not `build`, to start the binary: under QEMU for aarch64.
+      - name: Build and round-trip
+        run: |
+          set -euo pipefail
+          fqxv() { ${{ matrix.cargo }} run --target ${{ matrix.target }} -p fqxv-cli -- "$@"; }
+          for i in $(seq 2000); do
+            printf '@r%s\nACGTACGTTGCAACGTACGTTGCA\n+\nIIIIIIIIIIIIFFFFFFFF::::\n' "$i"
+          done > smoke.fastq
+          fqxv compress smoke.fastq -o smoke.fqxv
+          fqxv decompress smoke.fqxv -o smoke.out.fastq
+          cmp smoke.fastq smoke.out.fastq
+
   python:
     name: Python bindings
     runs-on: ubuntu-latest
