@@ -44,6 +44,8 @@ md-5 = "0.11"
 memchr = "2"
 # fqxv-cli only, and only on musl: see the comment where it is declared the allocator.
 mimalloc = "0.1.52"
+# The crate `mimalloc` wraps, for the options it does not expose.
+libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 noodles-bgzf = "0.53"
 noodles-fastq = "0.24"
 owo-colors = "4"

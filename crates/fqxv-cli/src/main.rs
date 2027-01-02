@@ -38,6 +38,20 @@ use report::format_size;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Have mimalloc return freed memory to the system at once, and not after its default of
+/// 1000 ms, which lowers peak memory (#538). `MIMALLOC_PURGE_DELAY` still overrides this.
+#[cfg(target_env = "musl")]
+fn purge_freed_memory_at_once() {
+    // `mi_option_purge_delay` in `mi_option_t` of the bundled mimalloc, both v2 and v3;
+    // `libmimalloc-sys` has no constant for it.
+    const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+    // Not `mi_option_set`, which would overwrite a value taken from the environment.
+    // SAFETY: the call only stores an integer in mimalloc's option table, and ignores an
+    // option number out of range. It is not thread safe, and `main` makes it before it
+    // starts any thread.
+    unsafe { libmimalloc_sys::mi_option_set_default(MI_OPTION_PURGE_DELAY, 0) }
+}
+
 /// Terminal color scheme for `--help` (shared with the rnabioco tooling look):
 /// yellow-bold headings, green-bold literals, cyan value placeholders.
 const STYLES: Styles = Styles::styled()
@@ -814,6 +828,8 @@ fn is_broken_pipe(e: &anyhow::Error) -> bool {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_env = "musl")]
+    purge_freed_memory_at_once();
     let done = run();
     if let Err(e) = &done
         && is_broken_pipe(e)

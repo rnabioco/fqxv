@@ -42,6 +42,7 @@ fqxv-fqzcomp.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
+libmimalloc-sys.workspace = true
 mimalloc.workspace = true
 
 [lints]
