@@ -32,11 +32,10 @@ pub struct DecodeOptions {
     /// Memory, in bytes, that blocks of long reads may take together: fewer are decoded
     /// at once if they would need more, but always one. `None` allows three quarters of
     /// what the machine and its control groups leave the process, read once at the
-    /// start (Linux only; no limit elsewhere). Blocks of an
-    /// encrypted archive are not limited.
+    /// start (Linux only; no limit elsewhere).
     ///
     /// Of the budget, half may go to copies of the quality model, and no more
-    /// than 16 GiB if none is given here. That part holds for encrypted archives too.
+    /// than 16 GiB if none is given here.
     pub memory: Option<u64>,
 }
 
@@ -159,15 +158,19 @@ impl Opened {
                 r, pool, header, cipher, table, opts, sel, prep, finish, sink,
             )?;
         } else {
-            let decode = |(i, raw): (u64, Vec<u8>)| {
-                let buf = open_block_payload(&raw, cipher.map(|c| (c, i)))?;
-                finish(decode_block_parts_select(&buf, self.shared(), sel)?)
+            let decode = |block: Fetched| {
+                finish(decode_block_parts_select(
+                    &block.open()?,
+                    self.shared(),
+                    sel,
+                )?)
             };
             decode_ordered(
                 r,
                 pool,
                 opts.budget(sel),
-                |i, raw| Ok((i, raw)),
+                cipher,
+                |_, block| Ok(block),
                 decode,
                 sink,
             )?;
@@ -221,11 +224,11 @@ pub(crate) fn decode_grouped<R: Read>(
         pool,
         // The decoded reads wait in memory up to here.
         opts.budget(sel).less(opts.spool.memory as u64),
-        |i, raw| Ok((i, raw)),
-        |(i, raw)| {
-            let buf = open_block_payload(&raw, cipher.map(|c| (c, i)))?;
+        cipher,
+        |_, block| Ok(block),
+        |block| {
             frame_records(
-                decode_block_parts_select(&buf, Shared::default(), sel)?,
+                decode_block_parts_select(&block.open()?, Shared::default(), sel)?,
                 sel,
             )
         },

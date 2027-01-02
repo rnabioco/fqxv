@@ -2164,6 +2164,55 @@ fn a_decoder_reads_the_cost_of_long_read_blocks_only() {
 }
 
 #[test]
+fn a_memory_limit_holds_back_the_blocks_of_an_encrypted_archive() {
+    use std::cell::Cell;
+    let input = deep_longread_fastq(300, 2000, 60, 12_000, 100);
+    let params = Params {
+        platform: Some(Platform::Nanopore),
+        group_reads: false,
+        block_seq_bytes: 60_000,
+        encrypt: Some(encrypt_params(b"pw")),
+        ..Params::default()
+    };
+    let archive = compress_bytes(&input, params);
+    let opts = DecodeOptions {
+        password: Some(b"pw".to_vec()),
+        ..DecodeOptions::default()
+    };
+    let pool = build_pool(4).unwrap();
+    // The most blocks that were dispatched and not yet delivered.
+    let in_flight = |budget: Budget| {
+        let mut r = io::Cursor::new(&archive[..]);
+        let header = read_header(&mut r).unwrap();
+        let opened = Opened::read(&mut r, &header, &opts, StreamSelection::ALL).unwrap();
+        let (out, most, blocks) = (Cell::new(0usize), Cell::new(0), Cell::new(0));
+        decode_ordered(
+            &mut r,
+            &pool,
+            budget,
+            opened.cipher.as_ref(),
+            |_, block| {
+                out.set(out.get() + 1);
+                most.set(most.get().max(out.get()));
+                Ok(block)
+            },
+            |block| decode_block(&block.open()?, opened.shared()),
+            |_| {
+                out.set(out.get() - 1);
+                blocks.set(blocks.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(blocks.get() > 4, "{} blocks", blocks.get());
+        most.get()
+    };
+    // The pool has as many threads as the machine allows it.
+    assert_eq!(in_flight(Budget::new(Some(0))), 1);
+    assert_eq!(in_flight(Budget::UNLIMITED), pool.current_num_threads());
+}
+
+#[test]
 fn a_cap_that_falls_holds_back_later_items() {
     use std::cell::Cell;
     let pool = build_pool(4).unwrap();
