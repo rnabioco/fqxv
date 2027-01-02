@@ -396,10 +396,11 @@ where
         &mut r,
         pool,
         opts.budget(sel),
+        cipher,
         // Serial, in block order: open (decrypt, if encrypted) so the payload's
         // n_reads field is readable, and assign the block's record-index base.
-        |i, raw| {
-            let payload = open_block_payload(&raw, cipher.map(|c| (c, i)))?.into_owned();
+        |i, block| {
+            let payload = block.open()?;
             let reads = u64::from(peek_block_reads(&payload)?);
             let at = match (order, &mut positions) {
                 (Some(order), Some(positions)) => {

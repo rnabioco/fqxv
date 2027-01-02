@@ -208,7 +208,13 @@ impl Budget {
         n
     }
 
-    /// [`Budget::blocks`] for a block about to be decoded.
+    /// Whether there is a limit to stay within.
+    pub(crate) fn is_limited(self) -> bool {
+        self.total.is_some()
+    }
+
+    /// [`Budget::blocks`] for a block about to be decoded, from its payload, opened if
+    /// the archive is encrypted.
     pub(crate) fn blocks_to_decode(self, payload: &[u8], max: usize, threads: usize) -> usize {
         match self.total {
             Some(_) => self.blocks(BlockCost::to_decode(payload), max, threads),

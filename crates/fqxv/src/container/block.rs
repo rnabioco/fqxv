@@ -1622,6 +1622,24 @@ pub(crate) fn join_block_payload(
     Ok(out)
 }
 
+/// A block as [`decode_ordered`] hands it on: still sealed, unless its cost had to be
+/// estimated before it could be dispatched.
+pub(crate) struct Fetched<'c> {
+    bytes: Vec<u8>,
+    /// The key and the ordinal to open `bytes` with, while they are sealed.
+    seal: Option<(&'c fqxv_crypt::ArchiveCipher, u64)>,
+}
+
+impl Fetched<'_> {
+    /// The block's payload.
+    pub(crate) fn open(self) -> Result<Vec<u8>> {
+        match self.seal {
+            Some((c, index)) => Ok(c.open_block(index, &self.bytes)?),
+            None => Ok(self.bytes),
+        }
+    }
+}
+
 /// Streaming ordered decode pipeline shared by every plain-layout decoder.
 ///
 /// Mirrors the compress side's `drive`: blocks are read serially from `r` on the
@@ -1632,18 +1650,23 @@ pub(crate) fn join_block_payload(
 /// resident decoded text is bounded by that rather than a whole batch, and the sink's writes overlap the decoding of the following blocks
 /// instead of idling every worker.
 ///
-/// `prep(index, raw)` runs serially on the calling thread, in block order (the
+/// `prep(index, block)` runs serially on the calling thread, in block order (the
 /// place for anything order-dependent, e.g. record-index bases); `decode` runs on
-/// the pool and is where per-block work (including decryption) belongs. `index`
-/// is the 0-based ordinal [`write_block`] sealed the block under.
+/// the pool and is where per-block work belongs, including [`Fetched::open`], which
+/// decrypts under `cipher`. `index` is the 0-based ordinal [`write_block`] sealed the
+/// block under.
+///
+/// The estimate of what a block takes reads its streams. So while `budget` could still
+/// lower the blocks in flight, a sealed block is opened on the calling thread instead.
 ///
 /// A read error is reported only after every block read before it has been
 /// decoded and delivered to `sink`. A decode or sink error returns immediately;
 /// blocks already in flight finish and are dropped.
-pub(crate) fn decode_ordered<R, P, T, Pr, D, S>(
+pub(crate) fn decode_ordered<'c, R, P, T, Pr, D, S>(
     r: &mut R,
     pool: &rayon::ThreadPool,
     budget: Budget,
+    cipher: Option<&'c fqxv_crypt::ArchiveCipher>,
     mut prep: Pr,
     decode: D,
     sink: S,
@@ -1652,7 +1675,7 @@ where
     R: Read,
     P: Send,
     T: Send,
-    Pr: FnMut(u64, Vec<u8>) -> Result<P>,
+    Pr: FnMut(u64, Fetched<'c>) -> Result<P>,
     D: Fn(P) -> Result<T> + Sync,
     S: FnMut(T) -> Result<()>,
 {
@@ -1663,8 +1686,19 @@ where
         let Some(raw) = read_block(r, index)? else {
             return Ok(None);
         };
-        cap.set(budget.blocks_to_decode(&raw, cap.get(), threads));
-        let p = prep(index, raw)?;
+        let mut block = Fetched {
+            bytes: raw,
+            seal: cipher.map(|c| (c, index)),
+        };
+        // One block in flight is the least there is, so there is nothing left to learn.
+        if budget.is_limited() && cap.get() > 1 {
+            block = Fetched {
+                bytes: block.open()?,
+                seal: None,
+            };
+            cap.set(budget.blocks_to_decode(&block.bytes, cap.get(), threads));
+        }
+        let p = prep(index, block)?;
         index += 1;
         Ok(Some(p))
     };
