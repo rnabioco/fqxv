@@ -217,9 +217,16 @@ impl<R: Read> Read for Tap<R> {
             }
             return Ok(0);
         }
-        self.piece.extend_from_slice(&out[..n]);
-        if self.piece.len() >= PIECE {
-            self.hand_over();
+        // One read may return gigabytes, as `read_to_end` does, so cut it into pieces:
+        // the queue then holds no more than a few of them.
+        let mut rest = &out[..n];
+        while !rest.is_empty() {
+            let (now, after) = rest.split_at(rest.len().min(PIECE - self.piece.len()));
+            self.piece.extend_from_slice(now);
+            rest = after;
+            if self.piece.len() >= PIECE {
+                self.hand_over();
+            }
         }
         Ok(n)
     }

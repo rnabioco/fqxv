@@ -469,7 +469,7 @@ impl Params {
         self.settle_names_of(&first())
     }
 
-    fn names_settled(&mut self) -> bool {
+    pub(crate) fn names_settled(&mut self) -> bool {
         if self.name_units.is_none() && self.compact_names == Some(false) {
             self.name_units = Some(false);
         }
@@ -1552,9 +1552,11 @@ pub(crate) fn write_plain_layout<W: Write>(
     if let Some(&(gs, ge)) = ranges.first() {
         // Whole spots, as everywhere.
         let head = ge.min(gs + NAMES_SAMPLE.next_multiple_of(usize::from(group_size.max(1))));
-        params.settle_names(|| source.build(gs, head))?;
+        if !params.names_settled() {
+            params.settle_names_of(&source.build(gs, head)?)?;
+        }
         if params.coded_lens.is_none() {
-            params.settle_lens(&source.build(gs, head), usize::from(group_size.max(1)));
+            params.settle_lens(&source.build(gs, head)?, usize::from(group_size.max(1)));
         }
     }
     let ctxmix = source.any_takes_ctxmix(ranges);
@@ -1567,7 +1569,7 @@ pub(crate) fn write_plain_layout<W: Write>(
     let statics = match ranges.first() {
         Some(&(gs, ge)) if static_wanted(params, g) => pool.install(|| {
             let n_reads = ranges.last().map_or(0, |r| r.1);
-            let first = source.build(gs, ge);
+            let first = source.build(gs, ge)?;
             // The table never codes a block of long reads, so it could not be kept. A
             // sample of them would take as much memory as many blocks.
             if is_long_read(&first.lens) {
@@ -1604,7 +1606,7 @@ pub(crate) fn write_plain_layout<W: Write>(
     // `buf`. Each block is a pure function of its global index range, so lazy
     // per-batch building is byte-identical to building them all at once.
     let num_blocks = ranges.len();
-    let batch = blocks_at_once(source, ranges, params, platform, pool, ctxmix);
+    let batch = blocks_at_once(source, ranges, params, platform, pool, ctxmix)?;
     for batch_start in (0..num_blocks).step_by(batch) {
         let batch_end = (batch_start + batch).min(num_blocks);
         let coded: Vec<(usize, Result<Vec<u8>>)> = pool.install(|| {
@@ -1612,7 +1614,10 @@ pub(crate) fn write_plain_layout<W: Write>(
                 .into_par_iter()
                 .map(|bi| {
                     let (gs, ge) = ranges[bi];
-                    let blk = source.build(gs, ge);
+                    let blk = match source.build(gs, ge) {
+                        Ok(blk) => blk,
+                        Err(e) => return (0, Err(e)),
+                    };
                     let quality = QualityPlan {
                         table: table.map(|t| (t, g)),
                         precoded: statics.as_ref().filter(|_| bi == 0).map(|s| &s.coded[..]),
@@ -1650,13 +1655,13 @@ fn blocks_at_once(
     platform: Platform,
     pool: &rayon::ThreadPool,
     long: bool,
-) -> usize {
+) -> Result<usize> {
     let threads = pool.current_num_threads().max(1);
     let cost = match ranges.first() {
-        Some(&(gs, ge)) if long => BlockCost::to_encode(&source.build(gs, ge), params, platform),
+        Some(&(gs, ge)) if long => BlockCost::to_encode(&source.build(gs, ge)?, params, platform),
         _ => None,
     };
-    Budget::new(params.memory).blocks(cost, threads, threads)
+    Ok(Budget::new(params.memory).blocks(cost, threads, threads))
 }
 
 /// Whole-file never-worse gate for the long-read shared reference.
@@ -1915,7 +1920,7 @@ fn compress_longread_shared_ref<W: Write>(
     drop(all_seq);
     drop(all_lens);
     let ctxmix = source.any_takes_ctxmix(&ranges);
-    let batch = blocks_at_once(&source, &ranges, &params, platform, pool, ctxmix);
+    let batch = blocks_at_once(&source, &ranges, &params, platform, pool, ctxmix)?;
     // The passes below leave the order to the pool unless memory is short.
     let group = if batch < pool.current_num_threads() {
         batch
