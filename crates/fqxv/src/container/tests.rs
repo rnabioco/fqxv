@@ -3653,8 +3653,8 @@ fn plain_candidate_from_slices_matches_serialized() {
         let r2 = block_ranges_from_lens(all.lens.iter().copied(), br, mb, 1);
         assert_eq!(r1, r2);
         for &(gs, ge) in &r1 {
-            let a = parsed.build(gs, ge);
-            let b = buffered.build(gs, ge);
+            let a = parsed.build(gs, ge).unwrap();
+            let b = buffered.build(gs, ge).unwrap();
             assert_eq!(a.header_buf, b.header_buf);
             assert_eq!(a.header_ends, b.header_ends);
             assert_eq!(a.lens, b.lens);
@@ -7259,4 +7259,21 @@ fn a_block_whose_lengths_outrun_its_streams_is_refused() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("payload ends"), "{e}");
+}
+
+#[test]
+fn ungrouped_nanopore_coded_from_the_spool_matches_the_buffered_layout() {
+    let input = make_long_reads(12, 2048);
+    let params = Params {
+        platform: Some(Platform::Nanopore),
+        block_reads: 5,
+        spool: on_disk(),
+        ..Params::default()
+    };
+    let mut spooled = Vec::new();
+    compress_grouped(&input[..], &mut spooled, params.clone(), Platform::Nanopore).unwrap();
+    let mut buffered = Vec::new();
+    compress_buffered(&input, &mut buffered, params, 1).unwrap();
+    assert_eq!(features_of(&spooled) & crate::feature::GROUPED, 0);
+    assert!(spooled == buffered);
 }

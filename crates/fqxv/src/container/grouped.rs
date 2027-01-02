@@ -344,8 +344,11 @@ impl RecordAt {
     }
 }
 
+/// Bytes of adjacent records that [`SpooledInput::block`] reads at once, and a record more.
+const BLOCK_READ: usize = 4 << 20;
+
 /// The whole input, as FASTQ text with bare `+` lines.
-struct SpooledInput {
+pub(crate) struct SpooledInput {
     text: Spool,
     text_len: u64,
     records: Vec<RecordAt>,
@@ -415,20 +418,49 @@ impl SpooledInput {
         self.records.iter().take(n).map(name).collect()
     }
 
-    fn block(&self, reads: &[u32]) -> Result<RawBlock> {
+    /// Whether the ungrouped archive is coded from the spool, block by block, rather
+    /// than from the whole text read back into memory. Nanopore reads get no whole-file
+    /// reference, so nothing needs all of it at once. A sealed spool is read back all
+    /// the same: opening it block by block made compression some 6% slower.
+    fn codes_from_spool(&self, platform: Platform) -> bool {
+        platform == Platform::Nanopore && !matches!(self.text, Spool::Sealed { .. })
+    }
+
+    /// The lengths of reads `gs..ge`.
+    pub(super) fn seq_lens(&self, gs: usize, ge: usize) -> impl Iterator<Item = u32> + '_ {
+        self.records[gs..ge].iter().map(|r| r.seq)
+    }
+
+    pub(super) fn block(&self, reads: &[u32]) -> Result<RawBlock> {
         let mut b = RawBlock::default();
         let mut text = Vec::new();
-        for &r in reads {
-            let rec = self.records[r as usize];
+        let mut rest = reads;
+        while let Some(&first) = rest.first() {
+            // Records that lie end to end are read together: from a sealed spool, each
+            // read of its own would open a whole chunk again.
+            let mut len = self.records[first as usize].text_len();
+            let mut n = 1;
+            while len < BLOCK_READ && rest.get(n) == Some(&(first + n as u32)) {
+                len += self.records[first as usize + n].text_len();
+                n += 1;
+            }
             text.clear();
-            self.text.read_into(rec.off, rec.text_len(), &mut text)?;
-            let seq = rec.name as usize + 2;
-            let qual = seq + rec.seq as usize + 3;
-            b.push_raw(
-                &text[1..seq - 1],
-                &text[seq..seq + rec.seq as usize],
-                &text[qual..qual + rec.seq as usize],
-            );
+            self.text
+                .read_into(self.records[first as usize].off, len, &mut text)?;
+            let mut at = 0;
+            for &r in &rest[..n] {
+                let rec = self.records[r as usize];
+                let text = &text[at..at + rec.text_len()];
+                let seq = rec.name as usize + 2;
+                let qual = seq + rec.seq as usize + 3;
+                b.push_raw(
+                    &text[1..seq - 1],
+                    &text[seq..seq + rec.seq as usize],
+                    &text[qual..qual + rec.seq as usize],
+                );
+                at += rec.text_len();
+            }
+            rest = &rest[n..];
         }
         Ok(b)
     }
@@ -544,7 +576,9 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
             memory: Some(grouped_memory),
             ..params
         };
-        let text = if input.text_len <= SHARED_REFERENCE_MAX_TEXT {
+        let spooled =
+            input.text_len <= SHARED_REFERENCE_MAX_TEXT && input.codes_from_spool(platform);
+        let text = if !spooled && input.text_len <= SHARED_REFERENCE_MAX_TEXT {
             Some(input.text.bytes()?)
         } else {
             None
@@ -553,6 +587,9 @@ pub(crate) fn compress_grouped<R: Read, W: Write>(
             let other = scope.spawn(|| match text.as_deref() {
                 Some(text) => {
                     compress_buffered_on(&pool, text, &mut capped, theirs, 1, Some(&seq_limit))
+                }
+                None if spooled => {
+                    plain_from_spool(&input, &lens, budget, &mut capped, theirs, platform, &pool)
                 }
                 None => ungrouped_from_spool(
                     &input,
@@ -676,7 +713,7 @@ fn memory_shares(
     let grouped = cost.total(blocks.min(threads), threads, room);
     let mut ungrouped = grouped;
     if input.text_len <= SHARED_REFERENCE_MAX_TEXT {
-        if !matches!(input.text, Spool::Memory(_)) {
+        if !matches!(input.text, Spool::Memory(_)) && !input.codes_from_spool(platform) {
             ungrouped = ungrouped.saturating_add(input.text_len);
         }
         if platform != Platform::Nanopore {
@@ -734,11 +771,40 @@ fn compress_ungrouped<W: Write>(
     seq_limit: Option<&SeqLimit>,
 ) -> Result<Option<Stats>> {
     if input.text_len <= SHARED_REFERENCE_MAX_TEXT {
+        if input.codes_from_spool(platform) {
+            return plain_from_spool(&input, lens, budget, writer, params, platform, pool);
+        }
         drop(input.records);
         let text = input.text.into_memory()?;
         return compress_buffered_on(pool, &text, writer, params, 1, seq_limit);
     }
     ungrouped_from_spool(&input, lens, budget, writer, params, platform, pool)
+}
+
+/// What [`compress_buffered_on`] writes for Nanopore reads, which get no whole-file
+/// reference, without reading the spooled input back into memory first.
+fn plain_from_spool<W: Write>(
+    input: &SpooledInput,
+    lens: &[u32],
+    budget: usize,
+    writer: W,
+    mut params: Params,
+    platform: Platform,
+    pool: &rayon::ThreadPool,
+) -> Result<Option<Stats>> {
+    params.reorder = false;
+    let ranges = block_ranges_from_lens(lens.iter().copied(), params.block_reads.max(1), budget, 1);
+    write_plain_layout(
+        writer,
+        &BlockSource::Spooled(input),
+        &ranges,
+        &params,
+        1,
+        platform,
+        pool,
+        PlainStreams::Sequence(&[], Contenders::ALL),
+    )
+    .map(Some)
 }
 
 /// The ungrouped archive of an input too large to read back into memory: the plain layout

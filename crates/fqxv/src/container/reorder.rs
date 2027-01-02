@@ -228,7 +228,7 @@ pub(crate) fn encode_reordered<W: Write>(
         ranges
             .par_iter()
             .map(|&(gs, ge)| -> Result<(Vec<u8>, Vec<u8>)> {
-                let blk = source.build(gs, ge);
+                let blk = source.build(gs, ge)?;
                 let names_c = plain_params.code_names(&blk.header_refs())?;
                 let seq_c = encode_sequence_stream(
                     &blk.lens,

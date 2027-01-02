@@ -538,7 +538,7 @@ pub(crate) fn fit_buffered(
     for i in 0..take {
         // The spacing `Table::fit` uses, in 128 bits for the same reason.
         let spot = (i as u128 * spots as u128 / take as u128) as usize;
-        let b = source.build(spot * group, (spot + 1) * group);
+        let b = source.build(spot * group, (spot + 1) * group)?;
         sample.lens.extend_from_slice(&b.lens);
         sample.seq.extend_from_slice(&b.seq);
         sample.qual.extend_from_slice(&b.qual);

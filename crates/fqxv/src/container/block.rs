@@ -108,8 +108,9 @@ pub(crate) fn build_block(
 }
 
 /// Where [`write_plain_layout`] materializes its blocks from: parsed FASTQ text,
-/// or reads already buffered as a [`RawBlock`] (the reorder path), which avoids
-/// re-serializing the whole input to text just to parse it again.
+/// reads already buffered as a [`RawBlock`] (the reorder path), which avoids
+/// re-serializing the whole input to text just to parse it again, or a spooled input,
+/// which stays where it is rather than being read back whole.
 pub(crate) enum BlockSource<'a> {
     /// A FASTQ text buffer plus its parse (see [`parse_chunks`]).
     Parsed {
@@ -123,6 +124,8 @@ pub(crate) enum BlockSource<'a> {
         all: &'a RawBlock,
         offs: &'a [usize],
     },
+    /// Records waiting in a spool.
+    Spooled(&'a SpooledInput),
 }
 
 impl BlockSource<'_> {
@@ -139,12 +142,15 @@ impl BlockSource<'_> {
             BlockSource::Buffered { all, .. } => ranges
                 .iter()
                 .any(|&(gs, ge)| takes_ctxmix(all.lens[gs..ge].iter().copied())),
+            BlockSource::Spooled(input) => ranges
+                .iter()
+                .any(|&(gs, ge)| takes_ctxmix(input.seq_lens(gs, ge))),
         }
     }
 
     /// Assemble the block holding global records `[gs, ge)`.
-    pub(crate) fn build(&self, gs: usize, ge: usize) -> RawBlock {
-        match self {
+    pub(crate) fn build(&self, gs: usize, ge: usize) -> Result<RawBlock> {
+        Ok(match self {
             BlockSource::Parsed {
                 buf,
                 chunks,
@@ -172,7 +178,10 @@ impl BlockSource<'_> {
                     qual: all.qual[offs[gs]..offs[ge]].to_vec(),
                 }
             }
-        }
+            BlockSource::Spooled(input) => {
+                input.block(&(gs as u32..ge as u32).collect::<Vec<_>>())?
+            }
+        })
     }
 }
 
