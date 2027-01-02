@@ -15,6 +15,8 @@
 //! from opposite strands of the same locus therefore select the same
 //! minimizers.
 
+use std::cell::Cell;
+
 use fqxv_dna::{NON_ACGT, code_fold};
 
 /// One selected minimizer occurrence within a sequence.
@@ -85,7 +87,7 @@ pub fn minimizers(seq: &[u8], w: usize, k: usize) -> Vec<Minimizer> {
     assert!(w >= 1, "w must be >= 1");
     let mut out = Vec::new();
     let mut last_hash = None;
-    let mut hashes = Vec::new();
+    let mut hashes = HASHES.take();
     let mut tails = vec![u64::MAX; w];
     let mut start = 0;
     while start < seq.len() {
@@ -100,8 +102,19 @@ pub fn minimizers(seq: &[u8], w: usize, k: usize) -> Vec<Minimizer> {
         }
         start += len + 1;
     }
+    if hashes.capacity() <= MAX_KEPT_HASHES {
+        HASHES.set(hashes);
+    }
     out
 }
+
+thread_local! {
+    /// [`hash_kmers`]' output buffer, kept by each thread from one sequence to the next.
+    static HASHES: Cell<Vec<(u64, bool)>> = const { Cell::new(Vec::new()) };
+}
+
+/// The longest buffer a thread keeps, 1 MiB. The buffer of a longer run is freed.
+const MAX_KEPT_HASHES: usize = 1 << 16;
 
 /// A base that [`code`] refuses, in [`CODE`].
 const INVALID: u8 = 4;
