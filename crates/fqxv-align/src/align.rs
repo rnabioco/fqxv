@@ -9,6 +9,8 @@
 //! Clean-room: a banded Needleman-Wunsch under unit edit costs (Levenshtein),
 //! with traceback compacted into a run-length edit script.
 
+use std::cell::Cell;
+
 /// One step of an edit script transforming a reference segment into a query
 /// segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +114,8 @@ pub fn align_banded(refr: &[u8], query: &[u8], band: usize) -> Alignment {
         band = max_band;
     }
 
-    let tb = fill(refr, query, band);
+    let mut scratch = SCRATCH.take();
+    let tb = fill(refr, query, band, &mut scratch);
     let (mut i, mut j) = (n, m);
     let mut dist = 0u32;
     // Built backwards, merging runs as it goes: matches and deletions by count,
@@ -146,6 +149,8 @@ pub fn align_banded(refr: &[u8], query: &[u8], band: usize) -> Alignment {
             }
         }
     }
+    scratch.bits = tb.bits;
+    SCRATCH.set(scratch.bounded());
     // The first row and column: all insertions, or all deletions.
     dist += (i + j) as u32;
     if i > 0 {
@@ -193,6 +198,48 @@ fn push_ins(ops: &mut Vec<Op>, b: u8) {
         Some(Op::Ins(bases)) => bases.push(b),
         _ => ops.push(Op::Ins(vec![b])),
     }
+}
+
+/// The DP's working memory, kept by each thread from one call to the next. Most calls
+/// align a few bases, and allocating these for each one cost more than the DP.
+#[derive(Default)]
+struct Scratch {
+    eqs: Vec<u64>,
+    plus: Vec<u64>,
+    minus: Vec<u64>,
+    bits: Vec<[u64; 2]>,
+}
+
+/// The largest buffer, in bytes, that a thread keeps between calls. Keeping every size
+/// would hold up to [`MAX_DP_CELLS`] of traceback per thread for as long as the thread
+/// lives. It has to be above 128 KiB, the size from which musl maps and unmaps each
+/// allocation: at 64 KiB, long-read compression on musl took twice as long.
+const MAX_KEPT_BYTES: usize = 256 << 10;
+
+impl Scratch {
+    /// Itself, without the buffers that are too large to keep.
+    fn bounded(mut self) -> Self {
+        fn bound<T>(v: &mut Vec<T>) {
+            if v.capacity() * size_of::<T>() > MAX_KEPT_BYTES {
+                *v = Vec::new();
+            }
+        }
+        bound(&mut self.eqs);
+        bound(&mut self.plus);
+        bound(&mut self.minus);
+        bound(&mut self.bits);
+        self
+    }
+}
+
+thread_local! {
+    static SCRATCH: Cell<Scratch> = Cell::default();
+}
+
+/// Make `v` hold `len` copies of `value`, reusing its memory if that is large enough.
+fn refill<T: Clone>(v: &mut Vec<T>, len: usize, value: T) {
+    v.clear();
+    v.resize(len, value);
 }
 
 /// Which neighbour a DP cell's value came from.
@@ -260,7 +307,9 @@ fn first_col(i: usize, band: usize) -> usize {
 /// step through them cost two more, where the diagonal costs at most one more, so
 /// they lose exactly as an infinite cost would. Hence the forced bits below and above
 /// the window.
-fn fill(refr: &[u8], query: &[u8], band: usize) -> Traceback {
+///
+/// The traceback takes the bit buffer of `scratch`; the caller puts it back.
+fn fill(refr: &[u8], query: &[u8], band: usize, scratch: &mut Scratch) -> Traceback {
     let (n, m) = (refr.len(), query.len());
     let words = m.div_ceil(64);
     // The words a window of `2 * band + 1` columns can touch.
@@ -269,7 +318,14 @@ fn fill(refr: &[u8], query: &[u8], band: usize) -> Traceback {
     // Per distinct query byte, the columns that hold it. Slot 0 stays empty, for
     // reference bytes the query does not have.
     let mut slot = [0u16; 256];
-    let mut eqs = vec![0u64; words];
+    let Scratch {
+        eqs,
+        plus,
+        minus,
+        bits,
+    } = scratch;
+    refill(eqs, words, 0);
+    let mut bits = std::mem::take(bits);
     let mut slots = 0u16;
     for (j, &b) in query.iter().enumerate() {
         let s = &mut slot[b as usize];
@@ -281,10 +337,15 @@ fn fill(refr: &[u8], query: &[u8], band: usize) -> Traceback {
         eqs[*s as usize * words + j / 64] |= 1 << (j % 64);
     }
 
-    let mut bits = vec![[0u64; 2]; n * width];
+    if bits.capacity() < n * width {
+        // Fresh zeroed memory is cheaper than growing and then writing zeros.
+        bits = vec![[0u64; 2]; n * width];
+    } else {
+        refill(&mut bits, n * width, [0u64; 2]);
+    }
     // Row 0 is `0, 1, 2, ...`: up by one at every column.
-    let mut plus = vec![u64::MAX; words];
-    let mut minus = vec![0u64; words];
+    refill(plus, words, u64::MAX);
+    refill(minus, words, 0);
     for (i, (&r, out)) in refr.iter().zip(bits.chunks_exact_mut(width)).enumerate() {
         let i = i + 1;
         let lo = first_col(i, band);
@@ -591,6 +652,18 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_keeps_no_large_buffer() {
+        let a = vec![b'A'; 100_000];
+        let al = align_banded(&a, &a, 32);
+        assert_eq!(al.ops, vec![Op::Match(100_000)]);
+        let s = SCRATCH.take();
+        assert!(s.bits.capacity() * 16 <= MAX_KEPT_BYTES);
+        assert!(s.eqs.capacity() * 8 <= MAX_KEPT_BYTES);
+        assert!(s.plus.capacity() * 8 <= MAX_KEPT_BYTES);
+        assert!(s.minus.capacity() * 8 <= MAX_KEPT_BYTES);
+    }
+
+    #[test]
     fn band_is_widened_to_span_the_length_difference() {
         // A band narrower than |n-m| would leave the corner unreachable and the
         // result meaningless, so it is widened rather than trusted.
@@ -630,7 +703,10 @@ mod tests {
             let (band, stride, size) = prep(n, m, raw_band);
             let mut from = vec![0u8; size];
             let dist = fill_rowmajor(&refr, &query, band, stride, &mut from);
-            let tb = fill(&refr, &query, band);
+            // A scratch that an earlier, unrelated pair has written to must not show.
+            let mut scratch = Scratch::default();
+            scratch.bits = fill(&query, &refr, band, &mut scratch).bits;
+            let tb = fill(&refr, &query, band, &mut scratch);
             for i in 1..=n {
                 let lo = i.saturating_sub(band);
                 for j in lo.max(1)..=(i + band).min(m) {

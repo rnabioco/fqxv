@@ -88,13 +88,7 @@ pub fn script_from_chain(
             // is found.
             let gap_t = &refr[t.min(refr.len())..at.min(refr.len())];
             let gap_q = &query[q.min(query.len())..aq.min(query.len())];
-            if !gap_t.is_empty() || !gap_q.is_empty() {
-                let al = align_banded(gap_t, gap_q, opts.band);
-                dist += al.dist;
-                for op in al.ops {
-                    push_op(&mut ops, op);
-                }
-            }
+            dist += align_gap(&mut ops, gap_t, gap_q, opts.band);
         }
         first = false;
         // The anchor itself: k bases that match by construction, so they are
@@ -116,6 +110,33 @@ pub fn script_from_chain(
     }
 
     (ops, dist)
+}
+
+/// Append to `ops` the script that rewrites one inter-anchor gap into the other, and
+/// return its edit distance.
+///
+/// A single base against a single base is most of the gaps there are, and needs no DP:
+/// [`align_banded`] takes the diagonal on every tie, whatever the band, so the script is
+/// always that one match or substitution.
+fn align_gap(ops: &mut Vec<Op>, refr: &[u8], query: &[u8], band: usize) -> u32 {
+    match (refr, query) {
+        ([], []) => 0,
+        ([r], [q]) if r == q => {
+            push_op(ops, Op::Match(1));
+            0
+        }
+        ([_], [q]) => {
+            push_op(ops, Op::Sub(*q));
+            1
+        }
+        _ => {
+            let al = align_banded(refr, query, band);
+            for op in al.ops {
+                push_op(ops, op);
+            }
+            al.dist
+        }
+    }
 }
 
 /// The chain's span: `(t_from, t_to, q_from, q_to)` — the region the script
@@ -280,6 +301,35 @@ mod tests {
             noisy > 0 && noisier > noisy,
             "edits must scale with divergence: {clean} < {noisy} < {noisier}"
         );
+    }
+
+    #[test]
+    fn a_one_base_gap_gets_the_script_the_dp_gives() {
+        // Every pair of bytes, at bands down to none, after each kind of op the
+        // shortcut's own could join.
+        let before = [
+            None,
+            Some(Op::Match(3)),
+            Some(Op::Sub(b'G')),
+            Some(Op::Del(2)),
+            Some(Op::Ins(b"TT".to_vec())),
+        ];
+        for r in 0..=u8::MAX {
+            for q in 0..=u8::MAX {
+                for band in [0, 1, 32, 4096] {
+                    let al = crate::align_banded(&[r], &[q], band);
+                    for prev in &before {
+                        let mut want: Vec<Op> = prev.iter().cloned().collect();
+                        let mut got = want.clone();
+                        for op in al.ops.iter().cloned() {
+                            push_op(&mut want, op);
+                        }
+                        let dist = align_gap(&mut got, &[r], &[q], band);
+                        assert_eq!((got, dist), (want, al.dist), "{r} -> {q}, band {band}");
+                    }
+                }
+            }
+        }
     }
 
     proptest! {
